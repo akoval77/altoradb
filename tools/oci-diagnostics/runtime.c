@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include "altora_client.h"
 #include "sql-output.h"
+#include "sql-shape.h"
 
 void trace_call(const char *format, ...) __attribute__((format(printf,1,2)));
 
@@ -666,7 +667,7 @@ static int end_io(Handle *stmt,Handle *err,AltoraReason reason) {
 }
 
 static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
-                         uint32_t bytes,uint32_t syntax,uint32_t mode) {
+                         uint32_t bytes,uint32_t syntax,uint32_t mode,SqlShape *shape) {
     if (stmt->busy) return fail(err,BAD_STATE);
     reset_query(stmt);
     stmt->id=++statement_id;
@@ -694,6 +695,7 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
     int rc;
     if (q) {
         begin_io(stmt,err);
+        *shape=sql_shape(text,bytes/unit);
         AltoraReason reason=altora_prepare(&q->client,env->port,(unsigned char *)text,bytes/unit,&q->meta);
         rc=end_io(stmt,err,reason);
         if (rc==OK) stmt->query=q;
@@ -727,7 +729,8 @@ int __cdecl OCIStmtPrepare(void *statement,void *error,const unsigned char *sql,
     AcquireSRWLockExclusive(&registry);
     Handle *err=lookup(error,H_ERROR);
     Handle *stmt=validate(statement,H_STMT,err);
-    int rc=stmt ? prepare_query(stmt,err,sql,bytes,syntax,mode) : INVALID;
+    SqlShape shape={0};
+    int rc=stmt ? prepare_query(stmt,err,sql,bytes,syntax,mode,&shape) : INVALID;
     // Failed prepares leave no service pointer that could outlive its handle.
     Event e=event(stmt);
     bool details=trace_details(statement,err);
@@ -735,8 +738,9 @@ int __cdecl OCIStmtPrepare(void *statement,void *error,const unsigned char *sql,
     if (stmt && !stmt->query && !stmt->busy) stmt->owner=NULL;
     unlock();
     if (details)
-        trace_call("CALL OCIStmtPrepare session=%u stmt=%u exec=%u rows=0 reason=%u rc=%d",
-                   e.session,e.stmt,e.execution,reason,rc);
+        trace_call("CALL OCIStmtPrepare session=%u stmt=%u exec=%u rows=0 "
+                   "kind=%u obj=%u func=%u reason=%u rc=%d",
+                   e.session,e.stmt,e.execution,shape.kind,shape.obj,shape.func,reason,rc);
     else
         trace_call("CALL OCIStmtPrepare session=%u stmt=%u exec=%u rows=0 rc=%d",
                    e.session,e.stmt,e.execution,rc);

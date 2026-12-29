@@ -269,9 +269,17 @@ function Invoke-SelfTest {
 }
 # Share the build's allowlist with the SQL client trace. Never forward arbitrary log text.
 $exports='@EXPORTS@'.Split(' ')
-$callPattern='^CALL(?:_VERSION|_ERROR|_STOP|_NULL|_ZERO|_VOID|_NULL_REF)? ([A-Za-z0-9]+)(?: (?:mode|type|extra|record|bytes|custom|wide|attr|code|session|stmt|exec|rows|pos|dtype|reason|rc)=-?[0-9]{1,10})*$'
+$callPattern='^CALL(?:_VERSION|_ERROR|_STOP|_NULL|_ZERO|_VOID|_NULL_REF)? ([A-Za-z0-9]+)(?: (?:mode|type|extra|record|bytes|custom|wide|attr|code|session|stmt|exec|rows|pos|dtype|kind|obj|func|reason|rc)=-?[0-9]{1,10})*$'
 $script:idleLine=$null
 $reasonNames='@SQL_REASONS@'.Split(' ')
+$kindNames='@SQL_KINDS@'.Split(' ')
+$objectNames='@SQL_OBJECTS@'.Split(' ')
+$functionNames='@SQL_FUNCTIONS@'.Split(' ')
+
+function Lookup-Label($labels,[int]$index) {
+    if ($index -ge 0 -and $index -lt $labels.Count) {return $labels[$index]}
+    return 'UNKNOWN'
+}
 $sessionField=if ($Sql) {' session=[1-9][0-9]{0,9}'} else {''}
 $beginPattern="^CALL OCISessionBegin mode=0$sessionField rc=0$"
 $endPattern="^CALL OCISessionEnd mode=0$sessionField rc=0$"
@@ -351,6 +359,7 @@ function Report-Session($proc,[switch]$Incomplete) {
     $versions=0
     $truncated=0
     $reasonCounts=@{}
+    $sqlCounts=@{}
     $sequence=0
     $line=0
     foreach ($event in $calls) {
@@ -366,6 +375,18 @@ function Report-Session($proc,[switch]$Incomplete) {
         $sequence++
         if ($Sql) {Note "IDE step $sequence | log line=$line | $event"}
         else {Note "IDE step $sequence | $event"}
+        if ($Sql -and $name -cin 'OCIStmtPrepare','OCIDefineByPos') {
+            $phaseName=if ($null -eq $script:idleLine) {'no-ready'}
+                       elseif ($line -le $script:idleLine) {'before-ready'} else {'after-ready'}
+            if ($name -ceq 'OCIStmtPrepare' -and
+                $event -cmatch ' kind=([0-9]{1,3}) obj=([0-9]{1,3}) func=([0-9]{1,3}) reason=([0-9]{1,3}) rc=-?[0-9]+$') {
+                $kind=Lookup-Label $kindNames $Matches[1]
+                $objectName=Lookup-Label $objectNames $Matches[2]
+                $functionName=Lookup-Label $functionNames $Matches[3]
+                $resultName=Lookup-Label $reasonNames $Matches[4]
+                $sqlCounts["$phaseName $kind $objectName $functionName $resultName"]++
+            }
+        }
         if (!$seen -and $event -cmatch $beginPattern) {$seen=$true; continue}
         if ($seen -and !$first) {Note "IDE first after begin | $name"; $first=$true}
         if ($seen -and $name -cin 'OCIServerVersion','OCIServerRelease') {
@@ -380,14 +401,15 @@ function Report-Session($proc,[switch]$Incomplete) {
                 $event -cmatch ' reason=([0-9]{1,3}) rc=-[0-9]+$') {
                 $id=[int]$Matches[1]
                 $label=if ($id -gt 0 -and $id -lt $reasonNames.Count) {$reasonNames[$id]} else {'UNKNOWN'}
-                $phaseName=if ($null -eq $script:idleLine) {'no-ready'}
-                           elseif ($line -le $script:idleLine) {'before-ready'} else {'after-ready'}
                 $reasonCounts["$phaseName $name $label"]++
             }
             if ($event -cmatch '^CALL OCIAttr(?:Set|Get) type=([0-9]+) attr=([0-9]+)(?: session=[0-9]+ stmt=[0-9]+ exec=[0-9]+ rows=[0-9]+)? rc=-') {
                 Note "IDE attribute | type=$($Matches[1]) attr=$($Matches[2])"
             }
         }
+    }
+    foreach ($group in ($sqlCounts.Keys | Sort-Object)) {
+        Note "IDE SQL | $group count=$($sqlCounts[$group])"
     }
     foreach ($reason in ($reasonCounts.Keys | Sort-Object)) {
         Note "IDE reason | $reason count=$($reasonCounts[$reason])"
