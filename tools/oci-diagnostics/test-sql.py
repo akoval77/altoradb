@@ -1,4 +1,5 @@
 """End-to-end ALT-6 over real TCP. Synthetic fixtures only. Linux + Wine x86."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 import os
@@ -51,12 +52,51 @@ def validate(lines, count, variant=False):
     assert lines == expected + ['PASS SQL x86'], 'metadata, values, batches or re-execute'
 
 
+def probe_peer(invoke):
+    # Read complete requests so a clean close during the response is observable.
+    with socket.socket() as listener, ThreadPoolExecutor(1) as worker:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(20)
+        call = worker.submit(invoke, str(listener.getsockname()[1]), 'peer', test='sql-diagnostics')
+        for body in (b'\x01PRIVATE_FIXTURE', b'\x01SYNTAX\x00PRIVATE_FIXTURE', b'\x02', None):
+            with listener.accept()[0] as conn, conn.makefile('rb') as reader:
+                conn.settimeout(5)
+                assert reader.read(6) == b'\x02\0\0\0H\x01'
+                conn.sendall(b'\x02\0\0\0\0\x01')
+                n = int.from_bytes(reader.read(4), 'little')
+                assert 1 < n < 100 and reader.read(n).startswith(b'P')
+                if body:
+                    conn.sendall(len(body).to_bytes(4, 'little') + body)
+        call.result()
+
+
+def check_diagnostics(trace, case):
+    calls = re.findall(r'^CALL (?:OCIStmtPrepare|OCIDefineByPos) .*$', trace, re.M)
+    if case == 'local':
+        assert calls == [f'CALL {fn} session=0 stmt=1 exec=0 rows=0 rc=-1'
+                         for fn in ('OCIStmtPrepare', 'OCIDefineByPos')]
+        return
+    reasons = [20, 20, 17, 16] if case == 'peer' else [21, 22, 23, 3, 0]
+    expected = [f'CALL OCIStmtPrepare session=1 stmt={i} exec=0 rows=0 reason={reason} rc={-int(bool(reason))}'
+                for i, reason in enumerate(reasons, 1)]
+    if case != 'peer':
+        for pos, dtype, size, mode, reason, rc in [
+            (1, 3, 4, 0, 5, -1), (2, 3, 4, 0, 6, -1), (1, 3, 4, 0, 7, -1),
+            (1, 3, 4, 4294967295, 8, -1), (1, 65535, 4, 0, 9, -1),
+            (1, 3, -1, 0, 10, -1), (1, 3, 4, 0, 11, -2), (1, 3, 4, 0, 0, 0),
+        ]:
+            expected.append(f'CALL OCIDefineByPos session=1 stmt=5 exec=0 rows=0 pos={pos} '
+                            f'dtype={dtype} bytes={size} mode={mode} reason={reason} rc={rc}')
+    assert calls == expected, 'unsafe or incomplete diagnostics'
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix='Altora SQL ') as tmp:
         work = Path(tmp)
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
-        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-number']:
+        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-number', 'sql-diagnostics']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
         assert (work / 'sql-check.exe').read_bytes() == (OUT / 'sql-check.exe').read_bytes()
@@ -72,13 +112,20 @@ def run():
             trace = log.read_text(encoding='ascii')
             log.unlink()
             assert not any(s in trace.lower() for s in ['private_fixture', 'select ', 'delta',
-                                                        '127.0.0.1', 'altora_p0'])
+                                                        '127.0.0.1', 'altora_p0', '8359291'])
+            if test == 'sql-diagnostics':
+                check_diagnostics(trace, args[0])
+            if '--offline' in args:
+                assert trace.count('reason=14 rc=-1') == 2
             if test == 'sql-check' and '--offline' not in args:
                 assert len(re.findall(r'CALL OCIStmtPrepare .* rc=0$', trace, re.M)) == 1
                 assert len(re.findall(r'CALL OCIStmtExecute .* rc=0$', trace, re.M)) == 2
                 assert 'rows=1 rc=100' in trace or 'rows=0 rc=100' in trace
             return result.stdout.splitlines()
 
+        invoke('', 'local', test='sql-diagnostics')
+        probe_peer(invoke)
+        print('PASS SQL legacy trace, untrusted server replies and transport failures')
         # Hold a non-listening port to avoid a race with other test processes.
         with socket.socket() as unused:
             unused.bind(('127.0.0.1', 0))
@@ -113,6 +160,7 @@ def run():
                         caller.kill()
         for command in ([server], ['wine', win]):
             with listening(command) as (port, _):
+                invoke(port, 'server', test='sql-diagnostics')
                 validate(invoke(port), 5)
                 invoke(port, test='sql-boundary')
                 assert invoke(port, test='sql-metadata') == ['PASS SQL metadata']

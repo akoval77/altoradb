@@ -51,7 +51,7 @@ typedef struct Handle {
     uint16_t port;
     bool wide, local_attach, local_session, attached, test_user, busy;
     uint8_t error_code;
-    const char *reason;
+    AltoraReason reason;
 } Handle;
 
 // Validate by registry membership before accessing foreign handle values.
@@ -261,7 +261,7 @@ int __cdecl OCIHandleFree(void *p,uint32_t type) {
 static Handle *validate(const void *subject,uint32_t type,Handle *err) {
     if (!err || err->busy) return NULL;
     err->error_code=NO_ERROR_CODE;
-    err->reason=NULL;
+    err->reason=AR_OK;
     Handle *h=lookup(subject,type);
     return h && h->env==err->env ? h : NULL;
 }
@@ -627,7 +627,7 @@ int __cdecl OCIErrorGet(void *p,uint32_t record,unsigned char *sqlstate,int32_t 
             char detail[128];
             const char *message=messages[diagnostic];
             if (diagnostic==QUERY_FAILED && h->reason) {
-                snprintf(detail,sizeof(detail),"%s %.64s",message,h->reason);
+                snprintf(detail,sizeof(detail),"%s %s",message,altora_reason(h->reason));
                 message=detail;
             }
             rc=copy_message(buf,bytes,h->wide,message);
@@ -649,7 +649,7 @@ static void begin_io(Handle *stmt,Handle *err) {
     unlock();
 }
 
-static int end_io(Handle *stmt,Handle *err,const char *reason) {
+static int end_io(Handle *stmt,Handle *err,AltoraReason reason) {
     AcquireSRWLockExclusive(&registry);
     --stmt->env->pending;
     stmt->busy=err->busy=false;
@@ -686,7 +686,7 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
     int rc;
     if (q) {
         begin_io(stmt,err);
-        const char *reason=altora_prepare(&q->client,env->port,(unsigned char *)text,bytes/unit,&q->meta);
+        AltoraReason reason=altora_prepare(&q->client,env->port,(unsigned char *)text,bytes/unit,&q->meta);
         rc=end_io(stmt,err,reason);
         if (rc==OK) stmt->query=q;
         else HeapFree(GetProcessHeap(),0,q);
@@ -694,6 +694,24 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
     SecureZeroMemory(text,bytes/unit);
     HeapFree(GetProcessHeap(),0,text);
     return rc;
+}
+
+// Preserve the original trace format outside the opt-in loopback profile.
+// A rejected call may have only one valid handle.
+static bool trace_details(void *statement,Handle *err) {
+    Handle *h=err ? err : lookup(statement,H_STMT);
+    return h && h->env->port;
+}
+
+static AltoraReason prepare_reason(Handle *stmt,Handle *err) {
+    if (!stmt) return AR_INVALID_HANDLE;
+    switch (err->error_code) {
+        case NO_ERROR_CODE: return AR_OK;
+        case QUERY_FAILED: return err->reason;
+        case OUT_OF_MEMORY: return AR_MEMORY;
+        case UNSUPPORTED: return AR_UNSUPPORTED;
+        default: return AR_BAD_STATE;
+    }
 }
 
 int __cdecl OCIStmtPrepare(void *statement,void *error,const unsigned char *sql,
@@ -704,10 +722,16 @@ int __cdecl OCIStmtPrepare(void *statement,void *error,const unsigned char *sql,
     int rc=stmt ? prepare_query(stmt,err,sql,bytes,syntax,mode) : INVALID;
     // Failed prepares leave no service pointer that could outlive its handle.
     Event e=event(stmt);
+    bool details=trace_details(statement,err);
+    unsigned reason=prepare_reason(stmt,err);
     if (stmt && !stmt->query && !stmt->busy) stmt->owner=NULL;
     unlock();
-    trace_call("CALL OCIStmtPrepare session=%u stmt=%u exec=%u rows=0 rc=%d",
-               e.session,e.stmt,e.execution,rc);
+    if (details)
+        trace_call("CALL OCIStmtPrepare session=%u stmt=%u exec=%u rows=0 reason=%u rc=%d",
+                   e.session,e.stmt,e.execution,reason,rc);
+    else
+        trace_call("CALL OCIStmtPrepare session=%u stmt=%u exec=%u rows=0 rc=%d",
+                   e.session,e.stmt,e.execution,rc);
     return rc;
 }
 
@@ -749,27 +773,24 @@ static uint32_t bind_position(Handle *stmt,const unsigned char *name,int32_t siz
     return 0;
 }
 
-static int register_buffer(const char *fn,uint32_t type,void *statement,void **out,void *error,
-                           uint32_t pos,const unsigned char *name,int32_t size,
-                           Buffer buffer,int32_t bytes,uint16_t dtype,bool unsupported) {
-    AcquireSRWLockExclusive(&registry);
-    Handle *err=lookup(error,H_ERROR);
-    Handle *stmt=validate(statement,H_STMT,err);
-    int rc=INVALID;
-    if (!stmt) return finish_call(fn,stmt,0,rc);
+static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t pos,
+                               const unsigned char *name,int32_t size,Buffer buffer,
+                               int32_t bytes,uint16_t dtype,uint32_t mode) {
+    if (!stmt) return AR_INVALID_HANDLE;
     Query *q=stmt->query;
-    if (stmt->busy || !q) return finish_call(fn,stmt,0,fail(err,BAD_STATE));
+    if (stmt->busy || !q) return AR_BAD_STATE;
     bool bind=type==H_BIND;
     if (name) pos=bind_position(stmt,name,size);
-    if (!out || !pos || pos>(bind ? q->meta.nparams : q->meta.ncols) ||
-        !buffer.data || unsupported ||
-        (bind ? bytes!=4 || dtype!=SQLT_INT : !define_size(dtype,bytes,stmt->wide)))
-        return finish_call(fn,stmt,0,fail(err,bind ? BAD_BIND : BAD_DEFINE));
+    if (!out) return AR_OUT;
+    if (!pos || pos>(bind ? q->meta.nparams : q->meta.ncols)) return AR_POSITION;
+    if (!buffer.data) return AR_DATA;
+    if (mode) return AR_MODE;
+    if (bind ? dtype!=SQLT_INT : !define_type(dtype)) return AR_TYPE;
+    if (bind ? bytes!=4 : !define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
     Handle **slot=bind ? &q->binds[pos-1] : &q->defines[pos-1];
-    if (*out && *out!=*slot) return finish_call(fn,stmt,0,INVALID);
+    if (*out && *out!=*slot) return AR_HANDLE_MISMATCH;
     if (!*slot) {
-        if (create(stmt->env,type,0,NULL,out,false)!=OK)
-            return finish_call(fn,stmt,0,fail(err,OUT_OF_MEMORY));
+        if (create(stmt->env,type,0,NULL,out,false)!=OK) return AR_MEMORY;
         *slot=*out;
         (*slot)->parent=stmt;
     }
@@ -777,7 +798,31 @@ static int register_buffer(const char *fn,uint32_t type,void *statement,void **o
     buffer.stride=(uint16_t)bytes;
     (*slot)->buffer=buffer;
     *out=*slot;
-    return finish_call(fn,stmt,0,OK);
+    return AR_OK;
+}
+
+static int register_buffer(const char *fn,uint32_t type,void *statement,void **out,void *error,
+                           uint32_t pos,const unsigned char *name,int32_t size,
+                           Buffer buffer,int32_t bytes,uint16_t dtype,uint32_t mode) {
+    AcquireSRWLockExclusive(&registry);
+    Handle *err=lookup(error,H_ERROR);
+    Handle *stmt=validate(statement,H_STMT,err);
+    AltoraReason reason=set_buffer(stmt,type,out,pos,name,size,buffer,bytes,dtype,mode);
+    int rc;
+    switch (reason) {
+        case AR_OK: rc=OK; break;
+        case AR_INVALID_HANDLE: case AR_HANDLE_MISMATCH: rc=INVALID; break;
+        case AR_BAD_STATE: rc=fail(err,BAD_STATE); break;
+        case AR_MEMORY: rc=fail(err,OUT_OF_MEMORY); break;
+        default: rc=fail(err,type==H_BIND ? BAD_BIND : BAD_DEFINE); break;
+    }
+    if (type==H_BIND || !trace_details(statement,err)) return finish_call(fn,stmt,0,rc);
+    Event e=event(stmt);
+    unlock();
+    trace_call("CALL OCIDefineByPos session=%u stmt=%u exec=%u rows=0 pos=%u dtype=%u "
+               "bytes=%d mode=%u reason=%u rc=%d",e.session,e.stmt,e.execution,pos,
+               (unsigned)dtype,bytes,mode,(unsigned)reason,rc);
+    return rc;
 }
 
 int __cdecl OCIBindByName(void *stmt,void **out,void *err,const unsigned char *name,
@@ -801,7 +846,7 @@ int __cdecl OCIDefineByPos(void *stmt,void **out,void *err,uint32_t pos,
                           uint16_t *len,uint16_t *rcode,uint32_t mode) {
     return register_buffer("OCIDefineByPos",H_DEFINE,stmt,out,err,pos,NULL,0,
                            (Buffer){.data=data,.indicator=ind,.length=len,.rcode=rcode},
-                           bytes,dtype,mode!=0);
+                           bytes,dtype,mode);
 }
 
 static int execute_query(Handle *svc,Handle *stmt,Handle *err,bool unsupported) {
@@ -826,7 +871,7 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,bool unsupported) 
         values[i]=value;
     }
     begin_io(stmt,err);
-    const char *reason=altora_execute(q->client,values,q->meta.nparams);
+    AltoraReason reason=altora_execute(q->client,values,q->meta.nparams);
     SecureZeroMemory(values,sizeof(values));
     int rc=end_io(stmt,err,reason);
     if (rc==OK) {
@@ -893,7 +938,7 @@ static int fetch_query(Handle *stmt,Handle *err,uint32_t limit,uint16_t orientat
     if (!rows) return fail(err,OUT_OF_MEMORY);
     uint32_t count=0;
     begin_io(stmt,err);
-    const char *reason=altora_fetch(q->client,limit,rows,&count);
+    AltoraReason reason=altora_fetch(q->client,limit,rows,&count);
     int rc=end_io(stmt,err,reason);
     if (rc==OK) rc=deliver(q,err,rows,count,limit);
     if (rc==ERROR_STATUS) q->executed=false;

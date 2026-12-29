@@ -23,6 +23,11 @@ def package():
         expected, name = line.split()
         if name != Path(name).name or name in entries or sha256((OUT/name).read_bytes()).hexdigest() != expected:
             raise ValueError(name)
+        if name.endswith(('.dll', '.exe')):
+            data = (OUT/name).read_bytes()
+            root = str(SRC.parents[1])
+            if any(root.encode(enc) in data for enc in ('utf-8', 'utf-16le')):
+                raise ValueError(f'Absolute build directory in {name}')
         entries.append(name)
     archive = OUT.parent / (OUT.name + '.zip')
     with ZipFile(archive, 'w', ZIP_DEFLATED) as z:

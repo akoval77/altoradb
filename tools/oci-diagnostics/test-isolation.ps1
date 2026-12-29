@@ -1,11 +1,11 @@
 # Linux pwsh. Exercise the complete host flow with simulated Windows process / registry APIs.
-param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.9.0-windows-x86'),
+param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.10.0-windows-x86'),
       [string]$Control=(Join-Path $Bundle 'Test-AltoraIsolation.ps1'),
       [string]$ReportFile)
 $ErrorActionPreference='Stop'
 if ($env:OS -eq 'Windows_NT') {throw 'Use a Linux test environment'}
 $base=Join-Path ([IO.Path]::GetTempPath()) ('altora тест '+[guid]::NewGuid())
-$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.9.0-windows-x86'
+$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.10.0-windows-x86'
 $builds=Join-Path $base 'builds/windows'
 $runId='AltoraP0123456789abc'
 $reportText="Altora P0 | diagnostic 0.6.0 | GetProcAddress x86`nIDE local | attachOK=1 serverBound=1 sessionBegin=1 ALT-00002 returned=1`nEnd of test"
@@ -181,6 +181,18 @@ function Fake-Process($number) {
         if ($this.Id -eq 80) {$this.HasExited=$true; return $true}
         if ($Sql -and $this.Id -eq 82 -and $null -eq $wait) {
             if ($server.HasExited -or $locks[0].SafeFileHandle.IsClosed) {throw 'SQL guards'}
+            if ($mode -eq 'sql-diagnostic') {
+                Add-Content (Join-Path $logDir 'p0-82.log') @(
+                    'CALL OCIStmtPrepare session=3 stmt=2 exec=0 rows=0 reason=0 rc=0'
+                    'CALL OCIStmtExecute session=3 stmt=2 exec=1 rows=0 rc=0'
+                    'CALL OCIDefineByPos session=3 stmt=2 exec=1 rows=0 pos=1 dtype=2 bytes=-1 mode=0 reason=10 rc=-1'
+                    'CALL OCIStmtPrepare session=3 stmt=3 exec=0 rows=0 reason=21 rc=-1'
+                    'CALL OCIStmtPrepare session=3 stmt=4 exec=0 rows=0 reason=SECRET rc=-1'
+                    'CALL OCISessionEnd mode=0 session=3 rc=0'
+                    'CALL OCIServerDetach mode=0 rc=0')
+                $this.HasExited=$true
+                return
+            }
             Add-Content (Join-Path $logDir 'p0-82.log') @(
                 'CALL OCIStmtExecute session=3 stmt=2 exec=1 rows=0 rc=0'
                 'CALL OCIStmtFetch2 session=3 stmt=2 exec=1 rows=2 rc=0'
@@ -276,6 +288,9 @@ function Simulate-Start($info) {
         $runningChecks.Client=$child.Id
         $calls=@('CALL OCIBindByName session=1 stmt=2 exec=0 rows=0 rc=0',
                  'CALL OCIStmtFetch session=1 stmt=2 exec=1 rows=1 rc=100')
+        if ($mode -eq 'sql-diagnostic') {
+            $calls+='CALL OCIDefineByPos session=1 stmt=2 exec=1 rows=0 pos=2 dtype=3 bytes=4 mode=0 reason=0 rc=0'
+        }
         if ($mode -eq 'sql-unsafe') {$calls+='CALL OCIStmtFetch SECRET'}
         Put (Join-Path $vars['ALTORA_OCI_PROBE_DIR'] ("p0-"+$child.Id+'.log')) $calls
         return $child
@@ -300,6 +315,9 @@ function Simulate-Start($info) {
         $event+="`r`nCALL OCISessionBegin mode=0 session=3 rc=0`r`nCALL OCIServerVersion type=3 bytes=64 rc=0"
         if ($mode -eq 'sql-blocked-login') {
             $event="ATTACH main`nCALL OCISessionBegin mode=0 session=0 rc=-1`nCALL_ERROR OCISECRET"
+        }
+        if ($mode -eq 'sql-diagnostic') {
+            $event+="`nCALL OCIStmtPrepare session=3 stmt=1 exec=0 rows=0 reason=21 rc=-1"
         }
         if ($mode -eq 'sql-partial') {
             $event+="`nCALL OCIAttrGet type=4 attr=99 session=3 stmt=1 exec=0 rows=0 rc=-1`nCALL OCIAttrGet SECRET"
@@ -405,7 +423,7 @@ $script:late=$false
     if (!$rejected) {throw 'SQL requires Lifecycle'}
     $short=$src.Replace('$line.Wait(15000)','$line.Wait(1000)').Replace('$child.WaitForExit(30000)','$child.WaitForExit(1000)')
     Set-Content $testFile $short
-    foreach ($mode in 'sql','sql-partial','sql-blocked-login','blocked','bad-ready','ready-zero','ready-prefix','ready-timeout',
+    foreach ($mode in 'sql','sql-diagnostic','sql-partial','sql-blocked-login','blocked','bad-ready','ready-zero','ready-prefix','ready-timeout',
         'sql-failed','sql-incomplete','sql-timeout','sql-unsafe','tamper-server','tamper-client') {
         foreach ($file in 'altorad.exe','sql-check.exe') {Copy-Item (Join-Path $Bundle $file) $bundleCopy -Force}
         if ($mode -eq 'tamper-server') {Put (Join-Path $bundleCopy 'altorad.exe') 'altered'}
@@ -426,6 +444,17 @@ $script:late=$false
         if ($mode -eq 'sql-blocked-login') {
             if (!$log.Contains('code=LOAD_NOT_CONFIRMED') -or !$log.Contains('first unsupported or failed | OCISessionBegin') -or
                 !$log.Contains('failures=1 skipped=1') -or $log.Contains('PASS IDE')) {throw $trace}
+        } elseif ($mode -eq 'sql-diagnostic') {
+            foreach ($expected in @(
+                'SQL x86 step 3 | CALL OCIDefineByPos',
+                'IDE idle | through log line=4',
+                'pos=1 dtype=2 bytes=-1 mode=0 reason=10 rc=-1',
+                'IDE reason | before-ready OCIStmtPrepare SYNTAX count=1',
+                'IDE reason | after-ready OCIStmtPrepare SYNTAX count=1',
+                'IDE reason | after-ready OCIDefineByPos SIZE count=1',
+                'failures=3 skipped=1','PARTIAL IDE','PASS LIFECYCLE')) {
+                if (!$log.Contains($expected)) {throw "Missing $expected in diagnostic report"}
+            }
         } elseif ($mode -in 'sql','sql-partial','blocked') {
             if ($log -notlike '*SQL x86 step 2 | CALL OCIStmtFetch*PASS SQL x86*PROBE exact*') {throw "$mode $trace"}
             if ($mode -eq 'blocked') {
