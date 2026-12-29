@@ -254,7 +254,7 @@ function Invoke-SelfTest {
         Note 'PASS standalone | 2 logins, 2 logouts, 2 detaches, 6 frees'
     } finally {$guard.Dispose()}
 }
-function Report-Session($proc) {
+function Report-Session($proc,[switch]$Incomplete) {
     $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
     # Only fixed-format function identifiers and counters leave this machine.
     $calls=@(Get-Content -LiteralPath $log)
@@ -262,16 +262,19 @@ function Report-Session($proc) {
     $ends=@($calls -ceq 'CALL OCISessionEnd mode=0 rc=0').Count
     $detaches=@($calls -ceq 'CALL OCIServerDetach mode=0 rc=0').Count
     Note "IDE lifecycle | begin=$begins end=$ends detach=$detaches"
-    if (!$begins) {throw 'begin missing'}
+    if (!$begins) {
+        if ($Incomplete) {return}
+        throw 'begin missing'
+    }
     $seen=$false
     $first=$false
     $failed=$false
     foreach ($event in $calls) {
-        if ($event -ceq 'CALL OCISessionBegin mode=0 rc=0') {$seen=$true; continue}
-        if (!$seen -or $event -cnotmatch '^CALL(?:_[A-Z]+)? ((?:OCI|oci)[a-zA-Z0-9_]{1,80})(?: |$)') {continue}
+        if (!$seen -and $event -ceq 'CALL OCISessionBegin mode=0 rc=0') {$seen=$true; continue}
+        if (!$seen -or $event -cnotmatch '^CALL(?:_[A-Z_]+)? (OCI[a-zA-Z0-9]{1,80}|o[a-z]{1,80})(?: |$)') {continue}
         $name=$Matches[1]
         if (!$first) {Note "IDE first after begin | $name"; $first=$true}
-        if (!$failed -and $event -cmatch '^(CALL_(ERROR|STOP|NULL|VOID|ZERO|PTR) |CALL .* rc=-)') {
+        if (!$failed -and $event -cmatch '^(CALL_(ERROR|STOP|NULL|NULL_REF|VOID|ZERO) |CALL .* rc=-)') {
             Note "IDE first unsupported or failed | $name"
             if ($event -cmatch '^CALL OCIAttr(?:Set|Get) type=([0-9]+) attr=([0-9]+) rc=-') {
                 Note "IDE attribute | type=$($Matches[1]) attr=$($Matches[2])"
@@ -279,15 +282,25 @@ function Report-Session($proc) {
             $failed=$true
         }
     }
-    if ($failed -or !$ends -or $begins -ne $ends -or !$detaches) {
+    if ($Incomplete -or $failed -or !$ends -or $begins -ne $ends -or !$detaches) {
         Note 'PARTIAL IDE | successful begin only, inspect follow-up operations'
     } else {Note 'PASS IDE | balanced session calls and detach'}
+}
+# DLL opens the log for append on every event. Allow concurrent writers and
+# ignore a trailing record until the DLL has written its terminating LF.
+function Read-LiveLog($path) {
+    $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+    try {
+        $reader=[IO.StreamReader]::new($stream)
+        try {$text=$reader.ReadToEnd()} finally {$reader.Dispose()}
+        return $text.Substring(0,$text.LastIndexOf("`n")+1)
+    } finally {$stream.Dispose()}
 }
 function Wait-Session($proc) {
     $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
     $timer=[Diagnostics.Stopwatch]::StartNew()
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 45) {
-        if ([IO.File]::ReadAllText($log).Contains('CALL OCISessionBegin mode=0 rc=0')) {
+        if ((Read-LiveLog $log) -cmatch '(?m)^CALL OCISessionBegin mode=0 rc=0\r?$') {
             [void]$proc.WaitForExit(5000)
             return
         }
@@ -313,7 +326,7 @@ function Observe-Probe($proc) {
     $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
     $timer=[Diagnostics.Stopwatch]::StartNew()
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 60) {
-        if ((Test-Path -LiteralPath $log) -and ((Get-Content -LiteralPath $log -First 1) -eq 'ATTACH main')) {
+        if ((Test-Path -LiteralPath $log) -and ((Read-LiveLog $log) -cmatch '^ATTACH main\r?\n')) {
             if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
             Note 'PROBE exact 0.7.0 DLL loaded | process marker verified'
             return
@@ -485,7 +498,7 @@ function Wait-Refusal($proc) {
     $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
     $timer=[Diagnostics.Stopwatch]::StartNew()
     while ($timer.Elapsed.TotalSeconds -lt 45) {
-        $events=[IO.File]::ReadAllText($log)
+        $events=Read-LiveLog $log
         if ($events -match '(?m)^CALL OCIServerAttach .*rc=0' -or $events -match 'CALL OCISessionBegin') {throw 'unexpected attach'}
         if ($events -match '(?ms)^CALL OCIServerAttach mode=\d+ rc=-1\r?\n.*?^CALL OCIErrorGet type=2 record=1 bytes=[1-9]\d* rc=0\r?$') {
             Note 'ERROR verified ALT-00001 | attach refused and error text returned'
@@ -503,7 +516,7 @@ function Interrupt-Probe($proc) {
     Assert-OnlyIDE $proc
     if ((Get-Client $proc) -ine $target -or (Digest $target) -ne $hash) {throw 'not owned'}
     $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
-    if ((Get-Content -LiteralPath $log -First 1) -cne 'ATTACH main' -or $proc.HasExited) {throw 'not owned'}
+    if ((Read-LiveLog $log) -cnotmatch '^ATTACH main\r?\n' -or $proc.HasExited) {throw 'not owned'}
     # Kill only the original Process handle, without terminating a process tree.
     $proc.Kill()
     if (!$proc.WaitForExit(15000) -or $null -eq $proc.ExitCode -or $proc.ExitCode -eq 0) {throw 'not interrupted'}
@@ -524,6 +537,7 @@ function Invoke-Case($scenario) {
     $locks=New-Object 'System.Collections.Generic.List[System.IO.FileStream]'
     $before=$null
     $test=$null
+    $failure=$null
     try {
         $before=@(Snapshot -Lock)
         Check-Params
@@ -541,6 +555,9 @@ function Invoke-Case($scenario) {
             if ($Lifecycle) {Wait-Session $test}
             Finish-Window $test
         }
+    } catch {
+        if (!$Lifecycle -or !$test) {throw}
+        $failure=$_
     } finally {
         try {
             if ($test -and !$test.HasExited) {
@@ -554,11 +571,31 @@ function Invoke-Case($scenario) {
             if ($test -and $test.HasExited -and $before) {
                 $previous=$script:phase
                 $script:phase="checking settings $scenario"
+                # A STOP stub can exit before module inspection. Keep the original
+                # failure and never infer success from an unverified process.
+                if ($failure) {
+                    try {Report-Session $test -Incomplete}
+                    catch {Note 'IDE trace unavailable after interruption'}
+                }
                 Check-Snapshot
                 Note "UNCHANGED $scenario | monitored files and OCI registry values"
                 $script:phase=$previous
             }
         }
+    }
+    if ($failure) {
+        # The snapshot above matched. Only reopen a clean, idle baseline.
+        # Preserve the original diagnostic even if the second check fails.
+        $failedPhase=$script:phase
+        try {
+            if ($test.HasExited -and $before -and !@(Current-IDEs).Count) {
+                Check-Params
+                if ((Check-Ordinary "AFTER $scenario") -cne $oracle) {throw 'client changed'}
+                Note 'AFTER failure | same Oracle path and SHA256'
+            } else {Note 'AFTER failure | baseline not checked'}
+        } catch {Note 'AFTER failure | ordinary client verification failed'}
+        $script:phase=$failedPhase
+        throw $failure
     }
     if ((Check-Ordinary "AFTER $scenario") -cne $oracle) {throw 'client changed'}
     Note "PASS $scenario | same Oracle path and SHA256"
