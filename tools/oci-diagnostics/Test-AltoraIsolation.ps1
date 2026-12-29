@@ -1,9 +1,10 @@
 # Windows PowerShell x86. Suite uses synthetic loopback input for the refusal test only.
-param([switch]$Suite,[switch]$Lifecycle)
+param([switch]$Suite,[switch]$Lifecycle,[switch]$Sql)
+if ($Sql -and !$Lifecycle) {throw 'Use -Lifecycle -Sql for the local SQL check.'}
 if ($Suite -and $Lifecycle) {throw 'Select either Suite or Lifecycle.'}
 $ErrorActionPreference='Stop'
 $tag='AltoraP0'+[guid]::NewGuid().ToString('N').Substring(0,12)
-$prefix=if ($Lifecycle) {'ALT-11-session-'} elseif ($Suite) {'ALT-10-suite-'} else {'ALT-10-control-'}
+$prefix=if ($Sql) {'ALT-6-session-'} elseif ($Lifecycle) {'ALT-11-session-'} elseif ($Suite) {'ALT-10-suite-'} else {'ALT-10-control-'}
 $report=Join-Path $PSScriptRoot ($prefix+[guid]::NewGuid().ToString('N')+'.txt')
 [IO.File]::Open($report,'CreateNew','Write').Dispose()
 function Note([string]$message) {
@@ -223,7 +224,12 @@ function Shortcut($label) {
     if ($null -ne $proc.ExitCode -and $proc.ExitCode -ne 0) {throw 'exit'}
     $identity
 }
-function Set-SessionMode($info,[bool]$enabled) {
+function Set-SessionMode($info,[bool]$enabled,[int]$port=0) {
+    [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_TEST_PORT')
+    if ($port) {
+        if (!$enabled -or !$Sql -or $port -lt 1 -or $port -gt 65535) {throw 'invalid port'}
+        $info.EnvironmentVariables['ALTORA_OCI_TEST_PORT']=[string]$port
+    }
     foreach ($key in 'ALTORA_OCI_LOCAL_ATTACH','ALTORA_OCI_LOCAL_SESSION') {
         if ($enabled) {$info.EnvironmentVariables[$key]='1'}
         else {[void]$info.EnvironmentVariables.Remove($key)}
@@ -231,6 +237,10 @@ function Set-SessionMode($info,[bool]$enabled) {
 }
 function Invoke-SelfTest {
     $script:phase='lifecycle self-test'
+    if ($Sql) {
+        $logDir=Join-Path $work 'standalone-events'
+        [void](New-Item -ItemType Directory -Path $logDir)
+    }
     $exe=Join-Path $bin 'diag-check.exe'
     [IO.File]::Copy((Join-Path $PSScriptRoot 'diag-check.exe'),$exe,$false)
     $guard=[IO.File]::Open($exe,'Open','Read','Read')
@@ -257,20 +267,81 @@ function Invoke-SelfTest {
         Note 'PASS standalone | 2 logins, 2 version pairs, 2 logouts, 2 detaches, 6 frees'
     } finally {$guard.Dispose()}
 }
+# Share the build's allowlist with the SQL client trace. Never forward arbitrary log text.
+$exports='@EXPORTS@'.Split(' ')
+$callPattern='^CALL(?:_VERSION|_ERROR|_STOP|_NULL|_ZERO|_VOID|_NULL_REF)? ([A-Za-z0-9]+)(?: (?:mode|type|extra|record|bytes|custom|wide|attr|code|session|stmt|exec|rows|rc)=-?[0-9]{1,10})*$'
+$sessionField=if ($Sql) {' session=[1-9][0-9]{0,9}'} else {''}
+$beginPattern="^CALL OCISessionBegin mode=0$sessionField rc=0$"
+$endPattern="^CALL OCISessionEnd mode=0$sessionField rc=0$"
+
+function New-HelperInfo($name,$checksum,$arguments) {
+    $exe=Join-Path $bin $name
+    [IO.File]::Copy((Join-Path $PSScriptRoot $name),$exe,$false)
+    $locks.Add([IO.File]::Open($exe,'Open','Read','Read'))
+    if ((Digest $exe) -ne $checksum) {throw 'integrity'}
+    $info=New-Object Diagnostics.ProcessStartInfo
+    $info.FileName=$exe
+    $info.WorkingDirectory=$bin
+    $info.UseShellExecute=$false
+    $info.CreateNoWindow=$true
+    $info.RedirectStandardOutput=$true
+    $info.RedirectStandardError=$true
+    $info.Arguments=$arguments
+    Set-SessionMode $info $false
+    $info
+}
+function Stop-Helper($child) {
+    # Only the original Process returned by Start, never a PID lookup.
+    try {
+        if (!$child.HasExited) {
+            $child.Kill()
+            if (!$child.WaitForExit(15000)) {throw 'helper timeout'}
+        }
+    } finally {$child.Dispose()}
+}
+function Read-ServerPort($server) {
+    $server.BeginErrorReadLine()
+    $line=$server.StandardOutput.ReadLineAsync()
+    if (!$line.Wait(15000) -or $server.HasExited -or $line.Result -cnotmatch '^READY ([1-9][0-9]{0,4})$' -or
+        [int]$Matches[1] -gt 65535) {throw 'server startup'}
+    [int]$Matches[1]
+}
+function Invoke-SqlCheck($port) {
+    $script:phase='SQL x86 self-test'
+    $info=New-HelperInfo 'sql-check.exe' '@SQL_SHA256@' ('"'+$target+'"')
+    # Avoid mixing events if Windows reuses this PID for the IDE.
+    $clientDir=Join-Path $work 'sql-events'
+    [void](New-Item -ItemType Directory -Path $clientDir)
+    $info.EnvironmentVariables['ALTORA_OCI_PROBE_DIR']=$clientDir
+    Set-SessionMode $info $true $port
+    $child=[Diagnostics.Process]::Start($info)
+    try {
+        $child.BeginErrorReadLine()
+        $output=$child.StandardOutput.ReadToEndAsync()
+        if (!$child.WaitForExit(30000) -or $child.ExitCode -ne 0 -or !$output.Wait(5000) -or
+            $output.Result -cnotmatch '(?:\A|\n)PASS SQL x86(?:\r?\n)?\z') {throw 'sql check'}
+        $events=Get-Content -LiteralPath (Join-Path $clientDir ("p0-"+$child.Id+'.log'))
+        $step=0
+        foreach ($event in $events) {
+            if ($event -cin 'ATTACH main','DETACH main') {continue}
+            if ($event -cnotmatch $callPattern -or $exports -cnotcontains $Matches[1]) {throw 'sql trace'}
+            $step++
+            Note "SQL x86 step $step | $event"
+        }
+        if (!$step) {throw 'sql trace'}
+        Note 'PASS SQL x86'
+    } finally {Stop-Helper $child}
+}
 function Report-Session($proc,[switch]$Incomplete) {
     $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
     # Only fixed-format function identifiers and counters leave this machine.
     $calls=@(Get-Content -LiteralPath $log)
-    $begins=@($calls -ceq 'CALL OCISessionBegin mode=0 rc=0').Count
-    $ends=@($calls -ceq 'CALL OCISessionEnd mode=0 rc=0').Count
+    $begins=@($calls -cmatch $beginPattern).Count
+    $ends=@($calls -cmatch $endPattern).Count
     $detaches=@($calls -ceq 'CALL OCIServerDetach mode=0 rc=0').Count
     Note "IDE lifecycle | begin=$begins end=$ends detach=$detaches"
-    if (!$begins) {
-        if ($Incomplete) {return}
-        throw 'begin missing'
-    }
-    # Embed the build's export list. Never forward arbitrary text from the log.
-    $exports='@EXPORTS@'.Split(' ')
+    if (!$begins -and !$Incomplete) {throw 'begin missing'}
+    if (!$begins -and !$Sql) {return}
     $seen=$false
     $first=$false
     $failures=0
@@ -278,23 +349,23 @@ function Report-Session($proc,[switch]$Incomplete) {
     $versions=0
     $truncated=0
     $sequence=0
+    $line=0
     foreach ($event in $calls) {
-        if (!$seen) {
-            if ($event -cne 'CALL OCISessionBegin mode=0 rc=0') {continue}
-            $seen=$true
-        }
+        $line++
+        # SQL diagnostics include startup calls even when the first login is blocked.
+        if (!$Sql -and !$seen -and $event -cnotmatch $beginPattern) {continue}
         if ($event -cin 'ATTACH main','DETACH main') {continue}
-        if ($event -cnotmatch '^CALL(?:_VERSION|_ERROR|_STOP|_NULL|_ZERO|_VOID|_NULL_REF)? ([A-Za-z0-9]+)(?: (?:mode|type|extra|record|bytes|custom|wide|attr|code|rc)=-?[0-9]{1,10})*$' -or
-            $exports -cnotcontains $Matches[1]) {
+        if ($event -cnotmatch $callPattern -or $exports -cnotcontains $Matches[1]) {
             $skipped++
             continue
         }
         $name=$Matches[1]
         $sequence++
-        Note "IDE step $sequence | $event"
-        if ($sequence -eq 1) {continue}
-        if (!$first) {Note "IDE first after begin | $name"; $first=$true}
-        if ($name -cin 'OCIServerVersion','OCIServerRelease') {
+        if ($Sql) {Note "IDE step $sequence | log line=$line | $event"}
+        else {Note "IDE step $sequence | $event"}
+        if (!$seen -and $event -cmatch $beginPattern) {$seen=$true; continue}
+        if ($seen -and !$first) {Note "IDE first after begin | $name"; $first=$true}
+        if ($seen -and $name -cin 'OCIServerVersion','OCIServerRelease') {
             if ($event -cmatch '^CALL .* rc=0$') {$versions++}
             if ($event -cmatch '^CALL .* rc=1$') {$truncated++}
         }
@@ -302,7 +373,7 @@ function Report-Session($proc,[switch]$Incomplete) {
             $failures++
             if ($failures -eq 1) {Note "IDE first unsupported or failed | $name"}
             Note "IDE failure at step $sequence | $name"
-            if ($event -cmatch '^CALL OCIAttr(?:Set|Get) type=([0-9]+) attr=([0-9]+) rc=-') {
+            if ($event -cmatch '^CALL OCIAttr(?:Set|Get) type=([0-9]+) attr=([0-9]+)(?: session=[0-9]+ stmt=[0-9]+ exec=[0-9]+ rows=[0-9]+)? rc=-') {
                 Note "IDE attribute | type=$($Matches[1]) attr=$($Matches[2])"
             }
         }
@@ -312,6 +383,7 @@ function Report-Session($proc,[switch]$Incomplete) {
     if ($Incomplete -or !$versions -or $truncated -or $skipped -or $failures -or !$ends -or $begins -ne $ends -or !$detaches) {
         Note 'PARTIAL IDE | inspect version, trace and cleanup'
     } else {Note 'PASS IDE | version returned, balanced session calls and detach'}
+    if ($Sql) {Note 'SQL Window | verify results and fetch batches separately'}
 }
 # DLL opens the log for append on every event. Allow concurrent writers and
 # ignore a trailing record until the DLL has written its terminating LF.
@@ -327,15 +399,33 @@ function Wait-Session($proc) {
     $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
     $timer=[Diagnostics.Stopwatch]::StartNew()
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 45) {
-        if ((Read-LiveLog $log) -cmatch '(?m)^CALL OCISessionBegin mode=0 rc=0\r?$') {
+        if ((Read-LiveLog $log) -cmatch ('(?m)'+$beginPattern.TrimEnd('$')+'\r?$')) {
+            if ($Sql) {
+                Write-Host 'Wait for initialization, then open an empty SQL Window in the test IDE. Do not enter credentials.'
+                if ((Read-Host 'Type READY when idle, before pasting or running SQL. Press Enter if blocked') -ine 'READY') {
+                    throw 'window blocked'
+                }
+                Assert-OnlyIDE $proc
+                if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
+                if ($server.HasExited) {throw 'server exit'}
+                $idle=[regex]::Matches((Read-LiveLog $log),"\n").Count
+                Note "IDE idle | through log line=$idle"
+                Write-Host 'Paste ALT-6-window.sql from the shared build folder. Run it twice with &delta as described in README.'
+                Write-Host 'Fetch and export all rows for each run. When finished, close the test IDE manually. Waiting for exit...'
+                $proc.WaitForExit()
+                if ($proc.ExitCode -ne 0) {throw 'unexpected exit'}
+                if ($server.HasExited) {throw 'server exit'}
+                return
+            }
             Write-Host 'Observe the test IDE for 20 seconds. Do not enter credentials or SQL.'
             [void]$proc.WaitForExit(20000)
             return
         }
         Start-Sleep -Milliseconds 300
     }
+    if ($Sql) {throw 'begin missing'}
 }
-function Start-Probe {
+function Start-Probe([int]$port=0) {
     Require-Closed
     $info=New-Object System.Diagnostics.ProcessStartInfo
     $info.UseShellExecute=$false
@@ -347,7 +437,7 @@ function Start-Probe {
         $info.Arguments+=' UserId=altora/test@127.0.0.1:1/ALTORA_P0'
     }
     $info.EnvironmentVariables['ALTORA_OCI_PROBE_DIR']=$logDir
-    Set-SessionMode $info $Lifecycle.IsPresent
+    Set-SessionMode $info $Lifecycle.IsPresent $port
     [Diagnostics.Process]::Start($info)
 }
 function Observe-Probe($proc) {
@@ -356,7 +446,7 @@ function Observe-Probe($proc) {
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 60) {
         if ((Test-Path -LiteralPath $log) -and ((Read-LiveLog $log) -cmatch '^ATTACH main\r?\n')) {
             if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
-            Note 'PROBE exact 0.8.0 DLL loaded | process marker verified'
+            Note 'PROBE exact 0.9.0 DLL loaded | process marker verified'
             return
         }
         Start-Sleep -Milliseconds 250
@@ -566,6 +656,8 @@ function Invoke-Case($scenario) {
     $before=$null
     $test=$null
     $failure=$null
+    $server=$null
+    $port=0
     try {
         $before=@(Snapshot -Lock)
         Check-Params
@@ -573,18 +665,26 @@ function Invoke-Case($scenario) {
         if ((Digest $target) -ne $hash) {throw 'integrity'}
         Note "GUARD locked settings=$($locks.Count-1)"
         if ($Lifecycle) {Invoke-SelfTest}
+        if ($Sql) {
+            $script:phase='local server startup'
+            $info=New-HelperInfo 'altorad.exe' '@SERVER_SHA256@' '--port 0'
+            $server=[Diagnostics.Process]::Start($info)
+            $port=Read-ServerPort $server
+            Invoke-SqlCheck $port
+            if ($server.HasExited) {throw 'server exit'}
+        }
         $script:phase="probe $scenario"
-        $test=Start-Probe
+        $test=Start-Probe $port
         Observe-Probe $test
         Assert-OnlyIDE $test
         if ($scenario -eq 'INTERRUPT') {Interrupt-Probe $test}
         else {
             if ($scenario -eq 'ERROR') {Wait-Refusal $test}
             if ($Lifecycle) {Wait-Session $test}
-            Finish-Window $test
+            if (!$Sql) {Finish-Window $test}
         }
     } catch {
-        if (!$Lifecycle -or !$test) {throw}
+        if (!$Lifecycle -or (!$test -and !$server)) {throw}
         $failure=$_
     } finally {
         try {
@@ -595,13 +695,14 @@ function Invoke-Case($scenario) {
                 }
             }
         } finally {
-            foreach ($lock in $locks) {$lock.Dispose()}
-            if ($test -and $test.HasExited -and $before) {
+            try {if ($server) {Stop-Helper $server}}
+            finally {foreach ($lock in $locks) {$lock.Dispose()}}
+            if ($before -and (($test -and $test.HasExited) -or (!$test -and $server))) {
                 $previous=$script:phase
                 $script:phase="checking settings $scenario"
                 # A STOP stub can exit before module inspection. Keep the original
                 # failure and never infer success from an unverified process.
-                if ($failure) {
+                if ($failure -and $test) {
                     try {Report-Session $test -Incomplete}
                     catch {Note 'IDE trace unavailable after interruption'}
                 }
@@ -616,7 +717,7 @@ function Invoke-Case($scenario) {
         # Preserve the original diagnostic even if the second check fails.
         $failedPhase=$script:phase
         try {
-            if ($test.HasExited -and $before -and !@(Current-IDEs).Count) {
+            if ((!$test -or $test.HasExited) -and $before -and !@(Current-IDEs).Count) {
                 Check-Params
                 if ((Check-Ordinary "AFTER $scenario") -cne $oracle) {throw 'client changed'}
                 Note 'AFTER failure | same Oracle path and SHA256'
@@ -649,9 +750,10 @@ function Invoke-Suite {
 $phase='preflight'
 $success=$false
 try {
-    if ($Lifecycle) {Note 'ALT-11 | 0.8.0 | local synthetic session'}
-    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.8.0 | synthetic refusal only'}
-    else {Note 'ALT-10 control 3 | 0.8.0 | no login'}
+    if ($Sql) {Note 'ALT-6 | 0.9.0 | local SQL check'}
+    elseif ($Lifecycle) {Note 'ALT-11 | 0.9.0 | local synthetic session'}
+    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.9.0 | synthetic refusal only'}
+    else {Note 'ALT-10 control 3 | 0.9.0 | no login'}
     Write-Host ("Report: "+[IO.Path]::GetFileName($report))
     $phase='preflight paths and session'
     $session=(Get-Process -Id $PID).SessionId
@@ -741,7 +843,13 @@ try {
         'IDE_RUNNING'='PL/SQL Developer is still running in this session. Save and close it first.'
         'override'='Check params.ini for startup overrides.'
         'link'='A settings location is a link or reparse point.'
-        'source'='Expected the packaged 0.8.0 DLL beside this launcher.'
+        'source'='Expected the packaged 0.9.0 DLL beside this launcher.'
+        'server startup'='The private local server did not return a valid READY port.'
+        'server exit'='The private local server stopped unexpectedly.'
+        'sql check'='The SQL x86 client did not complete its check.'
+        'sql trace'='The SQL x86 trace was missing or invalid.'
+        'window blocked'='The operator could not confirm an idle SQL Window.'
+        'integrity'='Private executable or DLL checksum mismatch.'
         'self test'='The standalone session check failed before launching the test IDE.'
         'begin missing'='The IDE did not complete a local session begin.'
         'no unique template'='The previous temporary 0.6.0 profile was not found or is ambiguous.'

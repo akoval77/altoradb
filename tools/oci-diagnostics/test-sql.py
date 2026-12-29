@@ -59,8 +59,7 @@ def run():
         for test in ['sql-check', 'sql-boundary']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
-        if (OUT / 'sql-check.exe').exists():
-            assert (work / 'sql-check.exe').read_bytes() == (OUT / 'sql-check.exe').read_bytes()
+        assert (work / 'sql-check.exe').read_bytes() == (OUT / 'sql-check.exe').read_bytes()
         path = subprocess.check_output(['winepath', '-w', tmp], text=True).strip()
 
         def invoke(port, *args, test='sql-check'):
@@ -87,6 +86,7 @@ def run():
         print('PASS SQL missing listener')
         server = SERVER / 'target' / 'release' / 'altorad'
         win = SERVER / 'target' / 'i686-pc-windows-gnu' / 'release' / 'altorad.exe'
+        assert win.read_bytes() == (OUT / 'altorad.exe').read_bytes()
         # Drop a real connection after two rows; the next fetch must fail,
         # report zero rows, and never pretend to have reached a clean EOF.
         with listening([server], interrupt=True) as (port, child):
