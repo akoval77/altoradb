@@ -1,0 +1,619 @@
+# Windows PowerShell x86. Suite uses synthetic loopback input for the refusal test only.
+param([switch]$Suite)
+$ErrorActionPreference='Stop'
+$tag='AltoraP0'+[guid]::NewGuid().ToString('N').Substring(0,12)
+$prefix=if ($Suite) {'ALT-10-suite-'} else {'ALT-10-control-'}
+$report=Join-Path $PSScriptRoot ($prefix+[guid]::NewGuid().ToString('N')+'.txt')
+[IO.File]::Open($report,'CreateNew','Write').Dispose()
+function Note([string]$message) {
+    [IO.File]::AppendAllText($report,$message+[Environment]::NewLine,[Text.Encoding]::ASCII)
+    Write-Host $message
+}
+$hash='8ba24756f728d1e67be8accedbaf76830047228f9214b077c5ff555d0c087a5e'
+$dllName='altora_oci_probe.dll'
+$ideName='PLSQL Developer 15'
+$locks=New-Object 'System.Collections.Generic.List[System.IO.FileStream]'
+function Assert-LocalItem($item) {
+    if (!$item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'link'}
+}
+function Digest([string]$path) {
+    (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash
+}
+function Read-Small([string]$path) {
+    $file=Get-Item -LiteralPath $path -Force
+    Assert-LocalItem $file
+    if ($file.Length -gt 4MB) {throw 'file size'}
+    ,([IO.File]::ReadAllBytes($file.FullName))
+}
+function Flat([byte[]]$bytes) {
+    [Text.Encoding]::ASCII.GetString($bytes).Replace([string][char]0,'') -replace '^\?{2,3}',''
+}
+function Host-Info {
+    $v=$PSVersionTable.PSVersion
+    [pscustomobject]@{Windows=($env:OS -eq 'Windows_NT');Bits=([IntPtr]::Size*8);Major=$v.Major;Minor=$v.Minor}
+}
+function Is-Elevated {
+    $me=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+function Valid-TempPath {
+    $env:TEMP -match '^[A-Za-z]:\\' -and $env:TEMP -notmatch '["\r\n]' -and
+        (Test-Path -LiteralPath $env:TEMP -PathType Container)
+}
+function Get-IdeVersion {
+    if (Test-Path -LiteralPath $ide -PathType Leaf) {
+        (Get-Item -LiteralPath $ide).VersionInfo.FileVersion
+    }
+}
+function Check-Host {
+    $script:phase='preflight shell'
+    $os=Host-Info
+    Note "CHECK PowerShell $($os.Major).$($os.Minor) | bits=$($os.Bits)"
+    if (!$os.Windows -or $os.Bits -ne 32 -or $os.Major -ne 5 -or $os.Minor -ne 1) {throw 'WRONG_SHELL'}
+    $script:phase='preflight privileges'
+    if (Is-Elevated) {throw 'ELEVATED'}
+    Note 'CHECK non-elevated'
+    $script:phase='preflight TEMP'
+    if (!(Valid-TempPath)) {throw 'TEMP_INVALID'}
+    $tempItem=Get-Item -LiteralPath $env:TEMP -Force
+    if ($tempItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'TEMP_LINK'}
+    Note 'CHECK local TEMP'
+    $script:phase='preflight IDE version'
+    $version=Get-IdeVersion
+    if (!$version) {throw 'IDE_NOT_FOUND'}
+    if ($version -notlike '15.0.3.2059*') {throw 'IDE_VERSION'}
+    Note 'CHECK IDE 15.0.3.2059'
+    $script:phase='preflight running processes'
+}
+function Current-IDEs {
+    Get-Process -Name plsqldev -ErrorAction SilentlyContinue | Where-Object {$_.SessionId -eq $session}
+}
+function Require-Closed {
+    $running=@(Current-IDEs)
+    if (!$running.Count) {return}
+    Note "CHECK IDE_RUNNING count=$($running.Count)"
+    Write-Host 'Save your work and close all PL/SQL Developer windows. No process will be killed.'
+    if ((Read-Host 'Type RETRY after closing the IDE, or Enter to stop') -ine 'RETRY') {throw 'IDE_RUNNING'}
+    Start-Sleep -Milliseconds 500
+    if (@(Current-IDEs).Count) {throw 'IDE_RUNNING'}
+    Note 'CHECK IDE closed after retry'
+}
+function Check-Params {
+    $file=Join-Path $install 'params.ini'
+    if (Test-Path -LiteralPath $file) {
+        $settings=Flat (Read-Small $file)
+        if ($settings -match '(?im)^[ \t]*[-/]?(?:DefaultPrefPath|PrefPath|Registry|UserId|CommandFile|OracleHome|OCIDLL|OCILibrary|Logon|Env:)\b' -or
+            $settings -match 'altora_oci_probe\.dll') {throw 'override'}
+    }
+}
+function Find-Template {
+    # Accept only a previous completed 0.6.0 session report and that run's own private path.
+    $list=Get-ChildItem -LiteralPath (Join-Path $builds 'reports') -File -Filter 'P0-Diagnostic-*.txt' | Sort-Object LastWriteTime -Descending
+    foreach ($r in $list) {
+        if ($r.Name -notmatch '^P0-Diagnostic-(AltoraP0[a-f0-9]{12})\.txt$') {continue}
+        $id=$Matches[1]
+        $text=Flat (Read-Small $r.FullName)
+        if ($text -notmatch 'diagnostic 0\.6\.0 \|' -or
+            $text -notmatch 'IDE local \| attachOK=1 serverBound=1 sessionBegin=1 ALT-00002 returned=1' -or
+            $text -notmatch 'End of test\s*$') {continue}
+        $prior=Join-Path $env:TEMP $id
+        $oldPrefs=Join-Path $prior 'Preferences'
+        if (!(Test-Path -LiteralPath $oldPrefs)) {continue}
+        Assert-LocalItem (Get-Item -LiteralPath $prior)
+        Assert-LocalItem (Get-Item -LiteralPath $oldPrefs)
+        $oldDll=Join-Path (Join-Path $prior "bin") $dllName
+        $found=@()
+        $dirs=@(Get-Item -LiteralPath $oldPrefs)+@(Get-ChildItem -LiteralPath $oldPrefs -Directory -Force)
+        foreach ($dir in $dirs) {
+            Assert-LocalItem $dir
+            $file=Join-Path $dir.FullName 'default.ini'
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) {continue}
+            [byte[]]$bytes=Read-Small $file
+            $flat=Flat $bytes
+            if ($flat -notmatch 'altora_oci_probe\.dll') {continue}
+            if ([regex]::Matches($flat,'(?i)altora_oci_probe\.dll').Count -ne 1) {throw 'ambiguous'}
+            $relative=$dir.FullName.Substring($oldPrefs.Length).TrimStart([char[]]'\/')
+            $found+=[pscustomobject]@{Bytes=$bytes;Old=$oldDll;Folder=$relative}
+        }
+        if ($found.Count -eq 1) {return $found[0]}
+    }
+    throw 'no unique template'
+}
+function Prepare-Profile {
+    $template=Find-Template
+    $script:phase='matching literal path in private default.ini'
+    $latin=[Text.Encoding]::GetEncoding(28591)
+    $raw=$latin.GetString($template.Bytes)
+    $patched=$null
+    foreach ($encoding in @([Text.Encoding]::UTF8,[Text.Encoding]::Unicode,[Text.Encoding]::Default)) {
+        $needle=$latin.GetString($encoding.GetBytes($template.Old))
+        $pos=$raw.IndexOf($needle,[StringComparison]::OrdinalIgnoreCase)
+        if ($pos -lt 0) {continue}
+        if ($encoding.GetString($encoding.GetBytes($target)) -cne $target) {throw 'encoding'}
+        $replacement=$latin.GetString($encoding.GetBytes($target))
+        $patched=$raw.Remove($pos,$needle.Length).Insert($pos,$replacement)
+        break
+    }
+    if (!$patched -or $patched -ceq $raw) {throw 'template path'}
+    if ($target.Length -ge 250) {throw 'length'}
+    $script:phase='creating private copy'
+    foreach ($dir in $work,$bin,$prefs,$defaults,$logDir) {
+        [void](New-Item -ItemType Directory -Path $dir)
+    }
+    $dest=$prefs
+    if ($template.Folder) {
+        $dest=Join-Path $prefs $template.Folder
+        [void](New-Item -ItemType Directory -Path $dest)
+    }
+    [IO.File]::WriteAllBytes((Join-Path $dest 'default.ini'),$latin.GetBytes($patched))
+    [IO.File]::Copy($source,$target,$false)
+    if ((Digest $target) -ne $hash) {throw 'copy'}
+}
+function Registry-State {
+    $base='Software\Allround Automations\PL/SQL Developer 15'
+    $rk=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($base,$false)
+    if (!$rk) {throw 'registry'}
+    try {
+        foreach ($sub in '','Settings','Preferences','Oracle','Oracle\Connection') {
+            $key=if (!$sub) {$rk} else {$rk.OpenSubKey($sub,$false)}
+            if (!$key) {continue}
+            try {
+                foreach ($name in $key.GetValueNames()) {
+                    if ($name -notmatch '^(?:OCI(?:[ _-]?(?:DLL|Library|Lib))?|Oracle[ _-]?Home|(?:Default)?PrefPath)$') {continue}
+                    $v=$key.GetValue($name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                    if ($v -isnot [string] -or $v -match 'altora_oci_probe|AltoraP0') {throw 'uncertain registry'}
+                    "$sub|$name|$v"
+                }
+            } finally {if ($sub) {$key.Close()}}
+        }
+    } finally {$rk.Close()}
+}
+function Add-ConfigFiles($dir,$depth) {
+    $root=Get-Item -LiteralPath $dir -Force
+    Assert-LocalItem $root
+    foreach ($f in Get-ChildItem -LiteralPath $dir -Force) {
+        Assert-LocalItem $f
+        if ($f.PSIsContainer) {
+            if ($depth -le 0) {throw 'unexpected nesting'}
+            Add-ConfigFiles $f.FullName ($depth-1)
+        } elseif ($f.Extension -in '.ini','.prefs','.cfg','.xml','.txt') {$f}
+    }
+}
+function Snapshot([switch]$Lock) {
+    $files=@(Add-ConfigFiles $personal 2)
+    if (!($files | Where-Object {$_.Name -ieq 'default.ini'})) {throw 'no personal settings'}
+    $files+=@(Add-ConfigFiles (Join-Path $install 'Preferences') 2)
+    if (Test-Path -LiteralPath $virtual) {$files+=@(Add-ConfigFiles $virtual 2)}
+    $paramsFile=Join-Path $install 'params.ini'
+    if (Test-Path -LiteralPath $paramsFile) {$files+=@(Get-Item -LiteralPath $paramsFile)}
+    foreach ($f in $files | Sort-Object FullName) {
+        if ($Lock) {$locks.Add([IO.File]::Open($f.FullName,'Open','Read','Read'))}
+        if ((Flat (Read-Small $f.FullName)) -match 'altora_oci_probe\.dll') {throw 'unexpected probe reference'}
+        $f.FullName+'|'+(Digest $f.FullName)
+    }
+    Registry-State | Sort-Object
+}
+function Check-Snapshot {
+    $now=@(Snapshot)
+    if (Compare-Object -ReferenceObject $before -DifferenceObject $now -CaseSensitive) {throw 'profile changed'}
+}
+function Get-Client($proc) {
+    $p=Get-Process -Id $proc.Id
+    if ($p.Path -ine $ide -or $p.SessionId -ne $session) {throw 'wrong IDE'}
+    $modules=@($p.Modules | Where-Object {$_.ModuleName -in @('oci.dll',$dllName)})
+    if ($modules.Count -ne 1) {throw 'unexpected modules'}
+    $modules[0].FileName
+}
+function Shortcut($label) {
+    Require-Closed
+    Write-Host "$label - Open your NORMAL shortcut. Leave login open. Do NOT log in."
+    if ((Read-Host 'Type Y here if the role selector is visible, otherwise N') -ine 'Y') {throw 'role missing'}
+    $running=@(Current-IDEs)
+    if ($running.Count -ne 1) {throw 'expected one IDE'}
+    $proc=$running[0]
+    [void]$proc.Handle
+    $client=Get-Client $proc
+    if ([IO.Path]::GetFileName($client) -ine 'oci.dll' -or
+        (Get-Item -LiteralPath $client).VersionInfo.FileVersion -notlike '11.2.0.1.0*') {throw 'not baseline Oracle'}
+    $identity=$client+'|'+(Digest $client)
+    Note "$label Oracle 11.2.0.1.0 loaded | role confirmed"
+    Write-Host 'Cancel login, then exit the IDE completely. Waiting for exit...'
+    $proc.WaitForExit()
+    if ($null -ne $proc.ExitCode -and $proc.ExitCode -ne 0) {throw 'exit'}
+    $identity
+}
+function Start-Probe {
+    Require-Closed
+    $info=New-Object System.Diagnostics.ProcessStartInfo
+    $info.UseShellExecute=$false
+    $info.FileName=$ide
+    $info.WorkingDirectory=$install
+    $info.Arguments='NoConnectionList NoLoadDesktop NoPlugins Registry={0} PREFPATH="{1}" DEFAULTPREFPATH="{2}"' -f $tag,$prefs,$defaults
+    if ($Suite -and $scenario -eq 'ERROR') {
+        # Fixed synthetic values only. Never pass personal credentials or a live service.
+        $info.Arguments+=' UserId=altora/test@127.0.0.1:1/ALTORA_P0'
+    }
+    $info.EnvironmentVariables['ALTORA_OCI_PROBE_DIR']=$logDir
+    [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_LOCAL_ATTACH')
+    [Diagnostics.Process]::Start($info)
+}
+function Observe-Probe($proc) {
+    $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 60) {
+        if ((Test-Path -LiteralPath $log) -and ((Get-Content -LiteralPath $log -First 1) -eq 'ATTACH main')) {
+            if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
+            Note 'PROBE exact 0.6.0 DLL loaded | process marker verified'
+            return
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    throw 'load not confirmed'
+}
+# The only window operations are a read-only search for fixed role names and WM_CLOSE.
+# Never send keys, inspect other input fields, or select a connection.
+function Initialize-Windows {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class AltoraWindows {
+    private delegate bool Callback(IntPtr w, IntPtr p);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Callback cb, IntPtr p);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, Callback cb, IntPtr p);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr w);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr w);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr w, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern int GetClassName(IntPtr w, StringBuilder name, int n);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr SendMessageTimeout(IntPtr w, uint msg, IntPtr wp, string text,
+                                            uint flags, uint ms, out IntPtr result);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern bool PostMessage(IntPtr w, uint msg, IntPtr wp, IntPtr lp);
+    static bool Own(IntPtr w, int id) {
+        uint pid;
+        return GetWindowThreadProcessId(w,out pid)!=0 && pid==id && IsWindowVisible(w) && IsWindowEnabled(w);
+    }
+    static int Find(IntPtr w, string name) {
+        IntPtr result;
+        return SendMessageTimeout(w,0x158,new IntPtr(-1),name,2,250,out result)==IntPtr.Zero ? -1 : result.ToInt32();
+    }
+    public static bool Roles(int id) {
+        bool ok=false;
+        EnumWindows(delegate(IntPtr top, IntPtr unused) {
+            if (Own(top,id)) EnumChildWindows(top,delegate(IntPtr w,IntPtr p) {
+                if (!Own(w,id)) return true;
+                var s=new StringBuilder(128);
+                GetClassName(w,s,128);
+                if (s.ToString().IndexOf("ComboBox",StringComparison.OrdinalIgnoreCase)<0) return true;
+                int a=Find(w,"Normal"), b=Find(w,"SYSDBA");
+                ok=a>=0 && b>=0 && a!=b;
+                return !ok;
+            },IntPtr.Zero);
+            return !ok;
+        },IntPtr.Zero);
+        return ok;
+    }
+    public static bool CloseOne(int id) {
+        bool sent=false;
+        EnumWindows(delegate(IntPtr w, IntPtr unused) {
+            if (Own(w,id)) sent=PostMessage(w,0x10,IntPtr.Zero,IntPtr.Zero);
+            return !sent;
+        },IntPtr.Zero);
+        return sent;
+    }
+}
+'@
+}
+function Find-PlainShortcut {
+    # Prefer standard desktop links. A customized shortcut requires human confirmation.
+    $shell=New-Object -ComObject WScript.Shell
+    foreach ($kind in 'DesktopDirectory','CommonDesktopDirectory','Programs','CommonPrograms') {
+        $dir=[Environment]::GetFolderPath($kind)
+        if (!$dir -or !(Test-Path -LiteralPath $dir)) {continue}
+        $folders=@($dir)
+        if ($kind -like '*Programs') {
+            $folders+=@(Get-ChildItem -LiteralPath $dir -Directory -Filter '*SQL*Developer*' -ErrorAction SilentlyContinue |
+                ForEach-Object {$_.FullName})
+        }
+        foreach ($folder in $folders) {
+            foreach ($link in Get-ChildItem -LiteralPath $folder -Filter '*.lnk' -File -ErrorAction SilentlyContinue) {
+                if ($link.Name -notmatch '(?i)PL.*SQL.*Dev|plsqldev') {continue}
+                try {
+                    $item=$shell.CreateShortcut($link.FullName)
+                    if ($item.TargetPath -ieq $ide -and [string]::IsNullOrWhiteSpace($item.Arguments) -and
+                        (!$item.WorkingDirectory -or $item.WorkingDirectory.TrimEnd('\') -ieq $install)) {
+                        return $link.FullName
+                    }
+                } catch {continue}
+            }
+        }
+    }
+}
+function Open-PlainShortcut($path) {
+    $info=New-Object Diagnostics.ProcessStartInfo
+    $info.FileName=$path
+    $info.UseShellExecute=$true
+    $info.WorkingDirectory=$install
+    [Diagnostics.Process]::Start($info)
+}
+function Test-Roles($proc) { [AltoraWindows]::Roles($proc.Id) }
+function Close-Dialog($proc) { [void][AltoraWindows]::CloseOne($proc.Id) }
+function Assert-OnlyIDE($proc) {
+    $running=@(Current-IDEs)
+    if ($proc.HasExited -or $running.Count -ne 1 -or $running[0].Id -ne $proc.Id -or
+        $proc.Path -ine $ide -or $proc.SessionId -ne $session) {throw 'wrong IDE'}
+}
+function Finish-Window($proc) {
+    for ($i=0;$i -lt 6 -and !$proc.HasExited;$i++) {
+        if ($proc.WaitForExit(750)) {break}
+        Assert-OnlyIDE $proc
+        Close-Dialog $proc
+        if ($proc.WaitForExit(1400)) {break}
+    }
+    if (!$proc.HasExited) {
+        Write-Host 'Please dismiss the open dialog and exit the IDE without connecting. Waiting...'
+        if (!$proc.WaitForExit(120000)) {throw 'window still open'}
+    }
+    if ($null -ne $proc.ExitCode -and $proc.ExitCode -ne 0) {throw 'unexpected exit'}
+}
+function Check-Ordinary($label) {
+    $script:phase="ordinary shortcut $label"
+    Require-Closed
+    Check-Params
+    $link=Find-PlainShortcut
+    if (!$link) {
+        Write-Host 'No plain shortcut found. Manual shortcut check follows.'
+        return (Shortcut $label)
+    }
+    Write-Host "$label - starting ordinary shortcut. Do not log in."
+    $proc=Open-PlainShortcut $link
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    # Some shell links return no Process handle. In this case only observe, never close by PID.
+    $owned=($null -ne $proc)
+    $client=$null
+    while ($timer.Elapsed.TotalSeconds -lt 60) {
+        if (!$proc) {
+            $running=@(Current-IDEs)
+            if ($running.Count -eq 1) {$proc=$running[0]}
+        }
+        if ($proc) {
+            if ($proc.HasExited) {throw 'unexpected exit'}
+            try {$client=Get-Client $proc} catch {$client=$null}
+            if ($client) {break}
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    if (!$client) {throw 'not baseline Oracle'}
+    Assert-OnlyIDE $proc
+    if ([IO.Path]::GetFileName($client) -ine 'oci.dll' -or
+        (Get-Item -LiteralPath $client).VersionInfo.FileVersion -notlike '11.2.0.1.0*') {throw 'not baseline Oracle'}
+    $identity=$client+'|'+(Digest $client)
+    $timer.Restart()
+    $roles=$false
+    while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 6) {
+        if (Test-Roles $proc) {$roles=$true; break}
+        Start-Sleep -Milliseconds 300
+    }
+    if ($roles) {Note "$label ordinary shortcut | Oracle 11g | Normal and SYSDBA detected"}
+    else {
+        if ($proc.HasExited -or (Read-Host 'Check NORMAL login: Normal and SYSDBA visible? Y/N. Do not log in') -ine 'Y') {throw 'role missing'}
+        Assert-OnlyIDE $proc
+        Note "$label ordinary shortcut | Oracle 11g | roles confirmed by operator"
+    }
+    if ($owned) {Finish-Window $proc}
+    else {
+        Write-Host 'Cancel login and exit the ordinary IDE. Waiting...'
+        if (!$proc.WaitForExit(120000)) {throw 'window still open'}
+    }
+    return $identity
+}
+function Wait-Refusal($proc) {
+    $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while ($timer.Elapsed.TotalSeconds -lt 45) {
+        $events=[IO.File]::ReadAllText($log)
+        if ($events -match '(?m)^CALL OCIServerAttach .*rc=0' -or $events -match 'CALL OCISessionBegin') {throw 'unexpected attach'}
+        if ($events -match '(?ms)^CALL OCIServerAttach mode=\d+ rc=-1\r?\n.*?^CALL OCIErrorGet type=2 record=1 bytes=[1-9]\d* rc=0\r?$') {
+            Note 'ERROR verified ALT-00001 | attach refused and error text returned'
+            return
+        }
+        if ($proc.HasExited) {break}
+        Start-Sleep -Milliseconds 250
+    }
+    throw 'no refusal'
+}
+function Interrupt-Probe($proc) {
+    # Only the live Process object returned by Start-Probe, never a name/PID lookup.
+    if ($scenario -ne 'INTERRUPT' -or ![object]::ReferenceEquals($proc,$test)) {throw 'not owned'}
+    if ($proc.WaitForExit(1500)) {throw 'unexpected exit'}
+    Assert-OnlyIDE $proc
+    if ((Get-Client $proc) -ine $target -or (Digest $target) -ne $hash) {throw 'not owned'}
+    $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
+    if ((Get-Content -LiteralPath $log -First 1) -cne 'ATTACH main' -or $proc.HasExited) {throw 'not owned'}
+    # Kill only the original Process handle, without terminating a process tree.
+    $proc.Kill()
+    if (!$proc.WaitForExit(15000) -or $null -eq $proc.ExitCode -or $proc.ExitCode -eq 0) {throw 'not interrupted'}
+    Note 'INTERRUPT verified | only the owned test process was terminated'
+}
+function Invoke-Case($scenario) {
+    Note "START $scenario"
+    $tag='AltoraP0'+[guid]::NewGuid().ToString('N').Substring(0,12)
+    $work=Join-Path $env:TEMP $tag
+    $bin=Join-Path $work 'bin'
+    $prefs=Join-Path $work 'Preferences'
+    $defaults=Join-Path $work 'Defaults'
+    $logDir=Join-Path $work 'events'
+    $target=Join-Path $bin $dllName
+    $script:phase='previous 0.6.0 profile lookup'
+    Prepare-Profile
+    $script:phase="guard $scenario"
+    $locks=New-Object 'System.Collections.Generic.List[System.IO.FileStream]'
+    $before=$null
+    $test=$null
+    try {
+        $before=@(Snapshot -Lock)
+        Check-Params
+        $locks.Add([IO.File]::Open($target,'Open','Read','Read'))
+        if ((Digest $target) -ne $hash) {throw 'integrity'}
+        Note "GUARD locked settings=$($locks.Count-1)"
+        $script:phase="probe $scenario"
+        $test=Start-Probe
+        Observe-Probe $test
+        Assert-OnlyIDE $test
+        if ($scenario -eq 'INTERRUPT') {Interrupt-Probe $test}
+        else {
+            if ($scenario -eq 'ERROR') {Wait-Refusal $test}
+            Finish-Window $test
+        }
+    } finally {
+        try {
+            if ($test -and !$test.HasExited) {
+                Write-Host 'Stop: close the test IDE manually without logging in. Waiting for exit...'
+                if (!$test.WaitForExit(120000)) {throw 'window still open'}
+            }
+        } finally {
+            foreach ($lock in $locks) {$lock.Dispose()}
+            if ($test -and $test.HasExited -and $before) {
+                $previous=$script:phase
+                $script:phase="checking settings $scenario"
+                Check-Snapshot
+                Note "UNCHANGED $scenario | monitored files and OCI registry values"
+                $script:phase=$previous
+            }
+        }
+    }
+    if ((Check-Ordinary "AFTER $scenario") -cne $oracle) {throw 'client changed'}
+    Note "PASS $scenario | same Oracle path and SHA256"
+}
+function Invoke-Suite {
+    $script:phase='automation initialization'
+    Initialize-Windows
+    $script:phase='previous 0.6.0 profile lookup'
+    $null=Find-Template
+    $script:phase='ordinary profile preflight'
+    $null=Snapshot
+    $oracle=Check-Ordinary 'BEFORE'
+    foreach ($caseName in 'NORMAL','ERROR','INTERRUPT') {Invoke-Case $caseName}
+    Note 'PASS SUITE 3/3 | normal, error, interruption'
+}
+
+$phase='preflight'
+$success=$false
+try {
+    if ($Suite) {Note 'ALT-10 suite 1 | 0.6.0 | synthetic refusal only'}
+    else {Note 'ALT-10 control 2 | 0.6.0 | no login'}
+    Write-Host ("Report: "+[IO.Path]::GetFileName($report))
+    $phase='preflight paths and session'
+    $session=(Get-Process -Id $PID).SessionId
+    $install=Join-Path ${env:ProgramFiles(x86)} $ideName
+    $ide=Join-Path $install 'plsqldev.exe'
+    $personal=Join-Path $env:APPDATA "$ideName/Preferences"
+    $virtual=Join-Path $env:LOCALAPPDATA "VirtualStore/Program Files (x86)/$ideName/Preferences"
+    $builds=Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'builds/windows'
+    $source=Join-Path $builds "altoradb-oci-p0-0.6.0-windows-x86/$dllName"
+    $work=Join-Path $env:TEMP $tag
+    $bin=Join-Path $work 'bin'
+    $prefs=Join-Path $work 'Preferences'
+    $defaults=Join-Path $work 'Defaults'
+    $logDir=Join-Path $work 'events'
+    $target=Join-Path $bin $dllName
+    Check-Host
+    Require-Closed
+    $phase='parameter overrides'
+    Check-Params
+    $phase='source checksum'
+    if ((Digest $source) -ne $hash) {throw 'source'}
+    if ($Suite) {
+        Invoke-Suite
+        $success=$true
+        return
+    }
+    $phase='previous 0.6.0 profile lookup'
+    Prepare-Profile
+    Note 'READY private profile | three overrides | verified SHA256'
+    $phase='ordinary profile preflight'
+    $null=Snapshot
+    $phase='baseline shortcut, role and Oracle module'
+    $oracle=Shortcut 'BEFORE'
+    $phase='locking and snapshot'
+    $before=$null
+    $test=$null
+    try {
+        $before=@(Snapshot -Lock)
+        Check-Params
+        $locks.Add([IO.File]::Open($target,'Open','Read','Read'))
+        if ((Digest $target) -ne $hash) {throw 'integrity'}
+        Note "GUARD locked settings=$($locks.Count-1)"
+        $phase='isolated startup'
+        Write-Host 'Test IDE opens automatically. Do NOT enter credentials. Wait for the close prompt.'
+        $test=Start-Probe
+        try {
+            $phase='test DLL detection'
+            Observe-Probe $test
+        } finally {
+            Write-Host 'Cancel the TEST dialog and exit the test IDE. Waiting for exit...'
+            $test.WaitForExit()
+        }
+        $phase='test exit'
+        if (!$test.HasExited -or $test.ExitCode -ne 0) {throw 'abnormal exit'}
+    } finally {
+        foreach ($lock in $locks) {$lock.Dispose()}
+        if ($test -and $test.HasExited -and $before) {
+            $lastPhase=$phase
+            $phase='checking ordinary settings after test'
+            Check-Snapshot
+            Note 'UNCHANGED monitored settings and OCI registry values'
+            $phase=$lastPhase
+        }
+    }
+    $phase='final shortcut, role and Oracle module'
+    if ((Shortcut 'AFTER') -cne $oracle) {throw 'client changed'}
+    Note 'PASS same Oracle path and SHA256 | normal exit only'
+    $success=$true
+} catch {
+    # Log only enumerated reasons and numeric diagnostics. Never print raw exceptions.
+    $fault=$_
+    $hints=@{
+        'not owned'='The test process could not be verified. No forced termination.'
+        'no refusal'='Expected attach failure and returned error text were not confirmed.'
+        'window still open'='Close the remaining IDE manually. Do not log in.'
+        'unexpected exit'='Unexpected process exit during the control.'
+        'wrong IDE'='Cannot confirm a single expected IDE process.'
+        'client changed'='Oracle DLL path or SHA256 differs from baseline.'
+        'unexpected attach'='Unexpected successful attachment or session attempt.'
+        'not interrupted'='Forced interruption not confirmed.'
+        'WRONG_SHELL'='Use SysWOW64 Windows PowerShell 5.1 (32-bit).'
+        'ELEVATED'='Start a regular PowerShell window without Run as administrator.'
+        'TEMP_INVALID'='TEMP must be an existing directory on a local drive.'
+        'TEMP_LINK'='TEMP is a reparse point. Stop and check the test environment.'
+        'IDE_NOT_FOUND'='PL/SQL Developer 15 x86 was not found at the expected location.'
+        'IDE_VERSION'='Expected PL/SQL Developer 15.0.3.2059 x86.'
+        'IDE_RUNNING'='PL/SQL Developer is still running in this session. Save and close it first.'
+        'override'='Check params.ini for startup overrides.'
+        'link'='A settings location is a link or reparse point.'
+        'source'='The source DLL checksum does not match the original 0.6.0 build.'
+        'no unique template'='The previous temporary 0.6.0 profile was not found or is ambiguous.'
+        'role missing'='Role selector was not confirmed.'
+        'profile changed'='Monitored settings changed. Stop without editing preferences.'
+        'not baseline Oracle'='Could not confirm the original Oracle 11g client.'
+        'unexpected modules'='Could not confirm exactly one OCI module.'
+        'load not confirmed'='Test DLL load could not be confirmed.'
+    }
+    $reason=$fault.Exception.Message
+    $code='UNEXPECTED'
+    $hint='See the check and line number in the report. Do not change preferences.'
+    if ($hints.ContainsKey($reason)) {
+        $code=$reason.ToUpperInvariant().Replace(' ','_')
+        $hint=$hints[$reason]
+    }
+    $line=[int]$fault.InvocationInfo.ScriptLineNumber
+    $hr=[int]$fault.Exception.HResult
+    Note "STOP at $phase | code=$code line=$line hr=$hr | no automatic restore"
+    Note $hint
+    if ($Suite) {Write-Host 'Close any remaining IDE manually without logging in. Do not change preferences.'}
+} finally {
+    if ($Suite) {Note 'End of suite'} else {Note 'End of control'}
+}
+if (!$success) {exit 1}

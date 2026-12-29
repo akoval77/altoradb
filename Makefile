@@ -24,6 +24,8 @@ package: check
 
 .PHONY: check-oci
 check-oci:
+	pwsh -NoProfile -File tools/oci-diagnostics/test-profiles.ps1
 	python3 -B tools/oci-diagnostics/build.py
+	pwsh -NoProfile -File tools/oci-diagnostics/test-isolation.ps1
 	xvfb-run -a python3 -B tools/oci-diagnostics/test.py
 	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -Release "$(CURDIR)/dist/altoradb-oci-p0-0.6.0-windows-x86"
