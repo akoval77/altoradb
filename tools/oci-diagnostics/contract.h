@@ -33,7 +33,7 @@ static int bind_api(HMODULE dll,Api *api) {
 
 // 0.4.0 recorded names, not argument values. Representative handle types:
 // error, service context, server, session, transaction.
-static int login(HMODULE dll) {
+static inline int login(HMODULE dll) {
     Api a;
     EXPECT(bind_api(dll,&a)==0);
     void *env[3], *h[3][5];

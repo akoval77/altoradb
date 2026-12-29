@@ -6,7 +6,7 @@ import shutil
 import subprocess
 
 SRC = Path(__file__).resolve().parent
-OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p0-0.6.0-windows-x86'
+OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.7.0-windows-x86'
 CC = 'i686-w64-mingw32-gcc'
 FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Os', '-s', '-Wl,--no-insert-timestamp']
 
@@ -31,7 +31,7 @@ def build():
     lib = OUT / 'altora_oci_probe.dll'
     implemented = {'OCIEnvCreate','OCIEnvInit','OCIEnvNlsCreate','OCIHandleAlloc',
                    'OCIHandleFree','OCIServerAttach','OCIServerDetach','OCIAttrSet',
-                   'OCIAttrGet','OCISessionBegin','OCIErrorGet','OCIClientVersion'}
+                   'OCIAttrGet','OCISessionBegin','OCISessionEnd','OCIErrorGet','OCIClientVersion'}
     variants = {
         'PTR': ['OCIStringPtr','OCIRawPtr','OCIXmlDbInitXmlCtx'],
         'ZERO': ['OCIStringSize','OCIRawSize','OCIRefHexSize','OCICollMax'],
@@ -62,6 +62,12 @@ def build():
     if (SRC/'Diagnose.ps1').is_file():
         stamp=hashlib.sha256(manifest.encode()).hexdigest()
         (OUT/'Diagnose.ps1').write_text((SRC/'Diagnose.ps1').read_text().replace('@MANIFEST@',stamp))
+    launcher=(SRC/'Test-AltoraIsolation.ps1').read_text()
+    for token,file in [('@DLL_SHA256@',lib),('@CHECK_SHA256@',OUT/'diag-check.exe')]:
+        if launcher.count(token)!=1:
+            raise ValueError('Missing launcher checksum field')
+        launcher=launcher.replace(token,hashlib.sha256(file.read_bytes()).hexdigest())
+    (OUT/'Test-AltoraIsolation.ps1').write_text(launcher)
     return bundle
 
 

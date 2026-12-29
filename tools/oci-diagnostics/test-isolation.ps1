@@ -1,11 +1,11 @@
 # Linux pwsh. Exercise the complete host flow with simulated Windows process / registry APIs.
-param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p0-0.6.0-windows-x86'),
-      [string]$Control=(Join-Path $PSScriptRoot 'Test-AltoraIsolation.ps1'),
+param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.7.0-windows-x86'),
+      [string]$Control=(Join-Path $Bundle 'Test-AltoraIsolation.ps1'),
       [string]$ReportFile)
 $ErrorActionPreference='Stop'
 if ($env:OS -eq 'Windows_NT') {throw 'Use a Linux test environment'}
 $base=Join-Path ([IO.Path]::GetTempPath()) ('altora тест '+[guid]::NewGuid())
-$docs=Join-Path $base 'docs/oci'
+$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.7.0-windows-x86'
 $builds=Join-Path $base 'builds/windows'
 $runId='AltoraP0123456789abc'
 $reportText="Altora P0 | diagnostic 0.6.0 | GetProcAddress x86`nIDE local | attachOK=1 serverBound=1 sessionBegin=1 ALT-00002 returned=1`nEnd of test"
@@ -35,9 +35,9 @@ try {
     Put (Join-Path $program 'Preferences/Default/default.ini') 'standard'
     Put (Join-Path $program 'params.ini') '# prefpath=ignored'
     [void](New-Item -ItemType Directory -Path $docs)
-    $bundleCopy=Join-Path $builds 'altoradb-oci-p0-0.6.0-windows-x86'
-    [void](New-Item -ItemType Directory -Path $bundleCopy)
+    $bundleCopy=$docs
     Copy-Item (Join-Path $Bundle 'altora_oci_probe.dll') $bundleCopy
+    Copy-Item (Join-Path $Bundle 'diag-check.exe') $bundleCopy
     $testFile=Join-Path $docs 'control.ps1'
     $stub=@'
 function Host-Info {
@@ -159,6 +159,7 @@ function Fake-Process($number) {
     $p=[pscustomobject]@{Id=$number;Path=$ide;SessionId=$session;HasExited=$false;ExitCode=0}
     Add-Member -InputObject $p -MemberType ScriptMethod -Name WaitForExit -Value {
         param($wait)
+        if ($this.Id -eq 80) {$this.HasExited=$true; return $true}
         if ($wait -eq 1500) {
             $script:late=$true
             if ($mode -eq 'marker') {Put (Join-Path $logDir 'p0-82.log') 'wrong'}
@@ -193,11 +194,26 @@ function Get-Client($proc) {
     $target
 }
 function Simulate-Start($info) {
-    if (($info.Arguments -like '* UserId=altora/test@127.0.0.1:1/ALTORA_P0') -ne ($scenario -eq 'ERROR') -or
-        $info.EnvironmentVariables.ContainsKey('ALTORA_OCI_LOCAL_ATTACH') -or
+    if ($Lifecycle -and $info.Arguments -like '*" lifecycle') {
+        if ($info.EnvironmentVariables['ALTORA_OCI_LOCAL_SESSION'] -ne '1' -or
+            $info.EnvironmentVariables['ALTORA_OCI_LOCAL_ATTACH'] -ne '1') {throw 'control flags'}
+        $logs=@('CALL OCISessionBegin mode=0 rc=0','CALL OCISessionEnd mode=0 rc=0','CALL OCIServerDetach mode=0 rc=0')*2
+        $logs+=@('CALL OCIHandleFree type=1 rc=0')*6
+        if ($mode -eq 'bad-control') {$logs=@('not complete')}
+        Put (Join-Path $logDir 'p0-80.log') $logs
+        return (Fake-Process 80)
+    }
+    if (($info.Arguments -like '* UserId=altora/test@127.0.0.1:1/ALTORA_P0') -ne ($scenario -eq 'ERROR' -or $Lifecycle) -or
+        $info.EnvironmentVariables.ContainsKey('ALTORA_OCI_LOCAL_ATTACH') -ne $Lifecycle.IsPresent -or
+        $info.EnvironmentVariables.ContainsKey('ALTORA_OCI_LOCAL_SESSION') -ne $Lifecycle.IsPresent -or
         !$info.Arguments.Contains("Registry=$tag") -or $locks.Count -lt 4 -or $script:used -contains $tag) {throw 'flags'}
     $script:used+=@($tag)
     $event='ATTACH main'
+    if ($Lifecycle) {
+        $event+=[Environment]::NewLine+'CALL OCISessionBegin mode=0 rc=0'+[Environment]::NewLine
+        if ($mode -eq 'partial') {$event+='CALL_ERROR OCIStmtPrepare2'}
+        else {$event+="CALL OCISessionEnd mode=0 rc=0`nCALL OCIServerDetach mode=0 rc=0"}
+    }
     if ($scenario -eq 'ERROR') {
         $event+=[Environment]::NewLine+$trace05
         if ($mode -in 'bad-refusal','long-wait') {$event=$event.Replace('mode=0 rc=-1','mode=0 rc=0')}
@@ -241,6 +257,24 @@ $script:late=$false
         if ($log -match 'NAME_PRIVATE|SECRET|altora тест|123456789abc|127\.0\.0\.1|altora/test') {throw 'suite leak'}
         Remove-Item -LiteralPath $report[0].FullName
         Write-Host "PASS suite $mode"
+    }
+    foreach ($mode in 'lifecycle','partial','bad-control') {
+        $trace=& $testFile -Lifecycle 6>&1 | Out-String
+        $report=@(Get-ChildItem $docs -Filter 'ALT-5-session*')
+        if ($report.Count -ne 1) {throw 'lifecycle report count'}
+        $log=Get-Content -LiteralPath $report[0].FullName -Raw
+        if ($log -match 'NAME_PRIVATE|SECRET|altora тест|123456789abc|127\.0\.0\.1|altora/test') {throw 'leak'}
+        if ($mode -eq 'bad-control') {
+            if ($log -notmatch 'code=SELF_TEST' -or $log -match 'PROBE exact') {throw $trace}
+        } else {
+            if (!$log.Contains('PASS standalone') -or !$log.Contains('PASS LIFECYCLE') -or
+                !$log.Contains('UNCHANGED LIFECYCLE') -or !$log.Contains('End of session check')) {throw $trace}
+            if ($mode -eq 'partial' -and (!$log.Contains('PARTIAL IDE') -or
+                !$log.Contains('first unsupported or failed | OCIStmtPrepare2'))) {throw $trace}
+            if ($mode -eq 'lifecycle' -and !$log.Contains('PASS IDE')) {throw $trace}
+        }
+        Remove-Item -LiteralPath $report[0].FullName
+        Write-Host "PASS $mode"
     }
 } finally {
     $env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)}=$old
