@@ -56,7 +56,7 @@ def run():
         work = Path(tmp)
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
-        for test in ['sql-check', 'sql-boundary']:
+        for test in ['sql-check', 'sql-boundary', 'sql-metadata']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
         assert (work / 'sql-check.exe').read_bytes() == (OUT / 'sql-check.exe').read_bytes()
@@ -115,6 +115,7 @@ def run():
             with listening(command) as (port, _):
                 validate(invoke(port), 5)
                 invoke(port, test='sql-boundary')
+                assert invoke(port, test='sql-metadata') == ['PASS SQL metadata']
                 for variant in (False, True):
                     count = 201 if not variant else 38
                     if variant:

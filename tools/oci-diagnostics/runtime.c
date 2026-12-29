@@ -13,11 +13,13 @@ void trace_call(const char *format, ...) __attribute__((format(printf,1,2)));
 
 enum { OK=0, ERROR_STATUS=-1, INVALID=-2, OCI_NO_DATA=100 };
 enum { H_ENV=1, H_ERROR=2, H_SVC=3, H_STMT=4, H_BIND=5, H_DEFINE=6,
-       H_DESCRIBE=7, H_SERVER=8, H_SESSION=9, H_TRANS=10, D_PARAM=53 };
+       H_DESCRIBE=7, H_SERVER=8, H_SESSION=9, H_TRANS=10, D_PARAM=53, D_ROWID=54 };
 enum { SQLT_NUM=2, SQLT_INT=3, FETCH_NEXT=2, NATIVE_SYNTAX=1 };
 enum { ATTR_DATA_SIZE=1, ATTR_DATA_TYPE=2, ATTR_NAME=4, ATTR_PRECISION=5,
-       ATTR_SCALE=6, ATTR_IS_NULL=7, ATTR_ROW_COUNT=9, ATTR_PARAM_COUNT=18,
-       ATTR_STMT_TYPE=24, ATTR_BIND_COUNT=190, ATTR_ROWS_FETCHED=197 };
+       ATTR_SCALE=6, ATTR_IS_NULL=7, ATTR_ROW_COUNT=9,
+       ATTR_PREFETCH_ROWS=11, ATTR_PREFETCH_MEMORY=13, ATTR_PARAM_COUNT=18,
+       ATTR_STMT_TYPE=24, ATTR_CHARSET_ID=31, ATTR_CHARSET_FORM=32,
+       ATTR_BIND_COUNT=190, ATTR_ROWS_FETCHED=197, ATTR_CHAR_SIZE=286 };
 enum { UTF16_MODE=0x4000, UTF16_CHARSET=1000 };
 enum { ATTR_SERVER=6, ATTR_SESSION=7, ATTR_USERNAME=22, ATTR_PASSWORD=23 };
 enum { NO_ERROR_CODE=0, ATTACH_FAILED=1, SESSION_UNAVAILABLE=2,
@@ -38,6 +40,7 @@ typedef struct Query {
     AltoraMeta meta;
     struct Handle *binds[32],*defines[32];
     uint32_t total,fetched;
+    uint32_t prefetch_rows,prefetch_memory;
     bool executed,eof;
 } Query;
 
@@ -238,11 +241,15 @@ int __cdecl OCIHandleAlloc(const void *parent,void **out,uint32_t type,size_t ex
     return rc;
 }
 
+static bool descriptor_type(uint32_t type) {
+    return type==D_PARAM || type==D_ROWID;
+}
+
 int __cdecl OCIHandleFree(void *p,uint32_t type) {
     AcquireSRWLockExclusive(&registry);
     Handle *h=lookup(p,type);
     int rc=INVALID;
-    if (h && type!=D_PARAM && type!=H_BIND && type!=H_DEFINE) {
+    if (h && !descriptor_type(type) && type!=H_BIND && type!=H_DEFINE) {
         rc=ERROR_STATUS;
         if (!h->busy && (!h->env->pending || type==H_ERROR || type==H_STMT)) {
             release(h);
@@ -360,9 +367,22 @@ int __cdecl OCIAttrSet(void *target,uint32_t type,void *value,uint32_t size,
     AcquireSRWLockExclusive(&registry);
     Handle *err=lookup(error,H_ERROR);
     Handle *h=validate(target,type,err);
-    int rc=set_attribute(h,attr,value,size);
-    if (rc==ERROR_STATUS && (type==H_STMT || type==D_PARAM || h->env->port))
-        fail(err,UNSUPPORTED);
+    int rc;
+    if (h && type==H_STMT && (attr==ATTR_PREFETCH_ROWS || attr==ATTR_PREFETCH_MEMORY)) {
+        // Write-only ub4 hints. Never allocate or change fetch size based on them.
+        Query *q=h->query;
+        if (!q || h->busy) rc=fail(err,BAD_STATE);
+        else if (!value || (size && size!=sizeof(uint32_t))) rc=fail(err,UNSUPPORTED);
+        else {
+            uint32_t *hint=attr==ATTR_PREFETCH_ROWS ? &q->prefetch_rows : &q->prefetch_memory;
+            memcpy(hint,value,sizeof(*hint));
+            rc=OK;
+        }
+    } else {
+        rc=set_attribute(h,attr,value,size);
+        if (rc==ERROR_STATUS && (type==H_STMT || descriptor_type(type) || h->env->port))
+            fail(err,UNSUPPORTED);
+    }
     unlock();
     trace_call("CALL OCIAttrSet type=%u attr=%u rc=%d",type,attr,rc);
     return rc;
@@ -418,7 +438,9 @@ static int get_attribute(Handle *h,void *value,uint32_t *size,uint32_t attr,Hand
         case ATTR_DATA_SIZE: number=22; bytes=2; break;
         case ATTR_DATA_TYPE: number=SQLT_NUM; bytes=2; break;
         case ATTR_PRECISION: number=19; bytes=2; break;
-        case ATTR_SCALE: case ATTR_IS_NULL: number=0; bytes=1; break;
+        // NUMBER has no character length, character set or character form.
+        case ATTR_CHAR_SIZE: case ATTR_CHARSET_ID: number=0; bytes=2; break;
+        case ATTR_CHARSET_FORM: case ATTR_SCALE: case ATTR_IS_NULL: number=0; bytes=1; break;
         default: return fail(err,UNSUPPORTED);
         }
     } else return fail(err,UNSUPPORTED);
@@ -451,7 +473,7 @@ int __cdecl OCIDescriptorAlloc(const void *parent,void **out,uint32_t type,size_
     int rc=INVALID;
     if (env) {
         env->error_code=NO_ERROR_CODE;
-        if (type!=D_PARAM) rc=fail(env,UNSUPPORTED);
+        if (!descriptor_type(type)) rc=fail(env,UNSUPPORTED);
         else {
             rc=create(env,type,extra,user,out,false);
             if (rc!=OK) fail(env,OUT_OF_MEMORY);
@@ -464,7 +486,7 @@ int __cdecl OCIDescriptorAlloc(const void *parent,void **out,uint32_t type,size_
 
 int __cdecl OCIDescriptorFree(void *descriptor,uint32_t type) {
     AcquireSRWLockExclusive(&registry);
-    Handle *h=type==D_PARAM ? lookup(descriptor,type) : NULL;
+    Handle *h=descriptor_type(type) ? lookup(descriptor,type) : NULL;
     int rc=h ? OK : INVALID;
     if (h) release(h);
     ReleaseSRWLockExclusive(&registry);
