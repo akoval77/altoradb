@@ -28,11 +28,21 @@ check-oci:
 	python3 -B tools/oci-diagnostics/build.py
 	pwsh -NoProfile -File tools/oci-diagnostics/test-isolation.ps1
 	xvfb-run -a python3 -B tools/oci-diagnostics/test.py
-	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -Release "$(CURDIR)/dist/altoradb-oci-p1-0.8.0-windows-x86"
+	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -Release "$(CURDIR)/dist/altoradb-oci-p1-0.9.0-windows-x86"
 
 .PHONY: check-sql
 check-sql:
 	cargo build --locked --release --manifest-path server/altorad/Cargo.toml
-	cargo build --locked --release --target $(TARGET) --manifest-path server/altorad/Cargo.toml
 	python3 -B tools/oci-diagnostics/build.py
 	xvfb-run -a python3 -B tools/oci-diagnostics/test-sql.py
+
+.PHONY: check-alt6
+check-alt6:
+	@set -e; for dir in server/core server/altorad; do \
+		(cd $$dir && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && \
+		 cargo test --locked && cargo test --locked --release); \
+	done
+	$(MAKE) check
+	$(MAKE) check-oci
+	$(MAKE) check-sql
+	python3 -B tools/oci-diagnostics/package.py

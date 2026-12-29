@@ -270,3 +270,33 @@ fn invalid_arguments_fail_before_listening() {
         assert!(output.stdout.is_empty());
     }
 }
+
+#[test]
+fn sql_window_files_after_text_substitution() {
+    let server = Server::start();
+    for (template, count) in [
+        (
+            include_str!("../../../tools/oci-diagnostics/ALT-6-window.sql"),
+            5,
+        ),
+        (
+            include_str!("../../../tools/oci-diagnostics/ALT-6-window-201.sql"),
+            201,
+        ),
+    ] {
+        for delta in [7, -3] {
+            let mut client = server.session();
+            let sql = template.replace("&delta", &delta.to_string());
+            assert_eq!(client.prepare(&sql), b"\0\x02\0\0\0\x01K\x06AMOUNT\0\0\0\0");
+            assert_eq!(client.execute(&[]), [0]);
+            let rows: Vec<_> = (1..=count)
+                .map(|k| [k, 10 * k + if k == 1 { delta } else { 0 }])
+                .collect();
+            for chunk in rows.chunks(2) {
+                client.fetch(2, chunk);
+            }
+            client.fetch(2, &[]);
+            client.close();
+        }
+    }
+}

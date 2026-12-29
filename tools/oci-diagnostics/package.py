@@ -12,10 +12,13 @@ def package():
         raise ValueError('Stale manifest')
     shutil.copyfile(SRC/'README.md', OUT/'README.md')
     launcher=(OUT/'Test-AltoraIsolation.ps1').read_text()
-    for name in ('altora_oci_probe.dll','diag-check.exe'):
+    for name in ('altora_oci_probe.dll','diag-check.exe','sql-check.exe','altorad.exe'):
         if sha256((OUT/name).read_bytes()).hexdigest() not in launcher:
             raise ValueError('Stale launcher')
     entries = ['README.md', 'Diagnose.ps1', 'Test-AltoraIsolation.ps1', manifest.name]
+    for sample in ('SQL.md', 'ALT-6-window.sql', 'ALT-6-window-201.sql'):
+        shutil.copyfile(SRC/sample, OUT/sample)
+        entries.append(sample)
     for line in manifest.read_text().splitlines():
         expected, name = line.split()
         if name != Path(name).name or name in entries or sha256((OUT/name).read_bytes()).hexdigest() != expected:

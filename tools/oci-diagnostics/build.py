@@ -6,7 +6,7 @@ import shutil
 import subprocess
 
 SRC = Path(__file__).resolve().parent
-OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.8.0-windows-x86'
+OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.9.0-windows-x86'
 CC = 'i686-w64-mingw32-gcc'
 FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Os', '-s', '-Wl,--no-insert-timestamp']
 
@@ -50,12 +50,17 @@ def build():
         f"STUB_{kinds.get(name, 'STATUS')}({name})\n" for name in api if name not in implemented))
     subprocess.run([CC,*FLAGS,'-shared','-I',str(tmp),str(SRC/'probe.c'),str(SRC/'runtime.c'),
                     str(SRC/'altora_client.c'),str(exports),'-lws2_32','-o',str(lib)],check=True)
-    bundle = [lib]
+    server = SRC.parents[1] / 'server' / 'altorad'
+    target = 'i686-pc-windows-gnu'
+    subprocess.run(['cargo', 'build', '--locked', '--release', '--target', target,
+                    '--manifest-path', str(server/'Cargo.toml')], check=True)
+    shutil.copyfile(server/'target'/target/'release'/'altorad.exe', OUT/'altorad.exe')
+    bundle = [lib, OUT/'altorad.exe']
     shutil.copyfile(SRC/'oracle11g.txt',OUT/'oracle11g.txt')
     bundle.append(OUT/'oracle11g.txt')
     shutil.copyfile(SRC/'functions.txt',OUT/'functions.txt')
     print(len(api),'direct exports')
-    for dest, source in [('diag-check.exe','client.c'),('observe.exe','watcher.c'),('lookup-check.exe','lookup-check.c')]:
+    for dest, source in [('sql-check.exe','sql-check.c'),('diag-check.exe','client.c'),('observe.exe','watcher.c'),('lookup-check.exe','lookup-check.c')]:
         subprocess.run([CC,*FLAGS,'-municode',str(SRC/source),'-o',str(OUT/dest)],check=True)
         bundle.append(OUT/dest)
     bundle.append(OUT/'functions.txt')
@@ -66,7 +71,8 @@ def build():
         stamp=hashlib.sha256(manifest.encode()).hexdigest()
         (OUT/'Diagnose.ps1').write_text((SRC/'Diagnose.ps1').read_text().replace('@MANIFEST@',stamp))
     launcher=(SRC/'Test-AltoraIsolation.ps1').read_text()
-    for token,file in [('@DLL_SHA256@',lib),('@CHECK_SHA256@',OUT/'diag-check.exe')]:
+    for token,file in [('@DLL_SHA256@',lib),('@CHECK_SHA256@',OUT/'diag-check.exe'),
+                       ('@SERVER_SHA256@',OUT/'altorad.exe'),('@SQL_SHA256@',OUT/'sql-check.exe')]:
         if launcher.count(token)!=1:
             raise ValueError('Missing launcher checksum field')
         launcher=launcher.replace(token,hashlib.sha256(file.read_bytes()).hexdigest())

@@ -5,7 +5,7 @@ $tmp=Join-Path ([IO.Path]::GetTempPath()) ('p0 test '+[guid]::NewGuid())
 $env:TEMP=$tmp
 $env:ALTORA_OCI_PROBE_DIR='old'
 ${env:ProgramFiles(x86)}=$tmp
-$scriptFolder=Join-Path $tmp 'altoradb-oci-p1-0.8.0-windows-x86'
+$scriptFolder=Join-Path $tmp 'altoradb-oci-p1-0.9.0-windows-x86'
 $profileDir=Join-Path $tmp 'AltoraP0000000000001/Preferences/sample'
 $ideDir=Join-Path $tmp 'PLSQL Developer 15'
 $reports=Join-Path $tmp 'reports'
@@ -66,9 +66,11 @@ foreach($case in 'session','baseline','compare','call','unknown','empty','stop')
     Set-Content $ini "SECRET_FIXTURE OCI=$old" -Encoding $enc
     $save=(Get-FileHash $ini).Hash
     $env:PATH0=$env:PATH
+    $env:ALTORA_OCI_TEST_PORT='previous'
     $env:ALTORA_OCI_LOCAL_ATTACH='previous'
     if ($case -eq 'compare') { & $script @settings -OracleLibrary $ref }
     else { & $script @settings -ProbeOnly -LocalAttach:($case -eq 'session') }
+    if ($env:ALTORA_OCI_TEST_PORT -ne 'previous') {throw 'port leaked'}
     if ($env:ALTORA_OCI_LOCAL_ATTACH -ne 'previous') {throw 'attach flag leaked'}
     if ($save -ne (Get-FileHash $ini).Hash -or $env:ALTORA_OCI_PROBE_DIR -ne 'old' -or $env:PATH0 -ne $env:PATH) {throw 'changed state'}
     $last=Get-ChildItem $reports -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1

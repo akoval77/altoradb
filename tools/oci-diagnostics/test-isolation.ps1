@@ -1,11 +1,11 @@
 # Linux pwsh. Exercise the complete host flow with simulated Windows process / registry APIs.
-param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.8.0-windows-x86'),
+param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.9.0-windows-x86'),
       [string]$Control=(Join-Path $Bundle 'Test-AltoraIsolation.ps1'),
       [string]$ReportFile)
 $ErrorActionPreference='Stop'
 if ($env:OS -eq 'Windows_NT') {throw 'Use a Linux test environment'}
 $base=Join-Path ([IO.Path]::GetTempPath()) ('altora тест '+[guid]::NewGuid())
-$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.8.0-windows-x86'
+$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.9.0-windows-x86'
 $builds=Join-Path $base 'builds/windows'
 $runId='AltoraP0123456789abc'
 $reportText="Altora P0 | diagnostic 0.6.0 | GetProcAddress x86`nIDE local | attachOK=1 serverBound=1 sessionBegin=1 ALT-00002 returned=1`nEnd of test"
@@ -14,12 +14,13 @@ if ($ReportFile) {
     $runId=([IO.Path]::GetFileNameWithoutExtension($ReportFile)).Substring('P0-Diagnostic-'.Length)
     if ($runId -notmatch '^AltoraP0[0-9a-f]{12}$') {throw 'report name'}
 }
-$old=@($env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)})
+$old=@($env:ALTORA_OCI_TEST_PORT,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)})
 function Put($path,$value,$enc='UTF8') {
     [void](New-Item -ItemType Directory -Force -Path (Split-Path $path))
     Set-Content -LiteralPath $path -Value $value -Encoding $enc
 }
 try {
+    $env:ALTORA_OCI_TEST_PORT='54321'
     $env:APPDATA=Join-Path $base 'profile'
     $env:LOCALAPPDATA=Join-Path $base 'local'
     ${env:ProgramFiles(x86)}=Join-Path $base 'program'
@@ -76,6 +77,7 @@ function Simulate-Start($info) {
         !$info.Arguments.Contains(('PREFPATH="{0}"' -f $prefs)) -or
         !$info.Arguments.Contains("Registry=$tag") -or
         $info.EnvironmentVariables['ALTORA_OCI_PROBE_DIR'] -ne $logDir -or
+        $info.EnvironmentVariables.ContainsKey('ALTORA_OCI_TEST_PORT') -or
         $info.EnvironmentVariables.ContainsKey('ALTORA_OCI_LOCAL_ATTACH') -or $info.UseShellExecute) {throw 'flags'}
     $text=Get-Content (Join-Path $prefs 'NAME_PRIVATE/default.ini') -Raw
     if (!$text.Contains($target) -or $text.Contains($prevDll) -or $text.Contains('SECRET')) {throw 'profile'}
@@ -177,6 +179,17 @@ function Fake-Process($number) {
     Add-Member -InputObject $p -MemberType ScriptMethod -Name WaitForExit -Value {
         param($wait)
         if ($this.Id -eq 80) {$this.HasExited=$true; return $true}
+        if ($Sql -and $this.Id -eq 82 -and $null -eq $wait) {
+            if ($server.HasExited -or $locks[0].SafeFileHandle.IsClosed) {throw 'SQL guards'}
+            Add-Content (Join-Path $logDir 'p0-82.log') @(
+                'CALL OCIStmtExecute session=3 stmt=2 exec=1 rows=0 rc=0'
+                'CALL OCIStmtFetch2 session=3 stmt=2 exec=1 rows=2 rc=0'
+                'CALL OCIStmtFetch2 session=3 stmt=2 exec=1 rows=1 rc=100'
+                'CALL OCISessionEnd mode=0 session=3 rc=0'
+                'CALL OCIServerDetach mode=0 rc=0')
+            $this.HasExited=$true
+            return
+        }
         if ($wait -eq 20000 -and $mode -eq 'late-stop') {
             $this.HasExited=$true
             $this.ExitCode=74
@@ -209,12 +222,64 @@ function Open-PlainShortcut($path) {
     if ($mode -eq 'different-suite' -and $script:standards -eq 3) {Put $clientFile 'different'}
     Fake-Process 81
 }
-function Close-Dialog($proc) { $proc.HasExited=$true }
+function Close-Dialog($proc) {
+    if ($Sql -and $proc.Id -eq 82) {throw 'automatic SQL Window close'}
+    $proc.HasExited=$true
+}
+function Read-Host($prompt) {
+    if ($Sql -and $prompt -like 'Type READY*') {
+        if ($mode -eq 'blocked') {return ''}
+        return 'READY'
+    }
+    throw 'unexpected prompt'
+}
 function Get-Client($proc) {
     if ($proc.Id -eq 81 -or ($script:late -and $mode -eq 'swap')) {return $clientFile}
     $target
 }
 function Simulate-Start($info) {
+    $name=[IO.Path]::GetFileName($info.FileName)
+    $vars=$info.EnvironmentVariables
+    if ($Sql -and $name -in 'sql-check.exe','plsqldev.exe') {
+        if ($vars['ALTORA_OCI_TEST_PORT'] -ne '41807' -or $vars['ALTORA_OCI_LOCAL_SESSION'] -ne '1' -or
+            $vars['ALTORA_OCI_LOCAL_ATTACH'] -ne '1' -or $server.HasExited) {throw 'SQL flags'}
+    } elseif ($vars.ContainsKey('ALTORA_OCI_TEST_PORT')) {throw 'port inherited'}
+    if ($name -in 'altorad.exe','sql-check.exe') {
+        if (!$Sql -or $info.UseShellExecute -or !$info.CreateNoWindow -or !$info.RedirectStandardError -or
+            !$info.RedirectStandardOutput -or $info.WorkingDirectory -ne $bin -or
+            $info.FileName -ne (Join-Path $bin $name) -or !(Test-Path -LiteralPath $info.FileName)) {throw 'helper flags'}
+        # Exercise real async pipes, timeouts, exit codes and cleanup on Linux.
+        $info.FileName='/bin/sh'
+        if ($name -eq 'altorad.exe') {
+            if ($info.Arguments -ne '--port 0' -or $vars.ContainsKey('ALTORA_OCI_LOCAL_SESSION')) {throw 'server flags'}
+            $command=switch ($mode) {
+                'bad-ready' {'echo READY 65536'}
+                'ready-zero' {'echo READY 0'}
+                'ready-timeout' {':'}
+                'ready-prefix' {'echo SECRET; echo READY 41807'}
+                default {'echo READY 41807'}
+            }
+            $info.Arguments="-c `"$command; exec sleep 20`""
+            $child=[System.Diagnostics.Process]::Start($info)
+            $runningChecks.Server=$child.Id
+            return $child
+        }
+        if ($info.Arguments -cne ('"'+$target+'"') -or $vars['ALTORA_OCI_PROBE_DIR'] -eq $logDir) {throw 'SQL args'}
+        $command=switch ($mode) {
+            'sql-failed' {'echo PASS SQL x86; exit 1'}
+            'sql-incomplete' {'echo PASS SQL x86; echo SECRET'}
+            'sql-timeout' {'exec sleep 20'}
+            default {'echo PASS SQL x86'}
+        }
+        $info.Arguments="-c `"echo SECRET; echo SECRET >&2; $command`""
+        $child=[System.Diagnostics.Process]::Start($info)
+        $runningChecks.Client=$child.Id
+        $calls=@('CALL OCIBindByName session=1 stmt=2 exec=0 rows=0 rc=0',
+                 'CALL OCIStmtFetch session=1 stmt=2 exec=1 rows=1 rc=100')
+        if ($mode -eq 'sql-unsafe') {$calls+='CALL OCIStmtFetch SECRET'}
+        Put (Join-Path $vars['ALTORA_OCI_PROBE_DIR'] ("p0-"+$child.Id+'.log')) $calls
+        return $child
+    }
     if ($Lifecycle -and $info.Arguments -like '*" lifecycle') {
         if ($info.EnvironmentVariables['ALTORA_OCI_LOCAL_SESSION'] -ne '1' -or
             $info.EnvironmentVariables['ALTORA_OCI_LOCAL_ATTACH'] -ne '1') {throw 'control flags'}
@@ -231,7 +296,15 @@ function Simulate-Start($info) {
         !$info.Arguments.Contains("Registry=$tag") -or $locks.Count -lt 4 -or $script:used -contains $tag) {throw 'flags'}
     $script:used+=@($tag)
     $event='ATTACH main'
-    if ($Lifecycle) {
+    if ($Sql) {
+        $event+="`r`nCALL OCISessionBegin mode=0 session=3 rc=0`r`nCALL OCIServerVersion type=3 bytes=64 rc=0"
+        if ($mode -eq 'sql-blocked-login') {
+            $event="ATTACH main`nCALL OCISessionBegin mode=0 session=0 rc=-1`nCALL_ERROR OCISECRET"
+        }
+        if ($mode -eq 'sql-partial') {
+            $event+="`nCALL OCIAttrGet type=4 attr=99 session=3 stmt=1 exec=0 rows=0 rc=-1`nCALL OCIAttrGet SECRET"
+        }
+    } elseif ($Lifecycle) {
         $event+=[Environment]::NewLine+'CALL OCISessionBegin mode=0 rc=0'+[Environment]::NewLine
         if ($mode -eq 'partial') {$event+='CALL_ERROR OCIStmtPrepare2'}
         elseif ($mode -in 'stop-stub','late-stop') {$event+='CALL_STOP OCIPStreamRead'}
@@ -255,7 +328,7 @@ function Simulate-Start($info) {
     }
     Put (Join-Path $logDir 'p0-82.log') $event
     $ideTest=Fake-Process 82
-    if ($mode -eq 'stop-stub') {$ideTest.HasExited=$true; $ideTest.ExitCode=74}
+    if ($mode -in 'stop-stub','sql-blocked-login') {$ideTest.HasExited=$true; $ideTest.ExitCode=74}
     $ideTest
 }
 $script:live=$null
@@ -327,7 +400,61 @@ $script:late=$false
         Remove-Item -LiteralPath $report[0].FullName
         Write-Host "PASS $mode"
     }
+    $rejected=$false
+    try {& $testFile -Sql} catch {$rejected=$_.Exception.Message -like 'Use -Lifecycle -Sql*'}
+    if (!$rejected) {throw 'SQL requires Lifecycle'}
+    $short=$src.Replace('$line.Wait(15000)','$line.Wait(1000)').Replace('$child.WaitForExit(30000)','$child.WaitForExit(1000)')
+    Set-Content $testFile $short
+    foreach ($mode in 'sql','sql-partial','sql-blocked-login','blocked','bad-ready','ready-zero','ready-prefix','ready-timeout',
+        'sql-failed','sql-incomplete','sql-timeout','sql-unsafe','tamper-server','tamper-client') {
+        foreach ($file in 'altorad.exe','sql-check.exe') {Copy-Item (Join-Path $Bundle $file) $bundleCopy -Force}
+        if ($mode -eq 'tamper-server') {Put (Join-Path $bundleCopy 'altorad.exe') 'altered'}
+        if ($mode -eq 'tamper-client') {Put (Join-Path $bundleCopy 'sql-check.exe') 'altered'}
+        $runningChecks=@{}
+        $trace=& $testFile -Lifecycle -Sql 6>&1 | Out-String
+        $report=@(Get-ChildItem $docs -Filter 'ALT-6-session-*.txt')
+        if ($report.Count -ne 1) {throw 'SQL report count'}
+        $log=Get-Content -LiteralPath $report[0].FullName -Raw
+        foreach ($number in $runningChecks.Values) {
+            if (Get-Process -Id $number -ErrorAction SilentlyContinue) {throw 'helper still running'}
+        }
+        if ($env:ALTORA_OCI_TEST_PORT -ne '54321' -or $trace -match 'SECRET' -or
+            $log -match 'NAME_PRIVATE|SECRET|altora тест|123456789abc|127\.0\.0\.1|altora/test|PASS SQL Window|&delta|41807' -or
+            !$log.Contains('PASS standalone')) {throw "$mode $trace"}
+        if ($runningChecks.Server -and (!$log.Contains('UNCHANGED LIFECYCLE') -or
+            !$log.Contains('AFTER LIFECYCLE ordinary shortcut'))) {throw "SQL postcheck $mode $trace"}
+        if ($mode -eq 'sql-blocked-login') {
+            if (!$log.Contains('code=LOAD_NOT_CONFIRMED') -or !$log.Contains('first unsupported or failed | OCISessionBegin') -or
+                !$log.Contains('failures=1 skipped=1') -or $log.Contains('PASS IDE')) {throw $trace}
+        } elseif ($mode -in 'sql','sql-partial','blocked') {
+            if ($log -notlike '*SQL x86 step 2 | CALL OCIStmtFetch*PASS SQL x86*PROBE exact*') {throw "$mode $trace"}
+            if ($mode -eq 'blocked') {
+                if (!$log.Contains('code=WINDOW_BLOCKED') -or $log.Contains('IDE idle')) {throw $trace}
+            } else {
+                $limit=if ($mode -eq 'sql') {3} else {5}
+                if (!$log.Contains("IDE idle | through log line=$limit") -or
+                    !$log.Contains("log line=$($limit+1) | CALL OCIStmtExecute") -or
+                    !$log.Contains('session=3 stmt=2 exec=1 rows=1 rc=100') -or
+                    !$log.Contains('begin=1 end=1 detach=1') -or !$log.Contains('PASS LIFECYCLE') -or
+                    !$log.Contains('SQL Window | verify results') -or !$trace.Contains('ALT-6-window.sql')) {throw "$mode $trace"}
+                if ($mode -eq 'sql-partial') {
+                    if (!$log.Contains('IDE attribute | type=4 attr=99') -or !$log.Contains('failures=1 skipped=1') -or
+                        !$log.Contains('PARTIAL IDE')) {throw $trace}
+                } elseif (!$log.Contains('failures=0 skipped=0') -or !$log.Contains('PASS IDE')) {throw $trace}
+            }
+        } else {
+            $code=switch -Wildcard ($mode) {
+                'tamper-*' {'INTEGRITY'}
+                '*ready*' {'SERVER_STARTUP'}
+                'sql-unsafe' {'SQL_TRACE'}
+                default {'SQL_CHECK'}
+            }
+            if (!$log.Contains("code=$code ") -or $log -match 'PROBE exact|PASS SQL x86|PASS LIFECYCLE') {throw "$mode $trace"}
+        }
+        Remove-Item -LiteralPath $report[0].FullName
+        Write-Host "PASS $mode"
+    }
 } finally {
-    $env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)}=$old
+    $env:ALTORA_OCI_TEST_PORT,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)}=$old
     if (Test-Path $base) {Remove-Item -LiteralPath $base -Recurse -Force}
 }

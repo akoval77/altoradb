@@ -28,11 +28,13 @@ $phase = 'preflight'
 $oldDir = $env:ALTORA_OCI_PROBE_DIR
 $oldPath = $env:PATH
 $oldAttach = $env:ALTORA_OCI_LOCAL_ATTACH
+$oldPort = $env:ALTORA_OCI_TEST_PORT
 $oldSession = $env:ALTORA_OCI_LOCAL_SESSION
 try {
-    Note 'Altora P1 | diagnostic 0.8.0 | GetProcAddress x86'
+    Note 'Altora P1 | diagnostic 0.9.0 | GetProcAddress x86'
     if ($LocalAttach -and !$ProbeOnly) {throw 'LocalAttach requires ProbeOnly'}
     $env:ALTORA_OCI_LOCAL_ATTACH=$null
+    $env:ALTORA_OCI_TEST_PORT=$null
     $env:ALTORA_OCI_LOCAL_SESSION=$null
     $session = (Get-Process -Id $PID).SessionId
     if (Get-Process -Name plsqldev -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }) {
@@ -324,6 +326,7 @@ try {
     throw
 } finally {
     $env:PATH=$oldPath
+    $env:ALTORA_OCI_TEST_PORT=$oldPort
     $env:ALTORA_OCI_LOCAL_SESSION=$oldSession
     $env:ALTORA_OCI_LOCAL_ATTACH=$oldAttach
     $env:ALTORA_OCI_PROBE_DIR=$oldDir
