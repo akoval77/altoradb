@@ -163,7 +163,14 @@ function Fake-Process($number) {
             $script:late=$true
             if ($mode -eq 'marker') {Put (Join-Path $logDir 'p0-82.log') 'wrong'}
         }
-        if ($wait -eq 120000) {$this.HasExited=$true}
+        if ($wait -eq 120000) {
+            if ($mode -eq 'long-wait' -and !$script:waited) {
+                $script:waited=$true
+                return $false
+            }
+            if ($mode -eq 'long-wait' -and ($locks.Count -lt 4 -or $locks[0].SafeFileHandle.IsClosed)) {throw 'locks lost'}
+            $this.HasExited=$true
+        }
         return $this.HasExited
     }
     Add-Member -InputObject $p -MemberType ScriptMethod -Name Kill -Value {
@@ -193,7 +200,7 @@ function Simulate-Start($info) {
     $event='ATTACH main'
     if ($scenario -eq 'ERROR') {
         $event+=[Environment]::NewLine+$trace05
-        if ($mode -eq 'bad-refusal') {$event=$event.Replace('mode=0 rc=-1','mode=0 rc=0')}
+        if ($mode -in 'bad-refusal','long-wait') {$event=$event.Replace('mode=0 rc=-1','mode=0 rc=0')}
         if ($mode -eq 'drift') {Put (Join-Path $personal 'new.ini') 'change'}
     }
     Put (Join-Path $logDir 'p0-82.log') $event
@@ -209,7 +216,7 @@ $script:late=$false
     $src=$src.Replace('$phase=''preflight''',($suiteStub+"`n"+'$phase=''preflight'''))
     $src=$src.Replace("Note 'End of suite'",'Note "End of suite | tests: killed=$script:kills ordinary=$script:standards profiles=$($script:used.Count)"')
     Set-Content $testFile $src
-    foreach ($mode in 'success-suite','swap','extra','marker','bad-refusal','different-suite','drift') {
+    foreach ($mode in 'success-suite','swap','extra','marker','bad-refusal','different-suite','long-wait','drift') {
         Put $clientFile 'Oracle'
         $trace=& $testFile -Suite 6>&1 | Out-String
         $report=@(Get-ChildItem $docs -Filter 'ALT-10-suite*')
@@ -224,9 +231,11 @@ $script:late=$false
                 'extra' {'WRONG_IDE'}
                 'marker' {'NOT_OWNED'}
                 'bad-refusal' {'UNEXPECTED_ATTACH'}
+                'long-wait' {'UNEXPECTED_ATTACH'}
                 'different-suite' {'CLIENT_CHANGED'}
                 'drift' {'PROFILE_CHANGED'}
             }
+            if ($mode -eq 'long-wait' -and !$log.Contains('UNCHANGED ERROR')) {throw 'postcheck missing after timeout'}
             if (!$log.Contains("code=$expected ") -or $log.Contains('PASS SUITE') -or !$log.Contains('killed=0')) {throw "$mode $trace"}
         }
         if ($log -match 'NAME_PRIVATE|SECRET|altora тест|123456789abc|127\.0\.0\.1|altora/test') {throw 'suite leak'}

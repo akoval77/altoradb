@@ -471,7 +471,9 @@ function Invoke-Case($scenario) {
         try {
             if ($test -and !$test.HasExited) {
                 Write-Host 'Stop: close the test IDE manually without logging in. Waiting for exit...'
-                if (!$test.WaitForExit(120000)) {throw 'window still open'}
+                while (!$test.WaitForExit(120000)) {
+                    Write-Host 'Test IDE still open. Settings remain locked. Close the test IDE to continue.'
+                }
             }
         } finally {
             foreach ($lock in $locks) {$lock.Dispose()}
