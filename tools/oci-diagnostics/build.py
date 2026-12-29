@@ -1,14 +1,17 @@
 """Build a separate Win32 diagnostic, leaving the simple P0 DLL untouched."""
 import hashlib
+import os
+import shlex
 from pathlib import Path
 import re
 import shutil
 import subprocess
 
 SRC = Path(__file__).resolve().parent
-OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.9.0-windows-x86'
+OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.10.0-windows-x86'
 CC = 'i686-w64-mingw32-gcc'
-FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Os', '-s', '-Wl,--no-insert-timestamp']
+FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Os', '-s', '-Wl,--no-insert-timestamp',
+         f'-ffile-prefix-map={SRC.parents[1]}=.']
 
 
 def build():
@@ -52,8 +55,14 @@ def build():
                     str(SRC/'altora_client.c'),str(exports),'-lws2_32','-o',str(lib)],check=True)
     server = SRC.parents[1] / 'server' / 'altorad'
     target = 'i686-pc-windows-gnu'
+    # Keep compiler source locations relative in distributable binaries.
+    env = os.environ.copy()
+    flags = (env['CARGO_ENCODED_RUSTFLAGS'].split('\x1f') if env.get('CARGO_ENCODED_RUSTFLAGS')
+             else shlex.split(env.get('RUSTFLAGS', '')))
+    flags.append(f'--remap-path-prefix={SRC.parents[1]}=.')
+    env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags)
     subprocess.run(['cargo', 'build', '--locked', '--release', '--target', target,
-                    '--manifest-path', str(server/'Cargo.toml')], check=True)
+                    '--manifest-path', str(server/'Cargo.toml')], check=True, env=env)
     shutil.copyfile(server/'target'/target/'release'/'altorad.exe', OUT/'altorad.exe')
     bundle = [lib, OUT/'altorad.exe']
     shutil.copyfile(SRC/'oracle11g.txt',OUT/'oracle11g.txt')
@@ -76,6 +85,14 @@ def build():
         if launcher.count(token)!=1:
             raise ValueError('Missing launcher checksum field')
         launcher=launcher.replace(token,hashlib.sha256(file.read_bytes()).hexdigest())
+    # Render the DLL's numeric reason enum. Only these compile-time labels
+    # may appear in the summary, never text supplied by a peer or the IDE.
+    reasons = re.findall(r'\bAR_([A-Z_]+)\s*=\s*(\d+)\b', (SRC/'altora_client.h').read_text())
+    if (launcher.count('@SQL_REASONS@') != 1 or not reasons or reasons[0] != ('OK', '0')
+            or any(int(code) != i for i, (_, code) in enumerate(reasons))
+            or len({name for name, _ in reasons}) != len(reasons)):
+        raise ValueError('Invalid SQL diagnostic mapping')
+    launcher = launcher.replace('@SQL_REASONS@', ' '.join(name for name, _ in reasons))
     if launcher.count('@EXPORTS@')!=1:
         raise ValueError('Missing export list')
     (OUT/'Test-AltoraIsolation.ps1').write_text(launcher.replace('@EXPORTS@',' '.join(api)))

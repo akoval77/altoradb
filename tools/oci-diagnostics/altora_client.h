@@ -8,9 +8,25 @@ typedef struct {
 } AltoraMeta;
 // Nonzero port only for an explicit valid decimal ALTORA_OCI_TEST_PORT.
 uint16_t altora_port(void);
-// Return NULL on success or a static error identifier. Only prepare creates a client.
-const char *altora_prepare(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
-const char *altora_execute(AltoraClient *client,const int64_t *values,uint32_t count);
-const char *altora_fetch(AltoraClient *client,uint32_t limit,int64_t *rows,uint32_t *received);
+// Stable numeric identifiers shared by the DLL trace and its reader.
+// Only codes starting at AR_SYNTAX may be accepted from a server reply.
+typedef enum {
+    AR_OK=0, AR_INVALID_HANDLE=1, AR_BAD_STATE=2, AR_UNSUPPORTED=3, AR_MEMORY=4,
+    AR_OUT=5, AR_POSITION=6, AR_DATA=7, AR_MODE=8, AR_TYPE=9, AR_SIZE=10,
+    AR_HANDLE_MISMATCH=11, AR_INPUT=12, AR_WSA=13, AR_CONNECT=14, AR_CLOSED=15,
+    AR_TRANSPORT=16, AR_PROTOCOL=17, AR_VERSION=18, AR_METADATA=19, AR_REJECTED=20,
+    AR_SYNTAX=21, AR_EXPECTED_DUAL=22, AR_UNKNOWN_NAME=23, AR_SQL_LENGTH=24,
+    AR_NAME_LENGTH=25, AR_ORDER_POSITION=26, AR_BRANCH_LIMIT=27, AR_COLUMN_LIMIT=28,
+    AR_COLUMN_COUNT=29, AR_PARAM_LIMIT=30, AR_NESTING_LIMIT=31, AR_NUMERIC_OVERFLOW=32,
+    AR_DIVISION_BY_ZERO=33, AR_FRACTIONAL_RESULT=34, AR_INVALID_PLAN=35, AR_BIND_COUNT=36,
+    AR_FETCH_LIMIT=37, AR_FRAME_SIZE=38, AR_BAD_REQUEST=39, AR_ALREADY_OPEN=40,
+    AR_BAD_VERSION=41, AR_HANDSHAKE_REQUIRED=42, AR_BAD_ENCODING=43, AR_NO_STATEMENT=44,
+    AR_NO_CURSOR=45, AR_UNKNOWN_OPCODE=46
+} AltoraReason;
+const char *altora_reason(AltoraReason reason);
+// Return AR_OK on success. Only prepare creates a client.
+AltoraReason altora_prepare(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
+AltoraReason altora_execute(AltoraClient *client,const int64_t *values,uint32_t count);
+AltoraReason altora_fetch(AltoraClient *client,uint32_t limit,int64_t *rows,uint32_t *received);
 void altora_close(AltoraClient *client);
 #endif

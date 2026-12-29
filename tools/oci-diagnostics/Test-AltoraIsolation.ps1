@@ -269,7 +269,9 @@ function Invoke-SelfTest {
 }
 # Share the build's allowlist with the SQL client trace. Never forward arbitrary log text.
 $exports='@EXPORTS@'.Split(' ')
-$callPattern='^CALL(?:_VERSION|_ERROR|_STOP|_NULL|_ZERO|_VOID|_NULL_REF)? ([A-Za-z0-9]+)(?: (?:mode|type|extra|record|bytes|custom|wide|attr|code|session|stmt|exec|rows|rc)=-?[0-9]{1,10})*$'
+$callPattern='^CALL(?:_VERSION|_ERROR|_STOP|_NULL|_ZERO|_VOID|_NULL_REF)? ([A-Za-z0-9]+)(?: (?:mode|type|extra|record|bytes|custom|wide|attr|code|session|stmt|exec|rows|pos|dtype|reason|rc)=-?[0-9]{1,10})*$'
+$script:idleLine=$null
+$reasonNames='@SQL_REASONS@'.Split(' ')
 $sessionField=if ($Sql) {' session=[1-9][0-9]{0,9}'} else {''}
 $beginPattern="^CALL OCISessionBegin mode=0$sessionField rc=0$"
 $endPattern="^CALL OCISessionEnd mode=0$sessionField rc=0$"
@@ -348,6 +350,7 @@ function Report-Session($proc,[switch]$Incomplete) {
     $skipped=0
     $versions=0
     $truncated=0
+    $reasonCounts=@{}
     $sequence=0
     $line=0
     foreach ($event in $calls) {
@@ -373,10 +376,21 @@ function Report-Session($proc,[switch]$Incomplete) {
             $failures++
             if ($failures -eq 1) {Note "IDE first unsupported or failed | $name"}
             Note "IDE failure at step $sequence | $name"
+            if ($Sql -and $name -cin 'OCIStmtPrepare','OCIDefineByPos' -and
+                $event -cmatch ' reason=([0-9]{1,3}) rc=-[0-9]+$') {
+                $id=[int]$Matches[1]
+                $label=if ($id -gt 0 -and $id -lt $reasonNames.Count) {$reasonNames[$id]} else {'UNKNOWN'}
+                $phaseName=if ($null -eq $script:idleLine) {'no-ready'}
+                           elseif ($line -le $script:idleLine) {'before-ready'} else {'after-ready'}
+                $reasonCounts["$phaseName $name $label"]++
+            }
             if ($event -cmatch '^CALL OCIAttr(?:Set|Get) type=([0-9]+) attr=([0-9]+)(?: session=[0-9]+ stmt=[0-9]+ exec=[0-9]+ rows=[0-9]+)? rc=-') {
                 Note "IDE attribute | type=$($Matches[1]) attr=$($Matches[2])"
             }
         }
+    }
+    foreach ($reason in ($reasonCounts.Keys | Sort-Object)) {
+        Note "IDE reason | $reason count=$($reasonCounts[$reason])"
     }
     Note "IDE versions | complete=$versions truncated=$truncated"
     Note "IDE trace | steps=$sequence failures=$failures skipped=$skipped"
@@ -409,6 +423,7 @@ function Wait-Session($proc) {
                 if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
                 if ($server.HasExited) {throw 'server exit'}
                 $idle=[regex]::Matches((Read-LiveLog $log),"\n").Count
+                $script:idleLine=$idle
                 Note "IDE idle | through log line=$idle"
                 Write-Host 'Paste ALT-6-window.sql from the shared build folder. Run it twice with &delta as described in README.'
                 Write-Host 'Fetch and export all rows for each run. When finished, close the test IDE manually. Waiting for exit...'
@@ -446,7 +461,7 @@ function Observe-Probe($proc) {
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 60) {
         if ((Test-Path -LiteralPath $log) -and ((Read-LiveLog $log) -cmatch '^ATTACH main\r?\n')) {
             if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
-            Note 'PROBE exact 0.9.0 DLL loaded | process marker verified'
+            Note 'PROBE exact 0.10.0 DLL loaded | process marker verified'
             return
         }
         Start-Sleep -Milliseconds 250
@@ -750,10 +765,10 @@ function Invoke-Suite {
 $phase='preflight'
 $success=$false
 try {
-    if ($Sql) {Note 'ALT-6 | 0.9.0 | local SQL check'}
-    elseif ($Lifecycle) {Note 'ALT-11 | 0.9.0 | local synthetic session'}
-    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.9.0 | synthetic refusal only'}
-    else {Note 'ALT-10 control 3 | 0.9.0 | no login'}
+    if ($Sql) {Note 'ALT-6 | 0.10.0 | local SQL check'}
+    elseif ($Lifecycle) {Note 'ALT-11 | 0.10.0 | local synthetic session'}
+    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.10.0 | synthetic refusal only'}
+    else {Note 'ALT-10 control 3 | 0.10.0 | no login'}
     Write-Host ("Report: "+[IO.Path]::GetFileName($report))
     $phase='preflight paths and session'
     $session=(Get-Process -Id $PID).SessionId
@@ -843,7 +858,7 @@ try {
         'IDE_RUNNING'='PL/SQL Developer is still running in this session. Save and close it first.'
         'override'='Check params.ini for startup overrides.'
         'link'='A settings location is a link or reparse point.'
-        'source'='Expected the packaged 0.9.0 DLL beside this launcher.'
+        'source'='Expected the packaged 0.10.0 DLL beside this launcher.'
         'server startup'='The private local server did not return a valid READY port.'
         'server exit'='The private local server stopped unexpectedly.'
         'sql check'='The SQL x86 client did not complete its check.'
