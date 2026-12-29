@@ -60,6 +60,14 @@ static SRWLOCK registry=SRWLOCK_INIT;
 static Handle *live;
 static uint32_t session_id,statement_id;
 static Query *retired;
+// Win32 DEFINE values are opaque, never dereferenced. Odd values cannot
+// alias a HeapAlloc address. Do not recycle a value on reprepare or close.
+// Exhaustion fails allocation rather than reviving an old column.
+static uintptr_t next_define=0x10001;
+
+static void *external_handle(Handle *h) {
+    return h->type==H_DEFINE ? (void *)(uintptr_t)h->id : (void *)h;
+}
 
 // Queue under the lock. Dispose after unlocking, including when a service
 // loses several prepared statements at once.
@@ -109,7 +117,7 @@ static void reset_query(Handle *stmt) {
 
 static Handle *lookup(const void *p,uint32_t type) {
     for (Handle *h=live;h;h=h->next)
-        if (h==p && h->type==type) return h;
+        if (h->type==type && external_handle(h)==p) return h;
     return NULL;
 }
 
@@ -788,16 +796,32 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
     if (bind ? dtype!=SQLT_INT : !define_type(dtype)) return AR_TYPE;
     if (bind ? bytes!=4 : !define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
     Handle **slot=bind ? &q->binds[pos-1] : &q->defines[pos-1];
-    if (*out && *out!=*slot) return AR_HANDLE_MISMATCH;
+    // Some clients reuse the output variable across positions. Accept
+    // only a live DEFINE of this preparation, and always publish the
+    // destination column's own handle. Binds retain their strict contract.
+    if (*out) {
+        if (bind) {
+            if (*out!=*slot) return AR_HANDLE_MISMATCH;
+        } else {
+            Handle *previous=lookup(*out,H_DEFINE);
+            if (!previous || previous->parent!=stmt) return AR_HANDLE_MISMATCH;
+        }
+    }
     if (!*slot) {
-        if (create(stmt->env,type,0,NULL,out,false)!=OK) return AR_MEMORY;
-        *slot=*out;
+        void *allocated=NULL;
+        if (!bind && next_define==UINTPTR_MAX) return AR_MEMORY;
+        if (create(stmt->env,type,0,NULL,&allocated,false)!=OK) return AR_MEMORY;
+        *slot=allocated;
         (*slot)->parent=stmt;
+        if (!bind) {
+            (*slot)->id=next_define;
+            next_define+=2;
+        }
     }
     buffer.type=dtype;
     buffer.stride=(uint16_t)bytes;
     (*slot)->buffer=buffer;
-    *out=*slot;
+    *out=external_handle(*slot);
     return AR_OK;
 }
 

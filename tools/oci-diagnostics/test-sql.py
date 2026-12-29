@@ -96,7 +96,7 @@ def run():
         work = Path(tmp)
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
-        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-number', 'sql-diagnostics']:
+        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-diagnostics']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
         assert (work / 'sql-check.exe').read_bytes() == (OUT / 'sql-check.exe').read_bytes()
@@ -164,6 +164,12 @@ def run():
                 validate(invoke(port), 5)
                 invoke(port, test='sql-boundary')
                 assert invoke(port, test='sql-metadata') == ['PASS SQL metadata']
+                for fixture, count in [('ALT-6-window.sql', 5), ('ALT-6-window-201.sql', 201)]:
+                    sql = (SRC / fixture).read_text(encoding='ascii')
+                    for delta in ('7', '-3'):
+                        (work / fixture).write_text(sql.replace('&delta', delta), encoding='ascii')
+                        assert invoke(port, fixture, str(count), delta, test='sql-define') == ['PASS SQL define x86']
+                print('PASS SQL define x86 ->', command[-1].name, 'shared handle variable, 5/201 rows, repeat, ownership')
                 assert invoke(port, test='sql-number') == ['PASS SQL NUMBER x86']
                 print('PASS SQL NUMBER x86 ->', command[-1].name, 'formats, int64 limits, overflow, UTF-16')
                 for variant in (False, True):
