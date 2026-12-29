@@ -8,6 +8,57 @@ static const unsigned char sample[]=
     "select 1 as k, :delta + 10 as amount from dual "
     "union all select 2, 20 from dual union all select 3, 30 from dual "
     "union all select 4, 40 from dual union all select 5, 50 from dual order by 1";
+
+// Repeat the observed two-column format with a shared output handle variable.
+// Then reprepare the statement for a single aggregated value.
+static int check_window(SessionApi s,Sql q,LoginHandles h,P stmt) {
+    static const unsigned char window[]=
+        "select 1 as k, 17 as amount from sys.dual "
+        "union all select 2, 20 from dual union all select 3, 30 from dual order by 1";
+    EXPECT(!q.prepare(stmt,h.error,window,sizeof(window)-1,1,0));
+    EXPECT(!q.execute(h.svc,stmt,h.error,0,0,NULL,NULL,0));
+    U cols=0;
+    EXPECT(!s.read(stmt,4,&cols,NULL,18,h.error) && cols==2);
+    double data[2][2]={{0}};
+    P def=NULL,first=NULL;
+    for (U col=0;col<2;col++) {
+        P param=NULL;
+        H type=0;
+        EXPECT(!q.param(stmt,4,h.error,&param,col+1));
+        EXPECT(!s.read(param,53,&type,NULL,2,h.error) && type==2);
+        EXPECT(!q.free_desc(param,53));
+        EXPECT(!q.define(stmt,&def,h.error,col+1,data[col],sizeof(double),4,NULL,NULL,NULL,0));
+        EXPECT(def && def!=first);
+        first=def;
+    }
+    U n=0;
+    EXPECT(!q.fetch2(stmt,h.error,2,2,0,0));
+    EXPECT(!s.read(stmt,4,&n,NULL,197,h.error) && n==2);
+    EXPECT(data[0][0]==1 && data[1][0]==17 && data[0][1]==2 && data[1][1]==20);
+    EXPECT(q.fetch2(stmt,h.error,2,2,0,0)==100);
+    EXPECT(!s.read(stmt,4,&n,NULL,197,h.error) && n==1);
+    EXPECT(data[0][0]==3 && data[1][0]==30);
+
+    static const unsigned char count[]="select /* probe */ count(*) as total from sys.dual";
+    EXPECT(!q.prepare(stmt,h.error,count,sizeof(count)-1,1,0));
+    EXPECT(!q.execute(h.svc,stmt,h.error,0,0,NULL,NULL,0));
+    EXPECT(!s.read(stmt,4,&cols,NULL,18,h.error) && cols==1);
+    P param=NULL;
+    unsigned char *label=NULL;
+    U size=0;
+    EXPECT(!q.param(stmt,4,h.error,&param,1));
+    EXPECT(!s.read(param,53,&label,&size,4,h.error) && label && size==5 && !memcmp(label,"TOTAL",5));
+    EXPECT(!q.free_desc(param,53));
+    def=NULL;
+    I total=0;
+    EXPECT(!q.define(stmt,&def,h.error,1,&total,sizeof(total),3,NULL,NULL,NULL,0));
+    EXPECT(!q.fetch(stmt,h.error,1,2,0) && total==1);
+    EXPECT(!s.read(stmt,4,&n,NULL,197,h.error) && n==1);
+    EXPECT(q.fetch(stmt,h.error,1,2,0)==100);
+    EXPECT(!s.read(stmt,4,&n,NULL,197,h.error) && n==0);
+    return 0;
+}
+
 static int run(HMODULE dll,const unsigned char *sql,U bytes,int positional,int offline,int disconnect) {
     Api a;
     Sql q;
@@ -111,6 +162,7 @@ static int run(HMODULE dll,const unsigned char *sql,U bytes,int positional,int o
             EXPECT(disconnect || sql!=sample || total==5);
         }
     }
+    if (sql==sample && !offline && !disconnect) EXPECT(!check_window(s,q,h,stmt));
     EXPECT(!a.drop(stmt,4));
     EXPECT(!q.end(h.svc,h.error,h.session,0));
     EXPECT(!s.detach(h.server,h.error,0));

@@ -85,11 +85,28 @@ struct Order {
     descending: bool,
 }
 
-/// План запроса. Каждая ветвь проецирует ровно одну строку DUAL.
+// Для текущих выражений нужна только строка DUAL, без её полей.
+const DUAL: [(); 1] = [()];
+
+enum Branch {
+    Project(Vec<Expression>),
+    CountStar,
+}
+
+impl Branch {
+    fn width(&self) -> usize {
+        match self {
+            Self::Project(expressions) => expressions.len(),
+            Self::CountStar => 1,
+        }
+    }
+}
+
+/// План запроса. Каждая ветвь читает DUAL независимо.
 pub struct Statement {
     columns: Vec<String>,
     params: Vec<String>,
-    branches: Vec<Vec<Expression>>,
+    branches: Vec<Branch>,
     order: Option<Order>,
 }
 
@@ -111,11 +128,18 @@ impl Statement {
         let mut stack = Vec::new();
         let mut rows = Vec::with_capacity(self.branches.len());
         for branch in &self.branches {
-            let mut row = Vec::with_capacity(branch.len());
-            for expr in branch {
-                row.push(evaluate(expr, values, &mut stack)?);
+            match branch {
+                Branch::Project(expressions) => {
+                    for _ in DUAL {
+                        let mut row = Vec::with_capacity(expressions.len());
+                        for expr in expressions {
+                            row.push(evaluate(expr, values, &mut stack)?);
+                        }
+                        rows.push(row);
+                    }
+                }
+                Branch::CountStar => rows.push(vec![DUAL.len() as i64]),
             }
-            rows.push(row);
         }
         if let Some(order) = &self.order {
             rows.sort_by(|a, b| {

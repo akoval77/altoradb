@@ -16,7 +16,7 @@ def package():
         if sha256((OUT/name).read_bytes()).hexdigest() not in launcher:
             raise ValueError('Stale launcher')
     entries = ['README.md', 'Diagnose.ps1', 'Test-AltoraIsolation.ps1', manifest.name]
-    for sample in ('SQL.md', 'ALT-6-window.sql', 'ALT-6-window-201.sql'):
+    for sample in ('SQL.md', 'SQL-SHAPE.md', 'ALT-6-service.sql', 'ALT-6-window.sql', 'ALT-6-window-201.sql'):
         shutil.copyfile(SRC/sample, OUT/sample)
         entries.append(sample)
     for line in manifest.read_text().splitlines():

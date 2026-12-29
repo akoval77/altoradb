@@ -1,4 +1,4 @@
-use super::{Binary, Error, Expression, Op, Order, Statement, OVERFLOW};
+use super::{Binary, Branch, Error, Expression, Op, Order, Statement, OVERFLOW};
 
 const SYNTAX: Error = Error("SYNTAX");
 const POSITION: Error = Error("ORDER_POSITION");
@@ -27,7 +27,19 @@ fn identifier(input: &str) -> Result<(&str, &str), Error> {
 }
 
 fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
-    let input = input.trim_ascii_start();
+    let mut input = input.trim_ascii_start();
+    loop {
+        if let Some(comment) = input.strip_prefix("--") {
+            input = comment
+                .split_once(['\r', '\n'])
+                .map_or("", |(_, rest)| rest);
+        } else if let Some(comment) = input.strip_prefix("/*") {
+            input = comment.split_once("*/").ok_or(SYNTAX)?.1;
+        } else {
+            break;
+        }
+        input = input.trim_ascii_start();
+    }
     let Some(&first) = input.as_bytes().first() else {
         return Ok((Token::End, input));
     };
@@ -48,9 +60,7 @@ fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
             let (name, rest) = identifier(&input[1..])?;
             Ok((Token::Bind(name), rest))
         }
-        // Не интерпретировать начало SQL-комментария как два знака минус.
-        b'-' if input.starts_with("--") => Err(SYNTAX),
-        b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b',' | b';' => {
+        b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b',' | b';' | b'.' => {
             Ok((Token::Symbol(first), &input[1..]))
         }
         _ => Err(SYNTAX),
@@ -68,7 +78,7 @@ pub fn prepare(sql: &str) -> Result<Statement, Error> {
     if sql.len() > 65_536 {
         return Err(Error("SQL_LENGTH"));
     }
-    if !sql.is_ascii() {
+    if !sql.is_ascii() || sql.contains('\0') {
         return Err(SYNTAX);
     }
     let sql = sql.to_ascii_uppercase();
@@ -111,29 +121,14 @@ impl<'a> Parser<'a> {
                 return Err(Error("BRANCH_LIMIT"));
             }
             self.expect(Token::Word("SELECT"))?;
-            let mut branch = Vec::new();
-            loop {
-                if branch.len() == 32 {
-                    return Err(Error("COLUMN_LIMIT"));
-                }
-                let mut expr = Vec::new();
-                self.expression(&mut expr, 0, 0)?;
-                branch.push(expr);
-                let alias = self.alias()?;
-                if branches.is_empty() {
-                    columns.push(match alias {
-                        Some(name) => name.to_owned(),
-                        None => format!("EXPR_{}", branch.len()),
-                    });
-                }
-                if !self.consume(Token::Symbol(b','))? {
-                    break;
-                }
-            }
-            if branch.len() != columns.len() {
+            let branch = self.select_list(&mut columns)?;
+            if branch.width() != columns.len() {
                 return Err(Error("COLUMN_COUNT"));
             }
             self.expect(Token::Word("FROM"))?;
+            if self.consume(Token::Word("SYS"))? && !self.consume(Token::Symbol(b'.'))? {
+                return Err(Error("EXPECTED_DUAL"));
+            }
             if !self.consume(Token::Word("DUAL"))? {
                 return Err(Error("EXPECTED_DUAL"));
             }
@@ -152,6 +147,45 @@ impl<'a> Parser<'a> {
             branches,
             order,
         })
+    }
+
+    fn select_list(&mut self, columns: &mut Vec<String>) -> Result<Branch, Error> {
+        let first = columns.is_empty();
+        if self.consume(Token::Word("COUNT"))? {
+            if !self.consume(Token::Symbol(b'('))? {
+                return Err(Error("UNKNOWN_NAME"));
+            }
+            self.expect(Token::Symbol(b'*'))?;
+            self.expect(Token::Symbol(b')'))?;
+            self.column_alias(columns, first)?;
+            return Ok(Branch::CountStar);
+        }
+
+        let mut expressions = Vec::new();
+        loop {
+            if expressions.len() == 32 {
+                return Err(Error("COLUMN_LIMIT"));
+            }
+            let mut expr = Vec::new();
+            self.expression(&mut expr, 0, 0)?;
+            expressions.push(expr);
+            self.column_alias(columns, first)?;
+            if !self.consume(Token::Symbol(b','))? {
+                break;
+            }
+        }
+        Ok(Branch::Project(expressions))
+    }
+
+    fn column_alias(&mut self, columns: &mut Vec<String>, first: bool) -> Result<(), Error> {
+        let alias = self.alias()?;
+        if first {
+            columns.push(match alias {
+                Some(name) => name.to_owned(),
+                None => format!("EXPR_{}", columns.len() + 1),
+            });
+        }
+        Ok(())
     }
 
     fn alias(&mut self) -> Result<Option<&'a str>, Error> {
