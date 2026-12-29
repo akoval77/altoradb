@@ -75,7 +75,7 @@ static int statements(Api a,SessionApi s,Sql q) {
     EXPECT(EXECUTE(svc2)==-1);
     EXPECT(!EXECUTE(svc));
     EXPECT(q.fetch2(stmt,err,2,2,0,0)==-1);
-    EXPECT(q.define(stmt,&def,err,1,values,8,3,NULL,NULL,NULL,0)==-1 && !def);
+    EXPECT(q.define(stmt,&def,err,1,values,7,3,NULL,NULL,NULL,0)==-1 && !def);
     EXPECT(!q.define(stmt,&def,err,1,values,4,3,NULL,NULL,NULL,0));
     EXPECT(q.fetch(stmt,err,1025,2,0)==-1);
     EXPECT(q.fetch2(stmt,err,2,2,1,0)==-1);
@@ -92,6 +92,23 @@ static int statements(Api a,SessionApi s,Sql q) {
     EXPECT(q.fetch2(stmt,err,1,2,0,0)==100);
     EXPECT(!s.read(stmt,4,&count,NULL,9,err) && count==2);
     EXPECT(!s.read(stmt,4,&count,NULL,197,err) && !count);
+
+    // UTF-16 strides and returned lengths are in bytes. STR includes space
+    // for a terminator, CHR uses every code unit for the value.
+    WCHAR text[2][4];
+    H lengths[2];
+    EXPECT(q.define(stmt,&def,err,1,text,7,5,NULL,lengths,NULL,0)==-1);
+    EXPECT(q.define(stmt,&def,err,1,text,2,5,NULL,lengths,NULL,0)==-1);
+    EXPECT(!q.define(stmt,&def,err,1,text,8,5,NULL,lengths,NULL,0));
+    x=-13;
+    EXPECT(!EXECUTE(svc) && !q.fetch(stmt,err,2,2,0));
+    EXPECT(lengths[0]==6 && lengths[1]==2);
+    EXPECT(!memcmp(text[0],L"-12",8) && !memcmp(text[1],L"0",4));
+    EXPECT(!q.define(stmt,&def,err,1,text,6,1,NULL,lengths,NULL,0));
+    memset(text,0x55,sizeof(text));
+    EXPECT(!EXECUTE(svc) && !q.fetch(stmt,err,2,2,0));
+    EXPECT(lengths[0]==6 && lengths[1]==2);
+    EXPECT(!memcmp(text,L"-120",8) && text[1][0]==0x5555);
 
     // End a different login first, then invalidate the exact owner. A new
     // login cannot inherit this statement, even when it reuses the handles.

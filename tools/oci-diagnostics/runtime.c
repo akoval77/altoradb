@@ -8,13 +8,14 @@
 #include <string.h>
 #include <stdio.h>
 #include "altora_client.h"
+#include "sql-output.h"
 
 void trace_call(const char *format, ...) __attribute__((format(printf,1,2)));
 
 enum { OK=0, ERROR_STATUS=-1, INVALID=-2, OCI_NO_DATA=100 };
 enum { H_ENV=1, H_ERROR=2, H_SVC=3, H_STMT=4, H_BIND=5, H_DEFINE=6,
        H_DESCRIBE=7, H_SERVER=8, H_SESSION=9, H_TRANS=10, D_PARAM=53, D_ROWID=54 };
-enum { SQLT_NUM=2, SQLT_INT=3, FETCH_NEXT=2, NATIVE_SYNTAX=1 };
+enum { FETCH_NEXT=2, NATIVE_SYNTAX=1 };
 enum { ATTR_DATA_SIZE=1, ATTR_DATA_TYPE=2, ATTR_NAME=4, ATTR_PRECISION=5,
        ATTR_SCALE=6, ATTR_IS_NULL=7, ATTR_ROW_COUNT=9,
        ATTR_PREFETCH_ROWS=11, ATTR_PREFETCH_MEMORY=13, ATTR_PARAM_COUNT=18,
@@ -27,12 +28,6 @@ enum { NO_ERROR_CODE=0, ATTACH_FAILED=1, SESSION_UNAVAILABLE=2,
        OUT_OF_RANGE=8, OUT_OF_MEMORY=9 };
 static const char attach_message[]="ALT-00001: Welcome to AltoraDB. Server is not running.";
 static const char session_message[]="ALT-00002: AltoraDB local attach succeeded. Sessions are not available.";
-
-typedef struct {
-    void *data;
-    int16_t *indicator;
-    uint16_t *length,*rcode;
-} Buffer;
 
 typedef struct Query {
     struct Query *next;
@@ -615,9 +610,9 @@ int __cdecl OCIErrorGet(void *p,uint32_t record,unsigned char *sqlstate,int32_t 
         "ALT-00003: Unsupported OCI operation or argument.",
         "ALT-00004: Invalid or busy statement, session or loopback configuration.",
         "ALT-00005: Bind each input as a non-null signed 32-bit integer.",
-        "ALT-00006: Define each output as a signed 32-bit integer.",
+        "ALT-00006: Missing or unsupported output definition.",
         "ALT-00007: Query failed.",
-        "ALT-00008: Result exceeds signed 32-bit range.",
+        "ALT-00008: Result exceeds the output range or buffer size.",
         "ALT-00009: Allocation failed."};
     unsigned diagnostic=0;
     AcquireSRWLockShared(&registry);
@@ -767,7 +762,8 @@ static int register_buffer(const char *fn,uint32_t type,void *statement,void **o
     bool bind=type==H_BIND;
     if (name) pos=bind_position(stmt,name,size);
     if (!out || !pos || pos>(bind ? q->meta.nparams : q->meta.ncols) ||
-        !buffer.data || bytes!=4 || dtype!=SQLT_INT || unsupported)
+        !buffer.data || unsupported ||
+        (bind ? bytes!=4 || dtype!=SQLT_INT : !define_size(dtype,bytes,stmt->wide)))
         return finish_call(fn,stmt,0,fail(err,bind ? BAD_BIND : BAD_DEFINE));
     Handle **slot=bind ? &q->binds[pos-1] : &q->defines[pos-1];
     if (*out && *out!=*slot) return finish_call(fn,stmt,0,INVALID);
@@ -777,6 +773,8 @@ static int register_buffer(const char *fn,uint32_t type,void *statement,void **o
         *slot=*out;
         (*slot)->parent=stmt;
     }
+    buffer.type=dtype;
+    buffer.stride=(uint16_t)bytes;
     (*slot)->buffer=buffer;
     *out=*slot;
     return finish_call(fn,stmt,0,OK);
@@ -786,21 +784,24 @@ int __cdecl OCIBindByName(void *stmt,void **out,void *err,const unsigned char *n
                          int32_t size,void *data,int32_t bytes,uint16_t dtype,void *ind,
                          uint16_t *len,uint16_t *rcode,uint32_t max,uint32_t *current,uint32_t mode) {
     return register_buffer("OCIBindByName",H_BIND,stmt,out,err,0,name,size,
-                           (Buffer){data,ind,len,rcode},bytes,dtype,max || current || mode);
+                           (Buffer){.data=data,.indicator=ind,.length=len,.rcode=rcode},
+                           bytes,dtype,max || current || mode);
 }
 
 int __cdecl OCIBindByPos(void *stmt,void **out,void *err,uint32_t pos,
                         void *data,int32_t bytes,uint16_t dtype,void *ind,
                         uint16_t *len,uint16_t *rcode,uint32_t max,uint32_t *current,uint32_t mode) {
     return register_buffer("OCIBindByPos",H_BIND,stmt,out,err,pos,NULL,0,
-                           (Buffer){data,ind,len,rcode},bytes,dtype,max || current || mode);
+                           (Buffer){.data=data,.indicator=ind,.length=len,.rcode=rcode},
+                           bytes,dtype,max || current || mode);
 }
 
 int __cdecl OCIDefineByPos(void *stmt,void **out,void *err,uint32_t pos,
                           void *data,int32_t bytes,uint16_t dtype,void *ind,
                           uint16_t *len,uint16_t *rcode,uint32_t mode) {
     return register_buffer("OCIDefineByPos",H_DEFINE,stmt,out,err,pos,NULL,0,
-                           (Buffer){data,ind,len,rcode},bytes,dtype,mode!=0);
+                           (Buffer){.data=data,.indicator=ind,.length=len,.rcode=rcode},
+                           bytes,dtype,mode!=0);
 }
 
 static int execute_query(Handle *svc,Handle *stmt,Handle *err,bool unsupported) {
@@ -854,15 +855,18 @@ static int deliver(Query *q,Handle *err,const int64_t *rows,uint32_t count,uint3
     uint32_t cols=q->meta.ncols;
     // Do not publish partially converted arrays when a later column overflows.
     if (count>UINT32_MAX-q->total) return fail(err,OUT_OF_RANGE);
-    for (uint32_t i=0;i<count*cols;i++)
-        if (rows[i]<INT32_MIN || rows[i]>INT32_MAX) return fail(err,OUT_OF_RANGE);
     for (uint32_t c=0;c<cols;c++) {
-        Buffer b=q->defines[c]->buffer;
+        Handle *def=q->defines[c];
+        for (uint32_t r=0;r<count;r++)
+            if (!fits_output(def->buffer,def->wide,rows[r*cols+c])) return fail(err,OUT_OF_RANGE);
+    }
+    for (uint32_t c=0;c<cols;c++) {
+        Handle *def=q->defines[c];
+        Buffer b=def->buffer;
         for (uint32_t r=0;r<count;r++) {
-            int32_t value=(int32_t)rows[r*cols+c];
-            memcpy((unsigned char *)b.data+4*r,&value,4);
+            uint16_t bytes=write_output(b,def->wide,r,rows[r*cols+c]);
             if (b.indicator) b.indicator[r]=0;
-            if (b.length) b.length[r]=4;
+            if (b.length) b.length[r]=bytes;
             if (b.rcode) b.rcode[r]=0;
         }
     }

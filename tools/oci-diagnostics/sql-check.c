@@ -40,11 +40,13 @@ static int run(HMODULE dll,const unsigned char *sql,U bytes,int positional,int o
         else EXPECT(!q.byname(stmt,&bind,h.error,(const unsigned char *)":delta",6,&delta,4,3,NULL,NULL,NULL,0,NULL,0));
         EXPECT(bind);
         I data[2][2];
+        unsigned char numbers[2][2][22];
         int16_t ind[2][2];
         H len[2][2],status[2][2];
         P def[2]={NULL,NULL};
         for (U pass=0;pass<(disconnect ? 1u : 2u);pass++) {
             delta=pass ? -3 : 7;
+            int use_number=sql==sample && pass;
             EXPECT(!q.execute(h.svc,stmt,h.error,0,0,NULL,NULL,0));
             U cols=0;
             EXPECT(!s.read(stmt,4,&cols,NULL,18,h.error) && cols==2);
@@ -63,7 +65,9 @@ static int run(HMODULE dll,const unsigned char *sql,U bytes,int positional,int o
                 }
                 printf("%.*s%c",(int)size,label,col ? '\n':',');
                 EXPECT(!q.free_desc(param,53));
-                EXPECT(!q.define(stmt,&def[col],h.error,col+1,data[col],4,3,ind[col],len[col],status[col],0));
+                P buffer=use_number ? (P)numbers[col] : (P)data[col];
+                EXPECT(!q.define(stmt,&def[col],h.error,col+1,buffer,use_number ? 22 : 4,
+                                 use_number ? type : 3,ind[col],len[col],status[col],0));
             }
             U total=0;
             for (;;) {
@@ -77,7 +81,15 @@ static int run(HMODULE dll,const unsigned char *sql,U bytes,int positional,int o
                 printf("BATCH %u\n",(unsigned)n);
                 for (U i=0;i<n;i++) {
                     total++;
-                    for (U j=0;j<2;j++) EXPECT(ind[j][i]==0 && len[j][i]==4 && status[j][i]==0);
+                    for (U j=0;j<2;j++) {
+                        EXPECT(ind[j][i]==0 && status[j][i]==0);
+                        if (use_number) {
+                            // All sample values are 1..99, one base-100 digit.
+                            const unsigned char *n=numbers[j][i];
+                            EXPECT(len[j][i]==2 && n[0]==193 && n[1]>=2 && n[1]<=100);
+                            data[j][i]=n[1]-1;
+                        } else EXPECT(len[j][i]==4);
+                    }
                     if (sql==sample) {
                         EXPECT(data[0][i]==(I)total);
                         EXPECT(data[1][i]==(I)total*10+(total==1 ? delta:0));
