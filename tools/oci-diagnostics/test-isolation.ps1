@@ -183,11 +183,11 @@ function Fake-Process($number) {
             if ($server.HasExited -or $locks[0].SafeFileHandle.IsClosed) {throw 'SQL guards'}
             if ($mode -eq 'sql-diagnostic') {
                 Add-Content (Join-Path $logDir 'p0-82.log') @(
-                    'CALL OCIStmtPrepare session=3 stmt=2 exec=0 rows=0 reason=0 rc=0'
+                    'CALL OCIStmtPrepare session=3 stmt=2 exec=0 rows=0 kind=1 obj=1 func=0 reason=0 rc=0'
                     'CALL OCIStmtExecute session=3 stmt=2 exec=1 rows=0 rc=0'
                     'CALL OCIDefineByPos session=3 stmt=2 exec=1 rows=0 pos=1 dtype=2 bytes=-1 mode=0 reason=10 rc=-1'
-                    'CALL OCIStmtPrepare session=3 stmt=3 exec=0 rows=0 reason=21 rc=-1'
-                    'CALL OCIStmtPrepare session=3 stmt=4 exec=0 rows=0 reason=SECRET rc=-1'
+                    'CALL OCIStmtPrepare session=3 stmt=3 exec=0 rows=0 kind=1 obj=1 func=2 reason=21 rc=-1'
+                    'CALL OCIStmtPrepare session=3 stmt=4 exec=0 rows=0 kind=1 obj=SECRET func=2 reason=21 rc=-1'
                     'CALL OCISessionEnd mode=0 session=3 rc=0'
                     'CALL OCIServerDetach mode=0 rc=0')
                 $this.HasExited=$true
@@ -289,6 +289,7 @@ function Simulate-Start($info) {
         $calls=@('CALL OCIBindByName session=1 stmt=2 exec=0 rows=0 rc=0',
                  'CALL OCIStmtFetch session=1 stmt=2 exec=1 rows=1 rc=100')
         if ($mode -eq 'sql-diagnostic') {
+            $calls+='CALL OCIStmtPrepare session=1 stmt=3 exec=0 rows=0 kind=1 obj=1 func=0 reason=0 rc=0'
             $calls+='CALL OCIDefineByPos session=1 stmt=2 exec=1 rows=0 pos=2 dtype=3 bytes=4 mode=0 reason=0 rc=0'
         }
         if ($mode -eq 'sql-unsafe') {$calls+='CALL OCIStmtFetch SECRET'}
@@ -317,7 +318,7 @@ function Simulate-Start($info) {
             $event="ATTACH main`nCALL OCISessionBegin mode=0 session=0 rc=-1`nCALL_ERROR OCISECRET"
         }
         if ($mode -eq 'sql-diagnostic') {
-            $event+="`nCALL OCIStmtPrepare session=3 stmt=1 exec=0 rows=0 reason=21 rc=-1"
+            $event+="`nCALL OCIStmtPrepare session=3 stmt=1 exec=0 rows=0 kind=1 obj=1 func=3 reason=21 rc=-1"
         }
         if ($mode -eq 'sql-partial') {
             $event+="`nCALL OCIAttrGet type=4 attr=99 session=3 stmt=1 exec=0 rows=0 rc=-1`nCALL OCIAttrGet SECRET"
@@ -446,7 +447,10 @@ $script:late=$false
                 !$log.Contains('failures=1 skipped=1') -or $log.Contains('PASS IDE')) {throw $trace}
         } elseif ($mode -eq 'sql-diagnostic') {
             foreach ($expected in @(
-                'SQL x86 step 3 | CALL OCIDefineByPos',
+                'SQL x86 step 4 | CALL OCIDefineByPos',
+                'IDE SQL | before-ready SELECT DUAL SYSDATE SYNTAX count=1',
+                'IDE SQL | after-ready SELECT DUAL SYS_CONTEXT SYNTAX count=1',
+                'IDE SQL | after-ready SELECT DUAL NONE OK count=1',
                 'IDE idle | through log line=4',
                 'pos=1 dtype=2 bytes=-1 mode=0 reason=10 rc=-1',
                 'IDE reason | before-ready OCIStmtPrepare SYNTAX count=1',

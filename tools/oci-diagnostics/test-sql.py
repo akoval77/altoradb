@@ -77,10 +77,16 @@ def check_diagnostics(trace, case):
         assert calls == [f'CALL {fn} session=0 stmt=1 exec=0 rows=0 rc=-1'
                          for fn in ('OCIStmtPrepare', 'OCIDefineByPos')]
         return
-    reasons = [20, 20, 17, 16] if case == 'peer' else [21, 22, 23, 3, 0]
-    expected = [f'CALL OCIStmtPrepare session=1 stmt={i} exec=0 rows=0 reason={reason} rc={-int(bool(reason))}'
-                for i, reason in enumerate(reasons, 1)]
-    if case != 'peer':
+
+    def prepare(i, kind, obj, func, reason):
+        return (f'CALL OCIStmtPrepare session=1 stmt={i} exec=0 rows=0 kind={kind} obj={obj} '
+                f'func={func} reason={reason} rc={-int(bool(reason))}')
+
+    if case == 'peer':
+        expected = [prepare(i, 1, 1, 0, reason) for i, reason in enumerate([20, 20, 17, 16], 1)]
+    else:
+        expected = [prepare(1, 1, 0, 0, 21), prepare(2, 1, 2, 0, 22), prepare(3, 1, 1, 0, 23),
+                    prepare(4, 0, 0, 0, 3), prepare(5, 1, 1, 0, 0)]
         for pos, dtype, size, mode, reason, rc in [
             (1, 3, 4, 0, 5, -1), (2, 3, 4, 0, 6, -1), (1, 3, 4, 0, 7, -1),
             (1, 3, 4, 4294967295, 8, -1), (1, 65535, 4, 0, 9, -1),
@@ -88,6 +94,11 @@ def check_diagnostics(trace, case):
         ]:
             expected.append(f'CALL OCIDefineByPos session=1 stmt=5 exec=0 rows=0 pos={pos} '
                             f'dtype={dtype} bytes={size} mode={mode} reason={reason} rc={rc}')
+        expected.extend([
+            prepare(6, 1, 1, 1, 23), prepare(7, 2, 0, 0, 21), prepare(8, 3, 0, 2, 21),
+            prepare(9, 1, 5, 0, 21), prepare(10, 1, 3, 0, 21), prepare(11, 1, 4, 3, 23),
+            prepare(12, 0, 0, 0, 3), prepare(13, 0, 0, 0, 3),
+        ])
     assert calls == expected, 'unsafe or incomplete diagnostics'
 
 
@@ -100,6 +111,9 @@ def run():
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
         assert (work / 'sql-check.exe').read_bytes() == (OUT / 'sql-check.exe').read_bytes()
+        subprocess.run([CC, *FLAGS, SRC / 'sql-shape.c', SRC / 'sql-shape-test.c', '-o',
+                        work / 'sql-shape-test.exe'], check=True)
+        subprocess.run(['wine', work / 'sql-shape-test.exe'], check=True, cwd=work, timeout=30)
         path = subprocess.check_output(['winepath', '-w', tmp], text=True).strip()
 
         def invoke(port, *args, test='sql-check'):
@@ -115,6 +129,11 @@ def run():
                                                         '127.0.0.1', 'altora_p0', '8359291'])
             if test == 'sql-diagnostics':
                 check_diagnostics(trace, args[0])
+            if test == 'sql-boundary':
+                # UTF-16LE after login. Odd lengths, invalid handles and modes are unclassified.
+                shapes = re.findall(r'^CALL OCIStmtPrepare .* kind=(\d+) obj=(\d+) func=(\d+)', trace, re.M)
+                empty, dual = ('0', '0', '0'), ('1', '1', '0')
+                assert shapes == [empty, empty, empty, dual, dual, empty, dual]
             if '--offline' in args:
                 assert trace.count('reason=14 rc=-1') == 2
             if test == 'sql-check' and '--offline' not in args:

@@ -52,7 +52,7 @@ def build():
     (tmp/'stubs.inc').write_text(''.join(
         f"STUB_{kinds.get(name, 'STATUS')}({name})\n" for name in api if name not in implemented))
     subprocess.run([CC,*FLAGS,'-shared','-static-libgcc','-I',str(tmp),str(SRC/'probe.c'),str(SRC/'runtime.c'),
-                    str(SRC/'altora_client.c'),str(exports),'-lws2_32','-o',str(lib)],check=True)
+                    str(SRC/'altora_client.c'),str(SRC/'sql-shape.c'),str(exports),'-lws2_32','-o',str(lib)],check=True)
     server = SRC.parents[1] / 'server' / 'altorad'
     target = 'i686-pc-windows-gnu'
     # Keep compiler source locations relative in distributable binaries.
@@ -87,12 +87,19 @@ def build():
         launcher=launcher.replace(token,hashlib.sha256(file.read_bytes()).hexdigest())
     # Render the DLL's numeric reason enum. Only these compile-time labels
     # may appear in the summary, never text supplied by a peer or the IDE.
-    reasons = re.findall(r'\bAR_([A-Z_]+)\s*=\s*(\d+)\b', (SRC/'altora_client.h').read_text())
-    if (launcher.count('@SQL_REASONS@') != 1 or not reasons or reasons[0] != ('OK', '0')
-            or any(int(code) != i for i, (_, code) in enumerate(reasons))
-            or len({name for name, _ in reasons}) != len(reasons)):
-        raise ValueError('Invalid SQL diagnostic mapping')
-    launcher = launcher.replace('@SQL_REASONS@', ' '.join(name for name, _ in reasons))
+    for field, header, prefix, first in [
+            ('SQL_REASONS', 'altora_client.h', 'AR', 'OK'),
+            ('SQL_KINDS', 'sql-shape.h', 'SK', 'NONE'),
+            ('SQL_OBJECTS', 'sql-shape.h', 'SO', 'NONE'),
+            ('SQL_FUNCTIONS', 'sql-shape.h', 'SF', 'NONE')]:
+        token = f'@{field}@'
+        entries = re.findall(rf'\b{prefix}_([A-Z_][A-Z0-9_]*)\s*=\s*(\d+)\b',
+                             (SRC/header).read_text())
+        if (launcher.count(token) != 1 or not entries or entries[0] != (first, '0')
+                or any(int(code) != i for i, (_, code) in enumerate(entries))
+                or len({name for name, _ in entries}) != len(entries)):
+            raise ValueError(f'Invalid diagnostic mapping for {field}')
+        launcher = launcher.replace(token, ' '.join(name for name, _ in entries))
     if launcher.count('@EXPORTS@')!=1:
         raise ValueError('Missing export list')
     (OUT/'Test-AltoraIsolation.ps1').write_text(launcher.replace('@EXPORTS@',' '.join(api)))
