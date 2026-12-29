@@ -3,7 +3,7 @@ param([switch]$Suite,[switch]$Lifecycle)
 if ($Suite -and $Lifecycle) {throw 'Select either Suite or Lifecycle.'}
 $ErrorActionPreference='Stop'
 $tag='AltoraP0'+[guid]::NewGuid().ToString('N').Substring(0,12)
-$prefix=if ($Lifecycle) {'ALT-5-session-'} elseif ($Suite) {'ALT-10-suite-'} else {'ALT-10-control-'}
+$prefix=if ($Lifecycle) {'ALT-11-session-'} elseif ($Suite) {'ALT-10-suite-'} else {'ALT-10-control-'}
 $report=Join-Path $PSScriptRoot ($prefix+[guid]::NewGuid().ToString('N')+'.txt')
 [IO.File]::Open($report,'CreateNew','Write').Dispose()
 function Note([string]$message) {
@@ -251,7 +251,10 @@ function Invoke-SelfTest {
             if (@($calls -ceq "CALL $fn mode=0 rc=0").Count -ne 2) {throw 'self test'}
         }
         if (@($calls -clike 'CALL OCIHandleFree type=* rc=0').Count -ne 6) {throw 'self test'}
-        Note 'PASS standalone | 2 logins, 2 logouts, 2 detaches, 6 frees'
+        foreach ($fn in 'OCIServerVersion','OCIServerRelease') {
+            if (@($calls -clike "CALL $fn type=* bytes=* rc=0").Count -ne 2) {throw 'self test'}
+        }
+        Note 'PASS standalone | 2 logins, 2 version pairs, 2 logouts, 2 detaches, 6 frees'
     } finally {$guard.Dispose()}
 }
 function Report-Session($proc,[switch]$Incomplete) {
@@ -266,25 +269,49 @@ function Report-Session($proc,[switch]$Incomplete) {
         if ($Incomplete) {return}
         throw 'begin missing'
     }
+    # Embed the build's export list. Never forward arbitrary text from the log.
+    $exports='@EXPORTS@'.Split(' ')
     $seen=$false
     $first=$false
-    $failed=$false
+    $failures=0
+    $skipped=0
+    $versions=0
+    $truncated=0
+    $sequence=0
     foreach ($event in $calls) {
-        if (!$seen -and $event -ceq 'CALL OCISessionBegin mode=0 rc=0') {$seen=$true; continue}
-        if (!$seen -or $event -cnotmatch '^CALL(?:_[A-Z_]+)? (OCI[a-zA-Z0-9]{1,80}|o[a-z]{1,80})(?: |$)') {continue}
+        if (!$seen) {
+            if ($event -cne 'CALL OCISessionBegin mode=0 rc=0') {continue}
+            $seen=$true
+        }
+        if ($event -cin 'ATTACH main','DETACH main') {continue}
+        if ($event -cnotmatch '^CALL(?:_VERSION|_ERROR|_STOP|_NULL|_ZERO|_VOID|_NULL_REF)? ([A-Za-z0-9]+)(?: (?:mode|type|extra|record|bytes|custom|wide|attr|code|rc)=-?[0-9]{1,10})*$' -or
+            $exports -cnotcontains $Matches[1]) {
+            $skipped++
+            continue
+        }
         $name=$Matches[1]
+        $sequence++
+        Note "IDE step $sequence | $event"
+        if ($sequence -eq 1) {continue}
         if (!$first) {Note "IDE first after begin | $name"; $first=$true}
-        if (!$failed -and $event -cmatch '^(CALL_(ERROR|STOP|NULL|NULL_REF|VOID|ZERO) |CALL .* rc=-)') {
-            Note "IDE first unsupported or failed | $name"
+        if ($name -cin 'OCIServerVersion','OCIServerRelease') {
+            if ($event -cmatch '^CALL .* rc=0$') {$versions++}
+            if ($event -cmatch '^CALL .* rc=1$') {$truncated++}
+        }
+        if ($event -cmatch '^(CALL_(ERROR|STOP|NULL|NULL_REF|VOID|ZERO) |CALL .* rc=-)') {
+            $failures++
+            if ($failures -eq 1) {Note "IDE first unsupported or failed | $name"}
+            Note "IDE failure at step $sequence | $name"
             if ($event -cmatch '^CALL OCIAttr(?:Set|Get) type=([0-9]+) attr=([0-9]+) rc=-') {
                 Note "IDE attribute | type=$($Matches[1]) attr=$($Matches[2])"
             }
-            $failed=$true
         }
     }
-    if ($Incomplete -or $failed -or !$ends -or $begins -ne $ends -or !$detaches) {
-        Note 'PARTIAL IDE | successful begin only, inspect follow-up operations'
-    } else {Note 'PASS IDE | balanced session calls and detach'}
+    Note "IDE versions | complete=$versions truncated=$truncated"
+    Note "IDE trace | steps=$sequence failures=$failures skipped=$skipped"
+    if ($Incomplete -or !$versions -or $truncated -or $skipped -or $failures -or !$ends -or $begins -ne $ends -or !$detaches) {
+        Note 'PARTIAL IDE | inspect version, trace and cleanup'
+    } else {Note 'PASS IDE | version returned, balanced session calls and detach'}
 }
 # DLL opens the log for append on every event. Allow concurrent writers and
 # ignore a trailing record until the DLL has written its terminating LF.
@@ -301,7 +328,8 @@ function Wait-Session($proc) {
     $timer=[Diagnostics.Stopwatch]::StartNew()
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 45) {
         if ((Read-LiveLog $log) -cmatch '(?m)^CALL OCISessionBegin mode=0 rc=0\r?$') {
-            [void]$proc.WaitForExit(5000)
+            Write-Host 'Observe the test IDE for 20 seconds. Do not enter credentials or SQL.'
+            [void]$proc.WaitForExit(20000)
             return
         }
         Start-Sleep -Milliseconds 300
@@ -328,7 +356,7 @@ function Observe-Probe($proc) {
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 60) {
         if ((Test-Path -LiteralPath $log) -and ((Read-LiveLog $log) -cmatch '^ATTACH main\r?\n')) {
             if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
-            Note 'PROBE exact 0.7.0 DLL loaded | process marker verified'
+            Note 'PROBE exact 0.8.0 DLL loaded | process marker verified'
             return
         }
         Start-Sleep -Milliseconds 250
@@ -597,9 +625,13 @@ function Invoke-Case($scenario) {
         $script:phase=$failedPhase
         throw $failure
     }
+    $traceFailure=$null
+    if ($Lifecycle) {
+        try {Report-Session $test} catch {$traceFailure=$_}
+    }
     if ((Check-Ordinary "AFTER $scenario") -cne $oracle) {throw 'client changed'}
     Note "PASS $scenario | same Oracle path and SHA256"
-    if ($Lifecycle) { $script:phase="IDE session trace"; Report-Session $test }
+    if ($traceFailure) { $script:phase="IDE session trace"; throw $traceFailure }
 }
 function Invoke-Suite {
     $script:phase='automation initialization'
@@ -617,9 +649,9 @@ function Invoke-Suite {
 $phase='preflight'
 $success=$false
 try {
-    if ($Lifecycle) {Note 'ALT-5 | 0.7.0 | local synthetic session'}
-    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.7.0 | synthetic refusal only'}
-    else {Note 'ALT-10 control 3 | 0.7.0 | no login'}
+    if ($Lifecycle) {Note 'ALT-11 | 0.8.0 | local synthetic session'}
+    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.8.0 | synthetic refusal only'}
+    else {Note 'ALT-10 control 3 | 0.8.0 | no login'}
     Write-Host ("Report: "+[IO.Path]::GetFileName($report))
     $phase='preflight paths and session'
     $session=(Get-Process -Id $PID).SessionId
@@ -709,7 +741,7 @@ try {
         'IDE_RUNNING'='PL/SQL Developer is still running in this session. Save and close it first.'
         'override'='Check params.ini for startup overrides.'
         'link'='A settings location is a link or reparse point.'
-        'source'='Expected the packaged 0.7.0 DLL beside this launcher.'
+        'source'='Expected the packaged 0.8.0 DLL beside this launcher.'
         'self test'='The standalone session check failed before launching the test IDE.'
         'begin missing'='The IDE did not complete a local session begin.'
         'no unique template'='The previous temporary 0.6.0 profile was not found or is ambiguous.'

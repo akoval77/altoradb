@@ -28,4 +28,4 @@ check-oci:
 	python3 -B tools/oci-diagnostics/build.py
 	pwsh -NoProfile -File tools/oci-diagnostics/test-isolation.ps1
 	xvfb-run -a python3 -B tools/oci-diagnostics/test.py
-	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -Release "$(CURDIR)/dist/altoradb-oci-p1-0.7.0-windows-x86"
+	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -Release "$(CURDIR)/dist/altoradb-oci-p1-0.8.0-windows-x86"

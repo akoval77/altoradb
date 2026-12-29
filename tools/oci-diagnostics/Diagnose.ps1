@@ -30,7 +30,7 @@ $oldPath = $env:PATH
 $oldAttach = $env:ALTORA_OCI_LOCAL_ATTACH
 $oldSession = $env:ALTORA_OCI_LOCAL_SESSION
 try {
-    Note 'Altora P1 | diagnostic 0.7.0 | GetProcAddress x86'
+    Note 'Altora P1 | diagnostic 0.8.0 | GetProcAddress x86'
     if ($LocalAttach -and !$ProbeOnly) {throw 'LocalAttach requires ProbeOnly'}
     $env:ALTORA_OCI_LOCAL_ATTACH=$null
     $env:ALTORA_OCI_LOCAL_SESSION=$null

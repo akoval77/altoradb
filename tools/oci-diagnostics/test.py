@@ -87,6 +87,9 @@ def run():
             elif case=='lifecycle':
                 assert calls[:6]==REGRESSION[:6] and calls[-6:]==REGRESSION[-6:]
                 assert calls.count('CALL OCISessionBegin mode=0 rc=0')==2
+                for fn,kind in [('OCIServerVersion',3),('OCIServerRelease',8)]:
+                    assert sum(row.startswith(f'CALL {fn} type={kind} bytes=') and row.endswith(' rc=0')
+                               for row in calls)==2
                 assert calls.count('CALL OCISessionEnd mode=0 rc=0')==2
                 assert calls.count('CALL OCIServerDetach mode=0 rc=0')==2
                 assert calls.count('CALL OCIAttrGet type=3 attr=7 rc=-1')==2
