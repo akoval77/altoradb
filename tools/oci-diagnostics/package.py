@@ -1,4 +1,4 @@
-"""Package only verified P0 runtime files, never profiles or logs."""
+"""Package only verified OCI runtime files, never profiles or logs."""
 from hashlib import sha256
 from pathlib import Path
 import shutil
@@ -11,7 +11,11 @@ def package():
     if sha256(manifest.read_bytes()).hexdigest() not in (OUT/'Diagnose.ps1').read_text():
         raise ValueError('Stale manifest')
     shutil.copyfile(SRC/'README.md', OUT/'README.md')
-    entries = ['README.md', 'Diagnose.ps1', manifest.name]
+    launcher=(OUT/'Test-AltoraIsolation.ps1').read_text()
+    for name in ('altora_oci_probe.dll','diag-check.exe'):
+        if sha256((OUT/name).read_bytes()).hexdigest() not in launcher:
+            raise ValueError('Stale launcher')
+    entries = ['README.md', 'Diagnose.ps1', 'Test-AltoraIsolation.ps1', manifest.name]
     for line in manifest.read_text().splitlines():
         expected, name = line.split()
         if name != Path(name).name or name in entries or sha256((OUT/name).read_bytes()).hexdigest() != expected:

@@ -1,15 +1,16 @@
 # Windows PowerShell x86. Suite uses synthetic loopback input for the refusal test only.
-param([switch]$Suite)
+param([switch]$Suite,[switch]$Lifecycle)
+if ($Suite -and $Lifecycle) {throw 'Select either Suite or Lifecycle.'}
 $ErrorActionPreference='Stop'
 $tag='AltoraP0'+[guid]::NewGuid().ToString('N').Substring(0,12)
-$prefix=if ($Suite) {'ALT-10-suite-'} else {'ALT-10-control-'}
+$prefix=if ($Lifecycle) {'ALT-5-session-'} elseif ($Suite) {'ALT-10-suite-'} else {'ALT-10-control-'}
 $report=Join-Path $PSScriptRoot ($prefix+[guid]::NewGuid().ToString('N')+'.txt')
 [IO.File]::Open($report,'CreateNew','Write').Dispose()
 function Note([string]$message) {
     [IO.File]::AppendAllText($report,$message+[Environment]::NewLine,[Text.Encoding]::ASCII)
     Write-Host $message
 }
-$hash='8ba24756f728d1e67be8accedbaf76830047228f9214b077c5ff555d0c087a5e'
+$hash='@DLL_SHA256@'
 $dllName='altora_oci_probe.dll'
 $ideName='PLSQL Developer 15'
 $locks=New-Object 'System.Collections.Generic.List[System.IO.FileStream]'
@@ -222,6 +223,90 @@ function Shortcut($label) {
     if ($null -ne $proc.ExitCode -and $proc.ExitCode -ne 0) {throw 'exit'}
     $identity
 }
+function Set-SessionMode($info,[bool]$enabled) {
+    foreach ($key in 'ALTORA_OCI_LOCAL_ATTACH','ALTORA_OCI_LOCAL_SESSION') {
+        if ($enabled) {$info.EnvironmentVariables[$key]='1'}
+        else {[void]$info.EnvironmentVariables.Remove($key)}
+    }
+}
+function Invoke-SelfTest {
+    $script:phase='lifecycle self-test'
+    $exe=Join-Path $bin 'diag-check.exe'
+    [IO.File]::Copy((Join-Path $PSScriptRoot 'diag-check.exe'),$exe,$false)
+    $guard=[IO.File]::Open($exe,'Open','Read','Read')
+    try {
+        if ((Digest $exe) -ne '@CHECK_SHA256@') {throw 'integrity'}
+        $info=New-Object Diagnostics.ProcessStartInfo
+        $info.FileName=$exe
+        $info.WorkingDirectory=$bin
+        $info.UseShellExecute=$false
+        $info.CreateNoWindow=$true
+        $info.Arguments='"'+$target+'" lifecycle'
+        $info.EnvironmentVariables['ALTORA_OCI_PROBE_DIR']=$logDir
+        Set-SessionMode $info $true
+        $child=[Diagnostics.Process]::Start($info)
+        if (!$child.WaitForExit(30000) -or $child.ExitCode -ne 0) {throw 'self test'}
+        $calls=@(Get-Content -LiteralPath (Join-Path $logDir ("p0-"+$child.Id+'.log')))
+        foreach ($fn in 'OCISessionBegin','OCISessionEnd','OCIServerDetach') {
+            if (@($calls -ceq "CALL $fn mode=0 rc=0").Count -ne 2) {throw 'self test'}
+        }
+        if (@($calls -clike 'CALL OCIHandleFree type=* rc=0').Count -ne 6) {throw 'self test'}
+        Note 'PASS standalone | 2 logins, 2 logouts, 2 detaches, 6 frees'
+    } finally {$guard.Dispose()}
+}
+function Report-Session($proc,[switch]$Incomplete) {
+    $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
+    # Only fixed-format function identifiers and counters leave this machine.
+    $calls=@(Get-Content -LiteralPath $log)
+    $begins=@($calls -ceq 'CALL OCISessionBegin mode=0 rc=0').Count
+    $ends=@($calls -ceq 'CALL OCISessionEnd mode=0 rc=0').Count
+    $detaches=@($calls -ceq 'CALL OCIServerDetach mode=0 rc=0').Count
+    Note "IDE lifecycle | begin=$begins end=$ends detach=$detaches"
+    if (!$begins) {
+        if ($Incomplete) {return}
+        throw 'begin missing'
+    }
+    $seen=$false
+    $first=$false
+    $failed=$false
+    foreach ($event in $calls) {
+        if (!$seen -and $event -ceq 'CALL OCISessionBegin mode=0 rc=0') {$seen=$true; continue}
+        if (!$seen -or $event -cnotmatch '^CALL(?:_[A-Z_]+)? (OCI[a-zA-Z0-9]{1,80}|o[a-z]{1,80})(?: |$)') {continue}
+        $name=$Matches[1]
+        if (!$first) {Note "IDE first after begin | $name"; $first=$true}
+        if (!$failed -and $event -cmatch '^(CALL_(ERROR|STOP|NULL|NULL_REF|VOID|ZERO) |CALL .* rc=-)') {
+            Note "IDE first unsupported or failed | $name"
+            if ($event -cmatch '^CALL OCIAttr(?:Set|Get) type=([0-9]+) attr=([0-9]+) rc=-') {
+                Note "IDE attribute | type=$($Matches[1]) attr=$($Matches[2])"
+            }
+            $failed=$true
+        }
+    }
+    if ($Incomplete -or $failed -or !$ends -or $begins -ne $ends -or !$detaches) {
+        Note 'PARTIAL IDE | successful begin only, inspect follow-up operations'
+    } else {Note 'PASS IDE | balanced session calls and detach'}
+}
+# DLL opens the log for append on every event. Allow concurrent writers and
+# ignore a trailing record until the DLL has written its terminating LF.
+function Read-LiveLog($path) {
+    $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+    try {
+        $reader=[IO.StreamReader]::new($stream)
+        try {$text=$reader.ReadToEnd()} finally {$reader.Dispose()}
+        return $text.Substring(0,$text.LastIndexOf("`n")+1)
+    } finally {$stream.Dispose()}
+}
+function Wait-Session($proc) {
+    $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 45) {
+        if ((Read-LiveLog $log) -cmatch '(?m)^CALL OCISessionBegin mode=0 rc=0\r?$') {
+            [void]$proc.WaitForExit(5000)
+            return
+        }
+        Start-Sleep -Milliseconds 300
+    }
+}
 function Start-Probe {
     Require-Closed
     $info=New-Object System.Diagnostics.ProcessStartInfo
@@ -229,21 +314,21 @@ function Start-Probe {
     $info.FileName=$ide
     $info.WorkingDirectory=$install
     $info.Arguments='NoConnectionList NoLoadDesktop NoPlugins Registry={0} PREFPATH="{1}" DEFAULTPREFPATH="{2}"' -f $tag,$prefs,$defaults
-    if ($Suite -and $scenario -eq 'ERROR') {
+    if (($Suite -and $scenario -eq 'ERROR') -or $Lifecycle) {
         # Fixed synthetic values only. Never pass personal credentials or a live service.
         $info.Arguments+=' UserId=altora/test@127.0.0.1:1/ALTORA_P0'
     }
     $info.EnvironmentVariables['ALTORA_OCI_PROBE_DIR']=$logDir
-    [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_LOCAL_ATTACH')
+    Set-SessionMode $info $Lifecycle.IsPresent
     [Diagnostics.Process]::Start($info)
 }
 function Observe-Probe($proc) {
     $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
     $timer=[Diagnostics.Stopwatch]::StartNew()
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 60) {
-        if ((Test-Path -LiteralPath $log) -and ((Get-Content -LiteralPath $log -First 1) -eq 'ATTACH main')) {
+        if ((Test-Path -LiteralPath $log) -and ((Read-LiveLog $log) -cmatch '^ATTACH main\r?\n')) {
             if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
-            Note 'PROBE exact 0.6.0 DLL loaded | process marker verified'
+            Note 'PROBE exact 0.7.0 DLL loaded | process marker verified'
             return
         }
         Start-Sleep -Milliseconds 250
@@ -413,7 +498,7 @@ function Wait-Refusal($proc) {
     $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
     $timer=[Diagnostics.Stopwatch]::StartNew()
     while ($timer.Elapsed.TotalSeconds -lt 45) {
-        $events=[IO.File]::ReadAllText($log)
+        $events=Read-LiveLog $log
         if ($events -match '(?m)^CALL OCIServerAttach .*rc=0' -or $events -match 'CALL OCISessionBegin') {throw 'unexpected attach'}
         if ($events -match '(?ms)^CALL OCIServerAttach mode=\d+ rc=-1\r?\n.*?^CALL OCIErrorGet type=2 record=1 bytes=[1-9]\d* rc=0\r?$') {
             Note 'ERROR verified ALT-00001 | attach refused and error text returned'
@@ -431,7 +516,7 @@ function Interrupt-Probe($proc) {
     Assert-OnlyIDE $proc
     if ((Get-Client $proc) -ine $target -or (Digest $target) -ne $hash) {throw 'not owned'}
     $log=Join-Path $logDir ("p0-"+$proc.Id+'.log')
-    if ((Get-Content -LiteralPath $log -First 1) -cne 'ATTACH main' -or $proc.HasExited) {throw 'not owned'}
+    if ((Read-LiveLog $log) -cnotmatch '^ATTACH main\r?\n' -or $proc.HasExited) {throw 'not owned'}
     # Kill only the original Process handle, without terminating a process tree.
     $proc.Kill()
     if (!$proc.WaitForExit(15000) -or $null -eq $proc.ExitCode -or $proc.ExitCode -eq 0) {throw 'not interrupted'}
@@ -452,12 +537,14 @@ function Invoke-Case($scenario) {
     $locks=New-Object 'System.Collections.Generic.List[System.IO.FileStream]'
     $before=$null
     $test=$null
+    $failure=$null
     try {
         $before=@(Snapshot -Lock)
         Check-Params
         $locks.Add([IO.File]::Open($target,'Open','Read','Read'))
         if ((Digest $target) -ne $hash) {throw 'integrity'}
         Note "GUARD locked settings=$($locks.Count-1)"
+        if ($Lifecycle) {Invoke-SelfTest}
         $script:phase="probe $scenario"
         $test=Start-Probe
         Observe-Probe $test
@@ -465,8 +552,12 @@ function Invoke-Case($scenario) {
         if ($scenario -eq 'INTERRUPT') {Interrupt-Probe $test}
         else {
             if ($scenario -eq 'ERROR') {Wait-Refusal $test}
+            if ($Lifecycle) {Wait-Session $test}
             Finish-Window $test
         }
+    } catch {
+        if (!$Lifecycle -or !$test) {throw}
+        $failure=$_
     } finally {
         try {
             if ($test -and !$test.HasExited) {
@@ -480,14 +571,35 @@ function Invoke-Case($scenario) {
             if ($test -and $test.HasExited -and $before) {
                 $previous=$script:phase
                 $script:phase="checking settings $scenario"
+                # A STOP stub can exit before module inspection. Keep the original
+                # failure and never infer success from an unverified process.
+                if ($failure) {
+                    try {Report-Session $test -Incomplete}
+                    catch {Note 'IDE trace unavailable after interruption'}
+                }
                 Check-Snapshot
                 Note "UNCHANGED $scenario | monitored files and OCI registry values"
                 $script:phase=$previous
             }
         }
     }
+    if ($failure) {
+        # The snapshot above matched. Only reopen a clean, idle baseline.
+        # Preserve the original diagnostic even if the second check fails.
+        $failedPhase=$script:phase
+        try {
+            if ($test.HasExited -and $before -and !@(Current-IDEs).Count) {
+                Check-Params
+                if ((Check-Ordinary "AFTER $scenario") -cne $oracle) {throw 'client changed'}
+                Note 'AFTER failure | same Oracle path and SHA256'
+            } else {Note 'AFTER failure | baseline not checked'}
+        } catch {Note 'AFTER failure | ordinary client verification failed'}
+        $script:phase=$failedPhase
+        throw $failure
+    }
     if ((Check-Ordinary "AFTER $scenario") -cne $oracle) {throw 'client changed'}
     Note "PASS $scenario | same Oracle path and SHA256"
+    if ($Lifecycle) { $script:phase="IDE session trace"; Report-Session $test }
 }
 function Invoke-Suite {
     $script:phase='automation initialization'
@@ -497,6 +609,7 @@ function Invoke-Suite {
     $script:phase='ordinary profile preflight'
     $null=Snapshot
     $oracle=Check-Ordinary 'BEFORE'
+    if ($Lifecycle) {Invoke-Case 'LIFECYCLE'; return}
     foreach ($caseName in 'NORMAL','ERROR','INTERRUPT') {Invoke-Case $caseName}
     Note 'PASS SUITE 3/3 | normal, error, interruption'
 }
@@ -504,8 +617,9 @@ function Invoke-Suite {
 $phase='preflight'
 $success=$false
 try {
-    if ($Suite) {Note 'ALT-10 suite 1 | 0.6.0 | synthetic refusal only'}
-    else {Note 'ALT-10 control 2 | 0.6.0 | no login'}
+    if ($Lifecycle) {Note 'ALT-5 | 0.7.0 | local synthetic session'}
+    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.7.0 | synthetic refusal only'}
+    else {Note 'ALT-10 control 3 | 0.7.0 | no login'}
     Write-Host ("Report: "+[IO.Path]::GetFileName($report))
     $phase='preflight paths and session'
     $session=(Get-Process -Id $PID).SessionId
@@ -513,8 +627,8 @@ try {
     $ide=Join-Path $install 'plsqldev.exe'
     $personal=Join-Path $env:APPDATA "$ideName/Preferences"
     $virtual=Join-Path $env:LOCALAPPDATA "VirtualStore/Program Files (x86)/$ideName/Preferences"
-    $builds=Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'builds/windows'
-    $source=Join-Path $builds "altoradb-oci-p0-0.6.0-windows-x86/$dllName"
+    $builds=Split-Path $PSScriptRoot -Parent
+    $source=Join-Path $PSScriptRoot $dllName
     $work=Join-Path $env:TEMP $tag
     $bin=Join-Path $work 'bin'
     $prefs=Join-Path $work 'Preferences'
@@ -527,7 +641,7 @@ try {
     Check-Params
     $phase='source checksum'
     if ((Digest $source) -ne $hash) {throw 'source'}
-    if ($Suite) {
+    if ($Suite -or $Lifecycle) {
         Invoke-Suite
         $success=$true
         return
@@ -595,7 +709,9 @@ try {
         'IDE_RUNNING'='PL/SQL Developer is still running in this session. Save and close it first.'
         'override'='Check params.ini for startup overrides.'
         'link'='A settings location is a link or reparse point.'
-        'source'='The source DLL checksum does not match the original 0.6.0 build.'
+        'source'='Expected the packaged 0.7.0 DLL beside this launcher.'
+        'self test'='The standalone session check failed before launching the test IDE.'
+        'begin missing'='The IDE did not complete a local session begin.'
         'no unique template'='The previous temporary 0.6.0 profile was not found or is ambiguous.'
         'role missing'='Role selector was not confirmed.'
         'profile changed'='Monitored settings changed. Stop without editing preferences.'
@@ -614,8 +730,8 @@ try {
     $hr=[int]$fault.Exception.HResult
     Note "STOP at $phase | code=$code line=$line hr=$hr | no automatic restore"
     Note $hint
-    if ($Suite) {Write-Host 'Close any remaining IDE manually without logging in. Do not change preferences.'}
+    if ($Suite -or $Lifecycle) {Write-Host 'Close any remaining IDE manually without logging in. Do not change preferences.'}
 } finally {
-    if ($Suite) {Note 'End of suite'} else {Note 'End of control'}
+    if ($Lifecycle) {Note 'End of session check'} elseif ($Suite) {Note 'End of suite'} else {Note 'End of control'}
 }
 if (!$success) {exit 1}

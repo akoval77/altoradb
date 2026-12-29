@@ -1,4 +1,4 @@
-// Win32 OCI subset for the pre-session connection test. All state is local
+// Win32 OCI subset for the offline connection test. All state is local
 // to this module. Local attach simulates a state change without opening a socket.
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -21,7 +21,9 @@ static const char session_message[]="ALT-00002: AltoraDB local attach succeeded.
 typedef struct Handle {
     struct Handle *next, *env, *server, *session;
     uint32_t type;
-    bool wide, local_attach, attached;
+    // SESSION.owner is non-NULL only during a successful synthetic login.
+    struct Handle *owner;
+    bool wide, local_attach, local_session, attached;
     uint8_t error_code;
 } Handle;
 
@@ -50,19 +52,28 @@ static int create(Handle *env,uint32_t type,size_t extra,void **user,void **out,
     return OK;
 }
 
-// Drop references before a handle can be reused by HeapAlloc. A service
-// context that loses its server must also forget its session.
+// All state transitions run under the registry lock. Binding a SESSION
+// before login (as the IDE does) does not by itself create an active login.
+static void clear_login(Handle *svc) {
+    if (svc->session && svc->session->owner==svc) svc->session->owner=NULL;
+    svc->session=NULL;
+}
+
 static void unlink_handle(Handle *owner) {
+    if (owner->type==H_SVC) clear_login(owner);
     for (Handle *h=live;h;h=h->next) {
-        if (h->server==owner) h->server=h->session=NULL;
-        if (h->session==owner) h->session=NULL;
+        if (h->server==owner) {
+            clear_login(h);
+            h->server=NULL;
+        }
+        if (h->session==owner) clear_login(h);
     }
 }
 
 // All children are inserted before their parent. Removing an environment
 // also invalidates all its outstanding children and their extra storage.
 static void release(Handle *owner) {
-    if (owner && (owner->type==H_SERVER || owner->type==H_SESSION))
+    if (owner && (owner->type==H_SERVER || owner->type==H_SESSION || owner->type==H_SVC))
         unlink_handle(owner);
     Handle **slot=&live;
     while (*slot) {
@@ -92,7 +103,10 @@ static int environment(const char *fn,void **out,uint32_t mode,bool custom,
     if (rc==OK) {
         WCHAR flag[2];
         DWORD n=GetEnvironmentVariableW(L"ALTORA_OCI_LOCAL_ATTACH",flag,ARRAYSIZE(flag));
-        ((Handle *)*out)->local_attach=n==1 && flag[0]==L'1';
+        Handle *env=*out;
+        env->local_attach=n==1 && flag[0]==L'1';
+        n=GetEnvironmentVariableW(L"ALTORA_OCI_LOCAL_SESSION",flag,ARRAYSIZE(flag));
+        env->local_session=env->local_attach && n==1 && flag[0]==L'1';
     }
     ReleaseSRWLockExclusive(&registry);
     trace_call("CALL %s mode=%u custom=%u wide=%u extra=%u rc=%d",fn,mode,
@@ -208,11 +222,16 @@ static int set_attribute(Handle *h,uint32_t attr,void *value) {
     Handle *child=lookup(value,attr==ATTR_SERVER ? H_SERVER : H_SESSION);
     if (!child || child->env!=h->env) return INVALID;
     if (!h->env->local_attach) return ERROR_STATUS;
+    bool active=h->session && h->session->owner==h;
     if (attr==ATTR_SERVER) {
-        if (!child->attached) return ERROR_STATUS;
-        if (h->server && h->server!=child) h->session=NULL;
+        if (!child->attached || (active && h->server!=child)) return ERROR_STATUS;
+        if (h->server && h->server!=child) clear_login(h);
         h->server=child;
-    } else h->session=child;
+    } else {
+        if ((active && h->session!=child) || (child->owner && child->owner!=h))
+            return ERROR_STATUS;
+        h->session=child;
+    }
     return OK;
 }
 
@@ -250,7 +269,6 @@ int __cdecl OCIAttrGet(const void *target,uint32_t type,void *value,uint32_t *si
 
 int __cdecl OCISessionBegin(void *service,void *error,void *session,
                            uint32_t credentials,uint32_t mode) {
-    (void)credentials;
     AcquireSRWLockExclusive(&registry);
     Handle *err=lookup(error,H_ERROR);
     Handle *svc=validate(service,H_SVC,err);
@@ -258,10 +276,42 @@ int __cdecl OCISessionBegin(void *service,void *error,void *session,
     int rc=INVALID;
     if (svc && usr && usr->env==svc->env) {
         rc=ERROR_STATUS;
-        if (svc->server && svc->server->attached) err->error_code=SESSION_UNAVAILABLE;
+        if (svc->server && svc->server->attached) {
+            if (!svc->env->local_session) err->error_code=SESSION_UNAVAILABLE;
+            else if (credentials==1 && mode==0 && !usr->owner &&
+                     (!svc->session || svc->session==usr)) {
+                // Exactly one active service per session. Disallow a second
+                // service context which already references this user.
+                bool shared=false;
+                for (Handle *h=live;h;h=h->next)
+                    if (h!=svc && h->session==usr) {shared=true;break;}
+                if (!shared) {
+                    usr->owner=svc;
+                    svc->session=usr;
+                    rc=OK;
+                }
+            }
+        }
     }
     ReleaseSRWLockExclusive(&registry);
     trace_call("CALL OCISessionBegin mode=%u rc=%d",mode,rc);
+    return rc;
+}
+
+int __cdecl OCISessionEnd(void *service,void *error,void *session,uint32_t mode) {
+    AcquireSRWLockExclusive(&registry);
+    Handle *svc=validate(service,H_SVC,lookup(error,H_ERROR));
+    Handle *usr=lookup(session,H_SESSION);
+    int rc=INVALID;
+    if (svc && usr && usr->env==svc->env) {
+        rc=ERROR_STATUS;
+        if (mode==0 && svc->session==usr && usr->owner==svc) {
+            clear_login(svc);
+            rc=OK;
+        }
+    }
+    ReleaseSRWLockExclusive(&registry);
+    trace_call("CALL OCISessionEnd mode=%u rc=%d",mode,rc);
     return rc;
 }
 

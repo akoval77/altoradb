@@ -61,15 +61,17 @@ def run():
         dll=tempw+'\\altora_oci_probe.dll'
         env=dict(os.environ,ALTORA_OCI_PROBE_DIR=tempw)
         env.pop('ALTORA_OCI_LOCAL_ATTACH',None)
+        env.pop('ALTORA_OCI_LOCAL_SESSION',None)
         ref=[row.split() for row in (SRC/'oracle11g.txt').read_text().splitlines()]
         assert len(ref)==173
         (work/'requests.txt').write_text(''.join(name+'\n' for _,name in ref))
-        def wine(exe,*args,local=False):
+        def wine(exe,*args,local=False,session=False):
             child=dict(env,ALTORA_OCI_LOCAL_ATTACH='1') if local else env
+            if session: child=dict(child,ALTORA_OCI_LOCAL_SESSION="1")
             return subprocess.run(['wine',work/exe,dll,*args],cwd=work,env=child,text=True,
                                   stdout=subprocess.PIPE,timeout=90,check=True).stdout.splitlines()
-        for case in ('load','query','call','all','replay','login','regression','session'):
-            result=wine('diag-check.exe',case,local=case=='session')
+        for case in ('load','query','call','all','replay','login','regression','session','lifecycle'):
+            result=wine('diag-check.exe',case,local=case in ('session','lifecycle'),session=case=='lifecycle')
             if case=='replay':
                 assert result[:-1]==['REPLAY '+s+' '+n+(' 0' if s=='FOUND' else ' 127') for s,n in ref]
             pid=result[-1].split()[3]
@@ -82,6 +84,12 @@ def run():
                 assert calls==REGRESSION,calls
             elif case=='session':
                 assert calls==SESSION_CYCLE*2,calls
+            elif case=='lifecycle':
+                assert calls[:6]==REGRESSION[:6] and calls[-6:]==REGRESSION[-6:]
+                assert calls.count('CALL OCISessionBegin mode=0 rc=0')==2
+                assert calls.count('CALL OCISessionEnd mode=0 rc=0')==2
+                assert calls.count('CALL OCIServerDetach mode=0 rc=0')==2
+                assert calls.count('CALL OCIAttrGet type=3 attr=7 rc=-1')==2
             elif case=='login':
                 names=[line.split()[1] for line in calls]
                 assert names==(['OCIEnvCreate']+['OCIHandleAlloc']*5+['OCIServerAttach']+['OCIErrorGet']*2)*3+['OCIHandleFree']*18
@@ -89,6 +97,12 @@ def run():
             else:
                 assert calls==(['CALL OCIHandleAlloc type=0 extra=0 rc=-2'] if case=='call' else []),calls
             print('PASS',case,result[-1],len(calls),'calls',flush=True)
+        subprocess.run([CC,*FLAGS,'-municode',str(SRC/'lifecycle-boundary.c'),
+                        '-o',str(work/'lifecycle-boundary.exe')],check=True)
+        print(*wine('lifecycle-boundary.exe'))
+        lifecycle_log,=work.glob('p0-*.log')
+        assert read_log(lifecycle_log)[-1]=='DETACH main'
+        lifecycle_log.unlink()
         subprocess.run([CC,*FLAGS,'-municode',str(SRC/'boundary.c'),'-o',str(work/'boundary.exe')],check=True)
         print(*wine('boundary.exe'))
         boundary_log,=work.glob('p0-*.log')

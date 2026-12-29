@@ -1,11 +1,11 @@
 # Linux pwsh. Exercise the complete host flow with simulated Windows process / registry APIs.
-param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p0-0.6.0-windows-x86'),
-      [string]$Control=(Join-Path $PSScriptRoot 'Test-AltoraIsolation.ps1'),
+param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.7.0-windows-x86'),
+      [string]$Control=(Join-Path $Bundle 'Test-AltoraIsolation.ps1'),
       [string]$ReportFile)
 $ErrorActionPreference='Stop'
 if ($env:OS -eq 'Windows_NT') {throw 'Use a Linux test environment'}
 $base=Join-Path ([IO.Path]::GetTempPath()) ('altora тест '+[guid]::NewGuid())
-$docs=Join-Path $base 'docs/oci'
+$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.7.0-windows-x86'
 $builds=Join-Path $base 'builds/windows'
 $runId='AltoraP0123456789abc'
 $reportText="Altora P0 | diagnostic 0.6.0 | GetProcAddress x86`nIDE local | attachOK=1 serverBound=1 sessionBegin=1 ALT-00002 returned=1`nEnd of test"
@@ -35,9 +35,9 @@ try {
     Put (Join-Path $program 'Preferences/Default/default.ini') 'standard'
     Put (Join-Path $program 'params.ini') '# prefpath=ignored'
     [void](New-Item -ItemType Directory -Path $docs)
-    $bundleCopy=Join-Path $builds 'altoradb-oci-p0-0.6.0-windows-x86'
-    [void](New-Item -ItemType Directory -Path $bundleCopy)
+    $bundleCopy=$docs
     Copy-Item (Join-Path $Bundle 'altora_oci_probe.dll') $bundleCopy
+    Copy-Item (Join-Path $Bundle 'diag-check.exe') $bundleCopy
     $testFile=Join-Path $docs 'control.ps1'
     $stub=@'
 function Host-Info {
@@ -96,6 +96,23 @@ function Simulate-Start($info) {
     $init=$tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Initialize-Windows'},$true)
     . ([scriptblock]::Create($init.Extent.Text))
     Initialize-Windows
+    # Read while an append handle is live. Do not consume a partial record.
+    $reader=$tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Read-LiveLog'},$true)
+    if (!$reader -or $reader.Extent.Text -notmatch '\[IO.FileShare\]::ReadWrite') {throw 'missing shared reader'}
+    . ([scriptblock]::Create($reader.Extent.Text))
+    $probeLog=Join-Path $base 'live.log'
+    $writer=[IO.File]::Open($probeLog,'CreateNew','Write','ReadWrite')
+    try {
+        foreach ($part in "ATTACH main`nCALL OCISessionBegin mode=0 rc=0","`n") {
+            $bytes=[Text.Encoding]::ASCII.GetBytes($part)
+            $writer.Write($bytes,0,$bytes.Length)
+            $writer.Flush()
+            $expected=if ($part.Length -eq 1) {"ATTACH main`nCALL OCISessionBegin mode=0 rc=0`n"} else {"ATTACH main`n"}
+            if ((Read-LiveLog $probeLog) -cne $expected) {throw 'live log framing'}
+        }
+    } finally {$writer.Dispose()}
+    [IO.File]::Open($probeLog,'Open','ReadWrite','None').Dispose()
+    Write-Host 'PASS live reader'
     $src=$src.Replace('[Diagnostics.Process]::Start($info)','Simulate-Start $info').Replace('(Get-Item -LiteralPath $client).VersionInfo.FileVersion',"'11.2.0.1.0'")
     $src=$src.Replace('$phase=''preflight''',($stub+"`n"+'$phase=''preflight'''))
     $src=$src.Replace('exit 1','return').Replace('    Note "STOP at','    Write-Host $_.Exception.Message $_.ScriptStackTrace; Note "STOP at')
@@ -159,6 +176,11 @@ function Fake-Process($number) {
     $p=[pscustomobject]@{Id=$number;Path=$ide;SessionId=$session;HasExited=$false;ExitCode=0}
     Add-Member -InputObject $p -MemberType ScriptMethod -Name WaitForExit -Value {
         param($wait)
+        if ($this.Id -eq 80) {$this.HasExited=$true; return $true}
+        if ($wait -eq 5000 -and $mode -eq 'late-stop') {
+            $this.HasExited=$true
+            $this.ExitCode=74
+        }
         if ($wait -eq 1500) {
             $script:late=$true
             if ($mode -eq 'marker') {Put (Join-Path $logDir 'p0-82.log') 'wrong'}
@@ -193,18 +215,41 @@ function Get-Client($proc) {
     $target
 }
 function Simulate-Start($info) {
-    if (($info.Arguments -like '* UserId=altora/test@127.0.0.1:1/ALTORA_P0') -ne ($scenario -eq 'ERROR') -or
-        $info.EnvironmentVariables.ContainsKey('ALTORA_OCI_LOCAL_ATTACH') -or
+    if ($Lifecycle -and $info.Arguments -like '*" lifecycle') {
+        if ($info.EnvironmentVariables['ALTORA_OCI_LOCAL_SESSION'] -ne '1' -or
+            $info.EnvironmentVariables['ALTORA_OCI_LOCAL_ATTACH'] -ne '1') {throw 'control flags'}
+        $logs=@('CALL OCISessionBegin mode=0 rc=0','CALL OCISessionEnd mode=0 rc=0','CALL OCIServerDetach mode=0 rc=0')*2
+        $logs+=@('CALL OCIHandleFree type=1 rc=0')*6
+        if ($mode -eq 'bad-control') {$logs=@('not complete')}
+        Put (Join-Path $logDir 'p0-80.log') $logs
+        return (Fake-Process 80)
+    }
+    if (($info.Arguments -like '* UserId=altora/test@127.0.0.1:1/ALTORA_P0') -ne ($scenario -eq 'ERROR' -or $Lifecycle) -or
+        $info.EnvironmentVariables.ContainsKey('ALTORA_OCI_LOCAL_ATTACH') -ne $Lifecycle.IsPresent -or
+        $info.EnvironmentVariables.ContainsKey('ALTORA_OCI_LOCAL_SESSION') -ne $Lifecycle.IsPresent -or
         !$info.Arguments.Contains("Registry=$tag") -or $locks.Count -lt 4 -or $script:used -contains $tag) {throw 'flags'}
     $script:used+=@($tag)
     $event='ATTACH main'
+    if ($Lifecycle) {
+        $event+=[Environment]::NewLine+'CALL OCISessionBegin mode=0 rc=0'+[Environment]::NewLine
+        if ($mode -eq 'partial') {$event+='CALL_ERROR OCIStmtPrepare2'}
+        elseif ($mode -in 'stop-stub','late-stop') {$event+='CALL_STOP OCIPStreamRead'}
+        else {
+            if ($mode -eq 'double') {$event+="CALL OCISessionBegin mode=0 rc=0`nCALL OCISessionEnd mode=0 rc=0`n"}
+            if ($mode -eq 'legacy') {$event+="CALL_ERROR oexec`n"}
+            if ($mode -eq 'null-ref') {$event+="CALL_NULL_REF OCIRefIsNull`n"}
+            $event+="CALL OCISessionEnd mode=0 rc=0`nCALL OCIServerDetach mode=0 rc=0"
+        }
+    }
     if ($scenario -eq 'ERROR') {
         $event+=[Environment]::NewLine+$trace05
         if ($mode -in 'bad-refusal','long-wait') {$event=$event.Replace('mode=0 rc=-1','mode=0 rc=0')}
         if ($mode -eq 'drift') {Put (Join-Path $personal 'new.ini') 'change'}
     }
     Put (Join-Path $logDir 'p0-82.log') $event
-    Fake-Process 82
+    $ideTest=Fake-Process 82
+    if ($mode -eq 'stop-stub') {$ideTest.HasExited=$true; $ideTest.ExitCode=74}
+    $ideTest
 }
 $script:live=$null
 $script:standards=0
@@ -241,6 +286,34 @@ $script:late=$false
         if ($log -match 'NAME_PRIVATE|SECRET|altora тест|123456789abc|127\.0\.0\.1|altora/test') {throw 'suite leak'}
         Remove-Item -LiteralPath $report[0].FullName
         Write-Host "PASS suite $mode"
+    }
+    foreach ($mode in 'lifecycle','partial','bad-control','stop-stub','late-stop','legacy','null-ref','double') {
+        $trace=& $testFile -Lifecycle 6>&1 | Out-String
+        $report=@(Get-ChildItem $docs -Filter 'ALT-5-session*')
+        if ($report.Count -ne 1) {throw 'lifecycle report count'}
+        $log=Get-Content -LiteralPath $report[0].FullName -Raw
+        if ($log -match 'NAME_PRIVATE|SECRET|altora тест|123456789abc|127\.0\.0\.1|altora/test') {throw 'leak'}
+        if ($mode -eq 'bad-control') {
+            if ($log -notmatch 'code=SELF_TEST' -or $log -match 'PROBE exact') {throw $trace}
+        } elseif ($mode -in 'stop-stub','late-stop') {
+            $reason=if ($mode -eq 'stop-stub') {'LOAD_NOT_CONFIRMED'} else {'UNEXPECTED_EXIT'}
+            if (!$log.Contains("code=$reason ") -or !$log.Contains('AFTER LIFECYCLE ordinary shortcut') -or
+                !$log.Contains('AFTER failure | same Oracle path and SHA256') -or
+                $log.Contains('PASS LIFECYCLE') -or $log -notmatch 'STOP at' -or $log -match 'PASS IDE' -or
+                !$log.Contains('first unsupported or failed | OCIPStreamRead') -or
+                !$log.Contains('UNCHANGED LIFECYCLE')) {throw $trace}
+        } else {
+            if (!$log.Contains('PASS standalone') -or !$log.Contains('PASS LIFECYCLE') -or
+                !$log.Contains('UNCHANGED LIFECYCLE') -or !$log.Contains('End of session check')) {throw $trace}
+            $unsupported=@{partial='OCIStmtPrepare2';legacy='oexec';'null-ref'='OCIRefIsNull'}[$mode]
+            if ($unsupported -and (!$log.Contains('PARTIAL IDE') -or $log.Contains('PASS IDE') -or
+                !$log.Contains("first unsupported or failed | $unsupported") -or
+                !$log.Contains("first after begin | $unsupported"))) {throw $trace}
+            if ($mode -eq 'double' -and !$log.Contains('first after begin | OCISessionBegin')) {throw $trace}
+            if ($mode -eq 'lifecycle' -and !$log.Contains('PASS IDE')) {throw $trace}
+        }
+        Remove-Item -LiteralPath $report[0].FullName
+        Write-Host "PASS $mode"
     }
 } finally {
     $env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)}=$old

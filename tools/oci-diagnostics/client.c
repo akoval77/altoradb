@@ -5,13 +5,16 @@
 #include <string.h>
 #include <stdlib.h>
 #include <wchar.h>
-#include "session-test.h"
+#include "lifecycle-test.h"
 int wmain(int argc,wchar_t **argv) {
     if(argc!=3) return 2;
     HMODULE dll=LoadLibraryW(argv[1]);
     if (!dll) {printf("FAIL load %lu\n",GetLastError());return 3;}
     int count=0;
-    if(!wcscmp(argv[2],L"session")){
+    if(!wcscmp(argv[2],L"lifecycle")){
+        if(lifecycle_test(dll)) return 43;
+        count=10;
+    } else if(!wcscmp(argv[2],L"session")){
         if(session_test(dll)) return 41;
         count=9;
     } else if(!wcscmp(argv[2],L"regression")){
