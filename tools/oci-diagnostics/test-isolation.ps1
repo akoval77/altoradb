@@ -1,11 +1,11 @@
 # Linux pwsh. Exercise the complete host flow with simulated Windows process / registry APIs.
-param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.7.0-windows-x86'),
+param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.8.0-windows-x86'),
       [string]$Control=(Join-Path $Bundle 'Test-AltoraIsolation.ps1'),
       [string]$ReportFile)
 $ErrorActionPreference='Stop'
 if ($env:OS -eq 'Windows_NT') {throw 'Use a Linux test environment'}
 $base=Join-Path ([IO.Path]::GetTempPath()) ('altora тест '+[guid]::NewGuid())
-$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.7.0-windows-x86'
+$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.8.0-windows-x86'
 $builds=Join-Path $base 'builds/windows'
 $runId='AltoraP0123456789abc'
 $reportText="Altora P0 | diagnostic 0.6.0 | GetProcAddress x86`nIDE local | attachOK=1 serverBound=1 sessionBegin=1 ALT-00002 returned=1`nEnd of test"
@@ -177,7 +177,7 @@ function Fake-Process($number) {
     Add-Member -InputObject $p -MemberType ScriptMethod -Name WaitForExit -Value {
         param($wait)
         if ($this.Id -eq 80) {$this.HasExited=$true; return $true}
-        if ($wait -eq 5000 -and $mode -eq 'late-stop') {
+        if ($wait -eq 20000 -and $mode -eq 'late-stop') {
             $this.HasExited=$true
             $this.ExitCode=74
         }
@@ -219,6 +219,7 @@ function Simulate-Start($info) {
         if ($info.EnvironmentVariables['ALTORA_OCI_LOCAL_SESSION'] -ne '1' -or
             $info.EnvironmentVariables['ALTORA_OCI_LOCAL_ATTACH'] -ne '1') {throw 'control flags'}
         $logs=@('CALL OCISessionBegin mode=0 rc=0','CALL OCISessionEnd mode=0 rc=0','CALL OCIServerDetach mode=0 rc=0')*2
+        $logs+=@('CALL OCIServerVersion type=3 bytes=64 rc=0','CALL OCIServerRelease type=8 bytes=64 rc=0')*2
         $logs+=@('CALL OCIHandleFree type=1 rc=0')*6
         if ($mode -eq 'bad-control') {$logs=@('not complete')}
         Put (Join-Path $logDir 'p0-80.log') $logs
@@ -236,6 +237,12 @@ function Simulate-Start($info) {
         elseif ($mode -in 'stop-stub','late-stop') {$event+='CALL_STOP OCIPStreamRead'}
         else {
             if ($mode -eq 'double') {$event+="CALL OCISessionBegin mode=0 rc=0`nCALL OCISessionEnd mode=0 rc=0`n"}
+            if ($mode -in 'lifecycle','multiple','unsafe') {$event+="CALL OCIServerVersion type=3 bytes=64 rc=0`n"}
+            if ($mode -eq 'multiple') {
+                $event+="CALL_ERROR OCIStmtPrepare`nCALL OCIAttrGet type=3 attr=99 rc=-1`nCALL_ERROR OCIStmtPrepare`n"
+            }
+            if ($mode -eq 'unsafe') {$event+="CALL_ERROR OCISECRET`nCALL OCIAttrGet SECRET`n"}
+            if ($mode -eq 'short') {$event+="CALL OCIServerRelease type=8 bytes=3 rc=1`n"}
             if ($mode -eq 'legacy') {$event+="CALL_ERROR oexec`n"}
             if ($mode -eq 'null-ref') {$event+="CALL_NULL_REF OCIRefIsNull`n"}
             $event+="CALL OCISessionEnd mode=0 rc=0`nCALL OCIServerDetach mode=0 rc=0"
@@ -287,9 +294,9 @@ $script:late=$false
         Remove-Item -LiteralPath $report[0].FullName
         Write-Host "PASS suite $mode"
     }
-    foreach ($mode in 'lifecycle','partial','bad-control','stop-stub','late-stop','legacy','null-ref','double') {
+    foreach ($mode in 'lifecycle','partial','bad-control','stop-stub','late-stop','legacy','null-ref','double','multiple','unsafe','short','no-version') {
         $trace=& $testFile -Lifecycle 6>&1 | Out-String
-        $report=@(Get-ChildItem $docs -Filter 'ALT-5-session*')
+        $report=@(Get-ChildItem $docs -Filter 'ALT-11-session*')
         if ($report.Count -ne 1) {throw 'lifecycle report count'}
         $log=Get-Content -LiteralPath $report[0].FullName -Raw
         if ($log -match 'NAME_PRIVATE|SECRET|altora тест|123456789abc|127\.0\.0\.1|altora/test') {throw 'leak'}
@@ -310,7 +317,12 @@ $script:late=$false
                 !$log.Contains("first unsupported or failed | $unsupported") -or
                 !$log.Contains("first after begin | $unsupported"))) {throw $trace}
             if ($mode -eq 'double' -and !$log.Contains('first after begin | OCISessionBegin')) {throw $trace}
-            if ($mode -eq 'lifecycle' -and !$log.Contains('PASS IDE')) {throw $trace}
+            if ($mode -eq 'lifecycle' -and (!$log.Contains('PASS IDE') -or !$log.Contains('complete=1 truncated=0'))) {throw $trace}
+            if ($mode -ne 'lifecycle' -and (!$log.Contains('PARTIAL IDE') -or $log.Contains('PASS IDE'))) {throw $trace}
+            if ($mode -eq 'multiple' -and ($log -notlike '*step 2 | CALL OCIServerVersion*step 3 | CALL_ERROR OCIStmtPrepare*step 4 | CALL OCIAttrGet*step 5 | CALL_ERROR OCIStmtPrepare*steps=7 failures=3 skipped=0*' -or
+                $log -notlike '*IDE attribute | type=3 attr=99*')) {throw $trace}
+            if ($mode -eq 'unsafe' -and !$log.Contains('skipped=2')) {throw $trace}
+            if ($mode -eq 'short' -and !$log.Contains('complete=0 truncated=1')) {throw $trace}
         }
         Remove-Item -LiteralPath $report[0].FullName
         Write-Host "PASS $mode"

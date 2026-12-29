@@ -13,7 +13,7 @@ int wmain(int argc,wchar_t **argv) {
     int count=0;
     if(!wcscmp(argv[2],L"lifecycle")){
         if(lifecycle_test(dll)) return 43;
-        count=10;
+        count=12;
     } else if(!wcscmp(argv[2],L"session")){
         if(session_test(dll)) return 41;
         count=9;

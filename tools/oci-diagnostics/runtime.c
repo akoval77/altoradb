@@ -329,6 +329,45 @@ static int copy_message(unsigned char *buf,uint32_t bytes,bool wide,const char *
     return n==length ? OK : ERROR_STATUS;
 }
 
+// The version describes the synthetic compatibility profile. OCIClientVersion
+// reports the adapter build independently. No server connection is made.
+static bool has_session(Handle *h) {
+    if (h->type==H_SVC)
+        return h->server && h->server->attached && h->session && h->session->owner==h;
+    for (Handle *svc=live;svc;svc=svc->next)
+        if (svc->type==H_SVC && svc->server==h && has_session(svc)) return true;
+    return false;
+}
+
+static int server_info(const char *name,void *context,void *error,unsigned char *buf,
+                       uint32_t bytes,uint8_t type,bool release,uint32_t *number) {
+    static const char banner[]="AltoraDB Release 19.0.0.0.0 - OCI compatibility test";
+    int rc=INVALID;
+    AcquireSRWLockExclusive(&registry);
+    Handle *h=validate(context,type,lookup(error,H_ERROR));
+    if (h && (type==H_SVC || type==H_SERVER)) {
+        rc=ERROR_STATUS;
+        if (has_session(h) && buf && bytes>=(h->wide ? 2u : 1u) && (!release || number)) {
+            // copy_message always terminates here. Truncation is success with info.
+            rc=copy_message(buf,bytes,h->wide,banner)==OK ? OK : 1;
+            if (release) *number=19u<<24;
+        }
+    }
+    ReleaseSRWLockExclusive(&registry);
+    trace_call("CALL %s type=%u bytes=%u rc=%d",name,(unsigned)type,bytes,rc);
+    return rc;
+}
+
+int __cdecl OCIServerVersion(void *context,void *error,unsigned char *buf,
+                             uint32_t bytes,uint8_t type) {
+    return server_info("OCIServerVersion",context,error,buf,bytes,type,false,NULL);
+}
+
+int __cdecl OCIServerRelease(void *context,void *error,unsigned char *buf,
+                             uint32_t bytes,uint8_t type,uint32_t *number) {
+    return server_info("OCIServerRelease",context,error,buf,bytes,type,true,number);
+}
+
 int __cdecl OCIErrorGet(void *p,uint32_t record,unsigned char *sqlstate,int32_t *code,
                         unsigned char *buf,uint32_t bytes,uint32_t type) {
     (void)sqlstate;

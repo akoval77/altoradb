@@ -6,7 +6,7 @@ import shutil
 import subprocess
 
 SRC = Path(__file__).resolve().parent
-OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.7.0-windows-x86'
+OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.8.0-windows-x86'
 CC = 'i686-w64-mingw32-gcc'
 FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Os', '-s', '-Wl,--no-insert-timestamp']
 
@@ -31,7 +31,8 @@ def build():
     lib = OUT / 'altora_oci_probe.dll'
     implemented = {'OCIEnvCreate','OCIEnvInit','OCIEnvNlsCreate','OCIHandleAlloc',
                    'OCIHandleFree','OCIServerAttach','OCIServerDetach','OCIAttrSet',
-                   'OCIAttrGet','OCISessionBegin','OCISessionEnd','OCIErrorGet','OCIClientVersion'}
+                   'OCIAttrGet','OCISessionBegin','OCISessionEnd','OCIErrorGet','OCIClientVersion',
+                   'OCIServerVersion','OCIServerRelease'}
     variants = {
         'PTR': ['OCIStringPtr','OCIRawPtr','OCIXmlDbInitXmlCtx'],
         'ZERO': ['OCIStringSize','OCIRawSize','OCIRefHexSize','OCICollMax'],
@@ -67,7 +68,9 @@ def build():
         if launcher.count(token)!=1:
             raise ValueError('Missing launcher checksum field')
         launcher=launcher.replace(token,hashlib.sha256(file.read_bytes()).hexdigest())
-    (OUT/'Test-AltoraIsolation.ps1').write_text(launcher)
+    if launcher.count('@EXPORTS@')!=1:
+        raise ValueError('Missing export list')
+    (OUT/'Test-AltoraIsolation.ps1').write_text(launcher.replace('@EXPORTS@',' '.join(api)))
     return bundle
 
 
