@@ -32,7 +32,9 @@ def build():
     implemented = {'OCIEnvCreate','OCIEnvInit','OCIEnvNlsCreate','OCIHandleAlloc',
                    'OCIHandleFree','OCIServerAttach','OCIServerDetach','OCIAttrSet',
                    'OCIAttrGet','OCISessionBegin','OCISessionEnd','OCIErrorGet','OCIClientVersion',
-                   'OCIServerVersion','OCIServerRelease'}
+                   'OCIServerVersion','OCIServerRelease','OCIDescriptorAlloc','OCIDescriptorFree',
+                   'OCIStmtPrepare','OCIBindByPos','OCIBindByName','OCIStmtExecute','OCIParamGet',
+                   'OCIDefineByPos','OCIStmtFetch','OCIStmtFetch2'}
     variants = {
         'PTR': ['OCIStringPtr','OCIRawPtr','OCIXmlDbInitXmlCtx'],
         'ZERO': ['OCIStringSize','OCIRawSize','OCIRefHexSize','OCICollMax'],
@@ -47,7 +49,7 @@ def build():
     (tmp/'stubs.inc').write_text(''.join(
         f"STUB_{kinds.get(name, 'STATUS')}({name})\n" for name in api if name not in implemented))
     subprocess.run([CC,*FLAGS,'-shared','-I',str(tmp),str(SRC/'probe.c'),str(SRC/'runtime.c'),
-                    str(exports),'-o',str(lib)],check=True)
+                    str(SRC/'altora_client.c'),str(exports),'-lws2_32','-o',str(lib)],check=True)
     bundle = [lib]
     shutil.copyfile(SRC/'oracle11g.txt',OUT/'oracle11g.txt')
     bundle.append(OUT/'oracle11g.txt')
