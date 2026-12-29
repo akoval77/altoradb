@@ -48,7 +48,7 @@ def build():
         raise ValueError('Invalid diagnostic variant mapping')
     (tmp/'stubs.inc').write_text(''.join(
         f"STUB_{kinds.get(name, 'STATUS')}({name})\n" for name in api if name not in implemented))
-    subprocess.run([CC,*FLAGS,'-shared','-I',str(tmp),str(SRC/'probe.c'),str(SRC/'runtime.c'),
+    subprocess.run([CC,*FLAGS,'-shared','-static-libgcc','-I',str(tmp),str(SRC/'probe.c'),str(SRC/'runtime.c'),
                     str(SRC/'altora_client.c'),str(exports),'-lws2_32','-o',str(lib)],check=True)
     server = SRC.parents[1] / 'server' / 'altorad'
     target = 'i686-pc-windows-gnu'
