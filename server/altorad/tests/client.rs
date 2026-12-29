@@ -300,3 +300,34 @@ fn sql_window_files_after_text_substitution() {
         }
     }
 }
+
+#[test]
+fn dual_service_queries_and_prepare_recovery() {
+    let server = Server::start();
+    let mut c = server.session();
+    assert_eq!(
+        c.prepare("select 1 from SYS.DUAL"),
+        b"\0\x01\0\0\0\x06EXPR_1\0\0\0\0"
+    );
+    assert_eq!(c.execute(&[]), [0]);
+    let fetch = b"F\x02\0\0\0";
+    let one = b"\0\x01\0\0\0\x01\0\0\0\0\0\0\0";
+    assert_eq!(c.call(fetch), one);
+    assert_eq!(
+        c.prepare("select count(*) from other.dual"),
+        b"\x01EXPECTED_DUAL"
+    );
+    assert_eq!(c.call(fetch), b"\x01NO_CURSOR");
+    assert_eq!(c.prepare("select count(*), 1 from dual"), b"\x01SYNTAX");
+    assert_eq!(c.execute(&[]), b"\x01NO_STATEMENT");
+    assert_eq!(
+        c.prepare("select /* :skip */ count ( * ) as n from sys.dual -- probe"),
+        b"\0\x01\0\0\0\x01N\0\0\0\0"
+    );
+    for _ in 0..2 {
+        assert_eq!(c.execute(&[]), [0]);
+        assert_eq!(c.call(fetch), one);
+        assert_eq!(c.call(fetch), b"\0\0\0\0\0");
+    }
+    c.close();
+}

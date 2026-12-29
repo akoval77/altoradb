@@ -137,8 +137,13 @@ def run():
             if '--offline' in args:
                 assert trace.count('reason=14 rc=-1') == 2
             if test == 'sql-check' and '--offline' not in args:
-                assert len(re.findall(r'CALL OCIStmtPrepare .* rc=0$', trace, re.M)) == 1
-                assert len(re.findall(r'CALL OCIStmtExecute .* rc=0$', trace, re.M)) == 2
+                extra = 0 if args else 2
+                assert len(re.findall(r'CALL OCIStmtPrepare .* rc=0$', trace, re.M)) == 1 + extra
+                assert len(re.findall(r'CALL OCIStmtExecute .* rc=0$', trace, re.M)) == 2 + extra
+                if not args:
+                    assert re.findall(r'CALL OCIDefineByPos .*pos=(.) dtype=4 bytes=8 mode=0 reason=0 rc=0$',
+                                      trace, re.M) == ['1', '2']
+                    assert 'kind=1 obj=1 func=17 reason=0 rc=0' in trace
                 assert 'rows=1 rc=100' in trace or 'rows=0 rc=100' in trace
             return result.stdout.splitlines()
 

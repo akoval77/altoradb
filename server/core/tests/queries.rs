@@ -137,3 +137,89 @@ fn reject_invalid_sql_and_recover() {
     }
     assert_eq!(stmt.execute(&[6]).unwrap().fetch(1).unwrap(), [[6]]);
 }
+
+#[test]
+fn qualified_dual_and_count_star() {
+    for (sql, column) in [
+        ("select 1 from SYS.DUAL", "EXPR_1"),
+        ("select count(*) from dual", "EXPR_1"),
+        ("SELECT COUNT(*) AS n FROM sys.dual", "N"),
+        (
+            "/* :ignored */ SeLeCt/**/CoUnT ( -- :x\r\n * ) total
+             from sys /* source */ . dual; -- done",
+            "TOTAL",
+        ),
+    ] {
+        let stmt = prepare(sql).unwrap();
+        assert_eq!(stmt.columns(), [column]);
+        assert!(stmt.params().is_empty());
+        for _ in 0..2 {
+            let mut cursor = stmt.execute(&[]).unwrap();
+            assert_eq!(cursor.fetch(2).unwrap(), [[1]]);
+            assert!(cursor.fetch(1).unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn count_is_local_to_each_union_branch() {
+    let stmt = prepare(
+        "select count(*) n from dual
+         union all select :x * 2 from sys.dual
+         union all select count(*) from sys.dual order by 1",
+    )
+    .unwrap();
+    assert_eq!(stmt.columns(), ["N"]);
+    assert_eq!(stmt.params(), ["X"]);
+    assert_eq!(
+        stmt.execute(&[4]).unwrap().fetch(3).unwrap(),
+        [[1], [1], [8]]
+    );
+    assert_eq!(
+        stmt.execute(&[-2]).unwrap().fetch(3).unwrap(),
+        [[-4], [1], [1]]
+    );
+}
+
+#[test]
+fn reject_unsupported_aggregates_sources_and_malformed_comments() {
+    for sql in [
+        "select count(*), 1 from dual",
+        "select :x, count(*) from dual",
+        "select count(*) from dual union all select 1, 2 from dual",
+        "select 1, 2 from dual union all select count(*) from dual",
+        "select count(*) + 1 from dual",
+        "select count(1) from dual",
+        "select count(:x) from dual",
+        "select count() from dual",
+        "select count(**) from dual",
+        "select count(*) from other.dual",
+        "select count(*) from sys.other",
+        "select count(*) from sys dual",
+        "select count(*) from sys..dual",
+        "select count(*) from sys.dual where 1 = 1",
+        "select count(*) from dual group by 1",
+        "select count(*) from dual /* unfinished",
+        "select co/**/unt(*) from dual",
+        "select 1 from sys.du/**/al",
+        "select 1 from dual -- comment\nselect 2 from dual",
+        "select 1 from dual /* \0 */",
+    ] {
+        assert!(prepare(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn prepare_codes_remain_specific() {
+    for (sql, code) in [
+        ("select count from dual", "UNKNOWN_NAME"),
+        ("select private_fixture from dual", "UNKNOWN_NAME"),
+        ("select 1 from private_fixture", "EXPECTED_DUAL"),
+        ("select 1 from other.dual", "EXPECTED_DUAL"),
+        ("select 1 from sys.other", "EXPECTED_DUAL"),
+        ("select )", "SYNTAX"),
+        ("select count(1) from dual", "SYNTAX"),
+    ] {
+        assert_eq!(prepare(sql).err().unwrap().code(), code);
+    }
+}

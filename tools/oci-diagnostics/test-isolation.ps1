@@ -1,11 +1,11 @@
 # Linux pwsh. Exercise the complete host flow with simulated Windows process / registry APIs.
-param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.10.0-windows-x86'),
+param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.11.0-windows-x86'),
       [string]$Control=(Join-Path $Bundle 'Test-AltoraIsolation.ps1'),
       [string]$ReportFile)
 $ErrorActionPreference='Stop'
 if ($env:OS -eq 'Windows_NT') {throw 'Use a Linux test environment'}
 $base=Join-Path ([IO.Path]::GetTempPath()) ('altora тест '+[guid]::NewGuid())
-$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.10.0-windows-x86'
+$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.11.0-windows-x86'
 $builds=Join-Path $base 'builds/windows'
 $runId='AltoraP0123456789abc'
 $reportText="Altora P0 | diagnostic 0.6.0 | GetProcAddress x86`nIDE local | attachOK=1 serverBound=1 sessionBegin=1 ALT-00002 returned=1`nEnd of test"

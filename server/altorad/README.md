@@ -10,6 +10,7 @@
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+cargo test --locked --release
 cargo run --release --locked -- --port 0
 ```
 
@@ -18,6 +19,8 @@ cargo run --release --locked -- --port 0
 Сервер слушает только TCP на `127.0.0.1`. Порт выбирает ОС при значении 0. Можно указать десятичный номер от 1 до 65535. После успешной привязки первая строка stdout имеет вид `READY 48271`, где 48271 — пример фактического номера порта. Подключите клиент к этому порту. Для остановки нажмите Ctrl+C.
 
 [Клиент на Rust](tests/client.rs) сам запускает процесс и подключается к нему. Для примера ALT-6 выполните `cargo test --locked --test client alt_6_execute_twice`. Клиент один раз готовит SELECT, передаёт 7 и затем −3, сверяет заголовки, все значения, размеры порций 2, 2, 1 и два чтения после конца данных. Отдельные тесты проверяют ошибки, обрыв соединения и одновременную работу двух клиентов.
+
+Тест `cargo test --locked --test client dual_service_queries_and_prepare_recovery` проверяет через TCP запросы `SELECT 1 FROM SYS.DUAL` и `SELECT COUNT(*) AS n FROM SYS.DUAL`, отказ для другой схемы и повторное выполнение в той же сессии. Это примеры для проверки сервера. Состав служебных запросов PL/SQL Developer пока не установлен.
 
 ## Протокол версии 1
 
