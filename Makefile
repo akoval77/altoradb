@@ -1,0 +1,29 @@
+TARGET := i686-pc-windows-gnu
+OUT := target/$(TARGET)/release
+DLL := $(OUT)/altora_oci_probe.dll
+EXE := $(OUT)/smoke-x86.exe
+ZIP := altoradb-oci-p0-0.1.0-windows-x86.zip
+
+.PHONY: check windows package
+
+windows:
+	cargo build --release --locked --target $(TARGET)
+	i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -s -o $(EXE) tests/smoke.c
+
+check: windows
+	cargo fmt --check
+	cargo clippy --locked --all-targets -- -D warnings
+	cargo test --locked
+	xvfb-run -a python3 tests/windows.py $(OUT)
+
+package: check
+	mkdir -p dist
+	rm -f dist/$(ZIP)
+	zip -j dist/$(ZIP) $(DLL) $(EXE) docs/oci/P0.md
+	cd dist && unzip -t $(ZIP) && sha256sum $(ZIP) > $(ZIP).sha256
+
+.PHONY: check-oci
+check-oci:
+	python3 -B tools/oci-diagnostics/build.py
+	xvfb-run -a python3 -B tools/oci-diagnostics/test.py
+	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -Release "$(CURDIR)/dist/altoradb-oci-p0-0.6.0-windows-x86"

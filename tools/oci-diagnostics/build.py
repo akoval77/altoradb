@@ -1,0 +1,69 @@
+"""Build a separate Win32 diagnostic, leaving the simple P0 DLL untouched."""
+import hashlib
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+SRC = Path(__file__).resolve().parent
+OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p0-0.6.0-windows-x86'
+CC = 'i686-w64-mingw32-gcc'
+FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Os', '-s', '-Wl,--no-insert-timestamp']
+
+
+def build():
+    api = [x for line in (SRC/'functions.txt').read_text().splitlines()
+           for x in line.split('#')[0].split()]
+    if len(set(api)) != len(api) or not all(re.fullmatch(r'OCI[A-Za-z0-9]+|o[a-z]+', x) for x in api):
+        raise ValueError('Invalid or duplicate export')
+    if len(set(n.lower() for n in api)) != len(api):
+        raise ValueError('Case collision in exports')
+    baseline = [line.split() for line in (SRC/'oracle11g.txt').read_text().splitlines()]
+    if (len(baseline) != 173 or len({n for _,n in baseline}) != 173
+            or [(s,n) for s,n in baseline if s != 'FOUND'] != [('NULL','OCIStmtGetNextResult')]
+            or any((name in api) != (status == 'FOUND') for status,name in baseline)):
+        raise ValueError('Unexpected Oracle 11g lookup matrix')
+    OUT.mkdir(parents=True, exist_ok=True)
+    tmp = SRC.parents[1] / 'target' / 'diagnostics'
+    tmp.mkdir(parents=True, exist_ok=True)
+    exports = tmp / 'probe.def'
+    exports.write_text('EXPORTS\n'+'\n'.join(api)+'\n')
+    lib = OUT / 'altora_oci_probe.dll'
+    implemented = {'OCIEnvCreate','OCIEnvInit','OCIEnvNlsCreate','OCIHandleAlloc',
+                   'OCIHandleFree','OCIServerAttach','OCIServerDetach','OCIAttrSet',
+                   'OCIAttrGet','OCISessionBegin','OCIErrorGet','OCIClientVersion'}
+    variants = {
+        'PTR': ['OCIStringPtr','OCIRawPtr','OCIXmlDbInitXmlCtx'],
+        'ZERO': ['OCIStringSize','OCIRawSize','OCIRefHexSize','OCICollMax'],
+        'REF': ['OCIRefIsNull'], 'VOID': ['OCIRefClear'],
+        'STOP': ['OCIPStreamFromXMLType','OCIPStreamRead','OCIPStreamClose',
+                 'ociepgoe','ociepmsg'],
+    }
+    kinds = {n:k for k,names in variants.items() for n in names}
+    if (not kinds.keys() <= set(api)-implemented or not implemented <= set(api)
+            or len(kinds) != sum(map(len,variants.values()))):
+        raise ValueError('Invalid diagnostic variant mapping')
+    (tmp/'stubs.inc').write_text(''.join(
+        f"STUB_{kinds.get(name, 'STATUS')}({name})\n" for name in api if name not in implemented))
+    subprocess.run([CC,*FLAGS,'-shared','-I',str(tmp),str(SRC/'probe.c'),str(SRC/'runtime.c'),
+                    str(exports),'-o',str(lib)],check=True)
+    bundle = [lib]
+    shutil.copyfile(SRC/'oracle11g.txt',OUT/'oracle11g.txt')
+    bundle.append(OUT/'oracle11g.txt')
+    shutil.copyfile(SRC/'functions.txt',OUT/'functions.txt')
+    print(len(api),'direct exports')
+    for dest, source in [('diag-check.exe','client.c'),('observe.exe','watcher.c'),('lookup-check.exe','lookup-check.c')]:
+        subprocess.run([CC,*FLAGS,'-municode',str(SRC/source),'-o',str(OUT/dest)],check=True)
+        bundle.append(OUT/dest)
+    bundle.append(OUT/'functions.txt')
+    # Only generated names go into the manifest. Old experimental files do not ship.
+    manifest=''.join(hashlib.sha256(f.read_bytes()).hexdigest()+'  '+f.name+'\n' for f in bundle)
+    (OUT/'SHA256SUMS').write_text(manifest)
+    if (SRC/'Diagnose.ps1').is_file():
+        stamp=hashlib.sha256(manifest.encode()).hexdigest()
+        (OUT/'Diagnose.ps1').write_text((SRC/'Diagnose.ps1').read_text().replace('@MANIFEST@',stamp))
+    return bundle
+
+
+if __name__ == '__main__':
+    build()

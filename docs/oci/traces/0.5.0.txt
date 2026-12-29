@@ -1,0 +1,15 @@
+CALL OCIEnvCreate mode=3 custom=0 wide=0 extra=0 rc=0
+CALL OCIHandleAlloc type=3 extra=0 rc=0
+CALL OCIHandleAlloc type=8 extra=0 rc=0
+CALL OCIHandleAlloc type=2 extra=0 rc=0
+CALL OCIHandleAlloc type=2 extra=0 rc=0
+CALL OCIHandleAlloc type=9 extra=0 rc=0
+CALL OCIServerAttach mode=0 rc=-1
+CALL OCIErrorGet type=2 record=1 bytes=0 rc=-1
+CALL OCIErrorGet type=2 record=1 bytes=4001 rc=0
+CALL OCIHandleFree type=8 rc=0
+CALL OCIHandleFree type=3 rc=0
+CALL OCIHandleFree type=2 rc=0
+CALL OCIHandleFree type=2 rc=0
+CALL OCIHandleFree type=9 rc=0
+CALL OCIHandleFree type=1 rc=0

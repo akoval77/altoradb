@@ -1,0 +1,16 @@
+/target/
+/dist/
+*.log
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+*.sqlite3
+__pycache__/
+*.pyc
+/reports/
+/Preferences/
+/builds/
