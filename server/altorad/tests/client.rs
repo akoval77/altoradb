@@ -1,0 +1,272 @@
+//! Клиент протокола v1. Все проверки идут через TCP и отдельный процесс altorad.
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+const BIN: &str = env!("CARGO_BIN_EXE_altorad");
+const SQL: &str = "select 1 as k, :delta + 10 as amount from dual
+    union all select 2, 20 from dual
+    union all select 3, 30 from dual
+    union all select 4, 40 from dual
+    union all select 5, 50 from dual
+    order by 1";
+
+struct Server {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Server {
+    fn start() -> Self {
+        let child = Command::new(BIN)
+            .args(["--port", "0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut server = Self { child, port: 0 };
+        let mut ready = String::new();
+        BufReader::new(server.child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        server.port = ready
+            .trim_end()
+            .strip_prefix("READY ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(server.port, 0);
+        server
+    }
+
+    fn connect(&self) -> Client {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
+        let timeout = Some(Duration::from_secs(5));
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
+        stream.set_nodelay(true).unwrap();
+        Client(stream)
+    }
+
+    fn session(&self) -> Client {
+        let mut client = self.connect();
+        assert_eq!(client.call(b"H\x01"), [0, 1]);
+        client
+    }
+}
+
+struct Client(TcpStream);
+
+impl Client {
+    fn read(&mut self) -> Vec<u8> {
+        let mut length = [0; 4];
+        self.0.read_exact(&mut length).unwrap();
+        let n = u32::from_le_bytes(length) as usize;
+        assert!((1..=1_048_576).contains(&n));
+        let mut data = vec![0; n];
+        self.0.read_exact(&mut data).unwrap();
+        data
+    }
+
+    fn call(&mut self, request: &[u8]) -> Vec<u8> {
+        self.0
+            .write_all(&(request.len() as u32).to_le_bytes())
+            .unwrap();
+        self.0.write_all(request).unwrap();
+        self.read()
+    }
+
+    fn prepare(&mut self, sql: &str) -> Vec<u8> {
+        self.call(format!("P{sql}").as_bytes())
+    }
+
+    fn execute(&mut self, values: &[i64]) -> Vec<u8> {
+        let mut request = vec![b'E'];
+        request.extend_from_slice(&(values.len() as u32).to_le_bytes());
+        for value in values {
+            request.extend_from_slice(&value.to_le_bytes());
+        }
+        self.call(&request)
+    }
+
+    fn fetch(&mut self, limit: u32, expected: &[[i64; 2]]) {
+        let mut request = vec![b'F'];
+        request.extend_from_slice(&limit.to_le_bytes());
+        let mut data = vec![0];
+        data.extend_from_slice(&(expected.len() as u32).to_le_bytes());
+        for value in expected.iter().flatten() {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(self.call(&request), data);
+    }
+
+    fn eof(&mut self) {
+        assert_eq!(self.0.read(&mut [0]).unwrap(), 0);
+    }
+
+    fn close(mut self) {
+        assert_eq!(self.call(b"C"), [0]);
+        self.eof();
+    }
+}
+
+#[test]
+fn alt_6_execute_twice() {
+    let server = Server::start();
+    let mut client = server.session();
+    assert_eq!(
+        client.prepare(SQL),
+        b"\0\x02\0\0\0\x01K\x06AMOUNT\x01\0\0\0\x05DELTA"
+    );
+    for delta in [7, -3] {
+        assert_eq!(client.execute(&[delta]), [0]);
+        client.fetch(2, &[[1, 10 + delta], [2, 20]]);
+        client.fetch(2, &[[3, 30], [4, 40]]);
+        client.fetch(2, &[[5, 50]]);
+        client.fetch(2, &[]);
+        client.fetch(1, &[]);
+    }
+    client.close();
+}
+
+#[test]
+fn independent_cursors_and_early_restart() {
+    let server = Server::start();
+    let mut a = server.session();
+    assert_eq!(a.prepare(SQL)[0], 0);
+    assert_eq!(a.execute(&[1]), [0]);
+    a.fetch(1, &[[1, 11]]);
+
+    let mut b = server.session();
+    assert_eq!(b.call(b"F\x01\0\0\0"), b"\x01NO_CURSOR");
+    assert_eq!(b.execute(&[1]), b"\x01NO_STATEMENT");
+    assert_eq!(b.prepare(SQL)[0], 0);
+    assert_eq!(b.execute(&[12]), [0]);
+    b.fetch(1, &[[1, 22]]);
+    a.fetch(2, &[[2, 20], [3, 30]]);
+    assert_eq!(a.execute(&[-15]), [0]);
+    a.fetch(1, &[[1, -5]]);
+    drop(a);
+    b.fetch(5, &[[2, 20], [3, 30], [4, 40], [5, 50]]);
+    b.close();
+}
+
+#[test]
+fn ordered_binds_and_duplicates() {
+    let server = Server::start();
+    let mut c = server.session();
+    let sql = "select 3 as id, :base - :n as total from dual
+        union all select 2, 20 from dual union all select 1, :BASE from dual
+        union all select 2, 20 from dual order by 1";
+    assert_eq!(
+        c.prepare(sql),
+        b"\0\x02\0\0\0\x02ID\x05TOTAL\x02\0\0\0\x04BASE\x01N"
+    );
+    assert_eq!(c.execute(&[31, -6]), [0]);
+    c.fetch(1024, &[[1, 31], [2, 20], [2, 20], [3, 37]]);
+    assert_eq!(c.prepare("select :a as a, :b as b from dual")[0], 0);
+    assert_eq!(c.execute(&[i64::MIN, i64::MAX]), [0]);
+    c.fetch(1, &[[i64::MIN, i64::MAX]]);
+    c.close();
+}
+
+#[test]
+fn errors_do_not_expose_stale_results() {
+    let server = Server::start();
+    let mut c = server.session();
+    assert_eq!(c.prepare(SQL)[0], 0);
+    assert_eq!(c.execute(&[1]), [0]);
+    assert_eq!(c.execute(&[]), b"\x01BIND_COUNT");
+    assert_eq!(c.call(b"F\x01\0\0\0"), b"\x01NO_CURSOR");
+    assert_eq!(c.execute(&[i64::MAX]), b"\x01NUMERIC_OVERFLOW");
+    assert_eq!(c.execute(&[1]), [0]);
+    assert_eq!(c.prepare("select from")[0], 1);
+    assert_eq!(c.execute(&[1]), b"\x01NO_STATEMENT");
+    assert_eq!(c.call(b"F\x01\0\0\0"), b"\x01NO_CURSOR");
+    assert_eq!(c.prepare("select 42 as id, -3 as n from dual")[0], 0);
+    assert_eq!(c.execute(&[]), [0]);
+    assert_eq!(c.call(b"F\0\0\0\0"), b"\x01FETCH_LIMIT");
+    assert_eq!(c.call(b"F\x01\x04\0\0"), b"\x01FETCH_LIMIT");
+    assert_eq!(c.call(b"F\x01\0\0\0\0"), b"\x01BAD_REQUEST");
+    c.fetch(1, &[[42, -3]]);
+    c.close();
+}
+
+#[test]
+fn protocol_errors_are_recoverable_inside_valid_frames() {
+    let server = Server::start();
+    let mut c = server.connect();
+    assert_eq!(c.prepare(SQL), b"\x01HANDSHAKE_REQUIRED");
+    assert_eq!(c.call(b"H\x02"), b"\x01BAD_VERSION");
+    assert_eq!(c.call(b"H\x01\0"), b"\x01BAD_VERSION");
+    assert_eq!(c.call(b"H\x01"), [0, 1]);
+    assert_eq!(c.call(b"H\x01"), b"\x01ALREADY_OPEN");
+    assert_eq!(c.call(b"Z"), b"\x01UNKNOWN_OPCODE");
+    assert_eq!(c.call(b"C\0"), b"\x01BAD_REQUEST");
+    assert_eq!(c.call(b"P\xff"), b"\x01BAD_ENCODING");
+    assert_eq!(c.prepare(&" ".repeat(65_537)), b"\x01SQL_LENGTH");
+    assert_eq!(c.prepare(SQL)[0], 0);
+    for bad in [
+        b"E".as_slice(),
+        b"E\xff\xff\xff\xff",
+        b"E\x01\0\0\0",
+        b"E\0\0\0\0\0",
+    ] {
+        assert_eq!(c.call(bad), b"\x01BAD_REQUEST");
+    }
+    assert_eq!(c.execute(&[7]), [0]);
+    c.fetch(1, &[[1, 17]]);
+    c.close();
+}
+
+#[test]
+fn malformed_frames_and_abrupt_disconnect() {
+    let server = Server::start();
+    for n in [0u32, 1_048_577, u32::MAX] {
+        let mut c = server.connect();
+        c.0.write_all(&n.to_le_bytes()).unwrap();
+        assert_eq!(c.read(), b"\x01FRAME_SIZE");
+        c.eof();
+    }
+    for truncated in [b"\x02\0".as_slice(), b"\x02\0\0\0H"] {
+        let mut c = server.connect();
+        c.0.write_all(truncated).unwrap();
+        c.0.shutdown(Shutdown::Write).unwrap();
+        c.eof();
+    }
+    server.session().close();
+}
+
+#[test]
+fn active_session_limit() {
+    let server = Server::start();
+    let clients: Vec<_> = (0..32).map(|_| server.session()).collect();
+    server.connect().eof();
+    for c in clients {
+        c.close();
+    }
+    server.session().close();
+}
+
+#[test]
+fn invalid_arguments_fail_before_listening() {
+    for args in [
+        vec![],
+        vec!["--port"],
+        vec!["--port", "65536"],
+        vec!["--port", "+5"],
+        vec!["--port", "0", "extra"],
+        vec!["--host", "0.0.0.0"],
+    ] {
+        let output = Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+}
