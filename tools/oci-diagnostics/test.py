@@ -50,7 +50,7 @@ def run():
     assert len(api) == 228
     pe = subprocess.check_output(['i686-w64-mingw32-objdump','-p',OUT/'altora_oci_probe.dll'],text=True)
     assert 'file format pei-i386' in pe
-    assert set(re.findall(r'DLL Name: (\S+)',pe.lower(),re.I)) == {'kernel32.dll','msvcrt.dll'}
+    assert set(re.findall(r'DLL Name: (\S+)',pe.lower(),re.I)) == {'kernel32.dll','msvcrt.dll','ws2_32.dll'}
     assert set(re.findall(r'^\s*\[\s*\d+\] (\w+)$',pe,re.M)) == set(api)
     assert 'Forwarder RVA' not in pe
     with tempfile.TemporaryDirectory(prefix='Altora test ') as tmp:
@@ -62,6 +62,7 @@ def run():
         env=dict(os.environ,ALTORA_OCI_PROBE_DIR=tempw)
         env.pop('ALTORA_OCI_LOCAL_ATTACH',None)
         env.pop('ALTORA_OCI_LOCAL_SESSION',None)
+        env.pop('ALTORA_OCI_TEST_PORT',None)
         ref=[row.split() for row in (SRC/'oracle11g.txt').read_text().splitlines()]
         assert len(ref)==173
         (work/'requests.txt').write_text(''.join(name+'\n' for _,name in ref))

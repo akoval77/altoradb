@@ -1,36 +1,113 @@
-// Win32 OCI subset for the offline connection test. All state is local
-// to this module. Local attach simulates a state change without opening a socket.
+// Win32 OCI subset for synthetic login and optional loopback queries.
+// Attach and login never perform I/O or forward credentials.
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
+#include <stdio.h>
+#include "altora_client.h"
 
 void trace_call(const char *format, ...) __attribute__((format(printf,1,2)));
 
 enum { OK=0, ERROR_STATUS=-1, INVALID=-2, OCI_NO_DATA=100 };
 enum { H_ENV=1, H_ERROR=2, H_SVC=3, H_STMT=4, H_BIND=5, H_DEFINE=6,
-       H_DESCRIBE=7, H_SERVER=8, H_SESSION=9, H_TRANS=10 };
+       H_DESCRIBE=7, H_SERVER=8, H_SESSION=9, H_TRANS=10, D_PARAM=53 };
+enum { SQLT_NUM=2, SQLT_INT=3, FETCH_NEXT=2, NATIVE_SYNTAX=1 };
+enum { ATTR_DATA_SIZE=1, ATTR_DATA_TYPE=2, ATTR_NAME=4, ATTR_PRECISION=5,
+       ATTR_SCALE=6, ATTR_IS_NULL=7, ATTR_ROW_COUNT=9, ATTR_PARAM_COUNT=18,
+       ATTR_STMT_TYPE=24, ATTR_BIND_COUNT=190, ATTR_ROWS_FETCHED=197 };
 enum { UTF16_MODE=0x4000, UTF16_CHARSET=1000 };
 enum { ATTR_SERVER=6, ATTR_SESSION=7, ATTR_USERNAME=22, ATTR_PASSWORD=23 };
-enum { NO_ERROR_CODE=0, ATTACH_FAILED=1, SESSION_UNAVAILABLE=2 };
+enum { NO_ERROR_CODE=0, ATTACH_FAILED=1, SESSION_UNAVAILABLE=2,
+       UNSUPPORTED=3, BAD_STATE=4, BAD_BIND=5, BAD_DEFINE=6, QUERY_FAILED=7,
+       OUT_OF_RANGE=8, OUT_OF_MEMORY=9 };
 static const char attach_message[]="ALT-00001: Welcome to AltoraDB. Server is not running.";
 static const char session_message[]="ALT-00002: AltoraDB local attach succeeded. Sessions are not available.";
+
+typedef struct {
+    void *data;
+    int16_t *indicator;
+    uint16_t *length,*rcode;
+} Buffer;
+
+typedef struct Query {
+    struct Query *next;
+    AltoraClient *client;
+    AltoraMeta meta;
+    struct Handle *binds[32],*defines[32];
+    uint32_t total,fetched;
+    bool executed,eof;
+} Query;
 
 typedef struct Handle {
     struct Handle *next, *env, *server, *session;
     uint32_t type;
-    // SESSION.owner is non-NULL only during a successful synthetic login.
-    struct Handle *owner;
-    bool wide, local_attach, local_session, attached;
+    // SESSION and prepared STMT refer to their active SVC. PARAM, BIND
+    // and DEFINE belong to a statement and expire on reprepare.
+    struct Handle *owner,*parent;
+    Query *query;
+    Buffer buffer;
+    uint32_t id,execution,name_bytes,pending;
+    uint16_t port;
+    bool wide, local_attach, local_session, attached, test_user, busy;
     uint8_t error_code;
+    const char *reason;
 } Handle;
 
 // Validate by registry membership before accessing foreign handle values.
 // Hold the registry lock across validation and use, including parent teardown.
 static SRWLOCK registry=SRWLOCK_INIT;
 static Handle *live;
+static uint32_t session_id,statement_id;
+static Query *retired;
+
+// Queue under the lock. Dispose after unlocking, including when a service
+// loses several prepared statements at once.
+static void retire(Handle *stmt) {
+    if (stmt->query) {
+        stmt->query->next=retired;
+        retired=stmt->query;
+        stmt->query=NULL;
+    }
+    stmt->owner=NULL;
+}
+
+static void dispose(Query *list,bool unload) {
+    while (list) {
+        Query *next=list->next;
+        // Winsock must not be called under loader lock. Applications must
+        // free the environment before unloading a connected adapter.
+        if (!unload && list->client) altora_close(list->client);
+        HeapFree(GetProcessHeap(),0,list);
+        list=next;
+    }
+}
+
+static void unlock(void) {
+    Query *list=retired;
+    retired=NULL;
+    ReleaseSRWLockExclusive(&registry);
+    dispose(list,false);
+}
+
+static int fail(Handle *err,uint8_t code) {
+    err->error_code=code;
+    return ERROR_STATUS;
+}
+
+static void reset_query(Handle *stmt) {
+    Handle **slot=&live;
+    while (*slot && *slot!=stmt) {
+        Handle *h=*slot;
+        if (h->parent==stmt) {
+            *slot=h->next;
+            HeapFree(GetProcessHeap(),0,h);
+        } else slot=&h->next;
+    }
+    retire(stmt);
+}
 
 static Handle *lookup(const void *p,uint32_t type) {
     for (Handle *h=live;h;h=h->next)
@@ -55,7 +132,13 @@ static int create(Handle *env,uint32_t type,size_t extra,void **user,void **out,
 // All state transitions run under the registry lock. Binding a SESSION
 // before login (as the IDE does) does not by itself create an active login.
 static void clear_login(Handle *svc) {
-    if (svc->session && svc->session->owner==svc) svc->session->owner=NULL;
+    if (svc->session && svc->session->owner==svc) {
+        for (Handle *h=live;h;h=h->next)
+            if (h->type==H_STMT && h->env==svc->env && h->query &&
+                (!h->owner || h->owner==svc)) reset_query(h);
+        svc->session->owner=NULL;
+        svc->id=0;
+    }
     svc->session=NULL;
 }
 
@@ -78,8 +161,9 @@ static void release(Handle *owner) {
     Handle **slot=&live;
     while (*slot) {
         Handle *h=*slot;
-        if (!owner || h==owner || h->env==owner) {
+        if (!owner || h==owner || h->env==owner || h->parent==owner) {
             bool done=h==owner;
+            if (h->type==H_STMT) retire(h);
             *slot=h->next;
             HeapFree(GetProcessHeap(),0,h);
             if (done) break;
@@ -88,7 +172,11 @@ static void release(Handle *owner) {
 }
 
 // Explicit unload only, after the caller has stopped using the DLL.
-void discard_handles(void) { release(NULL); }
+void discard_handles(void) {
+    release(NULL);
+    dispose(retired,true);
+    retired=NULL;
+}
 
 typedef void *(__cdecl *Alloc)(void *,size_t);
 typedef void *(__cdecl *Resize)(void *,void *,size_t);
@@ -107,6 +195,7 @@ static int environment(const char *fn,void **out,uint32_t mode,bool custom,
         env->local_attach=n==1 && flag[0]==L'1';
         n=GetEnvironmentVariableW(L"ALTORA_OCI_LOCAL_SESSION",flag,ARRAYSIZE(flag));
         env->local_session=env->local_attach && n==1 && flag[0]==L'1';
+        if (env->local_session) env->port=altora_port();
     }
     ReleaseSRWLockExclusive(&registry);
     trace_call("CALL %s mode=%u custom=%u wide=%u extra=%u rc=%d",fn,mode,
@@ -152,9 +241,15 @@ int __cdecl OCIHandleAlloc(const void *parent,void **out,uint32_t type,size_t ex
 int __cdecl OCIHandleFree(void *p,uint32_t type) {
     AcquireSRWLockExclusive(&registry);
     Handle *h=lookup(p,type);
-    int rc=h ? OK : INVALID;
-    if (h) release(h);
-    ReleaseSRWLockExclusive(&registry);
+    int rc=INVALID;
+    if (h && type!=D_PARAM && type!=H_BIND && type!=H_DEFINE) {
+        rc=ERROR_STATUS;
+        if (!h->busy && (!h->env->pending || type==H_ERROR || type==H_STMT)) {
+            release(h);
+            rc=OK;
+        }
+    }
+    unlock();
     trace_call("CALL OCIHandleFree type=%u rc=%d",type,rc);
     return rc;
 }
@@ -162,8 +257,9 @@ int __cdecl OCIHandleFree(void *p,uint32_t type) {
 // Called under the exclusive lock. Each operation replaces the diagnostic on
 // its own error handle, even on a retry with an invalid subject.
 static Handle *validate(const void *subject,uint32_t type,Handle *err) {
-    if (!err) return NULL;
+    if (!err || err->busy) return NULL;
     err->error_code=NO_ERROR_CODE;
+    err->reason=NULL;
     Handle *h=lookup(subject,type);
     return h && h->env==err->env ? h : NULL;
 }
@@ -184,38 +280,62 @@ int __cdecl OCIServerAttach(void *server,void *error,const unsigned char *target
     Handle *err=lookup(error,H_ERROR);
     Handle *srv=validate(server,H_SERVER,err);
     int rc=INVALID;
-    if (srv) {
+    if (srv && srv->env->port && mode) rc=fail(err,UNSUPPORTED);
+    else if (srv && srv->env->pending) rc=fail(err,BAD_STATE);
+    else if (srv) {
         if (srv->attached) unlink_handle(srv);
         srv->attached=local_target(srv->env,target,length);
         if (!srv->attached) err->error_code=ATTACH_FAILED;
         rc=srv->attached ? OK : ERROR_STATUS;
     }
-    ReleaseSRWLockExclusive(&registry);
+    unlock();
     trace_call("CALL OCIServerAttach mode=%u rc=%d",mode,rc);
     return rc;
 }
 
 int __cdecl OCIServerDetach(void *server,void *error,uint32_t mode) {
     AcquireSRWLockExclusive(&registry);
-    Handle *srv=validate(server,H_SERVER,lookup(error,H_ERROR));
+    Handle *err=lookup(error,H_ERROR);
+    Handle *srv=validate(server,H_SERVER,err);
     int rc=INVALID;
-    if (srv) {
+    if (srv && srv->env->port && mode) rc=fail(err,UNSUPPORTED);
+    else if (srv && srv->env->pending) rc=fail(err,BAD_STATE);
+    else if (srv) {
         rc=ERROR_STATUS;
         if (srv->attached) {
             srv->attached=false;
             unlink_handle(srv);
             rc=OK;
-        }
+        } else if (srv->env->port) fail(err,BAD_STATE);
     }
-    ReleaseSRWLockExclusive(&registry);
+    unlock();
     trace_call("CALL OCIServerDetach mode=%u rc=%d",mode,rc);
     return rc;
 }
 
-static int set_attribute(Handle *h,uint32_t attr,void *value) {
+// Narrow SQL and names are ASCII. The UTF-16 profile uses byte lengths.
+static bool ascii_text(const unsigned char *text,uint32_t bytes,bool wide,char *dest) {
+    if (!text || !bytes || (wide && bytes%2)) return false;
+    for (uint32_t i=0;i<bytes;i+=wide ? 2 : 1) {
+        if (!text[i] || text[i]>127 || (wide && text[i+1])) return false;
+        *dest++=(char)text[i];
+    }
+    *dest=0;
+    return true;
+}
+
+static int set_attribute(Handle *h,uint32_t attr,void *value,uint32_t size) {
     if (!h) return INVALID;
     if (h->type==H_SESSION && (attr==ATTR_USERNAME || attr==ATTR_PASSWORD)) {
-        // Accept the identifier only. Never inspect or keep value.
+        // Offline mode never dereferences credentials. With a port, remember
+        // only whether the synthetic identifier matched. Never read a password.
+        if (attr==ATTR_USERNAME && h->env->port) {
+            char user[7];
+            if (h->owner) return ERROR_STATUS;
+            h->test_user=size==(h->wide ? 12u : 6u) &&
+                ascii_text(value,size,h->wide,user) && !_stricmp(user,"altora");
+            return h->test_user ? OK : ERROR_STATUS;
+        }
         return h->env->local_attach ? OK : ERROR_STATUS;
     }
     if (h->type!=H_SVC || (attr!=ATTR_SERVER && attr!=ATTR_SESSION)) return ERROR_STATUS;
@@ -237,33 +357,118 @@ static int set_attribute(Handle *h,uint32_t attr,void *value) {
 
 int __cdecl OCIAttrSet(void *target,uint32_t type,void *value,uint32_t size,
                       uint32_t attr,void *error) {
-    (void)size;
     AcquireSRWLockExclusive(&registry);
-    Handle *h=validate(target,type,lookup(error,H_ERROR));
-    int rc=set_attribute(h,attr,value);
-    ReleaseSRWLockExclusive(&registry);
+    Handle *err=lookup(error,H_ERROR);
+    Handle *h=validate(target,type,err);
+    int rc=set_attribute(h,attr,value,size);
+    if (rc==ERROR_STATUS && (type==H_STMT || type==D_PARAM || h->env->port))
+        fail(err,UNSUPPORTED);
+    unlock();
     trace_call("CALL OCIAttrSet type=%u attr=%u rc=%d",type,attr,rc);
     return rc;
+}
+
+typedef struct { uint32_t session,stmt,execution; } Event;
+
+static Event event(Handle *stmt) {
+    return (Event){stmt && stmt->owner ? stmt->owner->id : 0,
+                   stmt ? stmt->id : 0,stmt ? stmt->execution : 0};
+}
+
+static int finish_call(const char *name,Handle *stmt,uint32_t rows,int rc) {
+    Event e=event(stmt);
+    unlock();
+    trace_call("CALL %s session=%u stmt=%u exec=%u rows=%u rc=%d",name,
+               e.session,e.stmt,e.execution,rows,rc);
+    return rc;
+}
+
+static int get_attribute(Handle *h,void *value,uint32_t *size,uint32_t attr,Handle *err) {
+    if (!value) return fail(err,UNSUPPORTED);
+    uint32_t number=0,bytes=0;
+    if (h->type==H_SVC && (attr==ATTR_SERVER || attr==ATTR_SESSION)) {
+        Handle *child=attr==ATTR_SERVER ? h->server : h->session;
+        if (!child) return h->env->port ? fail(err,BAD_STATE) : ERROR_STATUS;
+        memcpy(value,&child,sizeof(child));
+        if (size) *size=sizeof(child);
+        return OK;
+    }
+    if (h->type==H_STMT) {
+        Query *q=h->query;
+        if (h->busy) return fail(err,BAD_STATE);
+        bytes=sizeof(uint32_t);
+        if (attr==ATTR_ROW_COUNT) number=q ? q->total : 0;
+        else if (attr==ATTR_ROWS_FETCHED) number=q ? q->fetched : 0;
+        else if (!q) return fail(err,BAD_STATE);
+        else if (attr==ATTR_PARAM_COUNT) number=q->meta.ncols;
+        else if (attr==ATTR_BIND_COUNT) number=q->meta.nparams;
+        else if (attr==ATTR_STMT_TYPE) { number=1; bytes=sizeof(uint16_t); }
+        else return fail(err,UNSUPPORTED);
+    } else if (h->type==D_PARAM) {
+        if (!h->parent) return fail(err,BAD_STATE);
+        // Implicit describe reports NUMBER(19,0) independent of the requested
+        // external buffer conversion. Column names live with their descriptor.
+        switch (attr) {
+        case ATTR_NAME: {
+            void *name=h+1;
+            memcpy(value,&name,sizeof(name));
+            if (size) *size=h->name_bytes;
+            return OK;
+        }
+        case ATTR_DATA_SIZE: number=22; bytes=2; break;
+        case ATTR_DATA_TYPE: number=SQLT_NUM; bytes=2; break;
+        case ATTR_PRECISION: number=19; bytes=2; break;
+        case ATTR_SCALE: case ATTR_IS_NULL: number=0; bytes=1; break;
+        default: return fail(err,UNSUPPORTED);
+        }
+    } else return fail(err,UNSUPPORTED);
+    // This adapter is specific to little-endian x86.
+    memcpy(value,&number,bytes);
+    if (size) *size=bytes;
+    return OK;
 }
 
 int __cdecl OCIAttrGet(const void *target,uint32_t type,void *value,uint32_t *size,
                       uint32_t attr,void *error) {
     AcquireSRWLockExclusive(&registry);
-    Handle *h=validate(target,type,lookup(error,H_ERROR));
+    Handle *err=lookup(error,H_ERROR);
+    Handle *h=validate(target,type,err);
+    int rc=h ? get_attribute(h,value,size,attr,err) : INVALID;
+    Event e=event(h && type==D_PARAM ? h->parent : h);
+    ReleaseSRWLockExclusive(&registry);
+    if (type==H_STMT || type==D_PARAM)
+        trace_call("CALL OCIAttrGet type=%u attr=%u session=%u stmt=%u exec=%u rows=0 rc=%d",
+                   type,attr,e.session,e.stmt,e.execution,rc);
+    else trace_call("CALL OCIAttrGet type=%u attr=%u rc=%d",type,attr,rc);
+    return rc;
+}
+
+int __cdecl OCIDescriptorAlloc(const void *parent,void **out,uint32_t type,size_t extra,void **user) {
+    if (out) *out=NULL;
+    if (user) *user=NULL;
+    AcquireSRWLockExclusive(&registry);
+    Handle *env=lookup(parent,H_ENV);
     int rc=INVALID;
-    if (h) {
-        rc=ERROR_STATUS;
-        if (type==H_SVC && value && (attr==ATTR_SERVER || attr==ATTR_SESSION)) {
-            Handle *child=attr==ATTR_SERVER ? h->server : h->session;
-            if (child) {
-                memcpy(value,&child,sizeof(child));
-                if (size) *size=sizeof(child);
-                rc=OK;
-            }
+    if (env) {
+        env->error_code=NO_ERROR_CODE;
+        if (type!=D_PARAM) rc=fail(env,UNSUPPORTED);
+        else {
+            rc=create(env,type,extra,user,out,false);
+            if (rc!=OK) fail(env,OUT_OF_MEMORY);
         }
     }
     ReleaseSRWLockExclusive(&registry);
-    trace_call("CALL OCIAttrGet type=%u attr=%u rc=%d",type,attr,rc);
+    trace_call("CALL OCIDescriptorAlloc type=%u rc=%d",type,rc);
+    return rc;
+}
+
+int __cdecl OCIDescriptorFree(void *descriptor,uint32_t type) {
+    AcquireSRWLockExclusive(&registry);
+    Handle *h=type==D_PARAM ? lookup(descriptor,type) : NULL;
+    int rc=h ? OK : INVALID;
+    if (h) release(h);
+    ReleaseSRWLockExclusive(&registry);
+    trace_call("CALL OCIDescriptorFree type=%u rc=%d",type,rc);
     return rc;
 }
 
@@ -276,7 +481,9 @@ int __cdecl OCISessionBegin(void *service,void *error,void *session,
     int rc=INVALID;
     if (svc && usr && usr->env==svc->env) {
         rc=ERROR_STATUS;
-        if (svc->server && svc->server->attached) {
+        if (svc->env->port && (credentials!=1 || mode)) fail(err,UNSUPPORTED);
+        else if (svc->env->port && !usr->test_user) fail(err,BAD_STATE);
+        else if (svc->server && svc->server->attached) {
             if (!svc->env->local_session) err->error_code=SESSION_UNAVAILABLE;
             else if (credentials==1 && mode==0 && !usr->owner &&
                      (!svc->session || svc->session==usr)) {
@@ -288,30 +495,40 @@ int __cdecl OCISessionBegin(void *service,void *error,void *session,
                 if (!shared) {
                     usr->owner=svc;
                     svc->session=usr;
+                    svc->id=++session_id;
                     rc=OK;
                 }
             }
         }
     }
+    bool network=svc && svc->env->port;
+    uint32_t id=svc ? svc->id : 0;
+    if (network && rc==ERROR_STATUS && !err->error_code) fail(err,BAD_STATE);
     ReleaseSRWLockExclusive(&registry);
-    trace_call("CALL OCISessionBegin mode=%u rc=%d",mode,rc);
+    if (network) trace_call("CALL OCISessionBegin mode=%u session=%u rc=%d",mode,id,rc);
+    else trace_call("CALL OCISessionBegin mode=%u rc=%d",mode,rc);
     return rc;
 }
 
 int __cdecl OCISessionEnd(void *service,void *error,void *session,uint32_t mode) {
     AcquireSRWLockExclusive(&registry);
-    Handle *svc=validate(service,H_SVC,lookup(error,H_ERROR));
+    Handle *err=lookup(error,H_ERROR);
+    Handle *svc=validate(service,H_SVC,err);
     Handle *usr=lookup(session,H_SESSION);
     int rc=INVALID;
+    bool network=svc && svc->env->port;
+    uint32_t id=svc ? svc->id : 0;
     if (svc && usr && usr->env==svc->env) {
         rc=ERROR_STATUS;
-        if (mode==0 && svc->session==usr && usr->owner==svc) {
+        if (network && mode) fail(err,UNSUPPORTED);
+        else if (!svc->env->pending && mode==0 && svc->session==usr && usr->owner==svc) {
             clear_login(svc);
             rc=OK;
-        }
+        } else if (network) fail(err,BAD_STATE);
     }
-    ReleaseSRWLockExclusive(&registry);
-    trace_call("CALL OCISessionEnd mode=%u rc=%d",mode,rc);
+    unlock();
+    if (network) trace_call("CALL OCISessionEnd mode=%u session=%u rc=%d",mode,id,rc);
+    else trace_call("CALL OCISessionEnd mode=%u rc=%d",mode,rc);
     return rc;
 }
 
@@ -344,14 +561,15 @@ static int server_info(const char *name,void *context,void *error,unsigned char 
     static const char banner[]="AltoraDB Release 19.0.0.0.0 - OCI compatibility test";
     int rc=INVALID;
     AcquireSRWLockExclusive(&registry);
-    Handle *h=validate(context,type,lookup(error,H_ERROR));
+    Handle *err=lookup(error,H_ERROR);
+    Handle *h=validate(context,type,err);
     if (h && (type==H_SVC || type==H_SERVER)) {
         rc=ERROR_STATUS;
         if (has_session(h) && buf && bytes>=(h->wide ? 2u : 1u) && (!release || number)) {
             // copy_message always terminates here. Truncation is success with info.
             rc=copy_message(buf,bytes,h->wide,banner)==OK ? OK : 1;
             if (release) *number=19u<<24;
-        }
+        } else if (h->env->port) fail(err,BAD_STATE);
     }
     ReleaseSRWLockExclusive(&registry);
     trace_call("CALL %s type=%u bytes=%u rc=%d",name,(unsigned)type,bytes,rc);
@@ -371,7 +589,15 @@ int __cdecl OCIServerRelease(void *context,void *error,unsigned char *buf,
 int __cdecl OCIErrorGet(void *p,uint32_t record,unsigned char *sqlstate,int32_t *code,
                         unsigned char *buf,uint32_t bytes,uint32_t type) {
     (void)sqlstate;
-    bool session_error=false;
+    static const char *const messages[]={NULL,attach_message,session_message,
+        "ALT-00003: Unsupported OCI operation or argument.",
+        "ALT-00004: Invalid or busy statement, session or loopback configuration.",
+        "ALT-00005: Bind each input as a non-null signed 32-bit integer.",
+        "ALT-00006: Define each output as a signed 32-bit integer.",
+        "ALT-00007: Query failed.",
+        "ALT-00008: Result exceeds signed 32-bit range.",
+        "ALT-00009: Allocation failed."};
+    unsigned diagnostic=0;
     AcquireSRWLockShared(&registry);
     Handle *h=(type==H_ERROR || type==H_ENV) ? lookup(p,type) : NULL;
     int rc=INVALID;
@@ -380,14 +606,290 @@ int __cdecl OCIErrorGet(void *p,uint32_t record,unsigned char *sqlstate,int32_t 
         else if (record!=1 || !h->error_code) rc=OCI_NO_DATA;
         else {
             if (code) *code=h->error_code;
-            session_error=h->error_code==SESSION_UNAVAILABLE;
-            rc=copy_message(buf,bytes,h->wide,session_error ? session_message : attach_message);
+            diagnostic=h->error_code;
+            char detail[128];
+            const char *message=messages[diagnostic];
+            if (diagnostic==QUERY_FAILED && h->reason) {
+                snprintf(detail,sizeof(detail),"%s %.64s",message,h->reason);
+                message=detail;
+            }
+            rc=copy_message(buf,bytes,h->wide,message);
         }
     }
     ReleaseSRWLockShared(&registry);
-    if (session_error)
-        trace_call("CALL OCIErrorGet type=%u record=%u bytes=%u code=2 rc=%d",type,record,bytes,rc);
+    if (diagnostic>=SESSION_UNAVAILABLE)
+        trace_call("CALL OCIErrorGet type=%u record=%u bytes=%u code=%u rc=%d",type,record,bytes,diagnostic,rc);
     else
         trace_call("CALL OCIErrorGet type=%u record=%u bytes=%u rc=%d",type,record,bytes,rc);
     return rc;
+}
+
+// Pin only the statement, its error handle and the enclosing login lifetime
+// while Winsock may block. Other statements can make progress independently.
+static void begin_io(Handle *stmt,Handle *err) {
+    stmt->busy=err->busy=true;
+    ++stmt->env->pending;
+    unlock();
+}
+
+static int end_io(Handle *stmt,Handle *err,const char *reason) {
+    AcquireSRWLockExclusive(&registry);
+    --stmt->env->pending;
+    stmt->busy=err->busy=false;
+    err->reason=reason;
+    return reason ? fail(err,QUERY_FAILED) : OK;
+}
+
+static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
+                         uint32_t bytes,uint32_t syntax,uint32_t mode) {
+    if (stmt->busy) return fail(err,BAD_STATE);
+    reset_query(stmt);
+    stmt->id=++statement_id;
+    stmt->execution=0;
+    Handle *env=stmt->env;
+    if (!env->port) return fail(err,BAD_STATE);
+    // OCIStmtPrepare has no service argument. Record a unique active
+    // service now, or resolve ambiguity at the first valid execute.
+    unsigned active=0;
+    for (Handle *h=live;h;h=h->next) {
+        if (h->type==H_SVC && h->env==env && has_session(h))
+            stmt->owner=++active==1 ? h : NULL;
+    }
+    if (!active) return fail(err,BAD_STATE);
+    unsigned unit=stmt->wide ? 2 : 1;
+    if (syntax!=NATIVE_SYNTAX || mode || !sql || !bytes || bytes>65536*unit)
+        return fail(err,UNSUPPORTED);
+    char *text=HeapAlloc(GetProcessHeap(),0,bytes/unit+1);
+    if (!text) return fail(err,OUT_OF_MEMORY);
+    if (!ascii_text(sql,bytes,stmt->wide,text)) {
+        HeapFree(GetProcessHeap(),0,text);
+        return fail(err,UNSUPPORTED);
+    }
+    Query *q=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*q));
+    int rc;
+    if (q) {
+        begin_io(stmt,err);
+        const char *reason=altora_prepare(&q->client,env->port,(unsigned char *)text,bytes/unit,&q->meta);
+        rc=end_io(stmt,err,reason);
+        if (rc==OK) stmt->query=q;
+        else HeapFree(GetProcessHeap(),0,q);
+    } else rc=fail(err,OUT_OF_MEMORY);
+    SecureZeroMemory(text,bytes/unit);
+    HeapFree(GetProcessHeap(),0,text);
+    return rc;
+}
+
+int __cdecl OCIStmtPrepare(void *statement,void *error,const unsigned char *sql,
+                          uint32_t bytes,uint32_t syntax,uint32_t mode) {
+    AcquireSRWLockExclusive(&registry);
+    Handle *err=lookup(error,H_ERROR);
+    Handle *stmt=validate(statement,H_STMT,err);
+    int rc=stmt ? prepare_query(stmt,err,sql,bytes,syntax,mode) : INVALID;
+    // Failed prepares leave no service pointer that could outlive its handle.
+    Event e=event(stmt);
+    if (stmt && !stmt->query && !stmt->busy) stmt->owner=NULL;
+    unlock();
+    trace_call("CALL OCIStmtPrepare session=%u stmt=%u exec=%u rows=0 rc=%d",
+               e.session,e.stmt,e.execution,rc);
+    return rc;
+}
+
+int __cdecl OCIParamGet(const void *statement,uint32_t type,void *error,void **out,uint32_t pos) {
+    if (out) *out=NULL;
+    AcquireSRWLockExclusive(&registry);
+    Handle *err=lookup(error,H_ERROR);
+    Handle *stmt=validate(statement,H_STMT,err);
+    int rc=INVALID;
+    if (stmt && type==H_STMT) {
+        Query *q=stmt->query;
+        if (!q || stmt->busy) rc=fail(err,BAD_STATE);
+        else if (!out || !pos || pos>q->meta.ncols) rc=fail(err,UNSUPPORTED);
+        else {
+            const char *name=q->meta.columns[pos-1];
+            unsigned unit=stmt->wide ? 2 : 1;
+            uint32_t bytes=(strlen(name)+1)*unit;
+            void *buffer=NULL;
+            rc=create(stmt->env,D_PARAM,bytes,&buffer,out,false);
+            if (rc==OK) {
+                Handle *param=*out;
+                param->parent=stmt;
+                param->name_bytes=bytes-unit;
+                copy_message(buffer,bytes,stmt->wide,name);
+            } else fail(err,OUT_OF_MEMORY);
+        }
+    }
+    return finish_call("OCIParamGet",stmt,0,rc);
+}
+
+static uint32_t bind_position(Handle *stmt,const unsigned char *name,int32_t size) {
+    char text[32];
+    if (size<=0 || size>(stmt->wide ? 62 : 31) ||
+        !ascii_text(name,(uint32_t)size,stmt->wide,text)) return 0;
+    const char *identifier=text+(text[0]==':');
+    AltoraMeta *meta=&stmt->query->meta;
+    for (uint32_t i=0;i<meta->nparams;i++)
+        if (!_stricmp(identifier,meta->params[i])) return i+1;
+    return 0;
+}
+
+static int register_buffer(const char *fn,uint32_t type,void *statement,void **out,void *error,
+                           uint32_t pos,const unsigned char *name,int32_t size,
+                           Buffer buffer,int32_t bytes,uint16_t dtype,bool unsupported) {
+    AcquireSRWLockExclusive(&registry);
+    Handle *err=lookup(error,H_ERROR);
+    Handle *stmt=validate(statement,H_STMT,err);
+    int rc=INVALID;
+    if (!stmt) return finish_call(fn,stmt,0,rc);
+    Query *q=stmt->query;
+    if (stmt->busy || !q) return finish_call(fn,stmt,0,fail(err,BAD_STATE));
+    bool bind=type==H_BIND;
+    if (name) pos=bind_position(stmt,name,size);
+    if (!out || !pos || pos>(bind ? q->meta.nparams : q->meta.ncols) ||
+        !buffer.data || bytes!=4 || dtype!=SQLT_INT || unsupported)
+        return finish_call(fn,stmt,0,fail(err,bind ? BAD_BIND : BAD_DEFINE));
+    Handle **slot=bind ? &q->binds[pos-1] : &q->defines[pos-1];
+    if (*out && *out!=*slot) return finish_call(fn,stmt,0,INVALID);
+    if (!*slot) {
+        if (create(stmt->env,type,0,NULL,out,false)!=OK)
+            return finish_call(fn,stmt,0,fail(err,OUT_OF_MEMORY));
+        *slot=*out;
+        (*slot)->parent=stmt;
+    }
+    (*slot)->buffer=buffer;
+    *out=*slot;
+    return finish_call(fn,stmt,0,OK);
+}
+
+int __cdecl OCIBindByName(void *stmt,void **out,void *err,const unsigned char *name,
+                         int32_t size,void *data,int32_t bytes,uint16_t dtype,void *ind,
+                         uint16_t *len,uint16_t *rcode,uint32_t max,uint32_t *current,uint32_t mode) {
+    return register_buffer("OCIBindByName",H_BIND,stmt,out,err,0,name,size,
+                           (Buffer){data,ind,len,rcode},bytes,dtype,max || current || mode);
+}
+
+int __cdecl OCIBindByPos(void *stmt,void **out,void *err,uint32_t pos,
+                        void *data,int32_t bytes,uint16_t dtype,void *ind,
+                        uint16_t *len,uint16_t *rcode,uint32_t max,uint32_t *current,uint32_t mode) {
+    return register_buffer("OCIBindByPos",H_BIND,stmt,out,err,pos,NULL,0,
+                           (Buffer){data,ind,len,rcode},bytes,dtype,max || current || mode);
+}
+
+int __cdecl OCIDefineByPos(void *stmt,void **out,void *err,uint32_t pos,
+                          void *data,int32_t bytes,uint16_t dtype,void *ind,
+                          uint16_t *len,uint16_t *rcode,uint32_t mode) {
+    return register_buffer("OCIDefineByPos",H_DEFINE,stmt,out,err,pos,NULL,0,
+                           (Buffer){data,ind,len,rcode},bytes,dtype,mode!=0);
+}
+
+static int execute_query(Handle *svc,Handle *stmt,Handle *err,bool unsupported) {
+    Query *q=stmt->query;
+    if (!q || stmt->busy || !has_session(svc) || (stmt->owner && stmt->owner!=svc))
+        return fail(err,BAD_STATE);
+    stmt->owner=svc;
+    ++stmt->execution;
+    q->total=q->fetched=0;
+    q->executed=q->eof=false;
+    if (unsupported) return fail(err,UNSUPPORTED);
+
+    // Bind values are by reference and may change between executions.
+    int64_t values[32];
+    for (uint32_t i=0;i<q->meta.nparams;i++) {
+        if (!q->binds[i]) return fail(err,BAD_BIND);
+        Buffer b=q->binds[i]->buffer;
+        if ((b.indicator && *b.indicator) || (b.length && *b.length!=4))
+            return fail(err,BAD_BIND);
+        int32_t value;
+        memcpy(&value,b.data,sizeof(value));
+        values[i]=value;
+    }
+    begin_io(stmt,err);
+    const char *reason=altora_execute(q->client,values,q->meta.nparams);
+    SecureZeroMemory(values,sizeof(values));
+    int rc=end_io(stmt,err,reason);
+    if (rc==OK) {
+        q->executed=true;
+        for (uint32_t i=0;i<q->meta.nparams;i++) {
+            Buffer b=q->binds[i]->buffer;
+            if (b.rcode) *b.rcode=0;
+        }
+    }
+    return rc;
+}
+
+int __cdecl OCIStmtExecute(void *service,void *statement,void *error,uint32_t iters,
+                          uint32_t offset,const void *snap_in,void *snap_out,uint32_t mode) {
+    AcquireSRWLockExclusive(&registry);
+    Handle *err=lookup(error,H_ERROR);
+    Handle *stmt=validate(statement,H_STMT,err);
+    Handle *svc=lookup(service,H_SVC);
+    int rc=INVALID;
+    if (stmt && svc && stmt->env==svc->env)
+        rc=execute_query(svc,stmt,err,iters || offset || snap_in || snap_out || mode);
+    return finish_call("OCIStmtExecute",stmt,0,rc);
+}
+
+static int deliver(Query *q,Handle *err,const int64_t *rows,uint32_t count,uint32_t limit) {
+    uint32_t cols=q->meta.ncols;
+    // Do not publish partially converted arrays when a later column overflows.
+    if (count>UINT32_MAX-q->total) return fail(err,OUT_OF_RANGE);
+    for (uint32_t i=0;i<count*cols;i++)
+        if (rows[i]<INT32_MIN || rows[i]>INT32_MAX) return fail(err,OUT_OF_RANGE);
+    for (uint32_t c=0;c<cols;c++) {
+        Buffer b=q->defines[c]->buffer;
+        for (uint32_t r=0;r<count;r++) {
+            int32_t value=(int32_t)rows[r*cols+c];
+            memcpy((unsigned char *)b.data+4*r,&value,4);
+            if (b.indicator) b.indicator[r]=0;
+            if (b.length) b.length[r]=4;
+            if (b.rcode) b.rcode[r]=0;
+        }
+    }
+    q->fetched=count;
+    q->total+=count;
+    q->eof=count<limit;
+    return q->eof ? OCI_NO_DATA : OK;
+}
+
+static int fetch_query(Handle *stmt,Handle *err,uint32_t limit,uint16_t orientation,
+                       int32_t offset,uint32_t mode) {
+    Query *q=stmt->query;
+    if (!q || stmt->busy) return fail(err,BAD_STATE);
+    q->fetched=0;
+    if (!q->executed) return fail(err,BAD_STATE);
+    if (orientation!=FETCH_NEXT || offset || mode || !limit || limit>1024)
+        return fail(err,UNSUPPORTED);
+    if (q->eof) return OCI_NO_DATA;
+    for (uint32_t c=0;c<q->meta.ncols;c++)
+        if (!q->defines[c]) return fail(err,BAD_DEFINE);
+
+    size_t bytes=limit*q->meta.ncols*sizeof(int64_t);
+    int64_t *rows=HeapAlloc(GetProcessHeap(),0,bytes);
+    if (!rows) return fail(err,OUT_OF_MEMORY);
+    uint32_t count=0;
+    begin_io(stmt,err);
+    const char *reason=altora_fetch(q->client,limit,rows,&count);
+    int rc=end_io(stmt,err,reason);
+    if (rc==OK) rc=deliver(q,err,rows,count,limit);
+    if (rc==ERROR_STATUS) q->executed=false;
+    SecureZeroMemory(rows,bytes);
+    HeapFree(GetProcessHeap(),0,rows);
+    return rc;
+}
+
+static int fetch(const char *name,void *statement,void *error,uint32_t limit,
+                 uint16_t orientation,int32_t offset,uint32_t mode) {
+    AcquireSRWLockExclusive(&registry);
+    Handle *err=lookup(error,H_ERROR);
+    Handle *stmt=validate(statement,H_STMT,err);
+    int rc=stmt ? fetch_query(stmt,err,limit,orientation,offset,mode) : INVALID;
+    return finish_call(name,stmt,rc>=0 ? stmt->query->fetched : 0,rc);
+}
+
+int __cdecl OCIStmtFetch2(void *statement,void *error,uint32_t limit,uint16_t orientation,
+                         int32_t offset,uint32_t mode) {
+    return fetch("OCIStmtFetch2",statement,error,limit,orientation,offset,mode);
+}
+
+int __cdecl OCIStmtFetch(void *statement,void *error,uint32_t limit,uint16_t orientation,uint32_t mode) {
+    return fetch("OCIStmtFetch",statement,error,limit,orientation,0,mode);
 }

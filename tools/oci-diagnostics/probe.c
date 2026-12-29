@@ -1,4 +1,4 @@
-// AltoraDB x86 offline diagnostic. No Oracle Client, credentials or network.
+// AltoraDB x86 diagnostic. Optional loopback SELECT transport in runtime.c.
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <stdint.h>
