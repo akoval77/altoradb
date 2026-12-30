@@ -111,6 +111,9 @@ struct Parser<'a> {
     start: &'a str,
     // Локальные имена доступны только в числовых операндах вложенного SQL.
     locals: Vec<&'a str>,
+    // Только вложенный SELECT процедуры собирает имя и длину хвоста
+    // от позиции ссылки для диагностики совпадений со столбцами.
+    local_refs: Option<Vec<(&'a str, usize)>>,
     rest: &'a str,
     comparisons: bool,
     // Хранимые процедуры получают только формальные параметры.
@@ -176,6 +179,7 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
         current,
         start,
         locals: Vec::new(),
+        local_refs: None,
         rest,
         comparisons: false,
         allow_binds: true,
@@ -185,6 +189,14 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
 }
 
 impl<'a> Parser<'a> {
+    fn record_reference(&mut self) {
+        if let (Some(refs), Token::Word(name)) = (&mut self.local_refs, self.current) {
+            if self.locals.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                refs.push((name, self.start.len()));
+            }
+        }
+    }
+
     fn advance(&mut self) -> Result<(), Error> {
         self.start = self.rest;
         (self.current, self.rest) = scan(&mut self.start, self.comparisons)?;
@@ -504,6 +516,7 @@ impl<'a> Parser<'a> {
         }
         // Как в v1–v3, проверяем следующий токен до разрешения имени
         // и значения. При ошибке операнда диагностика указывает на него.
+        self.record_reference();
         let token = self.current;
         let start = self.start;
         self.advance()?;

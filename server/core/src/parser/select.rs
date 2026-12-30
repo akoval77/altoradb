@@ -80,6 +80,7 @@ fn resolve(fields: &[TableColumn], name: &str) -> Result<usize, Error> {
 
 impl<'a> Parser<'a> {
     fn column_index(&mut self, fields: &[TableColumn]) -> Result<usize, Error> {
+        self.record_reference();
         let start = self.start;
         let name = self.ddl_name()?;
         resolve(fields, &name).inspect_err(|_| self.start = start)
@@ -109,6 +110,7 @@ impl<'a> Parser<'a> {
                 if columns.len() == 32 {
                     return Err(Error("COLUMN_LIMIT"));
                 }
+                self.record_reference();
                 let start = self.start;
                 let name = self.ddl_name()?;
                 columns.push(if self.consume(Symbol(b'.'))? {

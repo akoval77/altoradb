@@ -527,3 +527,34 @@ fn parameters_private_variables_locals_and_actions_have_independent_limits() {
         "NESTING_LIMIT"
     );
 }
+
+#[test]
+fn distinguish_sort_directions_from_names_in_select_into() {
+    let mut s = session();
+    s.execute_ddl("create table app.sorts (id number, asc number, desc number)")
+        .unwrap();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    let template = BODY.replace("BEGIN", "asc number; desc number; BEGIN");
+    for direction in ["asc", "DESC"] {
+        let statement =
+            format!("select id into p_out from app.sorts where id = p_in order by id {direction};");
+        let body = template.replace("p_out := p_in;", &statement);
+        s.compile_package_body(&body, &spec).unwrap();
+        for sql in [
+            format!("select {direction} into p_out from app.sorts;"),
+            format!("select id into p_out from app.sorts where {direction} = p_in;"),
+            format!("select id into p_out from app.sorts where id = {direction};"),
+            format!("select id into p_out from app.sorts order by {direction};"),
+        ] {
+            let body = template.replace("p_out := p_in;", &sql);
+            let e = s.compile_package_body(&body, &spec).unwrap_err();
+            check(
+                e,
+                Body,
+                "AMBIGUOUS_NAME",
+                4,
+                5 + sql.find(direction).unwrap(),
+            );
+        }
+    }
+}

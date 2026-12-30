@@ -10,14 +10,11 @@ pub(super) struct SelectInto {
 }
 
 impl<'a> BlockParser<'a> {
-    fn query_token(&mut self, refs: &mut Vec<(&'a str, usize)>) -> Result<(), Error> {
+    fn query_token(&mut self) -> Result<(), Error> {
         match self.p.current {
             Token::Bind(name) => {
                 let slot = self.slot(name)?;
                 self.read(slot, Number)?;
-            }
-            Word(name) if self.procedure.is_some() && self.local(name).is_ok() => {
-                refs.push((name, self.offset()));
             }
             Token::End | Symbol(b';') => return Err(SYNTAX),
             _ => {}
@@ -27,13 +24,12 @@ impl<'a> BlockParser<'a> {
 
     pub(super) fn select_into(&mut self) -> Result<Action, Error> {
         let start = self.offset();
-        let mut refs = Vec::new();
         self.p.advance()?;
         while !self.p.at(Word("INTO")) {
             if self.p.at(Word("FROM")) {
                 return Err(SYNTAX);
             }
-            self.query_token(&mut refs)?;
+            self.query_token()?;
         }
         let into = self.offset();
         self.p.advance()?;
@@ -69,7 +65,7 @@ impl<'a> BlockParser<'a> {
             }
         }
         while !self.p.at(Symbol(b';')) {
-            self.query_token(&mut refs)?;
+            self.query_token()?;
         }
 
         // Пробелы вместо INTO сохраняют байтовые смещения всех токенов.
@@ -79,21 +75,26 @@ impl<'a> BlockParser<'a> {
         sql.push_str(&self.sql[from..self.offset()]);
         let mut query = parser(&sql)?;
         query.locals = self.locals.iter().map(|l| l.0).collect();
+        // Регистрируем только ссылки, распознанные грамматикой SELECT.
+        // Например, DESC в ORDER BY id DESC не является именем.
+        query.local_refs = self.procedure.as_ref().map(|_| Vec::new());
         let plan = super::super::select::prepare_parser(self.session, &mut query)
             .inspect_err(|_| self.error_offset = Some(start + sql.len() - query.start.len()))?;
+        let refs = query.local_refs.unwrap_or_default();
+        let offset_of = |remaining| start + sql.len() - remaining;
         if let Some(scope) = &mut self.procedure {
             self.error_offset = Some(source);
             let Plan::Table(table) = &plan else {
                 return Err(SYNTAX);
             };
-            for &(name, offset) in &refs {
+            for &(name, remaining) in &refs {
                 if table
                     .table
                     .columns
                     .iter()
                     .any(|c| c.name.eq_ignore_ascii_case(name))
                 {
-                    self.error_offset = Some(offset);
+                    self.error_offset = Some(offset_of(remaining));
                     return Err(Error("AMBIGUOUS_NAME"));
                 }
             }
@@ -114,7 +115,7 @@ impl<'a> BlockParser<'a> {
                 self.error_offset = refs
                     .iter()
                     .find(|(n, _)| n.eq_ignore_ascii_case(local))
-                    .map(|r| r.1);
+                    .map(|r| offset_of(r.1));
                 self.local(local)?
             } else {
                 self.slot(name)?
