@@ -11,7 +11,8 @@
 #endif
 
 enum { V2=2, V3=3, V6=6, MAX_FRAME=1<<20, MAX_TEXT=4000, MAX_BLOCK_TEXT=32767,
-       CELL_NULL=0, CELL_NUMBER=1, CELL_TEXT=2 };
+       CELL_NULL=0, CELL_NUMBER=1, CELL_TEXT=2,
+       RESULT_CURSOR=1, RESULT_COUNT=2, RESULT_BLOCK=3 };
 
 struct AltoraConnection {
     SOCKET socket;
@@ -66,7 +67,11 @@ static const char *const reasons[]={
     REASON(CANCELLED), REASON(NO_ENTROPY), REASON(ID_EXHAUSTED), REASON(BIND_DIRECTION),
     REASON(OUT_CAPACITY), [AR_ORU_10027]="ORU-10027", [AR_ORU_10028]="ORU-10028",
     REASON(ACTION_LIMIT), REASON(OUTPUT_LIMIT), REASON(NO_TABLE),
-    REASON(ARRAY_INDEX), REASON(INVALID_NUMLINES)
+    REASON(ARRAY_INDEX), REASON(INVALID_NUMLINES),
+    REASON(DUPLICATE_KEY), REASON(STALE_TABLE), REASON(TABLE_EXISTS), REASON(NOT_NULL),
+    REASON(NO_SAVEPOINT), REASON(SAVEPOINT_LIMIT), REASON(WRITE_BUSY), REASON(DEADLOCK),
+    REASON(NO_REQUEST), REASON(DUPLICATE_COLUMN), REASON(MULTIPLE_PRIMARY_KEYS),
+    REASON(BUILTIN_TABLE), REASON(NO_SCHEMA), REASON(ACCESS_DENIED)
 };
 #undef REASON
 
@@ -182,13 +187,14 @@ AltoraReason altora_disconnect(AltoraConnection *connection) {
     return err;
 }
 
-void altora_close(AltoraClient *c) {
-    if (!c) return;
+AltoraReason altora_close(AltoraClient *c) {
+    if (!c) return AR_OK;
+    AltoraReason err=AR_OK;
     AltoraConnection *connection=c->connection;
     if (connection) {
-        if (connection->version==V2) altora_disconnect(connection);
+        if (connection->version==V2) err=altora_disconnect(connection);
         else {
-            close_id(connection,'R',c->plan);
+            err=close_id(connection,'R',c->plan);
             AltoraClient **link=&connection->statements;
             while (*link!=c) link=&(*link)->next;
             *link=c->next;
@@ -196,6 +202,7 @@ void altora_close(AltoraClient *c) {
     }
     release_batch(c);
     free(c);
+    return err;
 }
 
 AltoraReason altora_close_cursor(AltoraClient *c) {
@@ -342,12 +349,6 @@ AltoraReason altora_prepare_on(AltoraClient **out,AltoraConnection *connection,
         free(c);
         return poison(connection,AR_METADATA);
     }
-    if (c->meta.kind!=ALTORA_SELECT && c->meta.kind!=ALTORA_BLOCK) {
-        // v6 can prepare DML. Release its plan without exposing an executable handle.
-        err=close_id(connection,'R',c->plan);
-        free(c);
-        return err ? err : AR_UNSUPPORTED;
-    }
     c->connection=connection;
     c->next=connection->statements;
     connection->statements=c;
@@ -408,7 +409,7 @@ AltoraReason altora_execute(AltoraClient *c,const int64_t *values,uint32_t count
         c->cursor=0;
         return err;
     }
-    if (n!=expected || (typed && reply[0]!=1)) return poison(connection,AR_PROTOCOL);
+    if (n!=expected || (typed && reply[0]!=RESULT_CURSOR)) return poison(connection,AR_PROTOCOL);
     memcpy(&cursor,reply+typed,8);
     if (!valid_id(connection,cursor,1)) return poison(connection,AR_PROTOCOL);
     c->cursor=cursor;
@@ -418,6 +419,76 @@ AltoraReason altora_execute(AltoraClient *c,const int64_t *values,uint32_t count
 static int valid_text(const unsigned char *p,uint32_t n) {
     return !n || (!memchr(p,0,n) &&
         MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(const char *)p,(int)n,NULL,0)>0);
+}
+
+static AltoraReason direct_sql(AltoraConnection *c,unsigned char op,const unsigned char *sql,uint32_t bytes) {
+    if (!c || !sql || !bytes || bytes>65536) return AR_INPUT;
+    if (c->socket==INVALID_SOCKET) return AR_CLOSED;
+    if (c->version!=V6) return AR_UNSUPPORTED;
+    if (!valid_text(sql,bytes)) return AR_BAD_ENCODING;
+    uint32_t n;
+    return rpc(c,op,0,sql,bytes,NULL,0,&n);
+}
+
+AltoraReason altora_ddl(AltoraConnection *c,const unsigned char *sql,uint32_t bytes) {
+    return direct_sql(c,'D',sql,bytes);
+}
+
+AltoraReason altora_transaction(AltoraConnection *c,const unsigned char *sql,uint32_t bytes) {
+    return direct_sql(c,'T',sql,bytes);
+}
+
+static unsigned char *write_cell(unsigned char *p,const AltoraCell *v) {
+    if (v->is_null || (v->text && !v->bytes)) {
+        *p++=CELL_NULL;
+    } else if (v->text) {
+        *p++=CELL_TEXT;
+        memcpy(p,&v->bytes,4); p+=4;
+        memcpy(p,v->text,v->bytes); p+=v->bytes;
+    } else {
+        *p++=CELL_NUMBER;
+        memcpy(p,&v->number,8); p+=8;
+    }
+    return p;
+}
+
+AltoraReason altora_execute_dml(AltoraClient *c,const AltoraCell *values,uint32_t count,
+                                uint64_t *affected) {
+    if (!c || !affected || count>32 || (count && !values)) return AR_INPUT;
+    AltoraConnection *connection=c->connection;
+    if (!connection || connection->socket==INVALID_SOCKET) return AR_CLOSED;
+    if (c->meta.kind<ALTORA_INSERT || c->meta.kind>ALTORA_DELETE) return AR_UNSUPPORTED;
+    if (count!=c->meta.nparams) return AR_BIND_COUNT;
+
+    // P supplies names only. Validate the wire representation before sending E.
+    // At most 32 cells of 4005 bytes each fit comfortably in one frame.
+    uint32_t size=4;
+    for (uint32_t i=0;i<count;i++) {
+        const AltoraCell *v=&values[i];
+        size++;
+        if (v->is_null) continue;
+        if (!v->text) {
+            if (v->bytes) return AR_TYPE_MISMATCH;
+            size+=8;
+        } else if (v->bytes) {
+            if (v->bytes>MAX_TEXT) return AR_STRING_LENGTH;
+            if (!valid_text(v->text,v->bytes)) return AR_BAD_ENCODING;
+            size+=4+v->bytes;
+        }
+    }
+    unsigned char *buf=malloc(size),reply[9];
+    if (!buf) return AR_MEMORY;
+    memcpy(buf,&count,4);
+    unsigned char *p=buf+4;
+    for (uint32_t i=0;i<count;i++) p=write_cell(p,&values[i]);
+    uint32_t n;
+    AltoraReason err=rpc(connection,'E',c->plan,buf,size,reply,sizeof(reply),&n);
+    SecureZeroMemory(buf,size);
+    free(buf);
+    if (err) return err;
+    if (n!=sizeof(reply) || reply[0]!=RESULT_COUNT) return poison(connection,AR_PROTOCOL);
+    memcpy(affected,reply+1,8);
+    return AR_OK;
 }
 
 static int read_cell(const unsigned char **src,const unsigned char *end,uint32_t width,
@@ -500,19 +571,7 @@ static void write_block(unsigned char *p,const AltoraBind *binds,uint32_t count)
     for (uint32_t i=0;i<count;i++) {
         const AltoraBind *b=&binds[i];
         *p++=(unsigned char)b->direction;
-        if (b->direction!=ALTORA_OUT) {
-            const AltoraCell *v=&b->value;
-            if (v->is_null || (v->text && !v->bytes)) {
-                *p++=CELL_NULL;
-            } else if (v->text) {
-                *p++=CELL_TEXT;
-                memcpy(p,&v->bytes,4); p+=4;
-                memcpy(p,v->text,v->bytes); p+=v->bytes;
-            } else {
-                *p++=CELL_NUMBER;
-                memcpy(p,&v->number,8); p+=8;
-            }
-        }
+        if (b->direction!=ALTORA_OUT) p=write_cell(p,&b->value);
         if (b->direction!=ALTORA_IN) {
             memcpy(p,&b->capacity,4); p+=4;
         }
@@ -522,7 +581,7 @@ static void write_block(unsigned char *p,const AltoraBind *binds,uint32_t count)
 static int read_block(const AltoraMeta *m,const AltoraBind *binds,const unsigned char *p,
                       uint32_t n,AltoraCell *output) {
     const unsigned char *end=p+n;
-    if (n<5 || *p++!=3) return 0;
+    if (n<5 || *p++!=RESULT_BLOCK) return 0;
     uint32_t remaining;
     memcpy(&remaining,p,4); p+=4;
     for (uint32_t i=0;i<m->nparams;i++) {
