@@ -964,11 +964,13 @@ static int deliver(Query *q,Handle *err,const AltoraCell *rows,uint32_t count,ui
             uint16_t bytes=0;
             if (!q->meta.column_bytes[c]) {
                 bytes=write_output(b,def->wide,r,rows[i].number);
-            } else if (!rows[i].is_null) {
+            } else {
                 unsigned char *dest=(unsigned char *)b.data+r*b.stride;
-                bytes=out[i].bytes;
-                memcpy(dest,out[i].text,bytes);
-                if (b.type==SQLT_STR) memset(dest+bytes,0,def->wide ? 2 : 1);
+                if (!rows[i].is_null) {
+                    bytes=out[i].bytes;
+                    memcpy(dest,out[i].text,bytes);
+                }
+                finish_text(b,def->wide,dest,bytes,rows[i].is_null);
             }
             if (b.indicator) b.indicator[r]=rows[i].is_null ? -1 : 0;
             if (b.length) b.length[r]=bytes;

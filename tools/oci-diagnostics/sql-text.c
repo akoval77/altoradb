@@ -138,6 +138,22 @@ static int mixed(Test t) {
         EXPECT(t.q.fetch2(t.stmt,t.err,1,2,0,0)==100 && !row_counts(t,0,ROWS));
         EXPECT(!memcmp(before,&batch,sizeof(batch)));
     }
+    // Without rlenp, SQLT_CHR must blank-pad every element, including NULL.
+    U stride=WIDTH*t.unit;
+    memset(&batch,0x55,sizeof(batch));
+    EXPECT(!t.q.define(t.stmt,&def,t.err,2,batch.text,stride,SQLT_CHR,batch.ind,NULL,batch.status,0));
+    EXPECT(!t.q.execute(t.svc,t.stmt,t.err,0,0,NULL,NULL,0));
+    EXPECT(!t.q.fetch(t.stmt,t.err,ROWS,2,0));
+    EXPECT(!batch.ind[0] && !batch.ind[1] && batch.ind[2]==-1);
+    EXPECT(!ascii(t,batch.text,7*t.unit,"O'Brien"));
+    EXPECT(!memcmp(batch.text+stride,sample,bytes));
+    U used[ROWS]={7*t.unit,bytes,0};
+    for (U i=0;i<ROWS;i++) {
+        EXPECT(!batch.status[i]);
+        for (U j=used[i];j<stride;j++)
+            EXPECT(batch.text[i*stride+j]==(j%t.unit ? 0 : ' '));
+    }
+    EXPECT(batch.text[ROWS*stride]==0x55);
     return 0;
 }
 
