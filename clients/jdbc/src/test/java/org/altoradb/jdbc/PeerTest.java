@@ -208,6 +208,43 @@ public final class PeerTest {
         });
     }
 
+    // Сервер может вернуть значение u64, выходящее за диапазон JDBC.
+    // Каждому выполнению соответствует ровно одна фиксация, без повтора E.
+    private static void jdbcCounts() throws Exception {
+        test(socket -> {
+            send(socket, hello());
+            read(socket, 'P', 1);
+            send(socket, ok(1).putLong(1).put((byte) 3).putInt(0).putInt(0));
+            long request = 2;
+            for (long count : new long[]{1L << 32, -1L}) {
+                read(socket, 'E', request);
+                send(socket, ok(request++).put((byte) 2).putLong(count));
+                read(socket, 'T', request);
+                send(socket, ok(request++));
+            }
+            read(socket, 'R', request);
+            send(socket, ok(request++));
+            read(socket, 'C', request);
+            send(socket, ok(request));
+        }, port -> {
+            try (var connection = java.sql.DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" + port);
+                 var statement = connection.prepareStatement("update app.t set grp=3 where id=1")) {
+                try {
+                    statement.executeUpdate();
+                    throw new AssertionError("Усечение счётчика до int");
+                } catch (SQLDataException expected) {
+                    check(statement.getLargeUpdateCount() == (1L << 32));
+                }
+                try {
+                    statement.executeLargeUpdate();
+                    throw new AssertionError("Усечение счётчика до long");
+                } catch (SQLDataException expected) {
+                    check("22003".equals(expected.getSQLState()));
+                }
+            }
+        });
+    }
+
     private static void cancellation() throws Exception {
         var received = new CountDownLatch(1);
         try (ServerSocket control = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
@@ -257,6 +294,7 @@ public final class PeerTest {
         results();
         values();
         cancellation();
+        jdbcCounts();
         System.out.println("OK проверка кадров, обрывов и значений v6");
     }
 }
