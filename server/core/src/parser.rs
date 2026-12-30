@@ -1,4 +1,6 @@
-use super::{Binary, Branch, Error, Expression, Op, Order, Statement, OVERFLOW};
+use super::{
+    Binary, Branch, ColumnType, Error, Expression, Op, Order, Projection, Statement, OVERFLOW,
+};
 
 const SYNTAX: Error = Error("SYNTAX");
 const POSITION: Error = Error("ORDER_POSITION");
@@ -7,6 +9,7 @@ const POSITION: Error = Error("ORDER_POSITION");
 enum Token<'a> {
     Word(&'a str),
     Number(&'a str),
+    Text(&'a str),
     Bind(&'a str),
     Symbol(u8),
     End,
@@ -24,6 +27,18 @@ fn identifier(input: &str) -> Result<(&str, &str), Error> {
         return Err(Error("NAME_LENGTH"));
     }
     Ok(input.split_at(len))
+}
+
+// Возвращаем содержимое в исходном виде. Двойные кавычки-апострофы
+// внутри литерала не завершают токен.
+fn quoted(input: &str) -> Result<(Token<'_>, &str), Error> {
+    let mut chars = input.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\'' && chars.next_if(|(_, next)| *next == '\'').is_none() {
+            return Ok((Token::Text(&input[..i]), &input[i + 1..]));
+        }
+    }
+    Err(SYNTAX)
 }
 
 fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
@@ -52,7 +67,8 @@ fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
             }
             Ok((Token::Number(number), rest))
         }
-        b'A'..=b'Z' => {
+        b'\'' => quoted(&input[1..]),
+        b'A'..=b'Z' | b'a'..=b'z' => {
             let (word, rest) = identifier(input)?;
             Ok((Token::Word(word), rest))
         }
@@ -78,11 +94,10 @@ pub fn prepare(sql: &str) -> Result<Statement, Error> {
     if sql.len() > 65_536 {
         return Err(Error("SQL_LENGTH"));
     }
-    if !sql.is_ascii() || sql.contains('\0') {
+    if sql.contains('\0') {
         return Err(SYNTAX);
     }
-    let sql = sql.to_ascii_uppercase();
-    let (current, rest) = scan(&sql)?;
+    let (current, rest) = scan(sql)?;
     Parser {
         current,
         rest,
@@ -97,8 +112,15 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn at(&self, token: Token<'_>) -> bool {
+        match (self.current, token) {
+            (Token::Word(word), Token::Word(expected)) => word.eq_ignore_ascii_case(expected),
+            _ => self.current == token,
+        }
+    }
+
     fn consume(&mut self, token: Token<'_>) -> Result<bool, Error> {
-        if self.current != token {
+        if !self.at(token) {
             return Ok(false);
         }
         self.advance()?;
@@ -116,14 +138,23 @@ impl<'a> Parser<'a> {
     fn query(mut self) -> Result<Statement, Error> {
         let mut columns = Vec::new();
         let mut branches = Vec::new();
+        let mut column_types: Vec<ColumnType> = Vec::new();
         loop {
             if branches.len() == 1024 {
                 return Err(Error("BRANCH_LIMIT"));
             }
             self.expect(Token::Word("SELECT"))?;
             let branch = self.select_list(&mut columns)?;
-            if branch.width() != columns.len() {
+            let types = branch.column_types();
+            if types.len() != columns.len() {
                 return Err(Error("COLUMN_COUNT"));
+            }
+            if branches.is_empty() {
+                column_types = types;
+            } else {
+                for (ty, next) in column_types.iter_mut().zip(types) {
+                    *ty = ty.merge(next)?;
+                }
             }
             self.expect(Token::Word("FROM"))?;
             if self.consume(Token::Word("SYS"))? && !self.consume(Token::Symbol(b'.'))? {
@@ -143,6 +174,7 @@ impl<'a> Parser<'a> {
         self.expect(Token::End)?;
         Ok(Statement {
             columns,
+            column_types,
             params: self.params,
             branches,
             order,
@@ -166,9 +198,19 @@ impl<'a> Parser<'a> {
             if expressions.len() == 32 {
                 return Err(Error("COLUMN_LIMIT"));
             }
-            let mut expr = Vec::new();
-            self.expression(&mut expr, 0, 0)?;
-            expressions.push(expr);
+            let projection = if let Token::Text(raw) = self.current {
+                let text = raw.replace("''", "'");
+                if text.len() > 4000 {
+                    return Err(Error("STRING_LENGTH"));
+                }
+                self.advance()?;
+                Projection::Text(text)
+            } else {
+                let mut expr = Vec::new();
+                self.expression(&mut expr, 0, 0)?;
+                Projection::Number(expr)
+            };
+            expressions.push(projection);
             self.column_alias(columns, first)?;
             if !self.consume(Token::Symbol(b','))? {
                 break;
@@ -181,7 +223,7 @@ impl<'a> Parser<'a> {
         let alias = self.alias()?;
         if first {
             columns.push(match alias {
-                Some(name) => name.to_owned(),
+                Some(name) => name.to_ascii_uppercase(),
                 None => format!("EXPR_{}", columns.len() + 1),
             });
         }
@@ -189,15 +231,20 @@ impl<'a> Parser<'a> {
     }
 
     fn alias(&mut self) -> Result<Option<&'a str>, Error> {
-        if self.current == Token::Word("FROM") || self.current == Token::Symbol(b',') {
+        if self.at(Token::Word("FROM")) || self.at(Token::Symbol(b',')) {
             return Ok(None);
         }
         self.consume(Token::Word("AS"))?;
         match self.current {
-            Token::Word(
-                "SELECT" | "FROM" | "AS" | "UNION" | "ALL" | "ORDER" | "BY" | "ASC" | "DESC",
-            ) => Err(SYNTAX),
             Token::Word(name) => {
+                if [
+                    "SELECT", "FROM", "AS", "UNION", "ALL", "ORDER", "BY", "ASC", "DESC",
+                ]
+                .iter()
+                .any(|word| name.eq_ignore_ascii_case(word))
+                {
+                    return Err(SYNTAX);
+                }
                 self.advance()?;
                 Ok(Some(name))
             }
@@ -229,14 +276,18 @@ impl<'a> Parser<'a> {
     }
 
     fn param(&mut self, name: &str) -> Result<usize, Error> {
-        if let Some(index) = self.params.iter().position(|p| p == name) {
+        if let Some(index) = self
+            .params
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(name))
+        {
             return Ok(index);
         }
         let index = self.params.len();
         if index == 32 {
             return Err(Error("PARAM_LIMIT"));
         }
-        self.params.push(name.to_owned());
+        self.params.push(name.to_ascii_uppercase());
         Ok(index)
     }
 

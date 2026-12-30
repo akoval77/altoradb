@@ -14,6 +14,33 @@ impl Error {
 }
 
 const OVERFLOW: Error = Error("NUMERIC_OVERFLOW");
+const TYPE_MISMATCH: Error = Error("TYPE_MISMATCH");
+
+/// Тип результата. Ширина VARCHAR2 задаётся в байтах UTF-8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnType {
+    Number,
+    Varchar2(usize),
+}
+
+impl ColumnType {
+    fn merge(self, other: Self) -> Result<Self, Error> {
+        match (self, other) {
+            (Self::Number, Self::Number) => Ok(Self::Number),
+            (Self::Varchar2(a), Self::Varchar2(b)) => Ok(Self::Varchar2(a.max(b))),
+            _ => Err(TYPE_MISMATCH),
+        }
+    }
+}
+
+/// При сортировке по возрастанию NULL идёт после остальных значений.
+/// План исключает сравнение чисел со строками в одной колонке.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Value {
+    Number(i64),
+    Text(String),
+    Null,
+}
 
 /// Выражение в обратной польской записи. Длинные цепочки операций
 /// исполняются и освобождаются без рекурсии.
@@ -88,16 +115,30 @@ struct Order {
 // Для текущих выражений нужна только строка DUAL, без её полей.
 const DUAL: [(); 1] = [()];
 
+enum Projection {
+    Number(Expression),
+    Text(String),
+}
+
+impl Projection {
+    fn column_type(&self) -> ColumnType {
+        match self {
+            Self::Number(_) => ColumnType::Number,
+            Self::Text(text) => ColumnType::Varchar2(text.len().max(1)),
+        }
+    }
+}
+
 enum Branch {
-    Project(Vec<Expression>),
+    Project(Vec<Projection>),
     CountStar,
 }
 
 impl Branch {
-    fn width(&self) -> usize {
+    fn column_types(&self) -> Vec<ColumnType> {
         match self {
-            Self::Project(expressions) => expressions.len(),
-            Self::CountStar => 1,
+            Self::Project(items) => items.iter().map(Projection::column_type).collect(),
+            Self::CountStar => vec![ColumnType::Number],
         }
     }
 }
@@ -105,6 +146,7 @@ impl Branch {
 /// План запроса. Каждая ветвь читает DUAL независимо.
 pub struct Statement {
     columns: Vec<String>,
+    column_types: Vec<ColumnType>,
     params: Vec<String>,
     branches: Vec<Branch>,
     order: Option<Order>,
@@ -115,13 +157,26 @@ impl Statement {
         &self.columns
     }
 
+    /// Позиции соответствуют columns(). Размеры учитывают все ветви UNION ALL.
+    pub fn column_types(&self) -> &[ColumnType] {
+        &self.column_types
+    }
+
     /// Имена без двоеточия, в порядке первого появления в запросе.
     pub fn params(&self) -> &[String] {
         &self.params
     }
 
-    /// Значения соответствуют params(). Каждый запуск возвращает новый курсор.
+    /// Совместимый числовой интерфейс. Для строк используйте execute_typed().
     pub fn execute(&self, values: &[i64]) -> Result<Cursor, Error> {
+        if self.column_types.iter().any(|ty| *ty != ColumnType::Number) {
+            return Err(TYPE_MISMATCH);
+        }
+        self.execute_typed(values).map(Cursor)
+    }
+
+    /// Значения соответствуют params(). Каждый запуск возвращает новый курсор.
+    pub fn execute_typed(&self, values: &[i64]) -> Result<TypedCursor, Error> {
         if values.len() != self.params.len() {
             return Err(Error("BIND_COUNT"));
         }
@@ -129,16 +184,22 @@ impl Statement {
         let mut rows = Vec::with_capacity(self.branches.len());
         for branch in &self.branches {
             match branch {
-                Branch::Project(expressions) => {
+                Branch::Project(items) => {
                     for _ in DUAL {
-                        let mut row = Vec::with_capacity(expressions.len());
-                        for expr in expressions {
-                            row.push(evaluate(expr, values, &mut stack)?);
+                        let mut row = Vec::with_capacity(items.len());
+                        for item in items {
+                            row.push(match item {
+                                Projection::Number(expr) => {
+                                    Value::Number(evaluate(expr, values, &mut stack)?)
+                                }
+                                Projection::Text(text) if text.is_empty() => Value::Null,
+                                Projection::Text(text) => Value::Text(text.clone()),
+                            });
                         }
                         rows.push(row);
                     }
                 }
-                Branch::CountStar => rows.push(vec![DUAL.len() as i64]),
+                Branch::CountStar => rows.push(vec![Value::Number(DUAL.len() as i64)]),
             }
         }
         if let Some(order) = &self.order {
@@ -151,23 +212,43 @@ impl Statement {
                 }
             });
         }
-        Ok(Cursor {
+        Ok(TypedCursor {
             rows: rows.into_iter(),
         })
     }
 }
 
 /// Владеет оставшимися строками. Для досрочного закрытия достаточно drop.
-pub struct Cursor {
-    rows: std::vec::IntoIter<Vec<i64>>,
+pub struct TypedCursor {
+    rows: std::vec::IntoIter<Vec<Value>>,
 }
 
-impl Cursor {
+impl TypedCursor {
     /// Пустая порция означает конец данных. Ошибка не сдвигает курсор.
-    pub fn fetch(&mut self, limit: usize) -> Result<Vec<Vec<i64>>, Error> {
+    pub fn fetch(&mut self, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
         if !(1..=1024).contains(&limit) {
             return Err(Error("FETCH_LIMIT"));
         }
         Ok(self.rows.by_ref().take(limit).collect())
+    }
+}
+
+/// Числовой курсор, возвращаемый Statement::execute().
+pub struct Cursor(TypedCursor);
+
+impl Cursor {
+    pub fn fetch(&mut self, limit: usize) -> Result<Vec<Vec<i64>>, Error> {
+        self.0
+            .fetch(limit)?
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|value| match value {
+                        Value::Number(n) => Ok(n),
+                        _ => Err(TYPE_MISMATCH),
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }
