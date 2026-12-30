@@ -78,8 +78,8 @@ static int run(Api a,SessionApi s,Sql q,U unit) {
 
     // Reusing a statement with a different error handle must not rewrite
     // diagnostics previously recorded on the original handle.
-    EXPECT(prepare(q,first,h.second,unit,"select 1 from other",0)==-1);
-    EXPECT(!message(a,h.second,unit,7,"ALT-00007: Query failed. EXPECTED_DUAL"));
+    EXPECT(prepare(q,first,h.second,unit,"select id from other",0)==-1);
+    EXPECT(!message(a,h.second,unit,7,"ALT-00007: Query failed. NO_TABLE"));
     EXPECT(!marker(a,h.error,unit,first_id));
     EXPECT(prepare(q,second,h.error,unit,"select 1 from dual",1)==-1);
     EXPECT(!message(a,h.error,unit,3,"ALT-00003: Unsupported OCI operation or argument."));

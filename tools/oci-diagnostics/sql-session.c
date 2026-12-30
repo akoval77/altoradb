@@ -184,6 +184,49 @@ static int metadata(void) {
     return a.drop(h.env,1);
 }
 
+// Inspect re-prepare and fault responses at the exported ABI, not just the C client.
+static int blockwire(void) {
+    static const char get[]="begin sys.dbms_output.get_line(:s,:rc); end;";
+    LoginHandles h={0};
+    EXPECT(!start(&h));
+    P st=NULL,err=h.error;
+    EXPECT(!a.alloc(h.env,&st,4,0,NULL));
+    LoginHandles second=h;
+    EXPECT(!extra(&second));
+    // Four changed descriptions, one good call, then seven damaged or lost replies.
+    for (U i=0;i<12;i++) {
+        P text=NULL,status=NULL;
+        unsigned char buf[16]="untouched";
+        I v=8359291;
+        int16_t ind[2]={7,8};
+        H lengths[2]={20,21},codes[2]={22,23};
+        EXPECT(!prepare(st,err,get));
+        EXPECT(!q.bypos(st,&text,err,1,buf,sizeof(buf),1,&ind[0],&lengths[0],&codes[0],0,NULL,0));
+        EXPECT(!q.bypos(st,&status,err,2,&v,4,3,&ind[1],&lengths[1],&codes[1],0,NULL,0));
+        // Invalid mode must not claim this statement for the first login.
+        EXPECT(q.execute(h.svc,st,err,1,0,NULL,NULL,16)==-1);
+        int result=q.execute(second.svc,st,err,1,0,NULL,NULL,0);
+        if (i==4) {
+            EXPECT(!result && !ind[0] && !ind[1] && !codes[0] && !codes[1]);
+            EXPECT(lengths[0]==2 && lengths[1]==4 && !memcmp(buf,"ok",2) && !v);
+            EXPECT(q.execute(h.svc,st,err,1,0,NULL,NULL,0)==-1);
+            EXPECT(!q.end(h.svc,err,h.session,0));
+            EXPECT(!q.end(second.svc,err,second.session,0) && !begin(second));
+            continue;
+        }
+        EXPECT(result==-1);
+        if (i<4) EXPECT(!failure(err,"METADATA"));
+        else {
+            EXPECT(q.execute(second.svc,st,err,1,0,NULL,NULL,0)==-1);
+            EXPECT(prepare(st,err,get)==-1 && !failure(err,"CLOSED"));
+            EXPECT(!q.end(second.svc,err,second.session,0) && !begin(second));
+        }
+        EXPECT(!memcmp(buf,"untouched",10) && v==8359291 && ind[0]==7 && ind[1]==8);
+        EXPECT(lengths[0]==20 && lengths[1]==21 && codes[0]==22 && codes[1]==23);
+    }
+    return a.drop(h.env,1);
+}
+
 static int broken(void) {
     LoginHandles h={0},independent={0};
     EXPECT(!start(&h) && !start(&independent));
@@ -315,6 +358,7 @@ int wmain(int argc,wchar_t **argv) {
     EXPECT(dll && !bind_api(dll,&a) && !bind_session(dll,&s) && !bind_sql(dll,&q));
     if (!wcscmp(argv[2],L"server")) EXPECT(!plans() && !lifecycle() && !owners());
     else if (!wcscmp(argv[2],L"metadata")) EXPECT(!metadata());
+    else if (!wcscmp(argv[2],L"blockwire")) EXPECT(!blockwire());
     else if (!wcscmp(argv[2],L"broken")) EXPECT(!broken());
     else EXPECT(!wcscmp(argv[2],L"parallel") && !parallel());
     EXPECT(FreeLibrary(dll));
