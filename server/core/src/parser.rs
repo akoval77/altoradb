@@ -70,6 +70,12 @@ fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
         b'\'' => quoted(&input[1..]),
         b'A'..=b'Z' | b'a'..=b'z' => {
             let (word, rest) = identifier(input)?;
+            // Alternative quoting is not part of the supported literal grammar.
+            if rest.starts_with('\'')
+                && (word.eq_ignore_ascii_case("q") || word.eq_ignore_ascii_case("nq"))
+            {
+                return Err(SYNTAX);
+            }
             Ok((Token::Word(word), rest))
         }
         b':' => {

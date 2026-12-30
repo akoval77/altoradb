@@ -144,3 +144,16 @@ fn reject_incomplete_strings_nul_and_text_arithmetic() {
         assert_eq!(prepare(sql).err().unwrap().code(), "SYNTAX");
     }
 }
+
+#[test]
+fn unsupported_alternative_quotes_keep_the_syntax_diagnostic() {
+    for prefix in ["q", "Q", "nq", "NQ"] {
+        let sql =
+            format!("select 'USER',{prefix}'[PRIVATE_FIXTURE '' from dual]' from all_objects");
+        assert_eq!(prepare(&sql).err().unwrap().code(), "SYNTAX");
+    }
+    assert_eq!(
+        prepare("select q from dual").err().unwrap().code(),
+        "UNKNOWN_NAME"
+    );
+}
