@@ -447,8 +447,8 @@ impl Session {
                 (ResultCursor::Builtin(cursor), bytes)
             }
             Plan::Table(query) => {
-                let rhs = query.bind(values)?;
                 let snapshot = self.row_snapshot(&query.table)?;
+                let rhs = query.bind(values)?;
                 let mut plan = query.physical(snapshot.scan().len());
                 let (cursor, bytes) = plan.execute(snapshot, rhs, remaining)?;
                 if analyze {
