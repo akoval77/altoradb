@@ -40,8 +40,64 @@ static void check(const char *test) {
     altora_close(client);
 }
 
+static void shared(const char *test) {
+    static const unsigned char sql[]="select 7 as n from dual";
+    AltoraConnection *db;
+    AltoraReason err=altora_connect(&db,altora_port());
+    if (!strcmp(test,"hello")) {
+        assert(err==AR_VERSION && !db);
+        return;
+    }
+    assert(err==AR_OK);
+    AltoraClient *a,*b,*extra;
+    AltoraMeta meta;
+    assert(altora_prepare_on(&a,db,sql,sizeof(sql)-1,&meta)==AR_OK);
+    assert(altora_execute(a,NULL,0)==AR_OK);
+    err=altora_prepare_on(&b,db,sql,sizeof(sql)-1,&meta);
+    uint32_t n=42;
+    int64_t row=-1;
+    if (!strcmp(test,"plan") || !strcmp(test,"meta")) {
+        assert(!b && err==(!strcmp(test,"meta") ? AR_METADATA : AR_PROTOCOL));
+    } else {
+        assert(err==AR_OK);
+        err=altora_execute(b,NULL,0);
+        if (!strcmp(test,"cursor")) {
+            assert(err==AR_PROTOCOL);
+        } else if (!strcmp(test,"execute-eof")) {
+            assert(err==AR_TRANSPORT);
+        } else if (!strcmp(test,"release-eof")) {
+            assert(err==AR_OK);
+            altora_close(b);
+            b=NULL;
+        } else {
+            assert(err==AR_OK);
+            err=altora_fetch(b,1,&row,&n);
+            if (!strcmp(test,"success")) {
+                assert(err==AR_OK && n==1 && row==7);
+                altora_close(b);
+                assert(altora_close_cursor(a)==AR_OK);
+                assert(altora_disconnect(db)==AR_OK);
+                altora_close(a);
+                return;
+            }
+            assert(err==(!strcmp(test,"eof") ? AR_TRANSPORT : AR_PROTOCOL));
+            assert(!n && row==-1);
+        }
+        if (b) assert(altora_execute(b,NULL,0)==AR_CLOSED);
+    }
+    assert(altora_prepare_on(&extra,db,sql,sizeof(sql)-1,&meta)==AR_CLOSED && !extra);
+    assert(altora_fetch(a,1,&row,&n)==AR_CLOSED && !n && row==-1);
+    assert(altora_execute(a,NULL,0)==AR_CLOSED && altora_close_cursor(a)==AR_CLOSED);
+    altora_close(a);
+    assert(altora_disconnect(db)==AR_CLOSED);
+    altora_close(b);
+}
+
 int main(int argc,char **argv) {
-    for (int i=1;i<argc;i++) check(argv[i]);
+    for (int i=1;i<argc;i++) {
+        if (!strncmp(argv[i],"v3-",3)) shared(argv[i]+3);
+        else check(argv[i]);
+    }
     puts("PASS typed TCP client x86");
     return 0;
 }

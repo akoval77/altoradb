@@ -1,6 +1,7 @@
 #ifndef ALTORA_CLIENT_H
 #define ALTORA_CLIENT_H
 #include <stdint.h>
+typedef struct AltoraConnection AltoraConnection;
 typedef struct AltoraClient AltoraClient;
 typedef struct {
     uint32_t ncols, nparams;
@@ -9,7 +10,7 @@ typedef struct {
 } AltoraMeta;
 typedef struct {
     int64_t number;
-    const unsigned char *text; // UTF-8 without terminator, valid until next fetch or close
+    const unsigned char *text; // UTF-8 without terminator, valid until next fetch or close of this statement
     uint32_t bytes;
     int is_null;
 } AltoraCell;
@@ -28,10 +29,20 @@ typedef enum {
     AR_DIVISION_BY_ZERO=33, AR_FRACTIONAL_RESULT=34, AR_INVALID_PLAN=35, AR_BIND_COUNT=36,
     AR_FETCH_LIMIT=37, AR_FRAME_SIZE=38, AR_BAD_REQUEST=39, AR_ALREADY_OPEN=40,
     AR_BAD_VERSION=41, AR_HANDSHAKE_REQUIRED=42, AR_BAD_ENCODING=43, AR_NO_STATEMENT=44,
-    AR_NO_CURSOR=45, AR_UNKNOWN_OPCODE=46, AR_TYPE_MISMATCH=47, AR_STRING_LENGTH=48
+    AR_NO_CURSOR=45, AR_UNKNOWN_OPCODE=46, AR_TYPE_MISMATCH=47, AR_STRING_LENGTH=48,
+    AR_STATEMENT_LIMIT=49, AR_RESULT_LIMIT=50, AR_BAD_REQUEST_ID=51, AR_CANCELLED=52,
+    AR_NO_ENTROPY=53, AR_ID_EXHAUSTED=54
 } AltoraReason;
 const char *altora_reason(AltoraReason reason);
-// Return AR_OK on success. Only prepare creates a client.
+// Serialize all calls on one connection, including calls on its statements.
+// Explicit v3 session. Disconnect consumes the connection, even on error.
+// Close each statement exactly once, before or after disconnect.
+AltoraReason altora_connect(AltoraConnection **out,uint16_t port);
+AltoraReason altora_prepare_on(AltoraClient **out,AltoraConnection *connection,
+                               const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
+AltoraReason altora_close_cursor(AltoraClient *client);
+AltoraReason altora_disconnect(AltoraConnection *connection);
+// Existing API: each prepare creates a private v2 session until altora_close.
 // The legacy prepare function accepts only numeric results.
 AltoraReason altora_prepare_typed(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_prepare(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
