@@ -24,6 +24,15 @@ const CELL_NUMBER: u8 = 1;
 const CELL_TEXT: u8 = 2;
 const MAX_FRAME: usize = 1 << 20;
 const MAX_BINDS: usize = 32;
+struct ReadTimeouts {
+    frame: Duration,
+    idle: Duration,
+}
+
+const READ_TIMEOUTS: ReadTimeouts = ReadTimeouts {
+    frame: Duration::from_secs(300),
+    idle: Duration::from_secs(3600),
+};
 type Reply<T> = Result<T, &'static str>;
 
 pub(crate) fn send(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
@@ -45,7 +54,7 @@ fn request_error(id: u64, code: &'static str) -> Vec<u8> {
 }
 
 pub fn serve(stream: &mut TcpStream, session: Session, control: &Control) -> io::Result<()> {
-    serve_with(stream, session, control, send, |_| {})
+    serve_with(stream, session, control, READ_TIMEOUTS, send, |_| {})
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,17 +67,25 @@ fn serve_with(
     stream: &mut TcpStream,
     session: Session,
     control: &Control,
+    timeouts: ReadTimeouts,
     mut send: impl FnMut(&mut TcpStream, &[u8]) -> io::Result<()>,
     observe: impl Fn(Progress),
 ) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+    stream.set_read_timeout(Some(timeouts.frame))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     stream.set_nodelay(true)?;
     let mut connection = Connection::new(session);
     loop {
-        let mut header = [0; 4];
-        stream.read_exact(&mut header)?;
-        let len = u32::from_le_bytes(header) as usize;
+        let idle = timeouts.header(&connection);
+        if idle != timeouts.frame {
+            stream.set_read_timeout(Some(idle))?;
+        }
+        let len = read_length(stream, |socket| {
+            if idle != timeouts.frame {
+                socket.set_read_timeout(Some(timeouts.frame))?;
+            }
+            Ok(())
+        })?;
         if !(1..=MAX_FRAME).contains(&len) {
             return send(stream, &error("FRAME_SIZE"));
         }
@@ -142,6 +159,36 @@ fn serve_with(
             return Ok(());
         }
     }
+}
+
+impl ReadTimeouts {
+    fn header(&self, connection: &Connection) -> Duration {
+        if connection.version != 0 && connection.session.has_pending_writes() == Ok(false) {
+            self.idle
+        } else {
+            self.frame
+        }
+    }
+}
+
+// После тайм-аута Winsock не гарантирует пригодность соединения.
+// Ожидание продлевается только до чтения, без повторов после тайм-аута.
+fn read_length<R: Read>(
+    stream: &mut R,
+    resume: impl FnOnce(&mut R) -> io::Result<()>,
+) -> io::Result<usize> {
+    let mut header = [0; 4];
+    let received = loop {
+        match stream.read(&mut header) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => break n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    resume(stream)?;
+    stream.read_exact(&mut header[received..])?;
+    Ok(u32::from_le_bytes(header) as usize)
 }
 
 struct Connection {

@@ -927,10 +927,55 @@ int __cdecl OCIParamGet(const void *statement,uint32_t type,void *error,void **o
     return finish_call("OCIParamGet",stmt,0,rc);
 }
 
-static uint32_t bind_position(Handle *stmt,const unsigned char *name,int32_t size) {
+// Numeric categories only. Never trace the placeholder, its length or a
+// lookup candidate. A decoded name still has to match a parameter exactly.
+enum { BN_EXPLICIT=1, BN_TERMINATED=2, BN_INCLUDES_NUL=3, BN_EMPTY=4,
+       BN_SIZE=5, BN_ODD=6, BN_ENCODING=7, BN_EMBEDDED_NUL=8 };
+typedef struct {
+    const unsigned char *data;
+    int32_t bytes;
+    unsigned form;
+} BindName;
+
+// Up to a colon, 30 ASCII characters and one terminator. With -1 there
+// is no byte count: read just one ENV unit at a time, including at page
+// boundaries. Never retry a failed lookup using a different encoding.
+static unsigned decode_bind_name(const BindName *name,bool wide,char text[32]) {
+    unsigned unit=wide ? 2 : 1;
+    int32_t bytes=name->bytes;
+    if (!name->data) return BN_EMPTY;
+    if (bytes < -1 || !bytes || bytes>(int32_t)(32*unit)) return BN_SIZE;
+    if (bytes>0 && wide && bytes%2) return BN_ODD;
+    unsigned units=bytes==-1 ? 32 : (unsigned)bytes/unit;
+    unsigned form=bytes==-1 ? BN_TERMINATED : BN_EXPLICIT;
+    unsigned n=0;
+    for (;n<units;n++) {
+        uint16_t c=0;
+        uintptr_t address=(uintptr_t)name->data+n*unit;
+        if (address<(uintptr_t)name->data ||
+            !ReadProcessMemory(GetCurrentProcess(),(const void *)address,&c,unit,NULL))
+            return BN_SIZE;
+        if (!c) {
+            if (bytes!=-1) {
+                if (n+1!=units) return BN_EMBEDDED_NUL;
+                form=BN_INCLUDES_NUL;
+            }
+            break;
+        }
+        if (c>127) return BN_ENCODING;
+        text[n]=(char)c;
+    }
+    unsigned prefix=n && text[0]==':';
+    if (n==prefix) return BN_EMPTY;
+    if (n-prefix>30) return BN_SIZE;
+    text[n]=0;
+    return form;
+}
+
+static uint32_t bind_position(Handle *stmt,BindName *name) {
     char text[32];
-    if (size<=0 || size>(stmt->wide ? 62 : 31) ||
-        !ascii_text(name,(uint32_t)size,stmt->wide,text)) return 0;
+    name->form=decode_bind_name(name,stmt->wide,text);
+    if (name->form>BN_INCLUDES_NUL) return 0;
     const char *identifier=text+(text[0]==':');
     AltoraMeta *meta=&stmt->query->meta;
     for (uint32_t i=0;i<meta->nparams;i++)
@@ -939,13 +984,13 @@ static uint32_t bind_position(Handle *stmt,const unsigned char *name,int32_t siz
 }
 
 static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t pos,
-                               const unsigned char *name,int32_t size,Buffer buffer,
+                               BindName *name,Buffer buffer,
                                int32_t bytes,uint16_t dtype,uint32_t mode) {
     if (!stmt) return AR_INVALID_HANDLE;
     Query *q=stmt->query;
     if (stmt->busy || !q) return AR_BAD_STATE;
     bool bind=type==H_BIND;
-    if (name) pos=bind_position(stmt,name,size);
+    if (name) pos=bind_position(stmt,name);
     if (!out) return AR_OUT;
     if (!pos || pos>(bind ? q->meta.nparams : q->meta.ncols)) return AR_POSITION;
     if (!buffer.data) return AR_DATA;
@@ -994,12 +1039,12 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
 }
 
 static int register_buffer(const char *fn,uint32_t type,void *statement,void **out,void *error,
-                           uint32_t pos,const unsigned char *name,int32_t size,
+                           uint32_t pos,BindName *name,
                            Buffer buffer,int32_t bytes,uint16_t dtype,uint32_t mode,unsigned arrays) {
     AcquireSRWLockExclusive(&registry);
     Handle *err=lookup(error,H_ERROR);
     Handle *stmt=validate(statement,H_STMT,err);
-    AltoraReason reason=set_buffer(stmt,type,out,pos,name,size,buffer,bytes,dtype,mode || arrays);
+    AltoraReason reason=set_buffer(stmt,type,out,pos,name,buffer,bytes,dtype,mode || arrays);
     int rc;
     switch (reason) {
         case AR_OK: rc=OK; break;
@@ -1021,9 +1066,11 @@ static int register_buffer(const char *fn,uint32_t type,void *statement,void **o
         unsigned fields=(buffer.indicator ? 1u : 0u) | (buffer.length ? 2u : 0u) |
                         (buffer.rcode ? 4u : 0u) | arrays;
         unlock();
+        char form[24]="";
+        if (name) snprintf(form,sizeof(form),"form=%u ",name->form);
         trace_call("CALL %s session=%u stmt=%u exec=%u rows=0 pos=%u dtype=%u "
-                   "bytes=%d mode=%u fields=%u reason=%u rc=%d",fn,e.session,e.stmt,e.execution,
-                   pos,(unsigned)dtype,bytes,mode,fields,(unsigned)reason,rc);
+                   "bytes=%d mode=%u %sfields=%u reason=%u rc=%d",fn,e.session,e.stmt,e.execution,
+                   pos,(unsigned)dtype,bytes,mode,form,fields,(unsigned)reason,rc);
         return rc;
     }
     Event e=event(stmt);
@@ -1037,7 +1084,7 @@ static int register_buffer(const char *fn,uint32_t type,void *statement,void **o
 int __cdecl OCIBindByName(void *stmt,void **out,void *err,const unsigned char *name,
                          int32_t size,void *data,int32_t bytes,uint16_t dtype,void *ind,
                          uint16_t *len,uint16_t *rcode,uint32_t max,uint32_t *current,uint32_t mode) {
-    return register_buffer("OCIBindByName",H_BIND,stmt,out,err,0,name,size,
+    return register_buffer("OCIBindByName",H_BIND,stmt,out,err,0,&(BindName){name,size,0},
                            (Buffer){.data=data,.indicator=ind,.length=len,.rcode=rcode},
                            bytes,dtype,mode,(max ? 8u : 0u) | (current ? 16u : 0u));
 }
@@ -1045,7 +1092,7 @@ int __cdecl OCIBindByName(void *stmt,void **out,void *err,const unsigned char *n
 int __cdecl OCIBindByPos(void *stmt,void **out,void *err,uint32_t pos,
                         void *data,int32_t bytes,uint16_t dtype,void *ind,
                         uint16_t *len,uint16_t *rcode,uint32_t max,uint32_t *current,uint32_t mode) {
-    return register_buffer("OCIBindByPos",H_BIND,stmt,out,err,pos,NULL,0,
+    return register_buffer("OCIBindByPos",H_BIND,stmt,out,err,pos,NULL,
                            (Buffer){.data=data,.indicator=ind,.length=len,.rcode=rcode},
                            bytes,dtype,mode,(max ? 8u : 0u) | (current ? 16u : 0u));
 }
@@ -1053,7 +1100,7 @@ int __cdecl OCIBindByPos(void *stmt,void **out,void *err,uint32_t pos,
 int __cdecl OCIDefineByPos(void *stmt,void **out,void *err,uint32_t pos,
                           void *data,int32_t bytes,uint16_t dtype,void *ind,
                           uint16_t *len,uint16_t *rcode,uint32_t mode) {
-    return register_buffer("OCIDefineByPos",H_DEFINE,stmt,out,err,pos,NULL,0,
+    return register_buffer("OCIDefineByPos",H_DEFINE,stmt,out,err,pos,NULL,
                            (Buffer){.data=data,.indicator=ind,.length=len,.rcode=rcode},
                            bytes,dtype,mode,0);
 }

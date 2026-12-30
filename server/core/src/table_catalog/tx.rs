@@ -219,6 +219,16 @@ impl Session {
         self.manual = true;
     }
 
+    /// Есть ли изменения, которые сессия ещё может откатить.
+    /// Точки сохранения без изменений не удерживают право записи.
+    pub fn has_pending_writes(&self) -> Result<bool, Error> {
+        let catalog = self.tables().0.read().map_err(|_| UNAVAILABLE)?;
+        Ok(catalog
+            .active
+            .get(&self.id())
+            .is_some_and(|tx| !tx.undo.is_empty()))
+    }
+
     /// Исполняет одну команду управления транзакцией без слота плана.
     pub fn execute_tx(&mut self, sql: &str) -> Result<(), Error> {
         self.run_tx(|| tx::parse(sql))

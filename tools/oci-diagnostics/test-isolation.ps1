@@ -1,11 +1,11 @@
 # Linux pwsh. Exercise the complete host flow with simulated Windows process / registry APIs.
-param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.14.0-windows-x86'),
+param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.14.1-windows-x86'),
       [string]$Control=(Join-Path $Bundle 'Test-AltoraIsolation.ps1'),
       [string]$ReportFile)
 $ErrorActionPreference='Stop'
 if ($env:OS -eq 'Windows_NT') {throw 'Use a Linux test environment'}
 $base=Join-Path ([IO.Path]::GetTempPath()) ('altora тест '+[guid]::NewGuid())
-$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.14.0-windows-x86'
+$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.14.1-windows-x86'
 $builds=Join-Path $base 'builds/windows'
 $runId='AltoraP0123456789abc'
 $reportText="Altora P0 | diagnostic 0.6.0 | GetProcAddress x86`nIDE local | attachOK=1 serverBound=1 sessionBegin=1 ALT-00002 returned=1`nEnd of test"
@@ -198,6 +198,8 @@ function Fake-Process($number) {
                     'CALL OCIStmtPrepare session=3 stmt=5 exec=0 rows=0 kind=3 obj=0 func=15 block=1 action=5 routine=1 binds=0 features=48 reason=21 rc=-1'
                     'CALL OCIStmtExecute session=3 stmt=2 exec=2 rows=0 iters=0 offset=0 mode=16 snap=0 code=3 reason=3 rc=-1'
                     'CALL OCIBindByPos session=3 stmt=7 exec=0 rows=0 pos=1 dtype=2 bytes=24 mode=0 fields=5 reason=9 rc=-1'
+                    'CALL OCIBindByName session=3 stmt=7 exec=0 rows=0 pos=0 dtype=3 bytes=4 mode=0 form=2 fields=1 reason=0 rc=0'
+                    'CALL OCIBindByName session=3 stmt=7 exec=0 rows=0 pos=0 dtype=3 bytes=4 mode=0 form=SECRET fields=1 reason=6 rc=-1'
                     'CALL OCIBindByName session=3 stmt=7 exec=0 rows=0 pos=0 dtype=1 bytes=60 mode=0 fields=SECRET reason=7 rc=-1'
                     'CALL OCIStmtPrepare session=3 stmt=6 exec=0 rows=0 kind=3 obj=0 func=0 block=1 action=5 routine=SECRET binds=0 features=0 reason=21 rc=-1'
                     'CALL OCIStmtPrepare session=3 stmt=4 exec=0 rows=0 kind=1 obj=SECRET func=2 reason=21 rc=-1'
@@ -499,7 +501,8 @@ $script:late=$false
                 'IDE reason | after-ready OCIDefineByPos SIZE count=1',
                 'IDE reason | after-ready OCIBindByPos TYPE count=1',
                 'pos=1 dtype=2 bytes=24 mode=0 fields=5 reason=9 rc=-1',
-                'failures=6 skipped=3','PARTIAL IDE','PASS LIFECYCLE')) {
+                'pos=0 dtype=3 bytes=4 mode=0 form=2 fields=1 reason=0 rc=0',
+                'failures=6 skipped=4','PARTIAL IDE','PASS LIFECYCLE')) {
                 if (!$log.Contains($expected)) {throw "Missing $expected in diagnostic report"}
             }
         } elseif ($mode -in 'sql','sql-partial','blocked') {
