@@ -1,0 +1,257 @@
+package org.altoradb.jdbc;
+
+import java.io.DataInputStream;
+import java.math.BigInteger;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.sql.SQLDataException;
+import java.sql.SQLNonTransientConnectionException;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+
+/** Подставной сервер с независимым формированием кадров. */
+public final class PeerTest {
+    private static final int TIMEOUT = 5000;
+
+    @FunctionalInterface
+    private interface Step<T> {
+        void run(T arg) throws Exception;
+    }
+
+    private static void check(boolean ok) {
+        if (!ok) throw new AssertionError("Нарушение контракта v6");
+    }
+
+    private static void test(Step<Socket> peer, Step<Integer> client) throws Exception {
+        try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            listener.setSoTimeout(TIMEOUT);
+            FutureTask<Void> server = new FutureTask<>(() -> {
+                try (Socket socket = listener.accept()) {
+                    socket.setSoTimeout(TIMEOUT);
+                    ByteBuffer data = read(socket, 'H', 0);
+                    check(data.get() == 6 && !data.hasRemaining());
+                    peer.run(socket);
+                }
+                return null;
+            });
+            new Thread(server).start();
+            client.run(listener.getLocalPort());
+            server.get(TIMEOUT, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static ByteBuffer buffer() {
+        return ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    private static ByteBuffer hello() {
+        return buffer().put((byte) 0).put((byte) 6).putInt(31).putLong(9)
+                .putShort((short) 65535).put(new byte[16]);
+    }
+
+    private static ByteBuffer ok(long request) {
+        return buffer().put((byte) 0).putLong(request);
+    }
+
+    private static ByteBuffer read(Socket socket, char op, long request) throws Exception {
+        DataInputStream in = new DataInputStream(socket.getInputStream());
+        int size = Integer.reverseBytes(in.readInt());
+        check(size > 0 && size <= 1048576);
+        ByteBuffer frame = ByteBuffer.wrap(in.readNBytes(size)).order(ByteOrder.LITTLE_ENDIAN);
+        check(frame.limit() == size && frame.get() == op);
+        if (request != 0) check(frame.getLong() == request);
+        return frame;
+    }
+
+    private static void send(Socket socket, ByteBuffer body) throws Exception {
+        var out = socket.getOutputStream();
+        out.write(buffer().putInt(body.position()).array(), 0, 4);
+        out.write(body.array(), 0, body.position());
+    }
+
+    private static void broken(Step<Socket> peer, Step<V6Session> request) throws Exception {
+        test(socket -> {
+            send(socket, hello());
+            peer.run(socket);
+            check(socket.getInputStream().read() == -1);
+        }, port -> {
+            try (V6Session session = new V6Session(port, TIMEOUT)) {
+                try {
+                    request.run(session);
+                    throw new AssertionError("Принят повреждённый ответ");
+                } catch (SQLNonTransientConnectionException expected) {
+                    check(session.isClosed() && "08006".equals(expected.getSQLState()));
+                }
+            }
+        });
+    }
+
+    private static void frames() throws Exception {
+        for (var bad : List.of(hello().put(1, (byte) 5), hello().putInt(2, 63),
+                hello().putLong(6, 0), hello().putShort(14, (short) 0),
+                hello().position(31), hello().put((byte) 0))) {
+            test(socket -> {
+                send(socket, bad);
+                check(socket.getInputStream().read() == -1);
+            }, port -> {
+                try (var session = new V6Session(port, TIMEOUT)) {
+                    check(session.isClosed());
+                } catch (SQLNonTransientConnectionException expected) {
+                    check("08001".equals(expected.getSQLState()));
+                }
+            });
+        }
+        for (var bad : List.of(ok(2), ok(0), ok(1).put((byte) 7), ok(1).put(0, (byte) 2),
+                ok(1).put(0, (byte) 1), ok(1).put(0, (byte) 1).put((byte) 'a'),
+                ok(2).put(0, (byte) 1).put((byte) 'E'), ok(1).position(8))) {
+            broken(socket -> {
+                read(socket, 'D', 1);
+                send(socket, bad);
+            }, session -> session.ddl("ddl"));
+        }
+        for (int length : new int[]{0, -1, 1048577}) {
+            broken(socket -> {
+                read(socket, 'T', 1);
+                socket.getOutputStream().write(buffer().putInt(length).array(), 0, 4);
+            }, session -> session.transaction("commit"));
+        }
+        // Обрыв заголовка либо тела после запроса записи. Любая повторная запись
+        // в сокет видна в broken вместо ожидаемого EOF.
+        for (int length : new int[]{0, 2, 8}) {
+            broken(socket -> {
+                read(socket, 'T', 1);
+                socket.getOutputStream().write(buffer().putInt(9).putLong(0).array(), 0, length);
+                socket.shutdownOutput();
+            }, session -> session.transaction("commit"));
+        }
+    }
+
+    private static ByteBuffer select() {
+        return ok(1).putLong(1).put((byte) 1).putInt(1).put((byte) 1)
+                .put((byte) 'A').putInt(0).putInt(2);
+    }
+
+    private static void results() throws Exception {
+        for (var bad : List.of(select().putLong(9, 0), select().put(17, (byte) 0),
+                select().putInt(18, 33), select().put(23, (byte) 'a'),
+                select().putInt(28, 4001), select().put((byte) 0))) {
+            broken(socket -> {
+                read(socket, 'P', 1);
+                send(socket, bad);
+            }, session -> session.prepare("select"));
+        }
+        for (var bad : List.of(ok(2).put((byte) 1).putLong(0), ok(2).put((byte) 2).putLong(1),
+                ok(2).put((byte) 3).putInt(0))) {
+            broken(socket -> {
+                read(socket, 'P', 1);
+                send(socket, select());
+                read(socket, 'E', 2);
+                send(socket, bad);
+            }, session -> session.execute(session.prepare("select"), List.of()));
+        }
+        for (var bad : List.of(ok(3).putInt(2), ok(3).putInt(-1), ok(3).putInt(1),
+                ok(3).putInt(1).put((byte) 1).putLong(5), ok(3).putInt(1).put((byte) 9),
+                ok(3).putInt(1).put((byte) 2).putInt(3).put(new byte[3]),
+                ok(3).putInt(1).put((byte) 2).putInt(1).put((byte) 0xff),
+                ok(3).putInt(1).put((byte) 2).putInt(1).put((byte) 0),
+                ok(3).putInt(1).put((byte) 0).put((byte) 0))) {
+            broken(socket -> {
+                read(socket, 'P', 1);
+                send(socket, select());
+                read(socket, 'E', 2);
+                send(socket, ok(2).put((byte) 1).putLong(7));
+                read(socket, 'F', 3);
+                send(socket, bad);
+            }, session -> {
+                var cursor = (V6Session.Cursor) session.execute(session.prepare("select"), List.of());
+                session.fetch(cursor, 1);
+            });
+        }
+    }
+
+    private static void values() throws Exception {
+        test(socket -> {
+            send(socket, hello());
+            read(socket, 'P', 1);
+            send(socket, ok(1).putLong(1).put((byte) 3).putInt(0).putInt(1)
+                    .put((byte) 1).put((byte) 'V'));
+            ByteBuffer body = read(socket, 'E', 2);
+            check(body.getLong() == 1 && body.getInt() == 1 && body.get() == 1);
+            check(body.getLong() == Long.MIN_VALUE && !body.hasRemaining());
+            send(socket, ok(2).put((byte) 2).putLong(-1));
+            read(socket, 'C', 3);
+            send(socket, ok(3));
+        }, port -> {
+            V6Session session = new V6Session(port, TIMEOUT);
+            try (session) {
+                var plan = session.prepare("update");
+                for (String invalid : List.of("ё".repeat(2001), "\ud800", "a\0b")) {
+                    try {
+                        session.execute(plan, List.of(invalid));
+                        throw new AssertionError("Принята недопустимая строка");
+                    } catch (SQLDataException expected) {
+                        check(!session.isClosed());
+                    }
+                }
+                var result = (V6Session.Count) session.execute(plan, List.of(Long.MIN_VALUE));
+                check(result.rows().equals(BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)));
+            }
+            session.close();
+        });
+    }
+
+    private static void cancellation() throws Exception {
+        var received = new CountDownLatch(1);
+        try (ServerSocket control = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            control.setSoTimeout(TIMEOUT);
+            test(socket -> {
+                send(socket, hello().putShort(14, (short) control.getLocalPort()));
+                read(socket, 'P', 1);
+                send(socket, select());
+                read(socket, 'E', 2);
+                received.countDown();
+                // Ошибочный ответ на K не закрывает основной канал.
+                for (long response : new long[]{3, 2}) {
+                    try (Socket signal = control.accept()) {
+                        signal.setSoTimeout(TIMEOUT);
+                        ByteBuffer data = read(signal, 'K', 2);
+                        check(data.getLong() == 9 && data.remaining() == 16);
+                        send(signal, ok(response));
+                    }
+                }
+                // Исполнитель уже миновал последнюю точку отмены.
+                send(socket, ok(2).put((byte) 1).putLong(7));
+                read(socket, 'C', 3);
+                send(socket, ok(3));
+            }, port -> {
+                try (var session = new V6Session(port, TIMEOUT)) {
+                    var plan = session.prepare("select");
+                    var result = new FutureTask<>(() -> session.execute(plan, List.of()));
+                    new Thread(result).start();
+                    check(received.await(TIMEOUT, TimeUnit.MILLISECONDS));
+                    try {
+                        session.cancel(plan);
+                        throw new AssertionError("Принят чужой номер отмены");
+                    } catch (SQLNonTransientConnectionException expected) {
+                        check(!session.isClosed());
+                    }
+                    check(session.cancel(plan));
+                    check(result.get(TIMEOUT, TimeUnit.MILLISECONDS) instanceof V6Session.Cursor);
+                }
+            });
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        frames();
+        results();
+        values();
+        cancellation();
+        System.out.println("OK проверка кадров, обрывов и значений v6");
+    }
+}
