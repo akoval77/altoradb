@@ -247,3 +247,62 @@ fn torn_text_obeys_column_width_and_reserves_space_for_the_last_number() {
     );
     assert_eq!(dir.bytes(), full[..start]);
 }
+
+fn check_valid_cut(dir: &CopyDir, cut: &[u8], start: usize) {
+    dir.replace(cut);
+    drop(dir.open());
+    assert_eq!(dir.bytes(), &cut[..start]);
+}
+
+#[test]
+fn torn_text_rejects_max_u32_length_before_required_number() {
+    let (dir, db) = CopyDir::fresh();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table t (v varchar2(3), n number not null)")
+        .unwrap();
+    s.execute_insert("insert into t values ('a', 42)", &[])
+        .unwrap();
+    drop((s, db));
+    let mut cut = dir.bytes()[..280].to_vec();
+    assert_eq!(&cut[276..], &1u32.to_le_bytes());
+    check_valid_cut(&dir, &cut, 170);
+    cut[276..].copy_from_slice(&u32::MAX.to_le_bytes());
+    dir.reject(&cut, 170);
+}
+
+#[test]
+fn torn_create_rejects_unknown_schema_before_table_name() {
+    let (dir, full) = CopyDir::sample();
+    let mut cut = full[..79].to_vec();
+    assert_eq!(&cut[73..], b"ALTORA");
+    check_valid_cut(&dir, &cut, 32);
+    cut[73] = b'Z';
+    dir.reject(&cut, 32);
+}
+
+#[test]
+fn torn_table_state_rejects_dropped_object_before_next_row() {
+    let (dir, _) = CopyDir::sample();
+    let mut s = dir.open().open_session().unwrap();
+    s.execute_ddl("drop table t").unwrap();
+    s.execute_ddl(CREATE).unwrap();
+    s.execute_insert(INSERT, &[]).unwrap();
+    drop(s);
+    let mut cut = dir.bytes()[..642].to_vec();
+    assert_eq!(field(&cut, 634), 3);
+    check_valid_cut(&dir, &cut, 602);
+    cut[634..].copy_from_slice(&1u64.to_le_bytes());
+    dir.reject(&cut, 602);
+}
+
+#[test]
+fn torn_put_rejects_prefix_too_short_for_number_primary_key() {
+    let (dir, full) = CopyDir::sample();
+    let mut cut = full[..244].to_vec();
+    assert_eq!(&cut[212..216], &66u32.to_le_bytes());
+    check_valid_cut(&dir, &cut, 164);
+    let len = 58u32;
+    cut[212..216].copy_from_slice(&len.to_le_bytes());
+    cut[216..220].copy_from_slice(&(!len).to_le_bytes());
+    dir.reject(&cut, 164);
+}

@@ -3,7 +3,7 @@
 //! отбрасывает Replay целиком, поэтому откат или копия таблицы не нужны.
 use super::{ddl, Rows, Table, TableCatalog, UNAVAILABLE};
 use crate::{
-    journal::codec::{Change, Position},
+    journal::codec::{Change, Check, Position},
     rows::Stamp,
     Error,
 };
@@ -34,7 +34,47 @@ impl Replay {
 
     // Кодек на каждом проходе уже проверил структуру, границы и порядок
     // секций и строк. Здесь сверяем каждую запись с состоянием базы.
-    pub(crate) fn validate(&mut self, change: Change) -> Result<Option<Arc<Table>>, Error> {
+    pub(crate) fn validate(&mut self, check: Check<'_>) -> Result<Option<Arc<Table>>, Error> {
+        let catalog = self.tables.0.get_mut().map_err(|_| UNAVAILABLE)?;
+        let change = match check {
+            Check::Complete(change) => change,
+            Check::Schema(schema) => {
+                catalog.identities.schema(schema).map_err(|_| INVALID)?;
+                return Ok(None);
+            }
+            Check::Table(schema, table) => {
+                if catalog
+                    .tables
+                    .contains_key(&(schema.to_owned(), table.to_owned()))
+                    || matches!(table, "DUAL" | "V$VERSION")
+                    || ddl::identifier(table).is_err()
+                {
+                    return Err(INVALID);
+                }
+                return Ok(None);
+            }
+            Check::Column(name) => {
+                ddl::identifier(name).map_err(|_| INVALID)?;
+                return Ok(None);
+            }
+            Check::Object(id) => {
+                self.objects.get(&id).ok_or(INVALID)?;
+                return Ok(None);
+            }
+            Check::Delete(id, row) => {
+                let table = self.objects.get(&id).ok_or(INVALID)?;
+                if !catalog
+                    .rows
+                    .get(&table.id)
+                    .ok_or(INVALID)?
+                    .committed
+                    .contains(row)
+                {
+                    return Err(INVALID);
+                }
+                return Ok(None);
+            }
+        };
         let table = match &change {
             Change::TableState { object_id, .. } => self.objects.get(object_id).cloned(),
             _ => None,

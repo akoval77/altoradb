@@ -12,6 +12,17 @@ pub(crate) enum Scan {
     },
 }
 
+// При обрыве проверяем уже прочитанные ссылки по тому же каталогу,
+// что и полные записи. Частичное изменение никогда не передаётся в visit.
+pub(crate) enum Check<'a> {
+    Complete(Change),
+    Schema(&'a str),
+    Table(&'a str, &'a str),
+    Column(&'a str),
+    Object(u64),
+    Delete(u64, usize),
+}
+
 struct Reader<'a> {
     data: &'a [u8],
     left: usize,
@@ -91,7 +102,7 @@ impl<'a> Reader<'a> {
     // Проверяем не только длину текущего поля. Даже при обрыве
     // оставшиеся обязательные поля должны помещаться в это тело.
     fn reserve_suffix(&self, n: usize, (min, max): (usize, usize)) -> Result<(), Error> {
-        if !(n + min..=n + max).contains(&self.left) {
+        if !(min..=max).contains(&self.left.checked_sub(n).ok_or(INVALID)?) {
             return Err(INVALID);
         }
         Ok(())
@@ -109,14 +120,23 @@ impl<'a> Reader<'a> {
         self.text(n, MAX_NAME)
     }
 
-    fn column(&mut self, more: usize) -> Result<TableColumn, Error> {
+    fn column(
+        &mut self,
+        more: usize,
+        prior: &[TableColumn],
+        check: &mut impl FnMut(Check<'_>) -> Result<(), Error>,
+    ) -> Result<TableColumn, Error> {
         let name = self.name((4 + more * 6, 4 + more * (5 + MAX_NAME)))?;
+        check(Check::Column(&name))?;
+        if prior.iter().any(|c| c.name == name) {
+            return Err(INVALID);
+        }
         let tag = self.byte()?;
         if !matches!(tag, 1 | 2) {
             return Err(INVALID);
         }
         let flags = self.byte()?;
-        if flags > 2 {
+        if flags > 2 || (flags == 2 && prior.iter().any(|c| c.primary_key)) {
             return Err(INVALID);
         }
         let column_type = if tag == 1 {
@@ -242,25 +262,40 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn change(mut self, kind: u8, columns: Option<&[TableColumn]>) -> Result<Change, Error> {
+    fn change(
+        mut self,
+        kind: u8,
+        columns: Option<&[TableColumn]>,
+        mut check: impl FnMut(Check<'_>) -> Result<(), Error>,
+    ) -> Result<Change, Error> {
         let object_id = self.u64()?;
         let edit = match kind {
-            CREATE => Change::Create {
-                object_id,
-                schema: self.name((2 + 1 + 6, 1 + MAX_NAME + 1 + MAX_COLUMNS * (5 + MAX_NAME)))?,
-                table: self.name((1 + 6, 1 + MAX_COLUMNS * (5 + MAX_NAME)))?,
-                columns: {
-                    let n = self.count(6, 5 + MAX_NAME)?;
-                    (0..n)
-                        .rev()
-                        .map(|more| self.column(more))
-                        .collect::<Result<_, _>>()?
-                },
-            },
+            CREATE => {
+                let schema =
+                    self.name((2 + 1 + 6, 1 + MAX_NAME + 1 + MAX_COLUMNS * (5 + MAX_NAME)))?;
+                check(Check::Schema(&schema))?;
+                let table = self.name((1 + 6, 1 + MAX_COLUMNS * (5 + MAX_NAME)))?;
+                check(Check::Table(&schema, &table))?;
+                let n = self.count(6, 5 + MAX_NAME)?;
+                let mut columns = Vec::with_capacity(n);
+                for more in (0..n).rev() {
+                    let column = self.column(more, &columns, &mut check)?;
+                    columns.push(column);
+                }
+                Change::Create {
+                    object_id,
+                    schema,
+                    table,
+                    columns,
+                }
+            }
             DROP => Change::Drop { object_id },
             TABLE_STATE => Change::TableState {
                 object_id,
-                next_row: self.row_no()?,
+                next_row: {
+                    check(Check::Object(object_id))?;
+                    self.row_no()?
+                },
             },
             PUT => Change::Put {
                 object_id,
@@ -270,7 +305,11 @@ impl<'a> Reader<'a> {
             },
             DELETE => Change::Delete {
                 object_id,
-                row_no: self.row_no()?,
+                row_no: {
+                    let row_no = self.row_no()?;
+                    check(Check::Delete(object_id, row_no))?;
+                    row_no
+                },
                 change: self.u64()?,
             },
             _ => return Err(INVALID),
@@ -315,7 +354,10 @@ fn check_partial_ids(bytes: &[u8], order: &Order, kind: u8, version: u64) -> Res
 }
 
 // Совместимы ли доступные младшие байты len с длиной записи данного типа?
-fn possible_len(kind: u8, bytes: &[u8]) -> bool {
+fn possible_len(kind: u8, bytes: &[u8], torn_table: Option<&crate::Table>) -> bool {
+    if let (PUT, Some(t)) = (kind, torn_table) {
+        return possible_put(bytes, &t.columns);
+    }
     let (min, max) = match kind {
         CREATE => (
             51,
@@ -335,6 +377,42 @@ fn possible_len(kind: u8, bytes: &[u8]) -> bool {
     )
 }
 
+// Вызывается только на последней неполной записи. У nullable NUMBER
+// есть два размера (1 и 9), промежуточные значения недопустимы.
+// После объединения соседних интервалов число разрывов ограничено
+// суммой минимальных размеров, а не произведением вариантов колонок.
+fn possible_put(bytes: &[u8], columns: &[TableColumn]) -> bool {
+    let base = PREFIX + 25;
+    let mut sizes = vec![(base, base)];
+    for c in columns {
+        let (min, max) = match c.column_type {
+            ColumnType::Number => (9, 9),
+            ColumnType::Varchar2(width) => (6, 5 + width),
+        };
+        let mut next = Vec::with_capacity(2 * sizes.len());
+        for (a, b) in sizes.drain(..) {
+            next.push((a + min, b + max));
+            if c.nullable {
+                next.push((a + 1, b + 1));
+            }
+        }
+        next.sort_unstable();
+        for (a, b) in next {
+            if let Some(last) = sizes.last_mut() {
+                if a <= last.1 + 1 {
+                    last.1 = last.1.max(b);
+                    continue;
+                }
+            }
+            sizes.push((a, b));
+        }
+    }
+    let len = &bytes[..bytes.len().min(4)];
+    sizes
+        .into_iter()
+        .any(|(a, b)| fits(len, a as u64, b as u64))
+}
+
 struct Prefix {
     len: usize,
     end: u64,
@@ -349,6 +427,7 @@ fn prefix(
     tx: Option<u64>,
     order: &Order,
     version: u64,
+    torn_table: Option<&crate::Table>,
 ) -> Result<Prefix, Error> {
     let allowed = |kind| {
         let valid = match kind {
@@ -356,7 +435,7 @@ fn prefix(
             PUT | DELETE => order.rows().is_ok(),
             _ => order.objects(kind, version) != Err(INVALID),
         };
-        valid && possible_len(kind, bytes)
+        valid && possible_len(kind, bytes, torn_table)
     };
     if !bytes
         .get(24)
@@ -406,7 +485,12 @@ pub(crate) fn scan(
     limit: u64,
     mut visit: impl FnMut(Change) -> Result<(), Error>,
 ) -> Result<Scan, Error> {
-    scan_checked(reader, start, limit, |edit| visit(edit).map(|()| None))
+    scan_checked(reader, start, limit, |check| {
+        if let Check::Complete(edit) = check {
+            visit(edit)?;
+        }
+        Ok(None)
+    })
 }
 
 // При восстановлении TABLE_STATE задаёт схему для проверки даже
@@ -415,7 +499,7 @@ pub(crate) fn scan_checked(
     reader: &mut impl Read,
     start: Position,
     limit: u64,
-    mut visit: impl FnMut(Change) -> Result<Option<Arc<crate::Table>>, Error>,
+    mut visit: impl FnMut(Check<'_>) -> Result<Option<Arc<crate::Table>>, Error>,
 ) -> Result<Scan, Error> {
     let mut table: Option<Arc<crate::Table>> = None;
     if start.lsn < HEADER_LEN as u64 || start.lsn > limit {
@@ -436,7 +520,12 @@ pub(crate) fn scan_checked(
         let mut header = [0; PREFIX];
         let header = &mut header[..available.min(PREFIX as u64) as usize];
         reader.read_exact(header).map_err(|_| Error("STORAGE_IO"))?;
-        let rec = match prefix(header, lsn, tx, &order, start.schema_version) {
+        let torn = header.len() < PREFIX
+            || u64::from(u32::from_le_bytes(
+                header[..4].try_into().map_err(|_| INVALID)?,
+            )) > available;
+        let torn_table = if torn { table.as_deref() } else { None };
+        let rec = match prefix(header, lsn, tx, &order, start.schema_version, torn_table) {
             Err(TRUNCATED) => return Ok(Scan::Tail),
             result => result?,
         };
@@ -494,14 +583,23 @@ pub(crate) fn scan_checked(
         if size < rec.len {
             check_partial_ids(body.data, &order, rec.kind, start.schema_version)?;
         }
-        let edit = match body.change(rec.kind, table.as_ref().map(|t| t.columns.as_slice())) {
+        let edit = match body.change(
+            rec.kind,
+            table.as_ref().map(|t| t.columns.as_slice()),
+            |part| {
+                if torn {
+                    visit(part)?;
+                }
+                Ok(())
+            },
+        ) {
             Err(TRUNCATED) => return Ok(Scan::Tail),
             result => result?,
         };
         order.push(start.schema_version, &edit)?;
         count = count.checked_add(1).ok_or(OVERFLOW)?;
         crc.update(&bytes);
-        let schema = visit(edit)?;
+        let schema = visit(Check::Complete(edit))?;
         if rec.kind == TABLE_STATE {
             table = schema;
         }

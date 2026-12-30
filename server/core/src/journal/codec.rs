@@ -5,7 +5,7 @@ mod decode;
 mod encode;
 #[cfg(test)]
 pub(crate) use decode::decode_group;
-pub(crate) use decode::{scan, scan_checked, Scan};
+pub(crate) use decode::{scan, scan_checked, Check, Scan};
 pub(crate) use encode::encode_group;
 #[cfg(test)]
 mod tests;
