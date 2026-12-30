@@ -8,9 +8,11 @@ const V1: u8 = 1;
 const V2: u8 = 2;
 const V3: u8 = 3;
 const V4: u8 = 4;
+const V5: u8 = 5;
 const MULTI_STATEMENT: u32 = 1;
 const CANCEL_SIGNAL: u32 = 2;
 const USER_TABLES: u32 = 4;
+const TRANSACTIONS: u32 = 8;
 const CELL_NULL: u8 = 0;
 const CELL_NUMBER: u8 = 1;
 const CELL_TEXT: u8 = 2;
@@ -37,7 +39,7 @@ fn request_error(id: u64, code: &'static str) -> Vec<u8> {
 }
 
 pub fn serve(stream: &mut TcpStream, session: Session, control: &Control) -> io::Result<()> {
-    serve_with(stream, session, control, |cancelled| {
+    serve_with(stream, session, control, send, |cancelled| {
         if cancelled() {
             return Err("CANCELLED");
         }
@@ -49,6 +51,7 @@ fn serve_with(
     stream: &mut TcpStream,
     session: Session,
     control: &Control,
+    mut send: impl FnMut(&mut TcpStream, &[u8]) -> io::Result<()>,
     mut before_execute: impl FnMut(&dyn Fn() -> bool) -> Reply<()>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
@@ -155,13 +158,17 @@ impl Connection {
     ) -> Reply<()> {
         match op {
             b'H' if self.version != 0 => return Err("ALREADY_OPEN"),
-            b'H' if matches!(payload, [V1 | V2 | V3 | V4]) => {
+            b'H' if matches!(payload, [V1 | V2 | V3 | V4 | V5]) => {
                 reply.push(payload[0]);
                 if payload[0] >= V3 {
                     getrandom::fill(&mut self.secret).map_err(|_| "NO_ENTROPY")?;
                     let mut capabilities = MULTI_STATEMENT | CANCEL_SIGNAL;
-                    if payload[0] == V4 {
+                    if payload[0] >= V4 {
                         capabilities |= USER_TABLES;
+                    }
+                    if payload[0] == V5 {
+                        self.session.enable_transactions();
+                        capabilities |= TRANSACTIONS;
                     }
                     reply.extend_from_slice(&capabilities.to_le_bytes());
                     reply.extend_from_slice(&self.session.id().number().to_le_bytes());
@@ -172,9 +179,13 @@ impl Connection {
             }
             b'H' => return Err("BAD_VERSION"),
             _ if self.version == 0 => return Err("HANDSHAKE_REQUIRED"),
-            b'D' if self.version == V4 => {
+            b'D' if self.version >= V4 => {
                 let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
                 self.session.execute_ddl(sql).map_err(|e| e.code())?;
+            }
+            b'T' if self.version == V5 => {
+                let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
+                self.session.execute_tx(sql).map_err(|e| e.code())?;
             }
             b'P' => self.prepare(payload, reply)?,
             b'E' => {
@@ -190,7 +201,7 @@ impl Connection {
                 if let Some(cursor) = self.session.current_cursor(id) {
                     self.session.close_cursor(cursor);
                 }
-                if self.version == V4 {
+                if self.version >= V4 {
                     let values = typed_binds(args)?;
                     before_execute()?;
                     let outcome = self
@@ -223,8 +234,12 @@ impl Connection {
                     self.session.close_cursor(id);
                 }
             }
-            b'C' if payload.is_empty() => {}
-            b'C' => return Err("BAD_REQUEST"),
+            b'C' if !payload.is_empty() => return Err("BAD_REQUEST"),
+            b'C' => {
+                if self.version == V5 {
+                    self.session.rollback().map_err(|e| e.code())?;
+                }
+            }
             _ => return Err("UNKNOWN_OPCODE"),
         }
         Ok(())
@@ -235,7 +250,7 @@ impl Connection {
             self.session.release_stmt(id);
         }
         let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
-        let id = if self.version == V4 {
+        let id = if self.version >= V4 {
             let (id, kind) = self.session.prepare_statement(sql).map_err(|e| e.code())?;
             reply.extend_from_slice(&id.number().to_le_bytes());
             reply.push(match kind {

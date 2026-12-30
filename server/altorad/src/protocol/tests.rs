@@ -10,7 +10,7 @@ const WAIT: Duration = Duration::from_secs(5);
 #[test]
 fn overflow_includes_status_and_request_id_and_closes_only_that_cursor() {
     let instance = Instance::new(Database::new().unwrap()).unwrap();
-    for version in [V1, V2, V3, V4] {
+    for version in [V1, V2, V3, V4, V5] {
         let mut connection = Connection::new(instance.open_session().unwrap());
         connection.version = version;
         let plan = connection.session.prepare("select 1 from dual").unwrap();
@@ -75,7 +75,7 @@ fn cancel(
 
 #[test]
 fn busy_handler_sees_matching_cancel_and_disconnect() {
-    for version in [V3, V4] {
+    for version in [V3, V4, V5] {
         check_cancel(version);
     }
 }
@@ -93,7 +93,12 @@ fn check_cancel(version: u8) {
     let (entered, ready) = mpsc::channel();
     let (resume, barrier) = mpsc::channel();
     let thread = thread::spawn(move || {
-        let _ = serve_with(&mut stream, session, &worker, |cancelled| {
+        let mut first_write = version == V5;
+        let _ = serve_with(&mut stream, session, &worker, send, |cancelled| {
+            if first_write {
+                first_write = false;
+                return Ok(());
+            }
             entered.send(false).unwrap();
             barrier.recv_timeout(WAIT).unwrap();
             assert!(!cancelled());
@@ -119,7 +124,7 @@ fn check_cancel(version: u8) {
     local
         .execute_ddl("create table cancelled (n number)")
         .unwrap();
-    let sql = if version == V4 {
+    let sql = if version >= V4 {
         "insert into cancelled values (1)"
     } else {
         "select 1 from dual"
@@ -128,7 +133,11 @@ fn check_cancel(version: u8) {
     let mut args = read(&mut client)[9..17].to_vec();
     args.extend_from_slice(&0u32.to_le_bytes());
 
-    for id in [2, 3] {
+    if version == V5 {
+        send(&mut client, &frame(b'E', 2, &args)).unwrap();
+        assert_eq!(read(&mut client), frame(0, 2, b"\x02\x01\0\0\0\0\0\0\0"));
+    }
+    for id in [3, 5] {
         send(&mut client, &frame(b'E', id, &args)).unwrap();
         assert!(!ready.recv_timeout(WAIT).unwrap());
         assert_eq!(control.active_count(), 1);
@@ -137,26 +146,33 @@ fn check_cancel(version: u8) {
         cancel(&listener, &control, session, secret, id - 1, false);
         resume.send(()).unwrap();
         assert!(!ready.recv_timeout(WAIT).unwrap());
-        if id == 2 {
+        if id == 3 {
             cancel(&listener, &control, session, secret, id, true);
         } else {
             client.shutdown(std::net::Shutdown::Both).unwrap();
         }
         assert!(ready.recv_timeout(WAIT).unwrap());
         resume.send(()).unwrap();
-        if id == 2 {
+        if id == 3 {
             assert_eq!(read(&mut client), frame(1, id, b"CANCELLED"));
             assert_eq!(control.active_count(), 0);
             cancel(&listener, &control, session, secret, id, false);
+            if version == V5 {
+                send(&mut client, &frame(b'T', 4, b"commit")).unwrap();
+                assert_eq!(read(&mut client), frame(0, 4, &[]));
+            }
         }
     }
     thread.join().unwrap();
     assert_eq!(control.active_count(), 0);
     let table = local.table("cancelled").unwrap();
-    assert_eq!(local.row_snapshot(&table).unwrap().scan().count(), 0);
+    assert_eq!(
+        local.row_snapshot(&table).unwrap().scan().count(),
+        usize::from(version == V5)
+    );
     drop(local);
     assert_eq!(Arc::strong_count(&instance), 1);
-    cancel(&listener, &control, session, secret, 3, false);
+    cancel(&listener, &control, session, secret, 5, false);
 }
 
 #[test]
@@ -284,4 +300,141 @@ fn v4_bind_limits_and_truncated_cells() {
     max.extend_from_slice(&[CELL_NULL; 32]);
     assert_eq!(typed_binds(&max).unwrap(), vec![Value::Null; 32]);
     assert_eq!(typed_binds(&u32::MAX.to_le_bytes()), Err("BAD_REQUEST"));
+}
+
+fn open_writer(
+    instance: &Arc<Instance>,
+    send_reply: impl FnMut(&mut TcpStream, &[u8]) -> io::Result<()> + Send + 'static,
+) -> (TcpStream, thread::JoinHandle<io::Result<()>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
+    let mut stream = listener.accept().unwrap().0;
+    let session = instance.open_session().unwrap();
+    let worker = thread::spawn(move || {
+        let control = Control::new(listener.local_addr().unwrap().port());
+        serve_with(&mut stream, session, &control, send_reply, |_| Ok(()))
+    });
+    send(&mut client, &[b'H', V5]).unwrap();
+    assert_eq!(&read(&mut client)[..6], &[0, V5, 15, 0, 0, 0]);
+    send(&mut client, &frame(b'P', 1, b"insert into t values (1)")).unwrap();
+    let plan = read(&mut client);
+    assert_eq!(&plan[..9], frame(0, 1, &[]));
+    let mut args = plan[9..17].to_vec();
+    args.extend_from_slice(&0u32.to_le_bytes());
+    send(&mut client, &frame(b'E', 2, &args)).unwrap();
+    assert_eq!(read(&mut client), frame(0, 2, b"\x02\x01\0\0\0\0\0\0\0"));
+    (client, worker)
+}
+
+#[test]
+fn v5_session_end_discards_uncommitted_rows_and_releases_writer() {
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut peer = instance.open_session().unwrap();
+    let sql = "insert into t values (1)";
+    let oversized = (MAX_FRAME as u32 + 1).to_le_bytes();
+    for end in [
+        &[][..],                    // EOF
+        &[9, 0],                    // неполный заголовок
+        &[15, 0, 0, 0, b'T', 3, 0], // неполное тело
+        &oversized,
+    ] {
+        peer.execute_ddl("create table t (n number primary key)")
+            .unwrap();
+        let (mut client, worker) = open_writer(&instance, send);
+        assert_eq!(
+            peer.execute_insert(sql, &[]).unwrap_err().code(),
+            "WRITE_BUSY"
+        );
+        client.write_all(end).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        if end == oversized {
+            assert_eq!(read(&mut client), error("FRAME_SIZE"));
+            worker.join().unwrap().unwrap();
+        } else {
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+        }
+        peer.execute_insert(sql, &[]).unwrap();
+        peer.execute_ddl("drop table t").unwrap();
+    }
+}
+
+#[test]
+fn v5_close_rolls_back_before_reply() {
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut peer = instance.open_session().unwrap();
+    peer.execute_ddl("create table t (n number primary key)")
+        .unwrap();
+    let (mut client, worker) = open_writer(&instance, move |stream, reply| {
+        if reply == frame(0, 3, &[]) {
+            // Проверяем до отправки: после неё сессию уже мог бы снять Drop.
+            peer.execute_insert("insert into t values (1)", &[])
+                .unwrap();
+        }
+        send(stream, reply)
+    });
+    send(&mut client, &frame(b'C', 3, &[])).unwrap();
+    assert_eq!(read(&mut client), frame(0, 3, &[]));
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn v5_timeout_and_failed_reply_release_uncommitted_writer() {
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut peer = instance.open_session().unwrap();
+    for timeout in [false, true] {
+        peer.execute_ddl("create table t (n number primary key)")
+            .unwrap();
+        let (mut client, worker) = open_writer(&instance, move |stream, reply| {
+            if reply == frame(0, 3, &[]) {
+                if !timeout {
+                    return Err(ErrorKind::BrokenPipe.into());
+                }
+                stream.set_read_timeout(Some(Duration::from_millis(20)))?;
+            }
+            send(stream, reply)
+        });
+        send(&mut client, &frame(b'T', 3, b"savepoint s")).unwrap();
+        let kind = worker.join().unwrap().unwrap_err().kind();
+        if timeout {
+            assert!(matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut));
+        } else {
+            assert_eq!(kind, ErrorKind::BrokenPipe);
+        }
+        peer.execute_insert("insert into t values (1)", &[])
+            .unwrap();
+        peer.execute_ddl("drop table t").unwrap();
+    }
+}
+
+#[test]
+fn v5_lost_commit_reply_does_not_undo_publication() {
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut peer = instance.open_session().unwrap();
+    peer.execute_ddl("create table t (n number primary key)")
+        .unwrap();
+    let table = peer.table("t").unwrap();
+    let (published, ready) = mpsc::channel();
+    let (resume, barrier) = mpsc::channel();
+    let (mut client, worker) = open_writer(&instance, move |stream, reply| {
+        if reply == frame(0, 3, &[]) {
+            published.send(()).unwrap();
+            barrier.recv_timeout(WAIT).unwrap();
+            stream.shutdown(std::net::Shutdown::Write)?;
+        }
+        send(stream, reply)
+    });
+    assert_eq!(peer.row_snapshot(&table).unwrap().scan().count(), 0);
+    send(&mut client, &frame(b'T', 3, b"commit")).unwrap();
+    ready.recv_timeout(WAIT).unwrap();
+    assert_eq!(peer.row_snapshot(&table).unwrap().scan().count(), 1);
+    peer.execute_insert("insert into t values (2)", &[])
+        .unwrap();
+    resume.send(()).unwrap();
+    assert!(worker.join().unwrap().is_err());
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_eq!(peer.row_snapshot(&table).unwrap().scan().count(), 2);
 }

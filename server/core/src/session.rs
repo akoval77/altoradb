@@ -93,6 +93,7 @@ impl Instance {
         Ok(Session {
             id: SessionId(next_id(&LAST_ID)?),
             instance: Arc::clone(self),
+            manual: false,
             prepared: Vec::new(),
             dbms_output: DbmsOutput::default(),
         })
@@ -180,6 +181,7 @@ struct Prepared {
 pub struct Session {
     id: SessionId,
     instance: Arc<Instance>,
+    pub(super) manual: bool,
     prepared: Vec<Prepared>,
     dbms_output: DbmsOutput,
 }
@@ -338,8 +340,10 @@ impl Session {
             }
             StatementPlan::Insert(table, insert) => {
                 let row = insert.bind(values)?;
-                self.tables()
-                    .write_rows(table, |table, rows| rows.insert(table, row))?;
+                self.write_rows(
+                    crate::table_catalog::Target::Plan(table),
+                    |table, rows, next| rows.insert(table, row, next),
+                )?;
                 Ok(Outcome::Affected(1))
             }
             StatementPlan::Change(plan) => self.apply_dml(plan, values).map(Outcome::Affected),

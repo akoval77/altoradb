@@ -2,6 +2,9 @@
 use super::*;
 use Cell::*;
 
+#[path = "../v5/client_v5.rs"]
+mod client_v5;
+
 const CREATE: &str =
     "create table app.t (id number primary key, label varchar2(8), grp number not null)";
 const INSERT: &str = "insert into app.t values (:id, :label, :grp)";
@@ -109,6 +112,12 @@ fn v4_table_lifecycle_and_atomic_dml() {
     let server = Server::start();
     let mut a = Multi::open_v4(&server);
     let mut b = Multi::open_v4(&server);
+    table_lifecycle(&mut a, &mut b, |_| {});
+    a.close();
+    b.close();
+}
+
+fn table_lifecycle(a: &mut Multi, b: &mut Multi, commit: impl Fn(&mut Multi)) {
     assert_ne!(a.session, b.session);
     assert_eq!(a.call(b'D', CREATE.as_bytes()), [0]);
     let select = b.table_select(8);
@@ -124,11 +133,14 @@ fn v4_table_lifecycle_and_atomic_dml() {
     b.check_rows::<3>(select, &[]);
     for (i, row) in rows.iter().enumerate() {
         a.affected(insert, row, 1);
+        commit(a);
         b.check_rows(select, &rows[..=i]);
     }
     a.affected(update, &[Text("y"), Number(9)], 0);
+    commit(a);
     b.check_rows(select, &rows);
     a.affected(update, &[Text("y"), Number(7)], 2);
+    commit(a);
     rows[0][1] = Text("y");
     rows[1][1] = Text("y");
     b.check_rows(select, &rows);
@@ -140,6 +152,7 @@ fn v4_table_lifecycle_and_atomic_dml() {
     let remaining = [rows[0], rows[2]];
     for count in [1, 0] {
         a.affected(delete, &[Number(2)], count);
+        commit(a);
         b.check_rows(select, &remaining);
     }
 
@@ -161,8 +174,6 @@ fn v4_table_lifecycle_and_atomic_dml() {
     b.fetch_typed::<3>(open, 1, &[]);
     let new = b.table_select(16);
     b.check_rows::<3>(new, &[]);
-    a.close();
-    b.close();
 }
 
 #[test]

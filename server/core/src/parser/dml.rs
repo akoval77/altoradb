@@ -130,10 +130,13 @@ impl Session {
             | (ColumnType::Varchar2(_), Value::Text(_)) => {}
             _ => return Err(TYPE_MISMATCH),
         }
-        self.tables().write_rows(&plan.table, |table, rows| {
-            rows.change(table, assignment, |row| {
-                plan.op.matches(&row[plan.column], &rhs)
-            })
-        })
+        self.write_rows(
+            crate::table_catalog::Target::Plan(&plan.table),
+            |table, rows, next| {
+                rows.change(table, next, assignment, |row| {
+                    plan.op.matches(&row[plan.column], &rhs)
+                })
+            },
+        )
     }
 }

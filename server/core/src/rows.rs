@@ -24,7 +24,10 @@ impl Session {
     /// Вставляет одну строку, не меняя подготовленные планы и курсоры.
     pub fn execute_insert(&mut self, sql: &str, binds: &[Value]) -> Result<RowId, Error> {
         let (name, values) = insert::parse(sql, binds)?;
-        self.tables().insert(&name, values)
+        self.write_rows(
+            crate::table_catalog::Target::Name(&name),
+            |table, rows, next| rows.insert(table, values, next),
+        )
     }
 
     /// Возвращает копию строки по первичному ключу в порядке столбцов каталога.
@@ -33,7 +36,7 @@ impl Session {
         table: &Table,
         key: &Value,
     ) -> Result<Option<(RowId, Vec<Value>)>, Error> {
-        self.tables().read_rows(table, |current, rows| {
+        self.tables().read_rows(self.id(), table, |current, rows| {
             let column = current
                 .columns
                 .iter()
@@ -46,32 +49,67 @@ impl Session {
             Ok(rows
                 .keys
                 .get(key)
-                .map(|&id| (id, rows.by_id[&id.1].to_vec())))
+                .and_then(|&id| rows.by_id[&id.1].value.as_ref().map(|v| (id, v.to_vec()))))
         })
     }
 
-    /// Получает все строки на момент чтения, включая вставки других сессий.
+    /// Получает все строки на момент чтения, включая свои незафиксированные изменения.
     pub fn row_snapshot(&self, table: &Table) -> Result<RowSnapshot, Error> {
-        self.tables().read_rows(table, |_, rows| {
-            Ok(RowSnapshot(rows.by_id.values().cloned().collect()))
+        self.tables().read_rows(self.id(), table, |_, rows| {
+            Ok(RowSnapshot(
+                rows.by_id
+                    .values()
+                    .filter_map(|v| v.value.clone())
+                    .collect(),
+            ))
         })
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Stamp {
+    pub author: u64,
+    pub change: u64,
+    pub commit: Option<u64>,
+}
+
+#[derive(Clone)]
+struct Version {
+    stamp: Stamp,
+    // Удаление хранится до фиксации или отмены.
+    value: Option<Arc<[Value]>>,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Rows {
-    // Удаление не сдвигает оставшиеся RowId, новые строки не переиспользуют их.
-    next: usize,
-    by_id: BTreeMap<usize, Arc<[Value]>>,
+    by_id: BTreeMap<usize, Version>,
+    live: usize,
     keys: BTreeMap<Value, RowId>,
+}
+
+type Edit = (RowId, Option<Arc<[Value]>>);
+
+pub(super) struct Changes {
+    pub edits: Vec<Edit>,
+    pub next: usize,
+}
+
+pub(super) struct Undo {
+    key: Option<usize>,
+    before: Vec<(RowId, Option<Version>)>,
 }
 
 impl Rows {
     pub(super) fn len(&self) -> usize {
-        self.by_id.len()
+        self.live
     }
 
-    pub(super) fn insert(&mut self, table: &Table, values: Vec<Value>) -> Result<RowId, Error> {
+    pub(super) fn insert(
+        &self,
+        table: &Table,
+        values: Vec<Value>,
+        next: usize,
+    ) -> Result<(RowId, Changes), Error> {
         if table.columns.len() != values.len() {
             return Err(Error("COLUMN_COUNT"));
         }
@@ -82,64 +120,110 @@ impl Rows {
                 key = Some(value);
             }
         }
-        let id = RowId(table.id, self.next);
-        let next = self.next.checked_add(1).ok_or(Error("ID_EXHAUSTED"))?;
-        if let Some(key) = key {
-            if self.keys.contains_key(key) {
-                return Err(Error("DUPLICATE_KEY"));
-            }
-            self.keys.insert(key.clone(), id);
+        if key.is_some_and(|k| self.keys.contains_key(k)) {
+            return Err(Error("DUPLICATE_KEY"));
         }
-        self.by_id.insert(id.1, values.into());
-        self.next = next;
-        Ok(id)
+        let id = RowId(table.id, next);
+        let next = next.checked_add(1).ok_or(Error("ID_EXHAUSTED"))?;
+        Ok((
+            id,
+            Changes {
+                edits: vec![(id, Some(values.into()))],
+                next,
+            },
+        ))
     }
 
     pub(super) fn change(
-        &mut self,
+        &self,
         table: &Table,
+        next: usize,
         assignment: Option<(usize, Value)>,
         matches: impl Fn(&[Value]) -> bool,
-    ) -> Result<u64, Error> {
+    ) -> Result<(u64, Changes), Error> {
         if let Some((column, value)) = &assignment {
             validate(&table.columns[*column], value)?;
         }
-        let selected: Vec<_> = self
-            .by_id
-            .iter()
-            .filter_map(|(&id, row)| matches(row).then_some(id))
-            .collect();
-        if selected.is_empty() {
-            return Ok(0);
-        }
-        // Исходные строки остаются у читателей. Индекс и строки публикуем вместе.
-        let mut staged = self.clone();
-        let key = table.columns.iter().position(|c| c.primary_key);
-        if let Some(k) = key {
-            for id in &selected {
-                staged.keys.remove(&self.by_id[id][k]);
+        let mut edits = Vec::new();
+        for (&id, version) in &self.by_id {
+            let Some(row) = &version.value else { continue };
+            if !matches(row) {
+                continue;
             }
-        }
-        for &id in &selected {
-            if let Some((column, value)) = &assignment {
-                let mut row = self.by_id[&id].to_vec();
-                row[*column] = value.clone();
-                if let Some(k) = key {
-                    if staged
-                        .keys
-                        .insert(row[k].clone(), RowId(table.id, id))
-                        .is_some()
-                    {
-                        return Err(Error("DUPLICATE_KEY"));
-                    }
+            let id = RowId(table.id, id);
+            let value = if let Some((column, value)) = &assignment {
+                // SET задаёт одно значение для всех строк. Два совпадения
+                // при замене ключа всегда дают дубликат.
+                if table.columns[*column].primary_key
+                    && (!edits.is_empty() || self.keys.get(value).is_some_and(|&other| other != id))
+                {
+                    return Err(Error("DUPLICATE_KEY"));
                 }
-                staged.by_id.insert(id, row.into());
+                let mut row = row.to_vec();
+                row[*column] = value.clone();
+                Some(row.into())
             } else {
-                staged.by_id.remove(&id);
+                None
+            };
+            edits.push((id, value));
+        }
+        Ok((edits.len() as u64, Changes { edits, next }))
+    }
+
+    // Все проверки закончены. Прежние версии перемещаем в undo.
+    pub(super) fn apply(&mut self, table: &Table, changes: Changes, stamp: Stamp) -> Undo {
+        let key = table.columns.iter().position(|c| c.primary_key);
+        let mut before = Vec::with_capacity(changes.edits.len());
+        for (id, value) in changes.edits {
+            let version = if stamp.commit.is_some() && value.is_none() {
+                None
+            } else {
+                Some(Version { stamp, value })
+            };
+            before.push((id, self.replace(key, id, version)));
+        }
+        Undo { key, before }
+    }
+
+    fn replace(
+        &mut self,
+        key: Option<usize>,
+        id: RowId,
+        version: Option<Version>,
+    ) -> Option<Version> {
+        let prior = self.by_id.remove(&id.1);
+        if let Some(row) = prior.as_ref().and_then(|v| v.value.as_ref()) {
+            self.live -= 1;
+            if let Some(k) = key {
+                self.keys.remove(&row[k]);
             }
         }
-        *self = staged;
-        Ok(selected.len() as u64)
+        if let Some(version) = version {
+            if let Some(row) = &version.value {
+                self.live += 1;
+                if let Some(k) = key {
+                    self.keys.insert(row[k].clone(), id);
+                }
+            }
+            self.by_id.insert(id.1, version);
+        }
+        prior
+    }
+
+    pub(super) fn undo(&mut self, undo: Undo) {
+        for (id, version) in undo.before {
+            self.replace(undo.key, id, version);
+        }
+    }
+
+    pub(super) fn publish(&mut self, author: u64, change: u64, seq: u64) {
+        self.by_id.retain(|_, version| {
+            if version.stamp.author == author {
+                debug_assert!(version.stamp.change <= change);
+                version.stamp.commit = Some(seq);
+            }
+            version.value.is_some()
+        });
     }
 }
 
@@ -176,5 +260,43 @@ mod tests {
         drop(snapshot);
         assert!(row.upgrade().is_none());
         assert_eq!(t.name, "T");
+    }
+
+    #[test]
+    fn one_commit_stamps_only_surviving_changes_across_tables() {
+        let db = Instance::new(Database::new().unwrap()).unwrap();
+        let mut a = db.open_session().unwrap();
+        let mut b = db.open_session().unwrap();
+        a.execute_ddl("create table t (id number)").unwrap();
+        a.execute_ddl("create table u (id number)").unwrap();
+        let t = a.table("t").unwrap();
+        let u = a.table("u").unwrap();
+        let first = a.execute_insert("insert into t values (1)", &[]).unwrap();
+        let stamp = |s: &Session, table: &Table, row: RowId| {
+            s.tables()
+                .read_rows(s.id(), table, |_, rows| Ok(rows.by_id[&row.1].stamp))
+                .unwrap()
+        };
+        a.enable_transactions();
+        b.enable_transactions();
+        let second = a.execute_insert("insert into t values (2)", &[]).unwrap();
+        a.savepoint("keep").unwrap();
+        let update = a.prepare_dml("update t set id=8 where id=2").unwrap();
+        a.execute_dml(&update, &[]).unwrap();
+        a.rollback_to("keep").unwrap();
+        let third = a.execute_insert("insert into u values (3)", &[]).unwrap();
+        assert_eq!(stamp(&a, &t, second).commit, None);
+        assert_eq!(stamp(&a, &u, third).change, 3);
+        b.savepoint("empty").unwrap();
+        a.commit().unwrap();
+        let x = stamp(&b, &t, second);
+        let y = stamp(&b, &u, third);
+        assert_eq!(x.author, y.author);
+        assert_eq!(x.change, 1);
+        assert_eq!(x.commit, Some(4));
+        assert_eq!(y.commit, x.commit);
+        assert_eq!(stamp(&b, &t, first).commit, Some(3));
+        let fourth = a.execute_insert("insert into t values (4)", &[]).unwrap();
+        assert!(stamp(&a, &t, fourth).author > x.author + 1);
     }
 }

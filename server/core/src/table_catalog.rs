@@ -2,9 +2,12 @@
 //! и не держат блокировку во время работы с результатом.
 use crate::parser::ddl::{self, Ddl, Name};
 use crate::rows::Rows;
-use crate::{ColumnType, Error, RowId, Session, Value};
+use crate::{ColumnType, Error, Session, SessionId};
 use std::collections::HashMap;
 use std::sync::{atomic::AtomicU64, Arc, RwLock};
+
+mod tx;
+pub(super) use tx::Target;
 
 static LAST_TABLE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -34,7 +37,18 @@ pub struct Table {
 struct Catalog {
     version: u64,
     tables: HashMap<Name, Arc<Table>>,
-    rows: HashMap<TableId, Rows>,
+    rows: HashMap<TableId, Stored>,
+    active: HashMap<SessionId, tx::Transaction>,
+    writer: Option<SessionId>,
+    last_tx: u64,
+    published: u64,
+}
+
+#[derive(Default)]
+struct Stored {
+    // Выданные RowId нельзя повторять даже после отката транзакции.
+    next: usize,
+    committed: Rows,
 }
 
 #[derive(Default)]
@@ -44,37 +58,15 @@ const UNAVAILABLE: Error = Error("CATALOG_UNAVAILABLE");
 const NO_TABLE: Error = Error("NO_TABLE");
 
 impl TableCatalog {
-    pub(super) fn insert(&self, name: &Name, values: Vec<Value>) -> Result<RowId, Error> {
-        let mut catalog = self.0.write().map_err(|_| UNAVAILABLE)?;
-        // Разрешаем имя уже под блокировкой, поэтому DROP не может
-        // подменить определение между проверкой и публикацией.
-        let Catalog { tables, rows, .. } = &mut *catalog;
-        let table = tables.get(name).ok_or(NO_TABLE)?;
-        rows.get_mut(&table.id)
-            .ok_or(UNAVAILABLE)?
-            .insert(table, values)
-    }
-
     pub(super) fn read_rows<T>(
         &self,
+        session: SessionId,
         table: &Table,
         read: impl FnOnce(&Table, &Rows) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
         let current = catalog.current(table)?;
-        read(current, catalog.rows.get(&current.id).ok_or(UNAVAILABLE)?)
-    }
-
-    // Проверяем определение и публикуем изменения под одной блокировкой.
-    pub(super) fn write_rows<T>(
-        &self,
-        table: &Table,
-        write: impl FnOnce(&Table, &mut Rows) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let mut catalog = self.0.write().map_err(|_| UNAVAILABLE)?;
-        let current = Arc::clone(catalog.current(table)?);
-        let rows = catalog.rows.get_mut(&current.id).ok_or(UNAVAILABLE)?;
-        write(&current, rows)
+        read(current, catalog.visible(session, current.id)?)
     }
 }
 
@@ -93,6 +85,9 @@ impl Session {
     pub fn execute_ddl(&mut self, sql: &str) -> Result<(), Error> {
         let operation = ddl::parse(sql)?;
         let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
+        catalog.commit(self.id())?;
+        catalog.check_writer(self.id())?;
+        let publication = catalog.prepare_publication(None)?;
         let version = catalog
             .version
             .checked_add(1)
@@ -113,7 +108,7 @@ impl Session {
                     name: name.1.clone(),
                     columns,
                 };
-                catalog.rows.insert(table.id, Rows::default());
+                catalog.rows.insert(table.id, Stored::default());
                 catalog.tables.insert(name, Arc::new(table));
             }
             Ddl::Drop(name) => {
@@ -122,6 +117,7 @@ impl Session {
             }
         }
         catalog.version = version;
+        catalog.publish(publication);
         Ok(())
     }
 
