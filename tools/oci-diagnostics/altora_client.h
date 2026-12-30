@@ -47,9 +47,12 @@ typedef enum {
     AR_BUILTIN_TABLE=75, AR_NO_SCHEMA=76, AR_ACCESS_DENIED=77
 } AltoraReason;
 const char *altora_reason(AltoraReason reason);
-// Serialize all calls on one connection and its statements except break_snapshot.
-// Pin the connection from snapshot through send. Never log or retain a snapshot.
-// Only v6 E is cancellable. Send once on a separate socket and wipe the snapshot.
+// Serialize calls on a connection and its statements, with two exceptions:
+// altora_break_snapshot and altora_break_send run concurrently with v6 E.
+// Call both without taking the main channel lock. Keep the same connection
+// alive from before snapshot until send returns. Do not disconnect it in between.
+// After a successful snapshot, call send once on that connection. It uses a
+// separate socket and wipes the snapshot. Never retain or log a snapshot.
 typedef struct {
     uint64_t request,session;
     uint16_t port;
