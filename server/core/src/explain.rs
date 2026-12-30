@@ -53,6 +53,8 @@ pub struct PlanNode {
     pub operation: Operation,
     pub estimated_rows: usize,
     pub actual: Option<Counters>,
+    /// Цены и причина выбора у источника с применимым вторичным индексом.
+    pub access: Option<crate::AccessDecision>,
 }
 
 impl Session {
@@ -76,6 +78,7 @@ impl Session {
                     operation,
                     estimated_rows: 1,
                     actual: None,
+                    access: None,
                 };
                 vec![node(Operation::Values), node(Operation::Insert(target))]
             }
@@ -83,9 +86,7 @@ impl Session {
             StatementPlan::Select(Plan::Builtin(statement)) => statement.physical().report(),
             StatementPlan::Select(Plan::Table(query)) => self
                 .tables()
-                .read_rows(self, &query.table, |_, rows, _| {
-                    query.physical(rows, access)
-                })?
+                .read_rows(self, &query.table, |_, rows, _| query.explain(rows, access))?
                 .report(),
         })
     }
@@ -119,6 +120,7 @@ impl<T> Node<T> {
             operation,
             estimated_rows: self.estimated_rows,
             actual: self.actual,
+            access: None,
         }
     }
 }

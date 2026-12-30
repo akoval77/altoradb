@@ -203,6 +203,28 @@ impl Catalog {
 }
 
 impl Session {
+    /// Собирает статистику вторичного индекса по подтверждённым строкам.
+    /// Требует SELECT и отсутствия своих незавершённых изменений этой таблицы.
+    /// Статистика хранится только в памяти, до первой публикации изменений строк.
+    pub fn collect_stats(&self, table: &Table) -> Result<crate::TableStats, Error> {
+        let writer = self.writer(Access::Write)?;
+        let mut catalog = writer.catalog()?;
+        catalog.authorized(table, self.principal_id(), Privilege::Select)?;
+        if catalog
+            .active
+            .get(&self.id())
+            .is_some_and(|tx| tx.deltas.contains_key(&table.id))
+        {
+            return Err(Error("PENDING_CHANGES"));
+        }
+        catalog
+            .rows
+            .get_mut(&table.id)
+            .ok_or(UNAVAILABLE)?
+            .committed
+            .collect_stats()
+    }
+
     /// Включает ручную фиксацию до закрытия сессии. Повторный вызов безопасен.
     pub fn enable_transactions(&mut self) {
         self.manual = true;

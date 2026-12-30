@@ -18,6 +18,7 @@ fn node(operation: altora_core::Operation, estimated_rows: usize) -> PlanNode {
         operation,
         estimated_rows,
         actual: None,
+        access: None,
     }
 }
 

@@ -7,6 +7,7 @@
 mod builtin;
 mod catalog;
 mod checkpoint;
+mod cost;
 mod dbms_output;
 mod execution;
 mod explain;
@@ -19,6 +20,7 @@ mod storage;
 mod table_catalog;
 #[cfg(test)]
 mod transaction;
+pub use cost::{AccessDecision, AccessReason, TableStats};
 pub use dbms_output::DbmsOutput;
 pub use execution::{Checkpoint, Execution};
 pub use explain::{AccessPath, Counters, Operation, PlanNode};
