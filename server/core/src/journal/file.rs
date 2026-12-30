@@ -7,6 +7,8 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
+mod recovery;
+
 const NAME: &str = "altora.wal";
 const INVALID: Error = Error("INVALID_JOURNAL_HEADER");
 const IO: Error = Error("STORAGE_IO");
@@ -39,7 +41,7 @@ impl Journal {
         file.write_all(&codec::encode_header(id))
             .map_err(|_| WRITE)?;
         file.sync_all().map_err(|_| SYNC)?;
-        Ok(Self::disk(file))
+        Ok(Self::disk(file, Some(Position::START)))
     }
 
     pub(crate) fn open(dir: &Path, id: [u8; 16], legacy: bool) -> Result<Self, Error> {
@@ -72,16 +74,14 @@ impl Journal {
         let mut header = [0; HEADER_LEN];
         file.read_exact(&mut header).map_err(|_| IO)?;
         codec::check_header(&header, id)?;
-        if info.len() != HEADER_LEN as u64 {
-            return Err(RECOVERY);
-        }
-        Ok(Self::disk(file))
+        // До успешной проверки групп и синхронизации добавление запрещено.
+        Ok(Self::disk(file, None))
     }
 
-    fn disk(file: File) -> Self {
+    fn disk(file: File, end: Option<Position>) -> Self {
         Self::Disk(JournalFile {
             file,
-            end: Some(Position::START),
+            end,
             #[cfg(any(test, feature = "journal-test"))]
             probe: JournalProbe::default(),
         })

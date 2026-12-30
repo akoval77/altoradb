@@ -1,11 +1,11 @@
 //! Журнал v1. Отдельный файл и блокировка для работы с байтами не нужны.
 use crate::{ColumnType, Error, TableColumn, Value};
 
-#[cfg(test)]
 mod decode;
 mod encode;
 #[cfg(test)]
 pub(crate) use decode::decode_group;
+pub(crate) use decode::{scan, scan_checked, Check, Scan};
 pub(crate) use encode::encode_group;
 #[cfg(test)]
 mod tests;
@@ -28,7 +28,6 @@ const DELETE: u8 = 5;
 const COMMIT: u8 = 6;
 
 const INVALID: Error = Error("INVALID_JOURNAL");
-#[cfg(test)]
 const TRUNCATED: Error = Error("INCOMPLETE_JOURNAL_GROUP");
 const OVERFLOW: Error = Error("JOURNAL_OVERFLOW");
 
@@ -141,8 +140,109 @@ fn valid_columns(columns: &[TableColumn]) -> bool {
         })
 }
 
-// Один DDL либо отсортированные таблицы с итоговыми версиями строк.
-// Наличие объекта и соответствие значений его схеме проверяет каталог.
+// Одинаковая проверка порядка для записи и восстановления. Наличие
+// объекта и соответствие значений его схеме проверяет каталог.
+enum Order {
+    First,
+    Ddl,
+    Rows {
+        table: u64,
+        next_row: usize,
+        previous: Option<usize>,
+    },
+}
+
+impl Order {
+    fn schema_version(&self, version: u64) -> Result<u64, Error> {
+        match self {
+            Self::First => Err(INVALID),
+            Self::Ddl => version.checked_add(1).ok_or(OVERFLOW),
+            Self::Rows { .. } => Ok(version),
+        }
+    }
+
+    fn objects(&self, kind: u8, version: u64) -> Result<(u64, u64), Error> {
+        match (self, kind) {
+            (Self::First, CREATE) => {
+                let id = version.checked_add(1).ok_or(OVERFLOW)?;
+                Ok((id, id))
+            }
+            (Self::First, DROP | TABLE_STATE) if version > 0 => Ok((1, version)),
+            (Self::Rows { table, .. }, TABLE_STATE) if *table < version => {
+                Ok((*table + 1, version))
+            }
+            (Self::Rows { table, .. }, PUT | DELETE) => Ok((*table, *table)),
+            _ => Err(INVALID),
+        }
+    }
+
+    fn rows(&self) -> Result<(usize, usize), Error> {
+        let Self::Rows {
+            next_row, previous, ..
+        } = self
+        else {
+            return Err(INVALID);
+        };
+        let first = previous.map_or(0, |n| n + 1);
+        if first >= *next_row {
+            return Err(INVALID);
+        }
+        Ok((first, next_row - 1))
+    }
+
+    fn push(&mut self, version: u64, edit: &Change) -> Result<(), Error> {
+        let (kind, id) = match *edit {
+            Change::Create { object_id, .. } => (CREATE, object_id),
+            Change::Drop { object_id } => (DROP, object_id),
+            Change::TableState { object_id, .. } => (TABLE_STATE, object_id),
+            Change::Put { object_id, .. } => (PUT, object_id),
+            Change::Delete { object_id, .. } => (DELETE, object_id),
+        };
+        let (min, max) = self.objects(kind, version)?;
+        if !(min..=max).contains(&id) {
+            return Err(INVALID);
+        }
+        match edit {
+            Change::Create {
+                schema,
+                table,
+                columns,
+                ..
+            } => {
+                if !valid_name(schema) || !valid_name(table) || !valid_columns(columns) {
+                    return Err(INVALID);
+                }
+                *self = Self::Ddl;
+            }
+            Change::Drop { .. } => *self = Self::Ddl,
+            Change::TableState { next_row, .. } => {
+                *self = Self::Rows {
+                    table: id,
+                    next_row: *next_row,
+                    previous: None,
+                };
+            }
+            Change::Put { row_no, change, .. } | Change::Delete { row_no, change, .. } => {
+                let (min, max) = self.rows()?;
+                if *change == 0 || !(min..=max).contains(row_no) {
+                    return Err(INVALID);
+                }
+                if let Change::Put { values, .. } = edit {
+                    let invalid_text = |v: &Value| matches!(v, Value::Text(s) if !(1..=MAX_TEXT).contains(&s.len()));
+                    if !(1..=MAX_COLUMNS).contains(&values.len()) || values.iter().any(invalid_text)
+                    {
+                        return Err(INVALID);
+                    }
+                }
+                if let Self::Rows { previous, .. } = self {
+                    *previous = Some(*row_no);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Group {
     fn validate(&self, start: Position) -> Result<u64, Error> {
         if start.lsn < HEADER_LEN as u64
@@ -151,79 +251,11 @@ impl Group {
         {
             return Err(INVALID);
         }
-        let version = start.schema_version;
-        match self.changes.as_slice() {
-            [Change::Create {
-                object_id,
-                schema,
-                table,
-                columns,
-            }] => {
-                let next = version.checked_add(1).ok_or(OVERFLOW)?;
-                if *object_id != next
-                    || !valid_name(schema)
-                    || !valid_name(table)
-                    || !valid_columns(columns)
-                {
-                    return Err(INVALID);
-                }
-                Ok(next)
-            }
-            [Change::Drop { object_id }] if (1..=version).contains(object_id) => {
-                version.checked_add(1).ok_or(OVERFLOW)
-            }
-            [Change::TableState { .. }, ..] => {
-                self.validate_rows(version)?;
-                Ok(version)
-            }
-            _ => Err(INVALID),
-        }
-    }
-
-    fn validate_rows(&self, version: u64) -> Result<(), Error> {
-        let (mut table, mut limit, mut previous) = (0, 0, None);
+        let mut order = Order::First;
         for edit in &self.changes {
-            match *edit {
-                Change::TableState {
-                    object_id,
-                    next_row,
-                } if table < object_id && object_id <= version => {
-                    table = object_id;
-                    limit = next_row;
-                    previous = None;
-                }
-                Change::Put {
-                    object_id,
-                    row_no,
-                    change,
-                    ..
-                }
-                | Change::Delete {
-                    object_id,
-                    row_no,
-                    change,
-                } => {
-                    if object_id != table
-                        || change == 0
-                        || row_no >= limit
-                        || previous.is_some_and(|n| n >= row_no)
-                    {
-                        return Err(INVALID);
-                    }
-                    if let Change::Put { values, .. } = edit {
-                        let invalid_text = |v: &Value| matches!(v, Value::Text(s) if !(1..=MAX_TEXT).contains(&s.len()));
-                        if !(1..=MAX_COLUMNS).contains(&values.len())
-                            || values.iter().any(invalid_text)
-                        {
-                            return Err(INVALID);
-                        }
-                    }
-                    previous = Some(row_no);
-                }
-                _ => return Err(INVALID),
-            }
+            order.push(start.schema_version, edit)?;
         }
-        Ok(())
+        order.schema_version(start.schema_version)
     }
 }
 

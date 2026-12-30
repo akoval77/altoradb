@@ -116,6 +116,17 @@ fn manual_merges_two_tables_in_reverse_author_order_and_logs_only_final_edits() 
             .len(),
         1
     );
+    drop((a, b, c, auto, db));
+    for _ in 0..2 {
+        let reopened = Instance::new(Database::open(&dir.0).unwrap()).unwrap();
+        let s = reopened.open_session().unwrap();
+        assert!(present(&s, 12) && present(&s, 22) && !present(&s, 1) && !present(&s, 2));
+        assert_eq!(
+            s.row_snapshot(&s.table("u").unwrap()).unwrap().scan().len(),
+            1
+        );
+        assert_eq!(dir.bytes(), bytes);
+    }
 }
 
 #[test]
@@ -451,8 +462,14 @@ mod probe {
             assert!(present(&other.open_session().unwrap(), 1));
             drop(auto);
             drop(db);
-            assert_eq!(Database::open(&dir.0).err().unwrap().code(), recovery);
-            assert_eq!(dir.bytes(), stopped);
+            for _ in 0..2 {
+                let reopened = Instance::new(Database::open(&dir.0).unwrap()).unwrap();
+                let s = reopened.open_session().unwrap();
+                assert_eq!(present(&s, 1), len != 190);
+                assert_eq!(present(&s, 11), len == 190);
+                assert!(!present(&s, 9));
+                assert_eq!(&dir.bytes(), if len == 190 { &stopped } else { &original });
+            }
         }
     }
 

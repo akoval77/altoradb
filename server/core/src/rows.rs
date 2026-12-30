@@ -209,22 +209,27 @@ impl Rows {
         self.by_id.len()
     }
 
+    pub(super) fn validate_values(table: &Table, values: &[Value]) -> Result<Option<usize>, Error> {
+        if table.columns.len() != values.len() {
+            return Err(Error("COLUMN_COUNT"));
+        }
+        let mut key = None;
+        for (i, (column, value)) in table.columns.iter().zip(values).enumerate() {
+            validate(column, value)?;
+            if column.primary_key {
+                key = Some(i);
+            }
+        }
+        Ok(key)
+    }
+
     pub(super) fn insert(
         &self,
         table: &Table,
         values: &[Value],
         next: usize,
     ) -> Result<(RowId, Changes), Error> {
-        if table.columns.len() != values.len() {
-            return Err(Error("COLUMN_COUNT"));
-        }
-        let mut key = None;
-        for (column, value) in table.columns.iter().zip(values) {
-            validate(column, value)?;
-            if column.primary_key {
-                key = Some(value);
-            }
-        }
+        let key = Self::validate_values(table, values)?.map(|i| &values[i]);
         let id = RowId(table.id, next);
         Ok((
             id,
@@ -397,12 +402,7 @@ impl Rows {
         for (&id, version) in &delta.by_id {
             let mut version = version.clone();
             version.stamp.commit = commit;
-            if let (Some(k), Some(row)) = (delta.key, &version.value) {
-                if rows.keys.contains_key(&row[k]) {
-                    return Err(Error("DUPLICATE_KEY"));
-                }
-            }
-            rows.put(delta.key, RowId(table, id), version);
+            rows.put(delta.key, RowId(table, id), version)?;
         }
         Ok(rows)
     }
@@ -414,13 +414,51 @@ impl Rows {
         }
     }
 
-    fn put(&mut self, key: Option<usize>, id: RowId, version: Version) {
+    fn put(&mut self, key: Option<usize>, id: RowId, version: Version) -> Result<(), Error> {
         if let Some(row) = &version.value {
             if let Some(k) = key {
+                if self.keys.contains_key(&row[k]) {
+                    return Err(Error("DUPLICATE_KEY"));
+                }
                 self.keys.insert(row[k].clone(), id);
             }
             self.by_id.insert(id.1, version);
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn indexed_version(&self, key: &Value) -> (TableId, usize, Stamp, &[Value]) {
+        let id = self.keys[key];
+        let version = &self.by_id[&id.1];
+        (id.0, id.1, version.stamp, version.value.as_deref().unwrap())
+    }
+
+    pub(super) fn contains(&self, row_no: usize) -> bool {
+        self.by_id.contains_key(&row_no)
+    }
+
+    pub(super) fn replay_remove(&mut self, table: &Table, row_no: usize) {
+        self.remove(table.columns.iter().position(|c| c.primary_key), row_no);
+    }
+
+    pub(super) fn replay_put(
+        &mut self,
+        table: &Table,
+        row_no: usize,
+        values: Vec<Value>,
+        stamp: Stamp,
+    ) -> Result<(), Error> {
+        // При повторном чтении проверка CRC всей группы ещё впереди.
+        let key = Self::validate_values(table, &values)?;
+        self.put(
+            key,
+            RowId(table.id, row_no),
+            Version {
+                stamp,
+                value: Some(values.into()),
+            },
+        )
     }
 }
 

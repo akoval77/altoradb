@@ -1,5 +1,5 @@
 //! Формат и владение каталогом описаны в storage.md.
-use crate::{journal::file::Journal, Error};
+use crate::{journal::file::Journal, table_catalog::TableCatalog, Error, OpenError};
 use fs2::FileExt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
@@ -135,7 +135,7 @@ impl Storage {
         })
     }
 
-    pub(super) fn open(dir: &Path) -> Result<Self, Error> {
+    pub(super) fn open(dir: &Path) -> Result<(Self, TableCatalog), OpenError> {
         let file = File::options()
             .read(true)
             .write(true)
@@ -148,17 +148,26 @@ impl Storage {
         let mut file = &header.0;
         let metadata = file.metadata().map_err(|_| IO)?;
         if !metadata.is_file() || metadata.len() != SIZE as u64 {
-            return Err(INVALID);
+            return Err(INVALID.into());
         }
         let mut bytes = [0; SIZE];
         file.read_exact(&mut bytes).map_err(|_| IO)?;
         let (id, version) = decode(&bytes)?;
-        let journal = Journal::open(dir, id, version == 1)?;
-        Ok(Self {
-            id,
-            writer: Writer::new(journal),
-            _header: Some(header),
-        })
+        let mut journal = Journal::open(dir, id, version == 1)?;
+        let tables = crate::session::initial_catalog(id);
+        let tables = match &mut journal {
+            Journal::Disk(file) => file.recover(tables)?,
+            Journal::Legacy => tables,
+            Journal::Temporary => unreachable!(),
+        };
+        Ok((
+            Self {
+                id,
+                writer: Writer::new(journal),
+                _header: Some(header),
+            },
+            tables,
+        ))
     }
 }
 
@@ -212,11 +221,17 @@ mod tests {
         let storage = Storage::create(&dir).unwrap();
         // try_clone разделяет открытое описание файла точно так же, как fork.
         let duplicate = storage._header.as_ref().unwrap().0.try_clone().unwrap();
-        assert_eq!(Storage::open(&dir).err().unwrap().code(), "DATABASE_BUSY");
+        assert_eq!(
+            Storage::open(&dir).err().unwrap().error.code(),
+            "DATABASE_BUSY"
+        );
         drop(storage);
         let reopened = Storage::open(&dir).unwrap();
         drop(duplicate);
-        assert_eq!(Storage::open(&dir).err().unwrap().code(), "DATABASE_BUSY");
+        assert_eq!(
+            Storage::open(&dir).err().unwrap().error.code(),
+            "DATABASE_BUSY"
+        );
         drop(reopened);
         fs::remove_file(dir.join(HEADER)).unwrap();
         fs::remove_file(dir.join("altora.wal")).unwrap();

@@ -30,6 +30,27 @@ pub struct StatementId(u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CursorId(u64);
 
+/// Ошибка открытия и, если началось чтение групп, позиция начала
+/// проверяемой группы либо граница восстановления при ошибке завершения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenError {
+    pub error: Error,
+    pub group_lsn: Option<u64>,
+}
+
+impl From<Error> for OpenError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            group_lsn: None,
+        }
+    }
+}
+
+pub(crate) fn initial_catalog(id: [u8; 16]) -> crate::table_catalog::TableCatalog {
+    crate::table_catalog::TableCatalog::new(DatabaseId(id))
+}
+
 /// База передаётся одному экземпляру по значению.
 pub struct Database {
     #[cfg(any(test, feature = "journal-test"))]
@@ -53,10 +74,22 @@ impl Database {
 
     /// Открывает существующую базу с исключительной блокировкой.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        Ok(Self::from_storage(storage::Storage::open(path.as_ref())?))
+        Self::open_with_diagnostics(path).map_err(|e| e.error)
+    }
+
+    /// Восстанавливает каталог и данные из WAL, при ошибке сообщает границу группы.
+    /// Неполная последняя группа отбрасывается только после проверки журнала.
+    pub fn open_with_diagnostics(path: impl AsRef<Path>) -> Result<Self, OpenError> {
+        let (storage, tables) = storage::Storage::open(path.as_ref())?;
+        Ok(Self::with_tables(storage, tables))
     }
 
     fn from_storage(storage: storage::Storage) -> Self {
+        let tables = initial_catalog(storage.id);
+        Self::with_tables(storage, tables)
+    }
+
+    fn with_tables(storage: storage::Storage, tables: crate::table_catalog::TableCatalog) -> Self {
         #[cfg(any(test, feature = "journal-test"))]
         let probe = match &storage.writer.lock().unwrap().journal {
             crate::journal::file::Journal::Disk(file) => Some(file.probe.clone()),
@@ -65,7 +98,7 @@ impl Database {
         Self {
             #[cfg(any(test, feature = "journal-test"))]
             probe,
-            tables: crate::table_catalog::TableCatalog::new(DatabaseId(storage.id)),
+            tables,
             storage,
             #[cfg(test)]
             catalog: fixture::Catalog::default(),
