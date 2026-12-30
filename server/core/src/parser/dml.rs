@@ -132,8 +132,8 @@ impl Session {
         }
         self.write_rows(
             crate::table_catalog::Target::Plan(&plan.table),
-            |table, rows, next| {
-                rows.change(table, next, assignment, |row| {
+            |table, rows, view, next| {
+                rows.change(table, view, next, assignment, |row| {
                     plan.op.matches(&row[plan.column], &rhs)
                 })
             },

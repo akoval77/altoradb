@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{atomic::AtomicU64, Arc, RwLock};
 
 mod tx;
-pub(super) use tx::Target;
+pub(super) use tx::{ReadView, Target};
 
 static LAST_TABLE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -58,15 +58,21 @@ const UNAVAILABLE: Error = Error("CATALOG_UNAVAILABLE");
 const NO_TABLE: Error = Error("NO_TABLE");
 
 impl TableCatalog {
+    #[cfg(test)]
+    pub(super) fn has_transaction(&self, session: SessionId) -> bool {
+        self.0.read().unwrap().active.contains_key(&session)
+    }
+
     pub(super) fn read_rows<T>(
         &self,
         session: SessionId,
         table: &Table,
-        read: impl FnOnce(&Table, &Rows) -> Result<T, Error>,
+        read: impl FnOnce(&Table, &Rows, ReadView) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
         let current = catalog.current(table)?;
-        read(current, catalog.visible(session, current.id)?)
+        let (rows, view) = catalog.visible(session, current.id)?;
+        read(current, rows, view)
     }
 }
 

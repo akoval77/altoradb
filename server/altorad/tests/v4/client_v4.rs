@@ -158,6 +158,15 @@ fn table_lifecycle(a: &mut Multi, b: &mut Multi, commit: impl Fn(&mut Multi)) {
         b.check_rows(select, &remaining);
     }
 
+    // A stale table must take precedence over errors in the predicate.
+    let filtered = b.plan(
+        "select id from app.t where id = :x + 1",
+        1,
+        &[("ID", 0)],
+        &["X"],
+    );
+    let overflow = execution(filtered, &[Number(i64::MAX)]);
+    assert_eq!(b.call(b'E', &overflow), b"\x01NUMERIC_OVERFLOW");
     let other = b.table_select(8);
     let open = b.cursor(other, &[]);
     b.fetch_typed(open, 1, &remaining[..1]);
@@ -165,6 +174,7 @@ fn table_lifecycle(a: &mut Multi, b: &mut Multi, commit: impl Fn(&mut Multi)) {
     assert_eq!(b.call(b'P', SELECT.as_bytes()), b"\x01NO_TABLE");
     assert_eq!(a.call(b'D', CREATE.replace("(8)", "(16)").as_bytes()), [0]);
     assert_eq!(b.call(b'E', &execution(select, &[])), b"\x01STALE_TABLE");
+    assert_eq!(b.call(b'E', &overflow), b"\x01STALE_TABLE");
     for args in [
         execution(insert, &rows[0]),
         execution(update, &[Text("y"), Number(7)]),
