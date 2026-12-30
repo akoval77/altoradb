@@ -61,7 +61,7 @@ impl ColumnType {
 
 /// При сортировке по возрастанию NULL идёт после остальных значений.
 /// План исключает сравнение чисел со строками в одной колонке.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Value {
     Number(i64),
     Text(String),
