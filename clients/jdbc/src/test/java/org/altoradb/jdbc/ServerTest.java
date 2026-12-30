@@ -133,6 +133,7 @@ public final class ServerTest {
             String line = ready.get(10, TimeUnit.SECONDS);
             check(line != null && line.matches("READY [0-9]{1,5}"));
             run(Integer.parseInt(line.substring(6)));
+            JdbcTest.run(Integer.parseInt(line.substring(6)));
         } finally {
             server.destroyForcibly().waitFor();
         }

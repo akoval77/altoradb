@@ -7,7 +7,10 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.sql.DriverManager;
 import java.sql.SQLDataException;
+import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -208,6 +211,166 @@ public final class PeerTest {
         });
     }
 
+    // Сервер может вернуть значение u64, выходящее за диапазон JDBC.
+    // Каждому выполнению соответствует ровно одна фиксация, без повтора E.
+    private static void jdbcCounts() throws Exception {
+        test(socket -> {
+            send(socket, hello());
+            read(socket, 'P', 1);
+            send(socket, ok(1).putLong(1).put((byte) 3).putInt(0).putInt(0));
+            long request = 2;
+            for (long count : new long[]{1L << 32, -1L}) {
+                read(socket, 'E', request);
+                send(socket, ok(request++).put((byte) 2).putLong(count));
+                read(socket, 'T', request);
+                send(socket, ok(request++));
+            }
+            read(socket, 'R', request);
+            send(socket, ok(request++));
+            read(socket, 'C', request);
+            send(socket, ok(request));
+        }, port -> {
+            try (var connection = java.sql.DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" + port);
+                 var statement = connection.prepareStatement("update app.t set grp=3 where id=1")) {
+                try {
+                    statement.executeUpdate();
+                    throw new AssertionError("Усечение счётчика до int");
+                } catch (SQLDataException expected) {
+                    check(statement.getLargeUpdateCount() == (1L << 32));
+                }
+                try {
+                    statement.executeLargeUpdate();
+                    throw new AssertionError("Усечение счётчика до long");
+                } catch (SQLDataException expected) {
+                    check("22003".equals(expected.getSQLState()));
+                }
+            }
+        });
+    }
+
+    private static ByteBuffer error(long request, String code) {
+        return ok(request).put(0, (byte) 1).put(code.getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private static void transaction(Socket socket, long request, String command) throws Exception {
+        check(StandardCharsets.US_ASCII.decode(read(socket, 'T', request)).toString().equalsIgnoreCase(command));
+    }
+
+    private enum Failure { COMMIT, ROLLBACK, LOST_COMMIT, LOST_ROLLBACK }
+
+    private static void jdbcCommitFailure(Failure failure) throws Exception {
+        test(socket -> {
+            send(socket, hello());
+            read(socket, 'P', 1);
+            send(socket, ok(1).putLong(1).put((byte) 2).putInt(0).putInt(0));
+            read(socket, 'E', 2);
+            send(socket, ok(2).put((byte) 2).putLong(1));
+            transaction(socket, 3, "COMMIT");
+            if (failure != Failure.LOST_COMMIT) {
+                send(socket, error(3, "DUPLICATE_KEY"));
+                // До следующего E обязателен откат отказавшей транзакции.
+                transaction(socket, 4, "ROLLBACK");
+                if (failure == Failure.COMMIT) {
+                    send(socket, ok(4));
+                    read(socket, 'E', 5);
+                    send(socket, ok(5).put((byte) 2).putLong(1));
+                    transaction(socket, 6, "COMMIT");
+                    send(socket, ok(6));
+                    read(socket, 'R', 7);
+                    send(socket, ok(7));
+                    read(socket, 'C', 8);
+                    send(socket, ok(8));
+                    return;
+                }
+                if (failure == Failure.ROLLBACK) {
+                    send(socket, error(4, "RECOVERY_REQUIRED"));
+                    read(socket, 'C', 5);
+                    send(socket, ok(5));
+                    return;
+                }
+            }
+            socket.shutdownOutput();
+            check(socket.getInputStream().read() == -1);
+        }, port -> {
+            try (var c = DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" + port);
+                 var stmt = c.prepareStatement("insert into app.t values(1)")) {
+                try {
+                    stmt.executeUpdate();
+                    throw new AssertionError("Не получена ошибка автофиксации");
+                } catch (V6Session.ServerError e) {
+                    check(e.code().equals("DUPLICATE_KEY") && failure != Failure.LOST_COMMIT);
+                    if (failure == Failure.COMMIT) {
+                        check(e.getSuppressed().length == 0 && c.getAutoCommit() && stmt.getUpdateCount() == -1);
+                        check(stmt.executeUpdate() == 1);
+                        return;
+                    }
+                    check(e.getSuppressed().length == 1);
+                    Throwable cause = e.getSuppressed()[0];
+                    if (failure == Failure.ROLLBACK) {
+                        check(cause instanceof V6Session.ServerError err && err.code().equals("RECOVERY_REQUIRED"));
+                    } else {
+                        check(cause instanceof SQLNonTransientConnectionException);
+                    }
+                } catch (SQLNonTransientConnectionException e) {
+                    check(failure == Failure.LOST_COMMIT && e.getSQLState().equals("08006"));
+                }
+                check(c.isClosed() && stmt.isClosed());
+            }
+        });
+    }
+
+    private static void jdbcDdlFailure() throws Exception {
+        test(socket -> {
+            send(socket, hello());
+            transaction(socket, 1, "SAVEPOINT A");
+            send(socket, ok(1));
+            read(socket, 'D', 2);
+            send(socket, error(2, "ID_EXHAUSTED"));
+            transaction(socket, 3, "ROLLBACK TO A");
+            send(socket, ok(3));
+            read(socket, 'D', 4);
+            send(socket, error(4, "ID_EXHAUSTED"));
+            transaction(socket, 5, "SAVEPOINT B");
+            send(socket, ok(5));
+            transaction(socket, 6, "ROLLBACK TO A");
+            send(socket, error(6, "NO_SAVEPOINT"));
+            transaction(socket, 7, "ROLLBACK TO B");
+            send(socket, ok(7));
+            read(socket, 'C', 8);
+            send(socket, ok(8));
+        }, port -> {
+            try (var c = DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" + port);
+                 var ddl = c.prepareStatement("drop table app.t")) {
+                c.setAutoCommit(false);
+                var a = c.setSavepoint("a");
+                for (int i = 0; i < 2; i++) {
+                    try {
+                        ddl.execute();
+                        throw new AssertionError("Ожидался отказ DDL");
+                    } catch (V6Session.ServerError e) {
+                        check(e.code().equals("ID_EXHAUSTED"));
+                    }
+                    // Один код отказа возможен до и после неявной фиксации.
+                    if (i == 0) c.rollback(a);
+                }
+                var b = c.setSavepoint("b");
+                try {
+                    c.rollback(a);
+                    throw new AssertionError("Ожидалась потеря точки");
+                } catch (V6Session.ServerError e) {
+                    check(e.code().equals("NO_SAVEPOINT"));
+                }
+                try {
+                    c.rollback(a);
+                    throw new AssertionError("Повторный откат к потерянной точке");
+                } catch (SQLException e) {
+                    check("3B001".equals(e.getSQLState()));
+                }
+                c.rollback(b);
+            }
+        });
+    }
+
     private static void cancellation() throws Exception {
         var received = new CountDownLatch(1);
         try (ServerSocket control = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
@@ -257,6 +420,9 @@ public final class PeerTest {
         results();
         values();
         cancellation();
+        jdbcCounts();
+        for (Failure failure : Failure.values()) jdbcCommitFailure(failure);
+        jdbcDdlFailure();
         System.out.println("OK проверка кадров, обрывов и значений v6");
     }
 }
