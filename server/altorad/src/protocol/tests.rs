@@ -1087,3 +1087,5 @@ fn trusted_session_rechecks_prepare_and_execute_without_leaking_slots() {
 }
 
 mod journal;
+
+mod matrix;
