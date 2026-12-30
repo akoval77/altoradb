@@ -355,6 +355,58 @@ static int limits(P st,P put,P get,P enable) {
     return 0;
 }
 
+#define PLACEHOLDER(x) (unit==2 ? (const unsigned char *)L##x : (const unsigned char *)x)
+
+static int named_int(P st,P *bind,const unsigned char *name,I bytes,Slot *v) {
+    return q.byname(st,bind,h.error,name,bytes,v->data,4,SQLT_INT,&v->ind,NULL,NULL,0,NULL,0);
+}
+
+static int name_limits(P st) {
+    const WCHAR block[]=L"declare a dbms_output.chararr; begin :v := 8; end;";
+    EXPECT(!prepare(st,block));
+    SYSTEM_INFO sys;
+    GetSystemInfo(&sys);
+    DWORD page=sys.dwPageSize,old;
+    unsigned char *base=VirtualAlloc(NULL,2*page,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
+    EXPECT(base && VirtualProtect(base+page,page,PAGE_NOACCESS,&old));
+    unsigned char *edge=base+page-2*unit;
+    memcpy(edge,PLACEHOLDER(":V"),2*unit);
+    Slot v={0},other={0};
+    P bind=NULL;
+    EXPECT(!named_int(st,&bind,edge,2*unit,&v) && bind);
+    P original=bind;
+    const unsigned char non_ascii[]={0x80,0};
+    struct { const unsigned char *name; I size; } bad[]={
+        {NULL,-1},{edge,-1},{edge,-2},{edge,0},{edge,INT32_MAX},{edge,3*unit},
+        {PLACEHOLDER(""),-1},{PLACEHOLDER(":"),-1},{PLACEHOLDER("::v"),-1},
+        {PLACEHOLDER("v2"),-1},{PLACEHOLDER(":v\0x"),4*unit},{non_ascii,unit}
+    };
+    for (U i=0;i<ARRAYSIZE(bad);i++) {
+        EXPECT(named_int(st,&bind,bad[i].name,bad[i].size,&other)==-1 && bind==original);
+        EXPECT(!failure(10,NULL));
+    }
+    if (unit==2) EXPECT(named_int(st,&bind,edge,3,&other)==-1 && !failure(10,NULL));
+    EXPECT(!execute(st) && v.number==8 && !other.number);
+    memcpy(edge,PLACEHOLDER("v"),2*unit);
+    EXPECT(!named_int(st,&bind,edge,-1,&other) && bind==original);
+    EXPECT(!execute(st) && other.number==8);
+    EXPECT(!prepare(st,block));
+    EXPECT(named_int(st,&bind,edge,-1,&other)==-2 && bind==original);
+    EXPECT(execute(st)==-1 && !failure(10,NULL)); // stale handle did not install a bind
+    bind=NULL;
+    EXPECT(!named_int(st,&bind,edge,2*unit,&v) && bind && bind!=original);
+    EXPECT(!prepare(st,L"declare a dbms_output.chararr; begin :abcdefghijklmnopqrstuvwxyz1234 := 9; end;"));
+    edge=base+page-32*unit;
+    memcpy(edge,PLACEHOLDER(":abcdefghijklmnopqrstuvwxyz1234"),32*unit);
+    bind=NULL;
+    EXPECT(!named_int(st,&bind,edge,-1,&v) && !named_int(st,&bind,edge,32*unit,&v));
+    edge[31*unit]='x';
+    EXPECT(named_int(st,&bind,edge,-1,&other)==-1 && !failure(10,NULL));
+    EXPECT(VirtualFree(base,0,MEM_RELEASE));
+    EXPECT(!execute(st) && v.number==9 && other.number==8);
+    return 0;
+}
+
 // A local collection on the server, eleven scalar OUT binds on the wire.
 // Poisoned lengths and indicators must never become inputs, even for :qty.
 static int batch(P st,P read,P write,P toggle) {
@@ -368,11 +420,11 @@ static int batch(P st,P read,P write,P toggle) {
     wcscat(sql,L"end;");
     EXPECT(!prepare(read,sql));
     EXPECT(!block_metadata(read,11,9));
-    Slot v[11],before[11],flag={0};
+    Slot v[11],before[11],flag={0},limit={0};
     memset(v,0x6b,sizeof(v));
     P b=NULL;
     EXPECT(bind_slot(read,1,v,22,SQLT_VNU)==-1 && !failure(10,NULL));
-    EXPECT(!bind_slot(read,1,v,4,SQLT_INT));
+    EXPECT(!named_int(read,&b,PLACEHOLDER(":Qty"),-1,v));
     for (unsigned i=9;i>=1;i--) {
         WCHAR wide[16];
         char narrow[16];
@@ -389,15 +441,19 @@ static int batch(P st,P read,P write,P toggle) {
     EXPECT(q.bypos(read,&b,h.error,11,v[10].data,64,SQLT_CHR,&v[10].ind,NULL,NULL,0,NULL,0)==-1);
     EXPECT(!failure(10,NULL) && !b);
     EXPECT(!bind_slot(read,11,v+10,4*unit,SQLT_STR));
-    EXPECT(!prepare(toggle,L"/* declare */ begin if :onoff = 1 then dbms_output.enable; "
-                           L"else dbms_output.disable; end if; end;") && !metadata(toggle,1));
-    flag.len=4;
-    EXPECT(!bind_slot(toggle,1,&flag,4,SQLT_INT) && !execute(toggle));
+    EXPECT(!prepare(toggle,L"/* declare */ begin if :onoff = 1 then dbms_output.enable(:limit); "
+                           L"else dbms_output.disable; end if; end;") && !metadata(toggle,2));
+    limit.number=10000;
+    P control=NULL,size=NULL;
+    EXPECT(!named_int(toggle,&size,PLACEHOLDER("LIMIT"),-1,&limit));
+    EXPECT(!named_int(toggle,&control,PLACEHOLDER(":OnOff"),7*unit,&flag));
+    EXPECT(!execute(toggle));
     EXPECT(!prepare(write,L"begin dbms_output.put_line('a'); dbms_output.put_line('b'); "
                           L"dbms_output.put_line('c'); dbms_output.put_line('d'); dbms_output.put_line('e'); "
                           L"dbms_output.put_line('f'); dbms_output.put_line('g'); dbms_output.put_line('h'); "
                           L"dbms_output.put_line('i'); dbms_output.put_line('ёж'); dbms_output.put_line(null); end;"));
-    EXPECT(!execute(write) && !execute(read) && number(v,0));
+    EXPECT(!execute(write) && !execute(read) && !v->ind && v->number==0);
+    EXPECT(!bind_slot(read,1,v,4,SQLT_INT));
     for (U i=1;i<=10;i++) EXPECT(v[i].ind==-1 && !v[i].len && !v[i].rc && v[i].data[0]==0x6b);
 
     I id=0;
@@ -443,6 +499,18 @@ static int batch(P st,P read,P write,P toggle) {
     EXPECT(!execute(read) && number(v,0) && v[1].ind==-1);
     v[0].number=1;
     EXPECT(!execute(read) && number(v,1) && !v[1].ind && !v[1].rc && v[1].len==2*unit);
+    EXPECT(!memcmp(v[1].data,unit==2 ? (const void *)L"XY" : (const void *)"XY",3*unit));
+
+    // Rebind by name with just indicators. STR still needs its terminator.
+    b=NULL;
+    EXPECT(!named_int(read,&b,PLACEHOLDER("take"),-1,v));
+    b=NULL;
+    EXPECT(!q.byname(read,&b,h.error,PLACEHOLDER(":HEAD"),-1,v[1].data,3*unit,SQLT_STR,
+                     &v[1].ind,NULL,NULL,0,NULL,0));
+    EXPECT(!execute(write));
+    memset(v[1].data,0x55,sizeof(v[1].data));
+    v[0].number=2;
+    EXPECT(!execute(read) && !v->ind && v->number==1 && !v[1].ind && v[1].data[3*unit]==0x55);
     EXPECT(!memcmp(v[1].data,unit==2 ? (const void *)L"XY" : (const void *)"XY",3*unit));
     return 0;
 }
@@ -492,7 +560,7 @@ static int run(U width) {
     EXPECT(!a.alloc(h.env,&get,4,0,NULL) && !a.alloc(h.env,&disable,4,0,NULL));
     EXPECT(!cursor(st,put,get,disable) && !nullable(st));
     EXPECT(!execute(enable) && !invalid(put,get) && !conditional(st,get) && !compound(st,get));
-    EXPECT(!limits(st,put,get,enable));
+    EXPECT(!limits(st,put,get,enable) && !name_limits(st));
     EXPECT(!batch(st,enable,put,disable) && !sessions(st,get));
     EXPECT(!q.end(h.svc,h.error,h.session,0));
     EXPECT(!s.detach(h.server,h.error,0));

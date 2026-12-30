@@ -164,9 +164,11 @@ def run():
                          and ' fields=' in line]
                 assert any('ByName ' in b and ' fields=7 reason=0 rc=0' in b for b in binds)
                 assert any('ByPos ' in b and ' fields=0 reason=7 rc=-1' in b for b in binds)
+                assert any('ByName ' in b and ' form=2 ' in b and b.endswith('rc=0') for b in binds)
+                assert all((' form=' in b) == ('ByName ' in b) for b in binds)
                 assert all(re.fullmatch(
                     r'CALL OCIBindBy(?:Name|Pos) session=\d+ stmt=\d+ exec=\d+ rows=0 '
-                    r'pos=\d+ dtype=\d+ bytes=-?\d+ mode=\d+ fields=\d+ reason=\d+ rc=-?\d+', b)
+                    r'pos=\d+ dtype=\d+ bytes=-?\d+ mode=\d+ (?:form=[1-8] )?fields=\d+ reason=\d+ rc=-?\d+', b)
                     for b in binds)
             if test == 'sql-diagnostics':
                 check_diagnostics(trace, args[0])

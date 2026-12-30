@@ -578,6 +578,99 @@ fn v5_lost_commit_reply_does_not_undo_publication() {
 }
 
 #[test]
+fn only_idle_readers_get_twelve_intervals_before_the_first_byte() {
+    struct Stall {
+        kind: ErrorKind,
+        attempts: u8,
+    }
+    impl Read for Stall {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.attempts += 1;
+            assert!(self.attempts <= 12);
+            Err(self.kind.into())
+        }
+    }
+
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+        let mut conn = Connection::new(instance.open_session().unwrap());
+        let check = |conn: &Connection, prefix: &[u8], expected| {
+            let mut stall = Stall { kind, attempts: 0 };
+            let error = read_length(&mut prefix.chain(&mut stall), conn).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(stall.attempts, expected);
+        };
+        check(&conn, &[], 1);
+        conn.version = V6;
+        conn.session.enable_transactions();
+        check(&conn, &[], 12);
+        for n in 1..4 {
+            check(&conn, &9u32.to_le_bytes()[..n], 1);
+        }
+        conn.session
+            .execute_ddl("create table t (n number)")
+            .unwrap();
+        conn.session.savepoint("s").unwrap();
+        check(&conn, &[], 12);
+        conn.session
+            .execute_insert("insert into t values (1)", &[])
+            .unwrap();
+        check(&conn, &[], 1);
+        conn.session.rollback_to("s").unwrap();
+        check(&conn, &[], 12);
+        conn.session.execute_ddl("drop table t").unwrap();
+    }
+}
+
+#[test]
+fn v6_idle_does_not_break_release_or_prepare() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
+    client.set_nodelay(true).unwrap();
+    let mut stream = listener.accept().unwrap().0;
+    let options = stream.try_clone().unwrap();
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let session = instance.open_session().unwrap();
+    let worker = thread::spawn(move || serve(&mut stream, session, &Control::new(1)).unwrap());
+    send(&mut client, &[b'H', V6]).unwrap();
+    assert_eq!(&read(&mut client)[..6], &[0, V6, 31, 0, 0, 0]);
+    // Меняем интервал сокета после инициализации обработчика, до первой паузы.
+    options
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    drop(options);
+
+    send(&mut client, &frame(b'P', 1, b"select :x from dual")).unwrap();
+    let plan = read(&mut client);
+    assert_eq!(&plan[..9], frame(0, 1, &[]));
+    thread::sleep(Duration::from_millis(125));
+    send(&mut client, &frame(b'R', 2, &plan[9..17])).unwrap();
+    assert_eq!(read(&mut client), frame(0, 2, &[]));
+    send(&mut client, &frame(b'P', 3, b"rollback")).unwrap();
+    assert_eq!(read(&mut client), frame(1, 3, b"SYNTAX"));
+    thread::sleep(Duration::from_millis(125));
+    send(&mut client, &frame(b'P', 4, b"select 1 from dual")).unwrap();
+    let plan = read(&mut client);
+    assert_eq!(&plan[..9], frame(0, 4, &[]));
+    let mut args = plan[9..17].to_vec();
+    args.extend_from_slice(&0u32.to_le_bytes());
+    send(&mut client, &frame(b'E', 5, &args)).unwrap();
+    let cursor = read(&mut client);
+    assert_eq!(&cursor[..10], frame(0, 5, &[1]));
+    let mut args = cursor[10..].to_vec();
+    args.extend_from_slice(&1u32.to_le_bytes());
+    send(&mut client, &frame(b'F', 6, &args)).unwrap();
+    assert_eq!(
+        read(&mut client),
+        frame(0, 6, b"\x01\0\0\0\x01\x01\0\0\0\0\0\0\0")
+    );
+    send(&mut client, &frame(b'C', 7, &[])).unwrap();
+    assert_eq!(read(&mut client), frame(0, 7, &[]));
+    worker.join().unwrap();
+}
+
+#[test]
 fn v6_response_budget_includes_header_tags_and_text_lengths() {
     use altora_core::{BindDirection, OutputParam};
     let params: Vec<_> = (0..32)
