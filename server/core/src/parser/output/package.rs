@@ -1,5 +1,5 @@
-//! Компиляция одной части пакета. Для SELECT нужны метаданные текущей
-//! сессии, но готовый код хранит только номера слотов и планы запросов.
+//! Компиляция одной части пакета в сессии или при восстановлении.
+//! Готовый код хранит только номера слотов и планы запросов.
 use super::*;
 use std::collections::{HashMap, HashSet};
 
@@ -161,17 +161,7 @@ impl Session {
         &self,
         sql: &str,
     ) -> Result<PackageSpecification, PackageError> {
-        self.compile_package_specification_in(sql, self.current_schema())
-    }
-
-    pub(crate) fn compile_package_specification_in(
-        &self,
-        sql: &str,
-        schema: &str,
-    ) -> Result<PackageSpecification, PackageError> {
-        self.package_unit(sql, PackagePart::Specification, |b, _| {
-            b.specification(schema)
-        })
+        Context::Session(self).compile_package_specification_in(sql, self.current_schema())
     }
 
     /// Связать одно тело с уже проверенным интерфейсом. Запросы не исполняются.
@@ -180,21 +170,12 @@ impl Session {
         sql: &str,
         spec: &PackageSpecification,
     ) -> Result<PackageBody, PackageError> {
-        self.compile_package_body_in(sql, self.current_schema(), spec)
-    }
-
-    pub(crate) fn compile_package_body_in(
-        &self,
-        sql: &str,
-        schema: &str,
-        spec: &PackageSpecification,
-    ) -> Result<PackageBody, PackageError> {
-        self.package_unit(sql, PackagePart::Body, |b, _| b.body(schema, spec))
+        Context::Session(self).compile_package_body_in(sql, self.current_schema(), spec)
     }
 
     /// Разобрать команду повторной компиляции без поиска и изменения пакета.
     pub fn parse_alter_package(&self, sql: &str) -> Result<AlterPackage, PackageError> {
-        self.package_unit(sql, PackagePart::Specification, |b, part| {
+        Context::Session(self).package_unit(sql, PackagePart::Specification, |b, part| {
             b.p.expect(Word("ALTER"))?;
             b.p.expect(Word("PACKAGE"))?;
             let (schema, name) = b.package_name(self.current_schema())?;
@@ -214,6 +195,27 @@ impl Session {
             })
         })
     }
+}
+
+impl Context<'_> {
+    pub(crate) fn compile_package_specification_in(
+        &self,
+        sql: &str,
+        schema: &str,
+    ) -> Result<PackageSpecification, PackageError> {
+        self.package_unit(sql, PackagePart::Specification, |b, _| {
+            b.specification(schema)
+        })
+    }
+
+    pub(crate) fn compile_package_body_in(
+        &self,
+        sql: &str,
+        schema: &str,
+        spec: &PackageSpecification,
+    ) -> Result<PackageBody, PackageError> {
+        self.package_unit(sql, PackagePart::Body, |b, _| b.body(schema, spec))
+    }
 
     fn package_unit<'a, T>(
         &'a self,
@@ -221,7 +223,7 @@ impl Session {
         mut part: PackagePart,
         parse: impl FnOnce(&mut BlockParser<'a>, &mut PackagePart) -> Result<T, Error>,
     ) -> Result<T, PackageError> {
-        let mut b = BlockParser::new(self, sql).map_err(|mut e| {
+        let mut b = BlockParser::new(*self, sql).map_err(|mut e| {
             if e.error == Error("SQL_LENGTH") {
                 // Первый символ, целиком не поместившийся в 65 536 байт.
                 let mut offset = crate::parser::SQL_LIMIT;

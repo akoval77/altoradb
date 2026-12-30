@@ -75,6 +75,15 @@ impl Database {
         Ok(Self::from_storage(storage::Storage::create(path.as_ref())?))
     }
 
+    /// Создаёт новую базу с журналом и контрольными точками v3 для пакетов.
+    /// Старые версии ядра эту базу не откроют. Существующий путь не меняется.
+    pub fn create_with_packages(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Ok(Self::from_storage(storage::Storage::create_version(
+            path.as_ref(),
+            crate::journal::codec::WalVersion::V3,
+        )?))
+    }
+
     /// Открывает существующую базу с исключительной блокировкой.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_with_diagnostics(path).map_err(|e| e.error)

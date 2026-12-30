@@ -80,12 +80,15 @@ impl Catalog {
 
     pub(super) fn prepare_metadata(&self, change: Metadata) -> Result<Publication, Error> {
         if let Some(wal) = self.wal {
-            if wal != WalVersion::V2 {
+            if wal == WalVersion::V1 {
                 return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
             }
             let changes = match &change {
                 Metadata::Schema(schema) => schema.changes(),
                 Metadata::Privileges(event, _) => vec![event.change()],
+                Metadata::Package(key, definition) if wal == WalVersion::V3 => {
+                    vec![Change::Package(definition.image(key.0)?)]
+                }
                 Metadata::Package(..) => return Err(Error("UNSUPPORTED_JOURNAL_METADATA")),
             };
             next(self.position.seq)?;
@@ -228,7 +231,7 @@ impl Catalog {
             }
         };
         let mut changes = vec![change];
-        if self.wal == Some(WalVersion::V2) {
+        if matches!(self.wal, Some(WalVersion::V2 | WalVersion::V3)) {
             if let Install::Create(_, table) = &install {
                 changes.push(Change::BindSchema {
                     object_id: table.version,

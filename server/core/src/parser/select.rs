@@ -34,16 +34,37 @@ pub(crate) fn prepare(session: &Session, sql: &str) -> Result<Plan, Error> {
     prepare_parser(session, &mut parser(sql)?)
 }
 
+// Восстановление допускает только SELECT из явно указанной таблицы.
+// Поиск выполняется от имени владельца в ещё не опубликованном каталоге.
+#[derive(Clone, Copy)]
+pub(crate) enum Context<'a> {
+    Session(&'a Session),
+    Recovery(&'a dyn Fn(super::ddl::TableName) -> Result<std::sync::Arc<crate::Table>, Error>),
+}
+
+impl<'a> Context<'a> {
+    fn session(self) -> Result<&'a Session, Error> {
+        match self {
+            Self::Session(session) => Ok(session),
+            Self::Recovery(_) => Err(SYNTAX),
+        }
+    }
+}
+
 pub(super) fn prepare_parser(session: &Session, p: &mut Parser<'_>) -> Result<Plan, Error> {
+    prepare_context(Context::Session(session), p)
+}
+
+pub(super) fn prepare_context(context: Context<'_>, p: &mut Parser<'_>) -> Result<Plan, Error> {
     // После успешного просмотра вернёмся к SELECT. При ошибке оставим
     // позицию токена, на котором остановился сканер.
     let cursor = (p.current, p.start, p.rest);
     let table = p.at(Word("SELECT")) && user_table(p)?;
     (p.current, p.start, p.rest) = cursor;
     if table {
-        p.table_select(session)
+        p.table_select(context)
     } else {
-        p.query(session.user()).map(Plan::Builtin)
+        p.query(context.session()?.user()).map(Plan::Builtin)
     }
 }
 
@@ -102,7 +123,7 @@ impl<'a> Parser<'a> {
         Ok((column, op))
     }
 
-    fn table_select(&mut self, session: &Session) -> Result<Plan, Error> {
+    fn table_select(&mut self, context: Context<'_>) -> Result<Plan, Error> {
         self.expect(Word("SELECT"))?;
         let mut columns = Vec::new();
         if !self.consume(Symbol(b'*'))? {
@@ -128,7 +149,7 @@ impl<'a> Parser<'a> {
         let name = self.table_name()?;
         if self.at(Word("JOIN")) || self.at(Word("INNER")) {
             let columns = columns.into_iter().map(|(_, q, name)| (q, name)).collect();
-            return self.join_select(session, name, columns);
+            return self.join_select(context.session()?, name, columns);
         }
         if let Some(&(start, _, _)) = columns.iter().find(|(_, q, _)| q.is_some()) {
             self.start = start;
@@ -143,9 +164,11 @@ impl<'a> Parser<'a> {
                 .select_columns(view, &view.columns(), columns)
                 .map(Plan::Dictionary);
         }
-        let table = session
-            .lookup_table(name, crate::Privilege::Select)
-            .inspect_err(|_| self.start = source)?;
+        let table = match context {
+            Context::Session(session) => session.lookup_table(name, crate::Privilege::Select),
+            Context::Recovery(lookup) => lookup(name),
+        }
+        .inspect_err(|_| self.start = source)?;
         self.select_columns(table.clone(), &table.columns, columns)
             .map(Plan::Table)
     }

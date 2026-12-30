@@ -4,7 +4,7 @@ use super::{Loaded, INVALID, IO};
 use crate::{
     journal::{
         checksum::Checked,
-        codec::{self, Change, Position, WalVersion, MAX_RECORD},
+        codec::{self, Change, PackageImage, Position, WalVersion, MAX_RECORD},
     },
     rows::Stamp,
     table_catalog::snapshot::{Row, Snapshot, TableImage},
@@ -77,6 +77,14 @@ pub(super) fn encode(
         size = size.checked_add(4 + bytes.len() as u64).ok_or(INVALID)?;
         Ok(())
     })?;
+    if snapshot.version == WalVersion::V3 {
+        size = size.checked_add(8).ok_or(INVALID)?;
+        for image in &snapshot.packages {
+            size = size
+                .checked_add(4 + image.bytes().len() as u64)
+                .ok_or(INVALID)?;
+        }
+    }
     let total = size.checked_add(OVERHEAD).ok_or(INVALID)?;
     let mut checked = Checked {
         inner: out,
@@ -84,7 +92,7 @@ pub(super) fn encode(
     };
     let mut write = |bytes: &[u8]| checked.write_all(bytes).map_err(|_| IO);
     write(MAGIC)?;
-    let version = (snapshot.version() as u16).to_le_bytes();
+    let version = (snapshot.version as u16).to_le_bytes();
     write(&version)?;
     write(&version)?;
     write(&id)?;
@@ -102,6 +110,13 @@ pub(super) fn encode(
         write(&(bytes.len() as u32).to_le_bytes())?;
         write(bytes)
     })?;
+    if snapshot.version == WalVersion::V3 {
+        write(&(snapshot.packages.len() as u64).to_le_bytes())?;
+        for image in &snapshot.packages {
+            write(&(image.bytes().len() as u32).to_le_bytes())?;
+            write(image.bytes())?;
+        }
+    }
     checked
         .inner
         .write_all(&checked.crc.finalize().to_le_bytes())
@@ -150,6 +165,7 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
     let version = match u16::from_le_bytes(read(&mut checked)?) {
         1 => WalVersion::V1,
         2 => WalVersion::V2,
+        3 => WalVersion::V3,
         _ => return Err(INVALID),
     };
     if read(&mut checked)? != (version as u16).to_le_bytes() || read(&mut checked)? != id {
@@ -173,7 +189,7 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
     let mut input = checked.by_ref().take(size);
     let rights = match version {
         WalVersion::V1 => None,
-        WalVersion::V2 => Some(rights::decode(&mut input, count)?),
+        WalVersion::V2 | WalVersion::V3 => Some(rights::decode(&mut input, count)?),
     };
     let mut buf = Vec::new();
     let mut tables = Vec::new();
@@ -229,6 +245,27 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
         }
         tables.push(TableImage { create, next, rows });
     }
+    let mut packages: Vec<PackageImage> = Vec::new();
+    if version == WalVersion::V3 {
+        if input.limit() < 8 {
+            return Err(INVALID);
+        }
+        let count = number(&mut input)?;
+        if count > position.seq || count > input.limit() / (4 + PackageImage::MIN_LEN as u64) {
+            return Err(INVALID);
+        }
+        for _ in 0..count {
+            let data = record(&mut input, &mut buf, PackageImage::MIN_LEN)?;
+            let image = PackageImage::read(data, data.len()).map_err(|_| INVALID)?;
+            if packages
+                .last()
+                .is_some_and(|prev| (prev.schema_id, &prev.name) >= (image.schema_id, &image.name))
+            {
+                return Err(INVALID);
+            }
+            packages.push(image);
+        }
+    }
     if input.limit() != 0
         || read(&mut checked.inner)? != checked.crc.finalize().to_le_bytes()
         || checked.inner.read(&mut [0]).map_err(|_| IO)? != 0
@@ -237,6 +274,8 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
     }
     Ok(Loaded {
         snapshot: Snapshot {
+            version,
+            packages,
             position,
             tables,
             rights,

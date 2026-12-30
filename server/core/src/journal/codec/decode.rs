@@ -1,4 +1,6 @@
 use super::*;
+mod package;
+pub(crate) use package::PackageImage;
 use std::{io::Read, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +18,8 @@ pub(crate) enum Scan {
 // что и полные записи. Частичное изменение никогда не передаётся в visit.
 pub(crate) enum Check<'a> {
     Complete(Change),
+    PackageSchema(&'a [u8]),
+    PackagePrefix(PackageImage, &'a [u8]),
     PrincipalId(&'a [u8]),
     SchemaId(&'a [u8]),
     SchemaOwner(&'a str, &'a [u8]),
@@ -259,6 +263,7 @@ impl<'a> Reader<'a> {
         count: u64,
         expected: Position,
         group_crc: u32,
+        package: bool,
     ) -> Result<Position, Error> {
         self.expect(&expected.seq.to_le_bytes())?;
         self.expect(&start.lsn.to_le_bytes())?;
@@ -266,7 +271,7 @@ impl<'a> Reader<'a> {
         if !fits(
             &self.data[..self.data.len().min(8)],
             expected.last_tx,
-            u64::MAX,
+            if package { expected.last_tx } else { u64::MAX },
         ) {
             return Err(INVALID);
         }
@@ -285,6 +290,10 @@ impl<'a> Reader<'a> {
         columns: Option<&[TableColumn]>,
         mut check: impl FnMut(Check<'_>) -> Result<(), Error>,
     ) -> Result<Change, Error> {
+        if kind == PACKAGE {
+            let image = PackageImage::read(self.data, self.left)?;
+            return Ok(Change::Package(image));
+        }
         let object_id = self.u64()?;
         let edit = match kind {
             PRINCIPAL => Change::Principal {
@@ -418,6 +427,9 @@ fn check_partial_ids(
         return Err(INVALID);
     }
     match kind {
+        PACKAGE => {
+            visit(Check::PackageSchema(id))?;
+        }
         PRINCIPAL => {
             visit(Check::PrincipalId(id))?;
         }
@@ -464,6 +476,7 @@ fn possible_len(kind: u8, bytes: &[u8], torn_table: Option<&crate::Table>) -> bo
             51,
             PREFIX + 11 + 2 * MAX_NAME + MAX_COLUMNS * (5 + MAX_NAME),
         ),
+        PACKAGE => (PREFIX + package::MIN_IMAGE, PREFIX + package::MAX_IMAGE),
         PRINCIPAL => (PREFIX + 10, PREFIX + 9 + MAX_NAME),
         SCHEMA => (PREFIX + 18, PREFIX + 17 + MAX_NAME),
         BIND_SCHEMA => (PREFIX + 16, PREFIX + 16),
@@ -578,7 +591,7 @@ fn prefix(
     if !bytes
         .get(24)
         .copied()
-        .map_or_else(|| (CREATE..=SET_PRIVILEGES).any(allowed), allowed)
+        .map_or_else(|| (CREATE..=PACKAGE).any(allowed), allowed)
     {
         return Err(INVALID);
     }
@@ -665,6 +678,11 @@ pub(crate) fn scan_checked(
                 header[..4].try_into().map_err(|_| INVALID)?,
             )) > available;
         let torn_table = if torn { table.as_deref() } else { None };
+        if header.get(24) == Some(&PACKAGE)
+            && u64::from_le_bytes(header[16..24].try_into().unwrap()) <= start.last_tx
+        {
+            return Err(INVALID);
+        }
         let rec = match prefix(header, lsn, tx, &order, start.schema_version, torn_table) {
             Err(TRUNCATED) => {
                 // Если код уже прочитан, даже пустой префикс номера должен
@@ -702,7 +720,13 @@ pub(crate) fn scan_checked(
                 last_tx: start.last_tx.max(rec.tx),
                 schema_version,
             };
-            return match body.commit(start, count, expected, group_crc) {
+            return match body.commit(
+                start,
+                count,
+                expected,
+                group_crc,
+                matches!(order, Order::Package),
+            ) {
                 Ok(end) => Ok(Scan::Complete {
                     tx: rec.tx,
                     end,
@@ -711,10 +735,17 @@ pub(crate) fn scan_checked(
                 Err(TRUNCATED) => {
                     // После last_tx весь недостающий суффикс однозначен.
                     // Даже при обрыве уже можно проверить CRC самого COMMIT.
-                    if size >= 64 {
+                    if size >= 64 || matches!(order, Order::Package) {
                         let mut crc = crc32fast::Hasher::new();
                         crc.update(&bytes[..28]);
-                        crc.update(&bytes[PREFIX..64]);
+                        if size >= 64 {
+                            crc.update(&bytes[PREFIX..64]);
+                        } else {
+                            // У PACKAGE известен и последний выданный tx.
+                            for n in [seq, start.lsn, count, rec.tx] {
+                                crc.update(&n.to_le_bytes());
+                            }
+                        }
                         crc.update(&schema_version.to_le_bytes());
                         crc.update(&group_crc.to_le_bytes());
                         if rec.crc != crc.finalize() {
@@ -735,6 +766,16 @@ pub(crate) fn scan_checked(
                 start.schema_version,
                 &mut visit,
             )?;
+            if rec.kind == PACKAGE {
+                match PackageImage::read(body.data, body.left) {
+                    Ok(image) => {
+                        visit(Check::PackagePrefix(image, header))?;
+                    }
+                    Err(TRUNCATED) => {}
+                    Err(error) => return Err(error),
+                }
+                return Ok(Scan::Tail);
+            }
         }
         let edit = match body.change(
             rec.kind,

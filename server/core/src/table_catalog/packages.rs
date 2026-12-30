@@ -6,6 +6,8 @@ use super::{
     tx::next,
     Catalog, PrincipalId, Privilege, SchemaId, Table, UNAVAILABLE,
 };
+use crate::journal::codec::PackageImage;
+use crate::parser::select::Context;
 use crate::{
     AlterPackage, Error, PackageBody, PackageDependency, PackageError, PackagePart,
     PackageSpecification, Session,
@@ -72,6 +74,12 @@ pub(super) struct Definition {
     code: Option<Arc<PackageBody>>,
 }
 
+impl Definition {
+    pub(super) fn image(&self, schema: SchemaId) -> Result<PackageImage, Error> {
+        PackageImage::encode(schema.number(), &self.info, self.interface.as_deref())
+    }
+}
+
 impl PackagePartInfo {
     fn compiled<T>(
         source: Arc<str>,
@@ -124,12 +132,12 @@ struct Compilation {
 }
 
 impl Compilation {
-    fn compile(&self, session: &Session) -> Result<Definition, Error> {
+    fn compile(&self, context: Context<'_>) -> Result<Definition, Error> {
         let source = self.source.clone();
         let schema = &self.target.schema;
         let (specification, body, interface, code) = match self.target.part {
             PackagePart::Specification => {
-                let result = session.compile_package_specification_in(&source, schema);
+                let result = context.compile_package_specification_in(&source, schema);
                 let (specification, interface) =
                     PackagePartInfo::compiled(source, self.generation, result)?;
                 let mut body = self.previous.as_ref().and_then(|d| d.info.body.clone());
@@ -144,7 +152,7 @@ impl Compilation {
                     .interface
                     .as_ref()
                     .ok_or(Error("INVALID_SPECIFICATION"))?;
-                let result = session.compile_package_body_in(&source, schema, spec);
+                let result = context.compile_package_body_in(&source, schema, spec);
                 let (mut body, code) = PackagePartInfo::compiled(source, self.generation, result)?;
                 let specification = previous.info.specification.clone();
                 if let Some(compiled) = &code {
@@ -168,6 +176,59 @@ impl Compilation {
 }
 
 impl Catalog {
+    // Вычисляем единственный допустимый результат этой публикации на том
+    // каталоге, который был виден при записи. Старую INVALID не компилируем.
+    pub(super) fn recover_package(
+        &self,
+        image: &PackageImage,
+        torn_header: Option<&[u8]>,
+    ) -> Result<(Key, Arc<Definition>), Error> {
+        let invalid = Error("INVALID_JOURNAL");
+        let schema = self
+            .identities
+            .schema_name(image.schema_id)
+            .map_err(|_| invalid)?;
+        let key = (self.identities.schema(schema)?, image.name.clone());
+        let previous = self.packages.get(&key);
+        let generation = next(self.position.seq)?;
+        let (part, sql) = image.source(
+            generation,
+            previous.map(|d| (d.info.as_ref(), d.interface.as_deref())),
+        )?;
+        let owner = self.identities.owner(schema)?;
+        let lookup = |name: crate::parser::ddl::TableName| {
+            self.lookup(&name.qualified()?, owner, Privilege::Select)
+                .cloned()
+        };
+        let context = Context::Recovery(&lookup);
+        let (target, replace) = context
+            .parse_package_create(&sql, schema)
+            .map_err(|_| invalid)?;
+        if target.schema != schema || target.name != image.name || target.part != part {
+            return Err(invalid);
+        }
+        // ALTER повторяет ранее принятый CREATE без изменения его текста.
+        let old = previous.and_then(|d| match part {
+            PackagePart::Specification => Some(&d.info.specification),
+            PackagePart::Body => d.info.body.as_ref(),
+        });
+        if !replace && old.is_some_and(|p| p.source.as_ref() != sql) {
+            return Err(invalid);
+        }
+        let input = Compilation {
+            key,
+            target,
+            previous: previous.cloned(),
+            source: sql.into(),
+            generation,
+        };
+        let definition = input.compile(context).map_err(|_| invalid)?;
+        if !image.matches(&definition.image(input.key.0)?, torn_header) {
+            return Err(invalid);
+        }
+        Ok((input.key, Arc::new(definition)))
+    }
+
     fn compilation(
         &self,
         actor: PrincipalId,
@@ -324,7 +385,7 @@ impl Session {
         let actor = self.principal_id();
         let input = writer.catalog()?.compilation(actor, target, create, sql)?;
         // SELECT внутри тела сам берёт каталог на чтение.
-        let definition = Arc::new(input.compile(self)?);
+        let definition = Arc::new(input.compile(Context::Session(self))?);
         after_binding();
         let mut catalog = writer.catalog()?;
         catalog.validate_package(actor, &input, &definition)?;
