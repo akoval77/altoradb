@@ -165,6 +165,7 @@ enum Projection {
     Number(Expression),
     Text(String),
     Column(catalog::Column),
+    TextParam(usize, usize),
 }
 
 impl Projection {
@@ -172,6 +173,7 @@ impl Projection {
         match self {
             Self::Number(_) => ColumnType::Number,
             Self::Text(text) => ColumnType::Varchar2(text.len().max(1)),
+            Self::TextParam(_, width) => ColumnType::Varchar2(*width),
             Self::Column(column) => {
                 ColumnType::Varchar2(column.values.iter().map(|s| s.len()).max().unwrap_or(1))
             }
@@ -198,6 +200,7 @@ pub struct Statement {
     columns: Vec<String>,
     column_types: Vec<ColumnType>,
     params: Vec<String>,
+    bind_types: Vec<ColumnType>,
     branches: Vec<(catalog::Relation, Branch)>,
     order: Option<Order>,
 }
@@ -227,7 +230,8 @@ impl Statement {
 
     /// Значения соответствуют params(). Каждый запуск возвращает новый курсор.
     pub fn execute_typed(&self, values: &[i64]) -> Result<TypedCursor, Error> {
-        self.physical().execute(values, &Execution::default())
+        self.physical()
+            .execute(values.into(), usize::MAX, &Execution::default())
     }
 }
 

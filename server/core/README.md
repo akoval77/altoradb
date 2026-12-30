@@ -180,7 +180,25 @@ assert_eq!(s.fetch(c, 1)?, [[Null]]);
 # Ok::<(), altora_core::Error>(())
 ```
 
-`execute_prepared` принимает срез `Value`. У SELECT все привязки числовые, включая параметры в WHERE. Строка или NULL вместо числа даёт `TYPE_MISMATCH`. Для сравнения с VARCHAR2 в SELECT доступен строковый литерал. Привязки DML поддерживают числа, текст и NULL по правилам таблицы. Успешный INSERT возвращает `Outcome::Affected(1)`, UPDATE и DELETE возвращают число подходящих строк, включая ноль. DML не создаёт курсора. Методы `execute` и `analyze` отклоняют ID оператора записи с `NOT_SELECT`.
+`execute_prepared` принимает срез `Value`. Обычный параметр SELECT остаётся числовым, в том числе в WHERE. Строка или NULL вместо числа даёт `TYPE_MISMATCH`. Для сравнения с VARCHAR2 в SELECT доступен строковый литерал. Привязки DML поддерживают числа, текст и NULL по правилам таблицы. Успешный INSERT возвращает `Outcome::Affected(1)`, UPDATE и DELETE возвращают число подходящих строк, включая ноль. DML не создаёт курсора. Методы `execute` и `analyze` отклоняют ID оператора записи с `NOT_SELECT`.
+
+Для текстового параметра в проекции DUAL используйте `prepare_with_output` и явную ширину в байтах UTF-8. Например, следующий код подготавливает запрос один раз и передаёт NULL и строку по очереди.
+
+```rust
+use altora_core::{Database, Instance, Outcome, Value};
+let instance = Instance::new(Database::new()?)?;
+let mut session = instance.open_session()?;
+let (plan, _) = session.prepare_with_output("select cast(:p as varchar2(16)) as v from dual")?;
+for value in [Value::Null, Value::Text("ёж".into())] {
+    let Outcome::Cursor(c) = session.execute_prepared(plan, std::slice::from_ref(&value))? else {
+        panic!("expected a cursor");
+    };
+    assert_eq!(session.fetch(c, 1)?, [[value]]);
+}
+# Ok::<(), altora_core::Error>(())
+```
+
+Допустимы ширины 1–4000. Метаданные известны уже при подготовке. Пустая строка даёт NULL, встроенный NUL отклоняется с `BAD_ENCODING`. При превышении ширины возвращается `STRING_LENGTH` без усечения. Имя без учёта регистра занимает одну позицию. При нескольких CAST одного параметра значение должно помещаться в каждый из них. Совмещение строкового и числового контекста для одного имени даёт `TYPE_MISMATCH` при подготовке. Поддержана только эта форма CAST в DUAL, включая ветви UNION ALL. Преобразование чисел в строки, текстовые параметры в фильтрах и CAST внутри SELECT INTO пока недоступны.
 
 Планы таблиц сохраняют ID и версию определения. При выполнении ядро сверяет их с каталогом и проверяет права сессии под той же блокировкой, под которой получает снимок SELECT или применяет DML. После ожидания строки или ключа ядро повторяет эти проверки до нового отбора строк. DROP и повторный CREATE делают прежние планы непригодными для выполнения (`STALE_TABLE`). Открытый курсор другого плана дочитывает результат по закреплённым версиям строк.
 
