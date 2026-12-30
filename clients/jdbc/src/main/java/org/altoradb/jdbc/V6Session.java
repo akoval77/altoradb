@@ -46,9 +46,9 @@ public final class V6Session implements AutoCloseable {
             int tag = in.get();
             require(tag >= 1 && tag <= 5);
             kind = Kind.values()[tag - 1];
-            List<String> names = Wire.names(in);
+            List<String> names = Wire.columnNames(in);
             require((kind == Kind.SELECT) == !names.isEmpty());
-            parameters = Wire.names(in);
+            parameters = Wire.bindNames(in);
             require(new HashSet<>(parameters).size() == parameters.size());
             List<Column> description = new ArrayList<>();
             for (String name : names) {
@@ -93,7 +93,8 @@ public final class V6Session implements AutoCloseable {
     private final long sessionId;
     private final int controlPort;
     private long lastRequest;
-    private volatile Running running;
+    private final Object cancelLock = new Object();
+    private Running running;
 
     public V6Session(int port, int timeoutMillis) throws SQLException {
         if (port < 1 || port > 65535 || timeoutMillis < 1) {
@@ -198,8 +199,16 @@ public final class V6Session implements AutoCloseable {
         long request = ++lastRequest;
         body.putLong(1, request);
         try {
-            Wire.send(socket, body);
-            if (executing != null) running = new Running(executing, request);
+            if (executing == null) {
+                Wire.send(socket, body);
+            } else {
+                // После отправки E отмена должна видеть номер запроса.
+                // Освобождаем монитор до ожидания ответа на основном канале.
+                synchronized (cancelLock) {
+                    Wire.send(socket, body);
+                    running = new Running(executing, request);
+                }
+            }
             ByteBuffer reply = Wire.receive(socket, request);
             T result = decoder.read(reply);
             require(!reply.hasRemaining());
@@ -209,19 +218,23 @@ public final class V6Session implements AutoCloseable {
             disconnect();
             throw new SQLNonTransientConnectionException("Ошибка обмена v6, результат неизвестен", "08006", e);
         } finally {
-            running = null;
+            if (executing != null) {
+                synchronized (cancelLock) {
+                    running = null;
+                }
+            }
         }
     }
 
     /** true означает доставку K. Окончательный результат остаётся за execute. */
     public boolean cancel(Plan plan) throws SQLException {
         plan.checkOwner(this);
-        Running target = running;
-        if (target == null || target.plan != plan) return false;
-        ByteBuffer body = Wire.buffer(33).put((byte) 'K').putLong(target.request).putLong(sessionId);
-        synchronized (secret) {
-            if (running != target) return false;
-            body.put(secret);
+        Running target;
+        ByteBuffer body;
+        synchronized (cancelLock) {
+            target = running;
+            if (target == null || target.plan != plan) return false;
+            body = Wire.buffer(33).put((byte) 'K').putLong(target.request).putLong(sessionId).put(secret);
         }
         try (Socket control = new Socket(Proxy.NO_PROXY)) {
             connect(control, controlPort);
@@ -239,7 +252,7 @@ public final class V6Session implements AutoCloseable {
     }
 
     private void disconnect() {
-        synchronized (secret) {
+        synchronized (cancelLock) {
             running = null;
             Arrays.fill(secret, (byte) 0);
         }

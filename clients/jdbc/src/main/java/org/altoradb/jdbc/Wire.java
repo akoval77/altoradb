@@ -21,7 +21,8 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 final class Wire {
     private static final int MAX_FRAME = 1 << 20;
     private static final int MAX_TEXT = 4000;
-    private static final Pattern NAME = Pattern.compile("[A-Z][A-Z0-9_]{0,29}");
+    private static final Pattern COLUMN_NAME = Pattern.compile("[A-Z][A-Z0-9_$]{0,29}");
+    private static final Pattern BIND_NAME = Pattern.compile("[A-Z][A-Z0-9_]{0,29}");
     private static final Pattern ERROR = Pattern.compile("[A-Z][A-Z0-9_\\-]{0,39}");
 
     private Wire() {}
@@ -112,7 +113,15 @@ final class Wire {
         return value;
     }
 
-    static List<String> names(ByteBuffer in) throws ProtocolException {
+    static List<String> columnNames(ByteBuffer in) throws ProtocolException {
+        return names(in, COLUMN_NAME);
+    }
+
+    static List<String> bindNames(ByteBuffer in) throws ProtocolException {
+        return names(in, BIND_NAME);
+    }
+
+    private static List<String> names(ByteBuffer in, Pattern pattern) throws ProtocolException {
         int count = in.getInt();
         require(count >= 0 && count <= 32);
         List<String> names = new ArrayList<>(count);
@@ -120,7 +129,7 @@ final class Wire {
             int size = Byte.toUnsignedInt(in.get());
             require(size >= 1 && size <= 30 && size <= in.remaining());
             String name = US_ASCII.decode(in.slice(in.position(), size)).toString();
-            require(NAME.matcher(name).matches());
+            require(pattern.matcher(name).matches());
             in.position(in.position() + size);
             names.add(name);
         }

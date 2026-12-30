@@ -137,7 +137,10 @@ public final class PeerTest {
     }
 
     private static void results() throws Exception {
-        for (var bad : List.of(select().putLong(9, 0), select().put(17, (byte) 0),
+        var invalidBind = ok(1).putLong(1).put((byte) 3).putInt(0).putInt(1)
+                .put((byte) 3).put((byte) 'A').put((byte) '$').put((byte) 'B');
+        for (var bad : List.of(invalidBind, select().put(23, (byte) '$'),
+                select().putLong(9, 0), select().put(17, (byte) 0),
                 select().putInt(18, 33), select().put(23, (byte) 'a'),
                 select().putInt(28, 4001), select().put((byte) 0))) {
             broken(socket -> {
@@ -231,6 +234,7 @@ public final class PeerTest {
             }, port -> {
                 try (var session = new V6Session(port, TIMEOUT)) {
                     var plan = session.prepare("select");
+                    check(!session.cancel(plan));
                     var result = new FutureTask<>(() -> session.execute(plan, List.of()));
                     new Thread(result).start();
                     check(received.await(TIMEOUT, TimeUnit.MILLISECONDS));
@@ -242,6 +246,7 @@ public final class PeerTest {
                     }
                     check(session.cancel(plan));
                     check(result.get(TIMEOUT, TimeUnit.MILLISECONDS) instanceof V6Session.Cursor);
+                    check(!session.cancel(plan));
                 }
             });
         }

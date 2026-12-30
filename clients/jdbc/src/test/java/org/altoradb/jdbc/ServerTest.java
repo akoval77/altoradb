@@ -57,9 +57,27 @@ public final class ServerTest {
         b.release(plan);
     }
 
+    private static void dollarInColumn(V6Session a, V6Session b) throws SQLException {
+        a.ddl("create table app.t (id number primary key, a$b number)");
+        Plan insert = a.prepare("insert into app.t values (:id, :v)");
+        List<Long> row = List.of(1L, 42L);
+        change(a, insert, row);
+        Plan select = a.prepare("select * from app.t");
+        check(select.columns().equals(List.of(new Column("ID", 0), new Column("A$B", 0))));
+        check(query(a, select).equals(List.of(row)));
+        a.transaction("commit");
+        Plan other = b.prepare("select * from app.t");
+        check(query(b, other).equals(List.of(row)));
+        b.release(other);
+        a.release(select);
+        a.release(insert);
+        a.ddl("drop table app.t");
+    }
+
     private static void run(int port) throws Exception {
         try (V6Session a = new V6Session(port, 10000); V6Session b = new V6Session(port, 10000)) {
             check(a.sessionId() != b.sessionId());
+            dollarInColumn(a, b);
             a.ddl("create table app.t (id number primary key, label varchar2(8), grp number not null)");
             Plan left = a.prepare(SELECT);
             Plan right = b.prepare(SELECT);
