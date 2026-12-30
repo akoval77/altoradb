@@ -32,7 +32,12 @@ record JdbcColumns(List<Field> columns) implements ResultSetMetaData {
     @Override public int getColumnCount() { return columns.size(); }
     @Override public String getColumnName(int i) throws SQLException { return column(i).name(); }
     @Override public String getColumnLabel(int i) throws SQLException { return getColumnName(i); }
-    @Override public boolean isSigned(int i) throws SQLException { return getColumnType(i) != Types.VARCHAR; }
+    @Override public boolean isSigned(int i) throws SQLException {
+        return switch (column(i).type()) {
+            case NUMERIC, INTEGER, SMALLINT -> true;
+            default -> false;
+        };
+    }
     @Override public int getColumnType(int i) throws SQLException { return column(i).type().getVendorTypeNumber(); }
     @Override public String getColumnTypeName(int i) throws SQLException {
         return switch (column(i).type()) {
@@ -46,6 +51,7 @@ record JdbcColumns(List<Field> columns) implements ResultSetMetaData {
             case NUMERIC -> BigDecimal.class.getName();
             case INTEGER -> Integer.class.getName();
             case SMALLINT -> Short.class.getName();
+            case BOOLEAN -> Boolean.class.getName();
             case VARCHAR -> String.class.getName();
             default -> throw JdbcHandle.unsupported("Тип столбца");
         };
@@ -53,7 +59,10 @@ record JdbcColumns(List<Field> columns) implements ResultSetMetaData {
 
     @Override public int getPrecision(int i) throws SQLException { return column(i).precision(); }
     @Override public int getScale(int i) throws SQLException { column(i); return 0; }
-    @Override public int getColumnDisplaySize(int i) throws SQLException { return getPrecision(i) + (isSigned(i) ? 1 : 0); }
+    @Override public int getColumnDisplaySize(int i) throws SQLException {
+        if (getColumnType(i) == Types.BOOLEAN) return 5; // false
+        return getPrecision(i) + (isSigned(i) ? 1 : 0);
+    }
     @Override public int isNullable(int i) throws SQLException { return column(i).nullable(); }
     @Override public String getSchemaName(int i) throws SQLException { column(i); return ""; }
     @Override public String getCatalogName(int i) throws SQLException { column(i); return ""; }
@@ -63,7 +72,7 @@ record JdbcColumns(List<Field> columns) implements ResultSetMetaData {
     @Override public boolean isDefinitelyWritable(int i) throws SQLException { column(i); return false; }
     @Override public boolean isCurrency(int i) throws SQLException { column(i); return false; }
     @Override public boolean isAutoIncrement(int i) throws SQLException { column(i); return false; }
-    @Override public boolean isCaseSensitive(int i) throws SQLException { return !isSigned(i); }
+    @Override public boolean isCaseSensitive(int i) throws SQLException { return getColumnType(i) == Types.VARCHAR; }
     @Override public boolean isSearchable(int i) throws SQLException { column(i); return true; }
     @Override public boolean isWrapperFor(Class<?> type) { return type != null && type.isInstance(this); }
     @Override public <T> T unwrap(Class<T> type) throws SQLException {

@@ -16,6 +16,9 @@ import java.util.Set;
 /** Сверка с T-007, прямым чтением ALT-54 и контрактом JDBC 4.3. */
 final class MetadataTest {
     private static final String CREATE = "create table app.t(id number primary key,label varchar2(8),grp number not null)";
+    private static final String TYPE_INFO = "TYPE_NAME DATA_TYPE PRECISION LITERAL_PREFIX LITERAL_SUFFIX "
+            + "CREATE_PARAMS NULLABLE CASE_SENSITIVE SEARCHABLE UNSIGNED_ATTRIBUTE FIXED_PREC_SCALE "
+            + "AUTO_INCREMENT LOCAL_TYPE_NAME MINIMUM_SCALE MAXIMUM_SCALE SQL_DATA_TYPE SQL_DATETIME_SUB NUM_PREC_RADIX";
     private static final String SCHEMAS = "TABLE_SCHEM TABLE_CATALOG";
     private static final String TABLES = "TABLE_CAT TABLE_SCHEM TABLE_NAME TABLE_TYPE REMARKS TYPE_CAT TYPE_SCHEM "
             + "TYPE_NAME SELF_REFERENCING_COL_NAME REF_GENERATION";
@@ -36,11 +39,25 @@ final class MetadataTest {
         for (int i = 1; i <= names.length; i++) {
             String name = names[i - 1];
             check(md.getColumnName(i).equals(name) && md.getColumnLabel(i).equals(name) && rows.findColumn(name) == i);
-            boolean integer = fields.equals(COLUMNS) && Set.of(5, 7, 8, 9, 10, 11, 14, 15, 16, 17).contains(i);
-            boolean small = name.equals("KEY_SEQ") || name.equals("SOURCE_DATA_TYPE");
-            check(md.getColumnType(i) == (integer ? Types.INTEGER : small ? Types.SMALLINT : Types.VARCHAR));
-            check(md.getColumnClassName(i).equals((integer ? Integer.class : small ? Short.class : String.class).getName()));
+            int type = switch (name) {
+                case "DATA_TYPE", "PRECISION", "COLUMN_SIZE", "BUFFER_LENGTH", "DECIMAL_DIGITS", "NUM_PREC_RADIX",
+                        "SQL_DATA_TYPE", "SQL_DATETIME_SUB", "CHAR_OCTET_LENGTH", "ORDINAL_POSITION" -> Types.INTEGER;
+                case "NULLABLE" -> fields.equals(TYPE_INFO) ? Types.SMALLINT : Types.INTEGER;
+                case "KEY_SEQ", "SOURCE_DATA_TYPE", "SEARCHABLE", "MINIMUM_SCALE", "MAXIMUM_SCALE" -> Types.SMALLINT;
+                case "CASE_SENSITIVE", "UNSIGNED_ATTRIBUTE", "FIXED_PREC_SCALE", "AUTO_INCREMENT" -> Types.BOOLEAN;
+                default -> Types.VARCHAR;
+            };
+            Class<?> javaType = switch (type) {
+                case Types.INTEGER -> Integer.class;
+                case Types.SMALLINT -> Short.class;
+                case Types.BOOLEAN -> Boolean.class;
+                default -> String.class;
+            };
+            check(md.getColumnType(i) == type && md.getColumnClassName(i).equals(javaType.getName()));
+            check(md.isSigned(i) == (type == Types.INTEGER || type == Types.SMALLINT));
+            check(md.isCaseSensitive(i) == (type == Types.VARCHAR));
             boolean nullable = switch (fields) {
+                case TYPE_INFO -> Set.of(4, 5, 6, 13, 14, 15, 16, 17, 18).contains(i);
                 case SCHEMAS -> i == 2;
                 case TABLES -> i == 1 || i >= 5;
                 case KEYS -> i == 1 || i == 6;
@@ -98,6 +115,28 @@ final class MetadataTest {
             shape(r, "TABLE_TYPE");
             row(r, "TABLE");
             end(r);
+        }
+    }
+
+    private static void typeInfo(DatabaseMetaData md) throws SQLException {
+        try (var types = md.getTypeInfo()) {
+            shape(types, TYPE_INFO);
+            check(types.getType() == ResultSet.TYPE_FORWARD_ONLY && types.getConcurrency() == ResultSet.CONCUR_READ_ONLY);
+            row(types, "NUMBER", Types.NUMERIC, 19, null, null, null, (short) DatabaseMetaData.typeNullable,
+                    false, (short) DatabaseMetaData.typePredBasic, false, false, false, null,
+                    (short) 0, (short) 0, null, null, 10);
+            check(!types.getBoolean("CASE_SENSITIVE") && !types.wasNull());
+            check(types.getString(8).equals("false") && types.getMetaData().getColumnDisplaySize(8) == 5);
+            check(types.getShort("MAXIMUM_SCALE") == 0 && !types.wasNull());
+            check(types.getString("CREATE_PARAMS") == null && types.wasNull());
+            row(types, "VARCHAR2", Types.VARCHAR, 4000, "'", "'", "length", (short) DatabaseMetaData.typeNullable,
+                    true, (short) DatabaseMetaData.typePredBasic, false, false, false, null,
+                    null, null, null, null, null);
+            check(types.getBoolean(8) && types.getObject("CASE_SENSITIVE", Boolean.class));
+            check(types.getInt("CASE_SENSITIVE") == 1);
+            check(types.getShort("MINIMUM_SCALE") == 0 && types.wasNull());
+            check(types.getInt("NUM_PREC_RADIX") == 0 && types.wasNull());
+            end(types);
         }
     }
 
@@ -222,9 +261,14 @@ final class MetadataTest {
         try (var s = b.createStatement()) {
             s.executeUpdate("insert into app.t values (1,'a',1)");
             s.executeUpdate("insert into app.t values (2,'b',2)");
+            var point = b.setSavepoint();
             s.setFetchSize(1);
             try (var cursor = s.executeQuery("select id from app.t order by id")) {
                 check(cursor.next() && cursor.getInt(1) == 1);
+                check("ALTORA".equals(b.getSchema()));
+                typeInfo(b.getMetaData());
+                check(!b.getAutoCommit());
+                b.rollback(point);
                 description(b.getMetaData().getColumns(null, "APP", "T", null), 8);
                 try (var checkVisibility = other.executeQuery("select id from app.t")) {
                     end(checkVisibility);
@@ -240,11 +284,24 @@ final class MetadataTest {
         var first = md.getSchemas();
         var second = md.getTables(null, null, null, null);
         var third = md.getColumns(null, null, null, null);
+        var types = md.getTypeInfo();
         first.close();
         first.close();
         check(first.isClosed() && second.next() && third.next());
         b.close();
-        check(second.isClosed() && third.isClosed());
+        check(second.isClosed() && third.isClosed() && types.isClosed());
+        try {
+            b.getSchema();
+            throw new AssertionError("Схема доступна после закрытия соединения");
+        } catch (SQLException expected) {
+            check(b.isClosed());
+        }
+        try {
+            md.getTypeInfo();
+            throw new AssertionError("Список типов доступен после закрытия соединения");
+        } catch (SQLException expected) {
+            check(b.isClosed());
+        }
         check(md.getDriverMajorVersion() == 0);
         try {
             third.next();
@@ -266,6 +323,8 @@ final class MetadataTest {
              var ddl = a.createStatement()) {
             var md = b.getMetaData();
             driver(b, md, url);
+            typeInfo(md);
+            check("ALTORA".equals(b.getSchema()));
             emptyCatalog(md);
             ddl.execute(CREATE);
             direct(b, 8);
