@@ -19,8 +19,22 @@ typedef struct {
     int (__cdecl *get)(void *,uint32_t,unsigned char *,int32_t *,unsigned char *,uint32_t,uint32_t);
 } Api;
 
-static int bind_api(HMODULE dll,Api *api) {
-#define BIND(field,key) do { FARPROC p=GetProcAddress(dll,#key); EXPECT(p); \
+// Only the baseline fixture requests a journal. Record the actual return
+// before checking it, including login's five repeated lookups.
+typedef struct {
+    FILE *stream;
+    unsigned count;
+} LookupJournal;
+
+static inline FARPROC resolve_entry(HMODULE dll,const char *name,LookupJournal *journal) {
+    FARPROC p=GetProcAddress(dll,name);
+    if (journal)
+        fprintf(journal->stream,"%u %s %s\n",++journal->count,p ? "FOUND" : "NULL",name);
+    return p;
+}
+
+static inline int bind_api_logged(HMODULE dll,Api *api,LookupJournal *journal) {
+#define BIND(field,key) do { FARPROC p=resolve_entry(dll,#key,journal); EXPECT(p); \
     memcpy(&api->field,&p,sizeof(p)); } while(0)
     BIND(env,OCIEnvCreate);
     BIND(alloc,OCIHandleAlloc);
@@ -31,11 +45,15 @@ static int bind_api(HMODULE dll,Api *api) {
     return 0;
 }
 
+static inline int bind_api(HMODULE dll,Api *api) {
+    return bind_api_logged(dll,api,NULL);
+}
+
 // 0.4.0 recorded names, not argument values. Representative handle types:
 // error, service context, server, session, transaction.
-static inline int login(HMODULE dll) {
+static inline int login_logged(HMODULE dll,LookupJournal *journal) {
     Api a;
-    EXPECT(bind_api(dll,&a)==0);
+    EXPECT(bind_api_logged(dll,&a,journal)==0);
     void *env[3], *h[3][5];
     uint32_t types[]={2,3,8,9,10};
     for (unsigned i=0;i<3;i++) {
@@ -57,6 +75,10 @@ static inline int login(HMODULE dll) {
         EXPECT(a.drop(env[i],1)==0);
     }
     return 0;
+}
+
+static inline int login(HMODULE dll) {
+    return login_logged(dll,NULL);
 }
 
 #endif
