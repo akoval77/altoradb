@@ -448,9 +448,9 @@ function Wait-Session($proc) {
                 $idle=[regex]::Matches((Read-LiveLog $log),"\n").Count
                 $script:idleLine=$idle
                 Note "IDE idle | through log line=$idle"
-                Write-Host 'Paste ALT-6-window.sql from the shared build folder. Run it twice with &delta as described in README.'
-                Write-Host 'Run ALT-7-window.sql separately and compare the text with README.'
-                Write-Host 'Fetch and export all rows for each run. When finished, close the test IDE manually. Waiting for exit...'
+                Write-Host 'Run ALT-7-window.sql and compare the four values with README. Note any SYNTAX [stmt=...] number and stage.'
+                Write-Host 'Optional numeric regression: ALT-6-window.sql as described in README.'
+                Write-Host 'When finished, close the test IDE manually. Waiting for exit...'
                 $proc.WaitForExit()
                 if ($proc.ExitCode -ne 0) {throw 'unexpected exit'}
                 if ($server.HasExited) {throw 'server exit'}

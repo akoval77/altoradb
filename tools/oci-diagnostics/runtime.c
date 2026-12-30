@@ -54,6 +54,7 @@ typedef struct Handle {
     bool wide, local_attach, local_session, attached, test_user, busy;
     uint8_t error_code;
     AltoraReason reason;
+    uint32_t diagnostic_stmt;
 } Handle;
 
 // Validate by registry membership before accessing foreign handle values.
@@ -272,6 +273,7 @@ static Handle *validate(const void *subject,uint32_t type,Handle *err) {
     if (!err || err->busy) return NULL;
     err->error_code=NO_ERROR_CODE;
     err->reason=AR_OK;
+    err->diagnostic_stmt=0;
     Handle *h=lookup(subject,type);
     return h && h->env==err->env ? h : NULL;
 }
@@ -642,7 +644,11 @@ int __cdecl OCIErrorGet(void *p,uint32_t record,unsigned char *sqlstate,int32_t 
             char detail[128];
             const char *message=messages[diagnostic];
             if (diagnostic==QUERY_FAILED && h->reason) {
-                snprintf(detail,sizeof(detail),"%s %s",message,altora_reason(h->reason));
+                if (h->reason==AR_SYNTAX && h->diagnostic_stmt)
+                    snprintf(detail,sizeof(detail),"%s %s [stmt=%u]",message,
+                             altora_reason(h->reason),(unsigned)h->diagnostic_stmt);
+                else
+                    snprintf(detail,sizeof(detail),"%s %s",message,altora_reason(h->reason));
                 message=detail;
             }
             rc=copy_message(buf,bytes,h->wide,message);
@@ -706,6 +712,9 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
         *shape=sql_shape(text,length);
         AltoraReason reason=altora_prepare_typed(&q->client,env->port,(unsigned char *)text,length,&q->meta);
         rc=end_io(stmt,err,reason);
+        // Snapshot the ID under the registry lock. The statement may be
+        // reused or freed before the caller retrieves this diagnostic.
+        if (reason==AR_SYNTAX) err->diagnostic_stmt=stmt->id;
         if (rc==OK) stmt->query=q;
         else HeapFree(GetProcessHeap(),0,q);
     } else rc=fail(err,OUT_OF_MEMORY);

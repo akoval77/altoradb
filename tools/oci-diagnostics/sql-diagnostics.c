@@ -41,7 +41,7 @@ int wmain(int argc,wchar_t **argv) {
             for (unsigned i=0;i<ARRAYSIZE(cases);i++)
                 EXPECT(!rejected(a,q,stmt,h.error,(const char *)sql,cases[i]));
         } else {
-            EXPECT(!rejected(a,q,stmt,h.error,"select )","SYNTAX"));
+            EXPECT(!rejected(a,q,stmt,h.error,"select )","SYNTAX [stmt=1]"));
             EXPECT(!rejected(a,q,stmt,h.error,"select 1 from PRIVATE_FIXTURE","EXPECTED_DUAL"));
             EXPECT(!rejected(a,q,stmt,h.error,"select PRIVATE_FIXTURE from dual","UNKNOWN_NAME"));
             EXPECT(q.prepare(stmt,h.error,sql,sizeof(sql)-1,1,1)==-1);
@@ -61,15 +61,15 @@ int wmain(int argc,wchar_t **argv) {
             EXPECT(q.define(stmt,&foreign,h.error,1,&value,4,3,NULL,NULL,NULL,0)==-2);
             EXPECT(!q.define(stmt,&def,h.error,1,&value,4,3,NULL,NULL,NULL,0) && def);
             EXPECT(a.get(h.error,1,NULL,NULL,NULL,0,2)==100);
-            EXPECT(!rejected(a,q,stmt,h.error,"select user from dual where 1=1","SYNTAX"));
+            EXPECT(!rejected(a,q,stmt,h.error,"select user from dual where 1=1","SYNTAX [stmt=6]"));
             EXPECT(!rejected(a,q,stmt,h.error,
-                "alter session set current_schema = PRIVATE_FIXTURE","SYNTAX"));
+                "alter session set current_schema = PRIVATE_FIXTURE","SYNTAX [stmt=7]"));
             EXPECT(!rejected(a,q,stmt,h.error,
-                "begin :user := sys_context('PRIVATE_FIXTURE','SYSDATE'); end;","SYNTAX"));
+                "begin :user := sys_context('PRIVATE_FIXTURE','SYSDATE'); end;","SYNTAX [stmt=8]"));
             EXPECT(!rejected(a,q,stmt,h.error,
-                "select * from v$version where 1=1 /* PRIVATE_FIXTURE */","SYNTAX"));
+                "select * from v$version where 1=1 /* PRIVATE_FIXTURE */","SYNTAX [stmt=9]"));
             EXPECT(!rejected(a,q,stmt,h.error,
-                "select 'USER',q'[PRIVATE_FIXTURE '' from dual]' from all_objects","SYNTAX"));
+                "select 'USER',q'[PRIVATE_FIXTURE '' from dual]' from all_objects","SYNTAX [stmt=10]"));
             EXPECT(!rejected(a,q,stmt,h.error,
                 "select sysdate from nls_session_parameters","UNKNOWN_NAME"));
             EXPECT(q.prepare(stmt,h.error,sql,65537,1,0)==-1);

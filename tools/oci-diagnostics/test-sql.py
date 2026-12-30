@@ -107,7 +107,7 @@ def run():
         work = Path(tmp)
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
-        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-diagnostics']:
+        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-marker', 'sql-diagnostics']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
         assert (work / 'sql-text.exe').read_bytes() == (OUT / 'sql-text.exe').read_bytes()
@@ -186,6 +186,8 @@ def run():
         for command in ([server], ['wine', win]):
             with listening(command) as (port, _):
                 invoke(port, 'server', test='sql-diagnostics')
+                assert invoke(port, test='sql-marker') == ['PASS SQL marker x86']
+                print('PASS SQL marker x86 ->', command[-1].name, 'Prepare error and statement correlation')
                 validate(invoke(port), 5)
                 invoke(port, test='sql-boundary')
                 assert invoke(port, test='sql-metadata') == ['PASS SQL metadata']
