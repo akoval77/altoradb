@@ -1,0 +1,183 @@
+"""A scripted v3 peer for the public OCI x86 tests, including blocking replies."""
+from contextlib import contextmanager
+import select
+import socket
+from struct import pack
+
+
+def u32(n):
+    return pack('<I', n)
+
+
+def u64(n):
+    return pack('<Q', n)
+
+
+SQL = b'select 7 as n from dual'
+SUM = b'select :x + :y as n from dual'
+META = u32(1) + b'\x01N' + u32(0) + u32(0)
+BINDS = u32(1) + b'\x01N' + u32(2) + b'\x01X\x01Y' + u32(0)
+A, B, FIRST, SECOND = (u64(2**32 + k) for k in range(1, 5))
+
+
+def row(n):
+    return u32(1) + b'\x01' + u64(n)
+
+
+def frame(body):
+    return u32(len(body)) + body
+
+
+class Peer:
+    def __init__(self, conn, reader):
+        self.conn, self.reader = conn, reader
+        self.number = 0
+
+    def read(self, command):
+        self.number += 1
+        expected = frame(command[:1] + u64(self.number) + command[1:])
+        assert self.reader.read(len(expected)) == expected, (self.number, command[:1])
+
+    def reply(self, data=b'', status=0, offset=0):
+        self.conn.sendall(frame(bytes([status]) + u64(self.number + offset) + data))
+
+    def rpc(self, command, data=b'', status=0):
+        self.read(command)
+        self.reply(data, status)
+
+    def finish(self, plan):
+        self.rpc(b'R' + plan)
+        self.rpc(b'C')
+
+
+@contextmanager
+def connect(listener, wrong_id=False):
+    with listener.accept()[0] as conn, conn.makefile('rb') as reader:
+        conn.settimeout(5)
+        assert reader.read(6) == frame(b'H\x03')
+        conn.sendall(frame(b'\0\x03' + u32(3) + u64(1) + b'\x01\0' + bytes(16)))
+        yield Peer(conn, reader)
+        try:
+            assert reader.read(1) == b'', 'unexpected command after close'
+        except ConnectionResetError:
+            # A bad ID makes the client close before reading the rest of that reply.
+            if not wrong_id:
+                raise
+
+
+def diagnostics(listener, child):
+    prepare = b'Pselect 1 as PRIVATE_FIXTURE from dual'
+    with connect(listener) as peer:
+        peer.rpc(prepare, b'PRIVATE_FIXTURE', 1)
+        peer.rpc(prepare, b'SYNTAX\0PRIVATE_FIXTURE', 1)
+    with connect(listener) as peer:
+        peer.rpc(prepare, status=2)
+    with connect(listener) as peer:
+        peer.read(prepare)
+        peer.conn.shutdown(socket.SHUT_WR)
+
+
+def metadata(listener, child):
+    def describe():
+        with connect(listener) as temp:
+            temp.rpc(b'P' + SUM, A + BINDS)
+            temp.finish(A)
+
+    describe()
+    with connect(listener) as peer:
+        for i, meta in enumerate((BINDS.replace(b'N', b'M'), BINDS[:-4] + u32(8),
+                                  BINDS.replace(b'X\x01Y', b'Y\x01X'))):
+            if i:
+                describe()
+            plan = u64(100 + i)
+            peer.rpc(b'P' + SUM, plan + meta)
+            peer.rpc(b'R' + plan)
+        describe()
+        peer.rpc(b'P' + SUM, b'STATEMENT_LIMIT', 1)
+        describe()
+        peer.rpc(b'P' + SUM, B + BINDS)
+        peer.rpc(b'E' + B + u32(2) + u64(3) + u64(4), FIRST)
+        peer.rpc(b'F' + FIRST + u32(1), row(7))
+        peer.rpc(b'X' + FIRST)
+        peer.rpc(b'E' + B + u32(2) + u64(5) + u64(4), SECOND)
+        peer.rpc(b'F' + SECOND + u32(1), row(9))
+        peer.finish(B)
+
+
+def broken(listener, child):
+    with connect(listener) as live:
+        live.rpc(b'P' + SQL, A + META)
+        for i in range(5):
+            with connect(listener, wrong_id=i>=3) as peer:
+                peer.rpc(b'P' + SQL, A + META)
+                peer.rpc(b'P' + SQL, B + META)
+                peer.rpc(b'E' + B + u32(0), SECOND)
+                if i == 0:
+                    peer.read(b'E' + A + u32(0))
+                elif i == 2:
+                    peer.read(b'R' + A)
+                else:
+                    peer.rpc(b'E' + A + u32(0), FIRST)
+                    peer.rpc(b'F' + FIRST + u32(1), row(7))
+                    peer.read(b'F' + FIRST + u32(1))
+                if i < 3:
+                    peer.conn.shutdown(socket.SHUT_WR)
+                elif i == 3:
+                    peer.reply(row(8), offset=-1)
+                else:
+                    peer.reply(b'NO_CURSOR', 1, offset=-1)
+            live.read(b'E' + A + u32(0))
+            assert not select.select([listener], [], [], 0)[0], 'unexpected reconnect'
+            live.reply(u64(90 + i))
+        with connect(listener) as peer:
+            peer.rpc(b'P' + SQL, A + META)
+            peer.rpc(b'E' + A + u32(0), FIRST)
+            peer.finish(A)
+        live.finish(A)
+
+
+def parallel(listener, child):
+    def signal():
+        child.stdin.write('!')
+        child.stdin.flush()
+
+    with connect(listener) as peer:
+        peer.rpc(b'P' + SQL, B + META)
+        with connect(listener) as live:
+            live.rpc(b'P' + SQL, A + META)
+            for i, (command, data) in enumerate([
+                (b'P' + SQL, A + META), (b'E' + A + u32(0), FIRST),
+                (b'F' + FIRST + u32(1), row(7)), (b'R' + A, b''),
+            ]):
+                peer.read(command)
+                signal()
+                live.rpc(b'E' + A + u32(0), u64(80 + i))
+                assert not select.select([peer.conn], [], [], 0)[0], 'overlapping RPCs'
+                peer.reply(data)
+                peer.rpc(b'E' + B + u32(0), u64(90 + i))
+            peer.finish(B)
+            live.finish(A)
+    for _ in range(2):
+        with connect(listener) as peer:
+            peer.rpc(b'P' + SQL, A + META)
+            peer.read(b'R' + A)
+            signal()
+            assert select.select([child.stdout], [], [], 4)[0]
+            assert child.stdout.readline().strip() == 'RELEASED'
+            assert not select.select([peer.conn], [], [], 0)[0], 'early disconnect'
+            peer.reply()
+            peer.rpc(b'C')
+
+
+def probe_peer(invoke):
+    for case in (diagnostics, metadata, broken, parallel):
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            listener.settimeout(20)
+            test, arg = ('sql-diagnostics', 'peer') if case == diagnostics else ('sql-session', case.__name__)
+            lines = invoke(str(listener.getsockname()[1]), arg, test=test,
+                           interact=lambda child: case(listener, child))
+            assert not select.select([listener], [], [], 0)[0], 'unexpected connection'
+            if test == 'sql-session':
+                assert lines == ['PASS SQL shared login x86']

@@ -32,9 +32,24 @@ enum { NO_ERROR_CODE=0, ATTACH_FAILED=1, SESSION_UNAVAILABLE=2,
 static const char attach_message[]="ALT-00001: Welcome to AltoraDB. Server is not running.";
 static const char session_message[]="ALT-00002: AltoraDB local attach succeeded. Sessions are not available.";
 
+// A fresh object per successful network login. SVC and each attached
+// Query own one reference, including while queued for disposal. Only the
+// channel lock protects the connection. Never take it under registry.
+typedef struct Login {
+    struct Login *next;
+    LONG refs;
+    SRWLOCK channel;
+    AltoraConnection *connection;
+    uint16_t port;
+} Login;
+
 typedef struct Query {
     struct Query *next;
+    Login *login;
     AltoraClient *client;
+    // Only until an ambiguous Prepare is resolved or invalidated.
+    unsigned char *pending_sql;
+    uint32_t sql_bytes;
     AltoraMeta meta;
     struct Handle *binds[32],*defines[32];
     uint32_t total,fetched;
@@ -48,6 +63,7 @@ typedef struct Handle {
     // SESSION and prepared STMT refer to their active SVC. PARAM, BIND
     // and DEFINE belong to a statement and expire on reprepare.
     struct Handle *owner,*parent;
+    Login *login; // H_SVC only
     Query *query;
     Buffer buffer;
     uint32_t id,execution,name_bytes,pending,text_width;
@@ -64,6 +80,7 @@ static SRWLOCK registry=SRWLOCK_INIT;
 static Handle *live;
 static uint32_t session_id,statement_id;
 static Query *retired;
+static Login *retired_logins;
 // Win32 DEFINE values are opaque, never dereferenced. Odd values cannot
 // alias a HeapAlloc address. Do not recycle a value on reprepare or close.
 // Exhaustion fails allocation rather than reviving an old column.
@@ -73,10 +90,20 @@ static void *external_handle(Handle *h) {
     return h->type==H_DEFINE ? (void *)(uintptr_t)h->id : (void *)h;
 }
 
+static void forget_sql(Query *q) {
+    if (!q->pending_sql) return;
+    SecureZeroMemory(q->pending_sql,q->sql_bytes);
+    HeapFree(GetProcessHeap(),0,q->pending_sql);
+    q->pending_sql=NULL;
+    q->sql_bytes=0;
+}
+
 // Queue under the lock. Dispose after unlocking, including when a service
 // loses several prepared statements at once.
 static void retire(Handle *stmt) {
     if (stmt->query) {
+        // Wipe provisional SQL before any deferred network cleanup can block.
+        forget_sql(stmt->query);
         stmt->query->next=retired;
         retired=stmt->query;
         stmt->query=NULL;
@@ -84,22 +111,49 @@ static void retire(Handle *stmt) {
     stmt->owner=NULL;
 }
 
-static void dispose(Query *list,bool unload) {
+static void retire_login(Handle *svc) {
+    if (!svc->login) return;
+    svc->login->next=retired_logins;
+    retired_logins=svc->login;
+    svc->login=NULL;
+}
+
+static void drop_login(Login *login,bool unload) {
+    if (!login || InterlockedDecrement(&login->refs)) return;
+    // No remaining caller can touch this channel, even if End raced
+    // with an earlier Free(STMT) that was still sending R.
+    if (!unload && login->connection) altora_disconnect(login->connection);
+    HeapFree(GetProcessHeap(),0,login);
+}
+
+static void dispose(Query *list,Login *logins,bool unload) {
     while (list) {
         Query *next=list->next;
         // Winsock must not be called under loader lock. Applications must
         // free the environment before unloading a connected adapter.
-        if (!unload && list->client) altora_close(list->client);
+        if (!unload && list->client) {
+            AcquireSRWLockExclusive(&list->login->channel);
+            altora_close(list->client);
+            ReleaseSRWLockExclusive(&list->login->channel);
+        }
+        drop_login(list->login,unload);
         HeapFree(GetProcessHeap(),0,list);
         list=next;
+    }
+    while (logins) {
+        Login *next=logins->next;
+        drop_login(logins,unload);
+        logins=next;
     }
 }
 
 static void unlock(void) {
     Query *list=retired;
+    Login *logins=retired_logins;
     retired=NULL;
+    retired_logins=NULL;
     ReleaseSRWLockExclusive(&registry);
-    dispose(list,false);
+    dispose(list,logins,false);
 }
 
 static int fail(Handle *err,uint8_t code) {
@@ -139,13 +193,20 @@ static int create(Handle *env,uint32_t type,size_t extra,void **user,void **out,
     return OK;
 }
 
+// A description without an owner belongs to the current set of logins.
+// Any change to that set requires another Prepare.
+static void invalidate_queries(Handle *env,Handle *ending) {
+    for (Handle *h=live;h;h=h->next)
+        if (h->type==H_STMT && h->env==env && h->query &&
+            (!h->owner || h->owner==ending)) reset_query(h);
+}
+
 // All state transitions run under the registry lock. Binding a SESSION
 // before login (as the IDE does) does not by itself create an active login.
 static void clear_login(Handle *svc) {
     if (svc->session && svc->session->owner==svc) {
-        for (Handle *h=live;h;h=h->next)
-            if (h->type==H_STMT && h->env==svc->env && h->query &&
-                (!h->owner || h->owner==svc)) reset_query(h);
+        invalidate_queries(svc->env,svc);
+        retire_login(svc);
         svc->session->owner=NULL;
         svc->id=0;
     }
@@ -174,6 +235,7 @@ static void release(Handle *owner) {
         if (!owner || h==owner || h->env==owner || h->parent==owner) {
             bool done=h==owner;
             if (h->type==H_STMT) retire(h);
+            if (h->type==H_SVC) retire_login(h); // ENV teardown bypasses unlink_handle.
             *slot=h->next;
             HeapFree(GetProcessHeap(),0,h);
             if (done) break;
@@ -184,8 +246,9 @@ static void release(Handle *owner) {
 // Explicit unload only, after the caller has stopped using the DLL.
 void discard_handles(void) {
     release(NULL);
-    dispose(retired,true);
+    dispose(retired,retired_logins,true);
     retired=NULL;
+    retired_logins=NULL;
 }
 
 typedef void *(__cdecl *Alloc)(void *,size_t);
@@ -507,6 +570,23 @@ int __cdecl OCIDescriptorFree(void *descriptor,uint32_t type) {
     return rc;
 }
 
+static int start_login(Handle *svc,Handle *usr,Handle *err) {
+    if (svc->env->port) {
+        if (svc->env->pending) return fail(err,BAD_STATE);
+        Login *login=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*login));
+        if (!login) return fail(err,OUT_OF_MEMORY);
+        InitializeSRWLock(&login->channel);
+        login->refs=1;
+        login->port=svc->env->port;
+        svc->login=login;
+        invalidate_queries(svc->env,NULL);
+    }
+    usr->owner=svc;
+    svc->session=usr;
+    svc->id=++session_id;
+    return OK;
+}
+
 int __cdecl OCISessionBegin(void *service,void *error,void *session,
                            uint32_t credentials,uint32_t mode) {
     AcquireSRWLockExclusive(&registry);
@@ -527,19 +607,14 @@ int __cdecl OCISessionBegin(void *service,void *error,void *session,
                 bool shared=false;
                 for (Handle *h=live;h;h=h->next)
                     if (h!=svc && h->session==usr) {shared=true;break;}
-                if (!shared) {
-                    usr->owner=svc;
-                    svc->session=usr;
-                    svc->id=++session_id;
-                    rc=OK;
-                }
+                if (!shared) rc=start_login(svc,usr,err);
             }
         }
     }
     bool network=svc && svc->env->port;
     uint32_t id=svc ? svc->id : 0;
     if (network && rc==ERROR_STATUS && !err->error_code) fail(err,BAD_STATE);
-    ReleaseSRWLockExclusive(&registry);
+    unlock();
     if (network) trace_call("CALL OCISessionBegin mode=%u session=%u rc=%d",mode,id,rc);
     else trace_call("CALL OCISessionBegin mode=%u rc=%d",mode,rc);
     return rc;
@@ -664,7 +739,7 @@ int __cdecl OCIErrorGet(void *p,uint32_t record,unsigned char *sqlstate,int32_t 
 }
 
 // Pin only the statement, its error handle and the enclosing login lifetime
-// while Winsock may block. Other statements can make progress independently.
+// while Winsock may block. Other logins can make progress independently.
 static void begin_io(Handle *stmt,Handle *err) {
     stmt->busy=err->busy=true;
     ++stmt->env->pending;
@@ -677,6 +752,41 @@ static int end_io(Handle *stmt,Handle *err,AltoraReason reason) {
     stmt->busy=err->busy=false;
     err->reason=reason;
     return reason ? fail(err,QUERY_FAILED) : OK;
+}
+
+// The caller holds login->channel. A poisoned connection is retained so
+// that later operations fail closed until a new OCISessionBegin.
+static AltoraReason prepare_plan(Login *login,AltoraClient **client,AltoraMeta *meta,
+                                 const unsigned char *sql,uint32_t bytes) {
+    if (!login->connection) {
+        AltoraReason reason=altora_connect(&login->connection,login->port);
+        if (reason) return reason;
+    }
+    return altora_prepare_on(client,login->connection,sql,bytes,meta);
+}
+
+// No service was supplied and several are active. This temporary session
+// can only describe the statement, never execute it.
+static AltoraReason temporary_description(Query *q,uint16_t port,const unsigned char *sql,uint32_t bytes) {
+    AltoraConnection *connection;
+    AltoraReason reason=altora_connect(&connection,port);
+    if (reason) return reason;
+    AltoraClient *client;
+    reason=altora_prepare_on(&client,connection,sql,bytes,&q->meta);
+    altora_close(client);
+    AltoraReason closed=altora_disconnect(connection);
+    if (reason) return reason;
+    if (closed) return closed;
+    q->pending_sql=HeapAlloc(GetProcessHeap(),0,bytes);
+    if (!q->pending_sql) return AR_MEMORY;
+    memcpy(q->pending_sql,sql,bytes);
+    q->sql_bytes=bytes;
+    return AR_OK;
+}
+
+static void attach_query(Query *q,Login *login) {
+    InterlockedIncrement(&login->refs);
+    q->login=login;
 }
 
 static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
@@ -709,9 +819,15 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
     Query *q=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*q));
     int rc;
     if (q) {
+        Login *login=stmt->owner ? stmt->owner->login : NULL;
         begin_io(stmt,err);
         *shape=sql_shape(text,length);
-        AltoraReason reason=altora_prepare_typed(&q->client,env->port,(unsigned char *)text,length,&q->meta);
+        AltoraReason reason;
+        if (login) {
+            AcquireSRWLockExclusive(&login->channel);
+            reason=prepare_plan(login,&q->client,&q->meta,(unsigned char *)text,length);
+            ReleaseSRWLockExclusive(&login->channel);
+        } else reason=temporary_description(q,env->port,(unsigned char *)text,length);
         rc=end_io(stmt,err,reason);
         // Snapshot the ID under the registry lock. The statement may be
         // reused or freed before the caller retrieves this diagnostic.
@@ -719,8 +835,10 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
             err->diagnostic_stmt=stmt->id;
             if (shape->kind==SK_PLSQL) capture_block(stmt->id,text,length);
         }
-        if (rc==OK) stmt->query=q;
-        else HeapFree(GetProcessHeap(),0,q);
+        if (rc==OK) {
+            if (login) attach_query(q,login);
+            stmt->query=q;
+        } else HeapFree(GetProcessHeap(),0,q);
     } else rc=fail(err,OUT_OF_MEMORY);
     SecureZeroMemory(text,length);
     HeapFree(GetProcessHeap(),0,text);
@@ -906,22 +1024,29 @@ int __cdecl OCIDefineByPos(void *stmt,void **out,void *err,uint32_t pos,
                            bytes,dtype,mode);
 }
 
+static bool same_description(const AltoraMeta *a,const AltoraMeta *b) {
+    if (a->ncols!=b->ncols || a->nparams!=b->nparams) return false;
+    for (uint32_t i=0;i<a->ncols;i++)
+        if (a->column_bytes[i]!=b->column_bytes[i] || strcmp(a->columns[i],b->columns[i])) return false;
+    for (uint32_t i=0;i<a->nparams;i++)
+        if (strcmp(a->params[i],b->params[i])) return false;
+    return true;
+}
+
 static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t mode,bool unsupported) {
     Query *q=stmt->query;
     if (!q || stmt->busy || !has_session(svc) || (stmt->owner && stmt->owner!=svc))
         return fail(err,BAD_STATE);
-    stmt->owner=svc;
     ++stmt->execution;
     q->total=q->fetched=0;
     q->executed=q->eof=false;
     if (unsupported || (mode && mode!=OCI_DESCRIBE_ONLY)) return fail(err,UNSUPPORTED);
-    // Prepare already supplied metadata for this SELECT. Invalidate any old
-    // cursor above, but do not read bind buffers or send an Execute request.
-    if (mode==OCI_DESCRIBE_ONLY) return OK;
 
-    // Bind values are by reference and may change between executions.
+    // Bad arguments must not claim an ambiguous statement. Describe never
+    // reads a bind, even if the application has already registered it.
     int64_t values[32];
-    for (uint32_t i=0;i<q->meta.nparams;i++) {
+    uint32_t count=mode==OCI_DESCRIBE_ONLY ? 0 : q->meta.nparams;
+    for (uint32_t i=0;i<count;i++) {
         if (!q->binds[i]) return fail(err,BAD_BIND);
         Buffer b=q->binds[i]->buffer;
         if ((b.indicator && *b.indicator) || (b.length && *b.length!=4))
@@ -930,13 +1055,31 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t mode,bool
         memcpy(&value,b.data,sizeof(value));
         values[i]=value;
     }
+
+    Login *login=svc->login;
+    if (!q->login) {
+        stmt->owner=svc;
+        attach_query(q,login);
+    }
     begin_io(stmt,err);
-    AltoraReason reason=altora_execute(q->client,values,q->meta.nparams);
+    AcquireSRWLockExclusive(&login->channel);
+    AltoraReason reason=AR_OK;
+    if (q->pending_sql) {
+        AltoraMeta meta;
+        reason=prepare_plan(login,&q->client,&meta,q->pending_sql,q->sql_bytes);
+        forget_sql(q);
+        if (!reason && !same_description(&q->meta,&meta)) reason=AR_METADATA;
+    }
+    bool invalid_plan=reason!=AR_OK;
+    if (!reason) reason=mode==OCI_DESCRIBE_ONLY ? altora_close_cursor(q->client)
+                                              : altora_execute(q->client,values,count);
+    ReleaseSRWLockExclusive(&login->channel);
     SecureZeroMemory(values,sizeof(values));
     int rc=end_io(stmt,err,reason);
-    if (rc==OK) {
+    if (invalid_plan) reset_query(stmt);
+    else if (rc==OK && mode!=OCI_DESCRIBE_ONLY) {
         q->executed=true;
-        for (uint32_t i=0;i<q->meta.nparams;i++) {
+        for (uint32_t i=0;i<count;i++) {
             Buffer b=q->binds[i]->buffer;
             if (b.rcode) *b.rcode=0;
         }
@@ -1044,7 +1187,9 @@ static int fetch_query(Handle *stmt,Handle *err,uint32_t limit,uint16_t orientat
     if (!rows) return fail(err,OUT_OF_MEMORY);
     uint32_t count=0;
     begin_io(stmt,err);
+    AcquireSRWLockExclusive(&q->login->channel);
     AltoraReason reason=altora_fetch_cells(q->client,limit,rows,&count);
+    ReleaseSRWLockExclusive(&q->login->channel);
     int rc=end_io(stmt,err,reason);
     if (rc==OK) rc=deliver(q,err,rows,count,limit);
     if (rc==ERROR_STATUS) q->executed=false;
