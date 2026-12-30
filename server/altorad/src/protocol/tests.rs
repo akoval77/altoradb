@@ -60,6 +60,7 @@ fn cancel(
 ) {
     let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
+    stream.set_write_timeout(Some(WAIT)).unwrap();
     let mut args = session.to_le_bytes().to_vec();
     args.extend_from_slice(&secret);
     send(&mut stream, &frame(b'K', request, &args)).unwrap();
@@ -77,6 +78,7 @@ struct Active {
     session: u64,
     secret: Secret,
     entered: mpsc::Receiver<()>,
+    polled: mpsc::Receiver<()>,
     resume: mpsc::Sender<()>,
     worker: thread::JoinHandle<io::Result<()>>,
     done: mpsc::Receiver<()>,
@@ -93,9 +95,12 @@ impl Active {
         let session = instance.open_session().unwrap();
         let control = control.clone();
         let (ready, entered) = mpsc::channel();
+        let (poll, polled) = mpsc::sync_channel(1);
         let (resume, barrier) = mpsc::channel();
         let (finished, done) = mpsc::channel();
         let worker = thread::spawn(move || {
+            // Один барьер на E. Повторные проверки Wait не требуют разрешения.
+            let seen = std::cell::Cell::new(false);
             let result = serve_with(
                 &mut stream,
                 session,
@@ -103,9 +108,14 @@ impl Active {
                 READ_TIMEOUTS,
                 send,
                 |point| {
-                    if point == step {
+                    if point == step && !seen.replace(true) {
                         ready.send(()).unwrap();
                         barrier.recv_timeout(WAIT).unwrap();
+                    } else if point == Progress::Check(Checkpoint::Wait) {
+                        let _ = poll.try_send(());
+                    }
+                    if point == Progress::Completed {
+                        seen.set(false);
                     }
                 },
             );
@@ -121,6 +131,7 @@ impl Active {
             session,
             secret,
             entered,
+            polled,
             resume,
             worker,
             done,
@@ -141,10 +152,191 @@ impl Active {
         self.entered.recv_timeout(WAIT).unwrap();
     }
 
+    fn affected(&mut self, id: u64, rows: u64) {
+        let mut expected = frame(0, id, &[2]);
+        expected.extend_from_slice(&rows.to_le_bytes());
+        assert_eq!(read(&mut self.client), expected);
+    }
+
+    fn write_one(&mut self, id: u64, sql: &str) {
+        let plan = self.plan(id, sql);
+        send(&mut self.client, &frame(b'E', id + 1, &plan)).unwrap();
+        self.affected(id + 1, 1);
+    }
+
+    fn value(&mut self, id: u64, key: u64, expected: i64) {
+        let plan = self.plan(id, &format!("select v from t where id={key}"));
+        send(&mut self.client, &frame(b'E', id + 1, &plan)).unwrap();
+        let reply = read(&mut self.client);
+        assert_eq!(&reply[..10], frame(0, id + 1, &[1]));
+        let mut fetch = reply[10..].to_vec();
+        fetch.extend_from_slice(&1u32.to_le_bytes());
+        send(&mut self.client, &frame(b'F', id + 2, &fetch)).unwrap();
+        let mut row = frame(0, id + 2, &1u32.to_le_bytes());
+        encode_cell(&mut row, Value::Number(expected));
+        assert_eq!(read(&mut self.client), row);
+    }
+
+    fn tx(&mut self, id: u64, sql: &str) {
+        send(&mut self.client, &frame(b'T', id, sql.as_bytes())).unwrap();
+        assert_eq!(read(&mut self.client), frame(0, id, &[]));
+    }
+
+    fn close(mut self, id: u64) {
+        send(&mut self.client, &frame(b'C', id, &[])).unwrap();
+        assert_eq!(read(&mut self.client), frame(0, id, &[]));
+        self.join().unwrap();
+    }
+
     fn join(self) -> io::Result<()> {
         self.done.recv_timeout(WAIT).unwrap();
         self.worker.join().unwrap()
     }
+}
+
+fn writers(rows: i64) -> (Arc<Instance>, TcpListener, Control) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let control = Control::new(listener.local_addr().unwrap().port());
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut local = instance.open_session().unwrap();
+    local
+        .execute_ddl("create table t (id number primary key, v number)")
+        .unwrap();
+    for n in 1..=rows {
+        local
+            .execute_insert(
+                "insert into t values (:i,:v)",
+                &[Value::Number(n), Value::Number(n * 10)],
+            )
+            .unwrap();
+    }
+    (instance, listener, control)
+}
+
+const WAITING: Progress = Progress::Check(Checkpoint::Wait);
+
+#[test]
+fn cancel_one_waiter_keeps_its_savepoint_and_the_other_waiter() {
+    for (owner, waiter) in [(V5, V6), (V6, V5)] {
+        let (instance, listener, control) = writers(3);
+        let mut a = Active::open(&instance, &control, owner, WAITING);
+        let mut b = Active::open(&instance, &control, waiter, WAITING);
+        let mut c = Active::open(&instance, &control, V4, WAITING);
+        a.write_one(1, "update t set v=11 where id=1");
+        b.write_one(1, "update t set v=33 where id=3");
+        b.tx(3, "savepoint keep");
+        let change = b.plan(5, "update t set v=12 where v=10");
+        let delete = c.plan(5, "delete from t where v=30");
+        b.start(6, &change);
+        c.start(6, &delete);
+        assert_eq!(control.active_count(), 2);
+        cancel(&listener, &control, b.session, c.secret, 6, false);
+        cancel(&listener, &control, c.session, b.secret, 6, false);
+        cancel(&listener, &control, b.session, b.secret, 5, false);
+        cancel(&listener, &control, b.session, b.secret, 7, false);
+        cancel(&listener, &control, b.session, b.secret, 6, true);
+        b.resume.send(()).unwrap();
+        assert_eq!(read(&mut b.client), frame(1, 6, b"CANCELLED"));
+        assert_eq!(control.active_count(), 1);
+        cancel(&listener, &control, b.session, b.secret, 6, false);
+        b.value(7, 3, 33);
+        b.tx(10, "rollback to keep");
+
+        // A теперь может ждать B без ложного цикла. Строка 3 ещё занята.
+        let reverse = a.plan(3, "delete from t where id=3");
+        a.start(4, &reverse);
+        cancel(&listener, &control, a.session, a.secret, 4, true);
+        a.resume.send(()).unwrap();
+        assert_eq!(read(&mut a.client), frame(1, 4, b"CANCELLED"));
+
+        b.start(11, &change);
+        cancel(&listener, &control, b.session, b.secret, 6, false);
+        c.resume.send(()).unwrap();
+        b.resume.send(()).unwrap();
+        a.tx(5, "commit");
+        b.affected(11, 0);
+        b.value(12, 1, 11);
+        b.tx(15, "commit");
+        c.affected(6, 0);
+        c.value(7, 3, 33);
+        assert_eq!(control.active_count(), 0);
+        a.close(6);
+        b.close(16);
+        c.close(10);
+    }
+}
+
+#[test]
+fn disconnect_waiter_releases_earlier_writes_before_owner_finishes() {
+    let (instance, listener, control) = writers(3);
+    let mut a = Active::open(&instance, &control, V6, WAITING);
+    let mut b = Active::open(&instance, &control, V5, WAITING);
+    let mut c = Active::open(&instance, &control, V4, WAITING);
+    a.write_one(1, "update t set v=11 where id=1");
+    b.write_one(1, "update t set v=33 where id=3");
+    let delete = b.plan(3, "delete from t where id=1");
+    b.start(4, &delete);
+    let write = c.plan(1, "update t set v=34 where v=30");
+    c.start(2, &write);
+    c.resume.send(()).unwrap();
+    let (session, secret) = (b.session, b.secret);
+    b.client.shutdown(std::net::Shutdown::Both).unwrap();
+    b.resume.send(()).unwrap();
+    assert_eq!(b.join().unwrap_err().kind(), ErrorKind::UnexpectedEof);
+    cancel(&listener, &control, session, secret, 4, false);
+    c.affected(2, 1);
+    c.value(3, 3, 34);
+    c.value(6, 1, 10);
+    a.tx(3, "commit");
+    c.value(9, 1, 11);
+    assert_eq!(control.active_count(), 0);
+    a.close(4);
+    c.close(12);
+}
+
+#[test]
+fn cancel_auto_waiter_preserves_the_next_frame() {
+    let (instance, listener, control) = writers(3);
+    let mut a = Active::open(&instance, &control, V5, WAITING);
+    let mut b = Active::open(&instance, &control, V4, WAITING);
+    a.write_one(1, "update t set v=11 where id=1");
+    let delete = b.plan(1, "delete from t where id=1");
+    b.start(2, &delete);
+    send(&mut b.client, &frame(b'R', 3, &delete[..8])).unwrap();
+    b.resume.send(()).unwrap();
+    // Дожидаемся проверки сокета с данными до отправки K.
+    b.polled.recv_timeout(WAIT).unwrap();
+    cancel(&listener, &control, b.session, b.secret, 2, true);
+    assert_eq!(read(&mut b.client), frame(1, 2, b"CANCELLED"));
+    assert_eq!(read(&mut b.client), frame(0, 3, &[]));
+    b.write_one(4, "update t set v=22 where id=2");
+    assert_eq!(control.active_count(), 0);
+    a.tx(3, "rollback");
+    b.value(6, 1, 10);
+    a.close(4);
+    b.close(9);
+}
+
+#[test]
+fn cancel_bulk_update_before_it_takes_any_rows() {
+    let (instance, listener, control) = writers(257);
+    let mut a = Active::open(&instance, &control, V6, Progress::Check(Checkpoint::Change));
+    let mut b = Active::open(&instance, &control, V4, WAITING);
+    let change = a.plan(1, "update t set v=0 where id>0");
+    a.start(2, &change);
+    // Change проверяет флаг под записью каталога. До снятия барьера
+    // используется только независимый управляющий канал.
+    cancel(&listener, &control, a.session, a.secret, 2, true);
+    a.resume.send(()).unwrap();
+    assert_eq!(read(&mut a.client), frame(1, 2, b"CANCELLED"));
+    assert_eq!(control.active_count(), 0);
+    a.value(3, 1, 10);
+    let all = b.plan(1, "update t set v=1 where v>0");
+    send(&mut b.client, &frame(b'E', 2, &all)).unwrap();
+    b.affected(2, 257);
+    a.value(6, 257, 1);
+    a.close(9);
+    b.close(3);
 }
 
 #[test]

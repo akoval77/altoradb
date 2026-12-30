@@ -342,3 +342,123 @@ fn read_committed(auto: bool) {
     a.close();
     b.close();
 }
+
+#[test]
+fn v5_v6_deadlock_rechecks_predicate_when_owner_releases_row() {
+    for release in [
+        Some("commit"),
+        Some("rollback"),
+        Some("rollback to prior"),
+        None,
+    ] {
+        for order in [[0, 1], [1, 0]] {
+            writer_cycle(release, order);
+        }
+    }
+}
+
+fn writer_cycle(release: Option<&str>, order: [usize; 2]) {
+    let server = Server::start();
+    let mut auto = Multi::open_v4(&server);
+    let mut writers = [Multi::open_v5(&server), Multi::handshake(&server, 6, 31)];
+    assert_eq!(auto.call(b'D', CREATE.as_bytes()), [0]);
+    let read = auto.table_select(8);
+    let initial = [
+        [Number(1), Text("a"), Number(1)],
+        [Number(2), Text("b"), Number(2)],
+        [Number(3), Text("v4"), Number(3)],
+    ];
+    for (i, writer) in writers.iter_mut().enumerate() {
+        let insert = writer.app_insert();
+        writer.affected(insert, &initial[i], 1);
+    }
+    auto.check_rows::<3>(read, &[]);
+    writers[1].tx("commit");
+    auto.check_rows(read, &initial[1..2]);
+    writers[0].tx("commit");
+    let scan = auto.table_select(8);
+    let old = auto.cursor(scan, &[]);
+    auto.fetch_typed(old, 1, &initial[..1]);
+
+    // Обе строки заняты до отправки встречных E. У каждого оператора
+    // предикат по опубликованной группе другой строки.
+    let mut updates = [0; 2];
+    for (i, writer) in writers.iter_mut().enumerate() {
+        let change = writer.plan("update app.t set grp = 10 where id = :id", 3, &[], &["ID"]);
+        updates[i] = writer.plan(UPDATE, 3, &[], &["V", "G"]);
+        writer.tx("savepoint prior");
+        writer.affected(change, &initial[i][..1], 1);
+    }
+    let mut requests = [0; 2];
+    for i in order {
+        let args = execution(updates[i], &[Text("new"), initial[1 - i][2]]);
+        requests[i] = writers[i].send_request(b'E', &args);
+    }
+
+    // Сервер может обработать два сокета в любом порядке. Первый ответ
+    // доказывает цикл. Оставшийся E читаем ровно один раз, без повтора.
+    std::thread::scope(|scope| {
+        let (send, replies) = std::sync::mpsc::channel();
+        for (i, mut writer) in writers.into_iter().enumerate() {
+            let send = send.clone();
+            let id = requests[i];
+            scope.spawn(move || {
+                let reply = writer.receive(id);
+                send.send((i, writer, reply)).unwrap();
+            });
+        }
+        drop(send);
+        let next = || replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (victim, mut owner, error) = next();
+        assert_eq!(error, b"\x01DEADLOCK");
+
+        // Пока владелец сохраняет первую правку, v4 свободно публикует третью строку.
+        let insert = auto.app_insert();
+        auto.affected(insert, &initial[2], 1);
+        auto.check_rows(read, &initial);
+        let mut own = initial;
+        own[victim][2] = Number(10);
+        let owner_read = owner.table_select(8);
+        owner.check_rows(owner_read, &own);
+        assert!(matches!(
+            replies.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        let owner = if let Some(sql) = release {
+            owner.tx(sql);
+            Some(owner)
+        } else {
+            drop(owner);
+            None
+        };
+        let (other, mut waiter, reply) = next();
+        assert_ne!(victim, other);
+        let committed = release == Some("commit");
+        let mut expected = vec![0, 2];
+        expected.extend_from_slice(&u64::from(!committed).to_le_bytes());
+        assert_eq!(reply, expected, "{release:?}");
+        let mut visible = if committed { own } else { initial };
+        auto.check_rows(read, &visible);
+        visible[other][2] = Number(10);
+        if !committed {
+            visible[victim][1] = Text("new");
+        }
+        let waiter_read = waiter.table_select(8);
+        waiter.check_rows(waiter_read, &visible);
+        waiter.tx("commit");
+        auto.check_rows(read, &visible);
+        if let Some(mut owner) = owner {
+            if release == Some("rollback to prior") {
+                // Частичный откат сохраняет саму точку.
+                owner.tx("rollback to prior");
+            }
+            owner.check_rows(owner_read, &visible);
+            owner.close();
+        }
+        waiter.close();
+    });
+    auto.fetch_typed(old, 2, &initial[1..2]);
+    auto.fetch_typed::<3>(old, 1, &[]);
+    auto.close();
+}
