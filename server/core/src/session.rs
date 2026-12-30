@@ -1,5 +1,5 @@
 //! Владение базой, экземпляром и ресурсами сессий. Номера сессий, операторов и курсоров уникальны в процессе.
-use crate::{parser, select::Plan, storage, ColumnType, Error, TypedCursor, Value};
+use crate::{parser, select::Plan, storage, ColumnType, DbmsOutput, Error, TypedCursor, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -90,6 +90,7 @@ impl Instance {
             id: SessionId(next_id(&LAST_ID)?),
             instance: Arc::clone(self),
             prepared: Vec::new(),
+            dbms_output: DbmsOutput::default(),
         })
     }
 }
@@ -137,6 +138,7 @@ pub struct Session {
     id: SessionId,
     instance: Arc<Instance>,
     prepared: Vec<Prepared>,
+    dbms_output: DbmsOutput,
 }
 
 const NO_STATEMENT: Error = Error("NO_STATEMENT");
@@ -161,6 +163,11 @@ fn result_bytes(cursor: &TypedCursor) -> usize {
 }
 
 impl Session {
+    /// Состояние SYS.DBMS_OUTPUT сохраняется до DISABLE или закрытия сессии.
+    pub fn dbms_output(&mut self) -> &mut DbmsOutput {
+        &mut self.dbms_output
+    }
+
     pub(super) fn tables(&self) -> &crate::table_catalog::TableCatalog {
         &self.instance.database.tables
     }

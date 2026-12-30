@@ -1,9 +1,11 @@
 #![doc = include_str!("../README.md")]
 #![doc = include_str!("../tables.md")]
 #![doc = include_str!("../select-tables.md")]
+#![doc = include_str!("../dbms-output.md")]
 #![forbid(unsafe_code)]
 
 mod catalog;
+mod dbms_output;
 mod parser;
 mod rows;
 mod select;
@@ -12,6 +14,7 @@ mod storage;
 mod table_catalog;
 #[cfg(test)]
 mod transaction;
+pub use dbms_output::DbmsOutput;
 pub use parser::prepare;
 pub use rows::{RowId, RowSnapshot};
 pub use session::{
