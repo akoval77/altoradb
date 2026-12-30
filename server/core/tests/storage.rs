@@ -173,7 +173,7 @@ fn format_and_corruption() {
 }
 
 #[test]
-fn journal_header_and_nonempty_tail_are_never_repaired_on_open() {
+fn journal_header_is_never_repaired_but_a_torn_prefix_is_removed() {
     let sandbox = Sandbox::new();
     let db = sandbox.db();
     let id = Database::create(&db).unwrap().id();
@@ -222,9 +222,8 @@ fn journal_header_and_nonempty_tail_are_never_repaired_on_open() {
         reject(&damaged, expected);
     }
     let mut tail = valid.clone();
-    tail.push(0);
-    reject(&tail, "RECOVERY_REQUIRED");
-    fs::write(&path, &valid).unwrap();
+    tail.push(56);
+    fs::write(&path, &tail).unwrap();
     for _ in 0..2 {
         assert_eq!(Database::open(&db).unwrap().id(), id);
         assert_eq!(fs::read(&path).unwrap(), valid);
@@ -303,7 +302,7 @@ fn legacy_header_is_read_only_and_never_adds_a_journal() {
 }
 
 #[test]
-fn disk_writes_reference_groups_and_refuses_to_reopen_nonempty_wal() {
+fn disk_writes_and_recovers_reference_groups_without_rewriting_wal() {
     let sandbox = Sandbox::new();
     let db = sandbox.db();
     drop(Database::create(&db).unwrap());
@@ -331,9 +330,15 @@ fn disk_writes_reference_groups_and_refuses_to_reopen_nonempty_wal() {
     }
     drop(session);
     drop(instance);
-    assert_eq!(
-        Database::open(&db).err().unwrap().code(),
-        "RECOVERY_REQUIRED"
-    );
+    for _ in 0..2 {
+        let opened = Instance::new(Database::open(&db).unwrap()).unwrap();
+        let s = opened.open_session().unwrap();
+        let t = s.table("t").unwrap();
+        assert_eq!(s.row_snapshot(&t).unwrap().scan().len(), 1);
+        assert!(s
+            .row_by_key(&t, &altora_core::Value::Number(42))
+            .unwrap()
+            .is_some());
+    }
     assert_eq!(fs::read(path).unwrap(), bytes);
 }

@@ -30,8 +30,8 @@ pub use parser::{
 };
 pub use rows::{RowId, RowSnapshot};
 pub use session::{
-    CursorId, Database, DatabaseId, Description, Instance, InstanceId, Outcome, Session, SessionId,
-    StatementId, StatementKind,
+    CursorId, Database, DatabaseId, Description, Instance, InstanceId, OpenError, Outcome, Session,
+    SessionId, StatementId, StatementKind,
 };
 pub use table_catalog::{PrincipalId, Privilege, SchemaId, Table, TableColumn, TableId};
 

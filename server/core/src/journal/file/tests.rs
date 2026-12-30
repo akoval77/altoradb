@@ -19,9 +19,13 @@ impl Sandbox {
         fs::read(self.0.join(NAME)).unwrap()
     }
 
-    fn reject_reopen(&self, expected: &[u8]) {
+    fn verify_reopen(&self, expected: &[u8]) {
         for _ in 0..2 {
-            assert_eq!(Storage::open(&self.0).err(), Some(RECOVERY));
+            let (mut storage, _) = Storage::open(&self.0).unwrap();
+            assert_eq!(
+                file(&mut storage).position().unwrap().lsn,
+                expected.len() as u64
+            );
             assert_eq!(self.bytes(), expected);
         }
     }
@@ -74,7 +78,7 @@ fn steps(probe: &JournalProbe) -> Vec<Step> {
 fn reopened_file_allows_short_writes_after_validation_failure() {
     let (dir, storage) = Sandbox::create();
     drop(storage);
-    let mut storage = Storage::open(&dir.0).unwrap();
+    let (mut storage, _) = Storage::open(&dir.0).unwrap();
     let log = file(&mut storage);
     let header = dir.bytes();
     assert_eq!(log.append(&create(0), None), Err(Error("INVALID_JOURNAL")));
@@ -96,7 +100,7 @@ fn reopened_file_allows_short_writes_after_validation_failure() {
     );
     assert_eq!(steps(&log.probe), [BeforeSync, Synced, BeforeSync, Synced]);
     drop(storage);
-    dir.reject_reopen(&bytes);
+    dir.verify_reopen(&bytes);
 }
 
 #[test]
@@ -135,7 +139,10 @@ fn write_and_sync_failures_preserve_prefix_and_stop_append() {
         assert_eq!(log.probe.events(), events);
         assert_eq!(dir.bytes(), expected);
         drop(storage);
-        dir.reject_reopen(&expected);
+        if count != 116 {
+            expected.truncate(first.lsn as usize);
+        }
+        dir.verify_reopen(&expected);
     }
 }
 
@@ -162,7 +169,10 @@ fn pause_around_sync_and_lose_one_response() {
     assert_eq!(before.wait().ordinal, 1);
     assert_eq!(steps(&probe), [BeforeSync]);
     let bytes = dir.bytes();
-    assert_eq!(Storage::open(&dir.0).err(), Some(Error("DATABASE_BUSY")));
+    assert_eq!(
+        Storage::open(&dir.0).err().unwrap().error,
+        Error("DATABASE_BUSY")
+    );
     drop(before);
     assert_eq!(after.wait().ordinal, 2);
     assert_eq!(steps(&probe), [BeforeSync, Synced]);
@@ -171,7 +181,7 @@ fn pause_around_sync_and_lose_one_response() {
     assert_eq!(steps(&probe), [BeforeSync, Synced, Published, ReplyFailed]);
     assert!(probe.events().iter().all(|e| (e.tx, e.seq) == (4, 1)));
     assert_eq!(end.lsn, bytes.len() as u64);
-    dir.reject_reopen(&bytes);
+    dir.verify_reopen(&bytes);
 }
 
 #[test]

@@ -455,3 +455,249 @@ fn short_write_is_retried_but_write_zero_stops_the_group() {
         assert_eq!(out.0, hex(DDL)[..limit]);
     }
 }
+
+#[test]
+fn scan_respects_absolute_limits_and_never_calls_visitor_on_a_partial_record() {
+    let both = [hex(DDL), hex(DML)].concat();
+    for (start, end, tx, crc, cutoffs) in [
+        (START, AFTER_CREATE, 1, 0xc7459d7e, &[88][..]),
+        (AFTER_CREATE, AFTER_PUT, 2, 0x3573784f, &[212, 278][..]),
+    ] {
+        let input = &both[(start.lsn - START.lsn) as usize..];
+        for limit in start.lsn..=AFTER_PUT.lsn {
+            let mut reader = input;
+            let mut visited = 0;
+            let result = scan(&mut reader, start, limit, |_| {
+                visited += 1;
+                Ok(())
+            });
+            let expected = if limit == start.lsn {
+                Scan::Eof
+            } else if limit < end.lsn {
+                Scan::Tail
+            } else {
+                Scan::Complete {
+                    tx,
+                    end,
+                    group_crc: crc,
+                }
+            };
+            assert_eq!(result, Ok(expected), "limit {limit}");
+            assert_eq!(visited, cutoffs.iter().filter(|&&lsn| lsn <= limit).count());
+            assert_eq!(
+                (input.len() - reader.len()) as u64,
+                end.lsn.min(limit) - start.lsn
+            );
+        }
+        for cut in 0..(end.lsn - start.lsn) as usize {
+            assert_eq!(
+                scan(&mut &input[..cut], start, end.lsn, |_| Ok(())),
+                Err(Error("STORAGE_IO")),
+                "early EOF at {cut}"
+            );
+        }
+    }
+    let mut reader = &both[..];
+    assert_eq!(scan(&mut reader, START, 31, |_| Ok(())), Err(INVALID));
+    assert_eq!(
+        scan(&mut reader, START, 354, |_| Err(TRUNCATED)),
+        Err(TRUNCATED)
+    );
+    assert_eq!(reader, &both[56..]);
+}
+
+#[test]
+fn rejects_contradictions_already_visible_in_torn_prefix_or_commit() {
+    for (start, original, offsets) in [
+        (
+            START,
+            hex(DDL),
+            &[
+                4,
+                8,
+                24,
+                25,
+                26,
+                27,
+                56,
+                56 + 16,
+                56 + 24,
+                56 + 32,
+                56 + 40,
+                56 + 48,
+                56 + 64,
+                56 + 72,
+            ][..],
+        ),
+        (
+            AFTER_CREATE,
+            hex(DML),
+            &[
+                4,
+                11,
+                25,
+                48 + 16,
+                48 + 22,
+                48 + 24,
+                114 + 16,
+                114 + 32,
+                114 + 73,
+            ][..],
+        ),
+    ] {
+        for &i in offsets {
+            let mut data = original[..=i].to_vec();
+            data[i] ^= 128;
+            assert_eq!(decode_group(start, &data), Err(INVALID), "offset {i}");
+        }
+    }
+    for n in [0u32, 31, 40, 48, 50, 1226, u32::MAX] {
+        assert_eq!(decode_group(START, &n.to_le_bytes()), Err(INVALID));
+    }
+    let mut bytes = hex(DDL);
+    bytes[16..24].fill(0);
+    assert_eq!(decode_group(START, &bytes[..24]), Err(INVALID));
+    bytes[56 + 56..56 + 64].fill(0);
+    bytes[16] = 1;
+    assert_eq!(decode_group(START, &bytes[..56 + 64]), Err(INVALID));
+}
+
+#[test]
+fn valid_record_checksum_does_not_hide_invalid_edits_before_missing_commit() {
+    for (start, original, last, cases) in [
+        (
+            START,
+            hex(DDL),
+            0,
+            &[(32, 2), (41, b'a'), (52, 3), (53, 3)][..],
+        ),
+        (
+            AFTER_CREATE,
+            hex(DML),
+            48,
+            &[(32, 2), (40, 1), (48, 0), (56, 33), (57, 3)][..],
+        ),
+    ] {
+        for &(offset, value) in cases {
+            let mut bytes = original.clone();
+            let commit = bytes.len() - COMMIT_LEN;
+            bytes[last + offset] = value;
+            repair_record(&mut bytes[last..commit]);
+            for extra in [0, 2, 32, 75] {
+                assert_eq!(
+                    decode_group(start, &bytes[..commit + extra]),
+                    Err(INVALID),
+                    "offset {offset}, commit prefix {extra}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn short_reads_stream_a_large_uncommitted_group_one_record_at_a_time() {
+    use std::cell::Cell;
+    use std::io::{Read, Result as IoResult};
+
+    const COUNT: u64 = 200_000;
+    const SIZE: usize = PREFIX + 16;
+    const TOTAL: u64 = COUNT * SIZE as u64;
+    struct Sections<'a> {
+        bytes: [u8; SIZE],
+        read: &'a Cell<u64>,
+        largest: usize,
+    }
+    impl Read for Sections<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+            let pos = self.read.get();
+            assert!(pos < TOTAL);
+            self.largest = self.largest.max(buf.len());
+            let offset = (pos % SIZE as u64) as usize;
+            if offset == 0 {
+                let table = pos / SIZE as u64 + 1;
+                self.bytes[8..16].copy_from_slice(&(AFTER_CREATE.lsn + pos).to_le_bytes());
+                self.bytes[32..40].copy_from_slice(&table.to_le_bytes());
+                repair_record(&mut self.bytes);
+            }
+            let n = buf.len().min(13).min(SIZE - offset);
+            buf[..n].copy_from_slice(&self.bytes[offset..offset + n]);
+            self.read.set(pos + n as u64);
+            Ok(n)
+        }
+    }
+
+    let start = Position {
+        schema_version: COUNT,
+        ..AFTER_CREATE
+    };
+    let read = Cell::new(0);
+    let mut source = Sections {
+        bytes: hex(DML)[..SIZE].try_into().unwrap(),
+        read: &read,
+        largest: 0,
+    };
+    let mut seen = 0;
+    let result = scan(&mut source, start, start.lsn + TOTAL, |edit| {
+        seen += 1;
+        assert_eq!(
+            edit,
+            TableState {
+                object_id: seen,
+                next_row: 1
+            }
+        );
+        assert_eq!(read.get(), seen * SIZE as u64);
+        Ok(())
+    });
+    assert_eq!(result, Ok(Scan::Tail));
+    assert_eq!(seen, COUNT);
+    assert_eq!(read.get(), TOTAL);
+    assert!(source.largest <= SIZE);
+}
+
+#[test]
+fn checks_available_ids_text_and_commit_crc_on_torn_bodies() {
+    let (_, data) = round_trip(AFTER_CREATE, put(vec![Value::Text("🦀".into())]));
+    for cut in 1..data.len() {
+        assert_eq!(
+            decode_group(AFTER_CREATE, &data[..cut]),
+            Err(TRUNCATED),
+            "cut {cut}"
+        );
+    }
+    for (at, value) in [
+        (32, 2),
+        (48 + 32, 2),
+        (48 + 40, 1),
+        (48 + 56, 33),
+        (48 + 57, 3),
+        (48 + 58, 5),
+        (48 + 62, 0xff),
+    ] {
+        let mut partial = data[..=at].to_vec();
+        partial[at] = value;
+        assert_eq!(
+            decode_group(AFTER_CREATE, &partial),
+            Err(INVALID),
+            "byte {at}"
+        );
+    }
+    let mut zero_change = data[..48 + 56].to_vec();
+    zero_change[48 + 48..].fill(0);
+    assert_eq!(decode_group(AFTER_CREATE, &zero_change), Err(INVALID));
+
+    for i in [32, 40, 41, 49, 52, 53, 54] {
+        let mut partial = hex(DDL)[..=i].to_vec();
+        partial[i] = 255;
+        assert_eq!(decode_group(START, &partial), Err(INVALID), "byte {i}");
+    }
+    let mut partial = hex(DDL)[..56 + 64].to_vec();
+    partial[56 + 28] ^= 1;
+    assert_eq!(decode_group(START, &partial), Err(INVALID));
+
+    // Согласованная подмена len и !len не превращает целое тело в обрыв.
+    let mut inflated = hex(DDL)[..56].to_vec();
+    inflated[..4].copy_from_slice(&57u32.to_le_bytes());
+    inflated[4..8].copy_from_slice(&(!57u32).to_le_bytes());
+    assert_eq!(decode_group(START, &inflated), Err(INVALID));
+}

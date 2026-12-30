@@ -2,7 +2,7 @@
 //! публикации, сохранив активную транзакцию, её точки и блокировки.
 use super::{
     check_columns, identity::NewSchema, privileges::SetPrivileges, tx::next, Catalog, Ddl, Name,
-    Stored, Table, TableId, LAST_TABLE_ID, NO_TABLE, UNAVAILABLE,
+    Stored, Table, TableId, NO_TABLE, UNAVAILABLE,
 };
 use crate::{
     journal::codec::{Change, Group, Position},
@@ -180,13 +180,7 @@ impl Catalog {
                     return Err(Error("TABLE_EXISTS"));
                 }
                 check_columns(&mut columns, key)?;
-                let table = Arc::new(Table {
-                    id: TableId(crate::session::next_id(&LAST_TABLE_ID)?),
-                    version,
-                    schema: name.0.clone(),
-                    name: name.1.clone(),
-                    columns,
-                });
+                let table = Table::allocate(&name, version, columns)?;
                 self.rows.reserve(1);
                 self.tables.reserve(1);
                 let change = Change::Create {
@@ -232,15 +226,8 @@ impl Catalog {
                         }
                         finished = finish;
                     }
-                    Install::Create(name, table) => {
-                        self.rows.insert(table.id, Stored::default());
-                        self.tables.insert(name, table);
-                    }
-                    Install::Drop(name, table) => {
-                        self.tables.remove(&name);
-                        self.privileges.remove_table(&table);
-                        self.rows.remove(&table.id);
-                    }
+                    Install::Create(name, table) => self.install_table(name, table),
+                    Install::Drop(name, table) => self.remove_table(&name, &table),
                 }
             }
             Body::Metadata(Metadata::Schema(schema)) => self.identities.install(schema),

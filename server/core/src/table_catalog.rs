@@ -11,10 +11,12 @@ mod identity;
 mod locks;
 mod privileges;
 mod publication;
+mod recovery;
 mod tx;
 pub use identity::{PrincipalId, SchemaId};
 pub(super) use locks::Resource;
 pub use privileges::Privilege;
+pub(crate) use recovery::{Pass, Replay};
 pub(super) use tx::{ReadView, Target};
 
 static LAST_TABLE_ID: AtomicU64 = AtomicU64::new(0);
@@ -84,7 +86,30 @@ impl TableCatalog {
     }
 }
 
+impl Table {
+    fn allocate(name: &Name, version: u64, columns: Vec<TableColumn>) -> Result<Arc<Self>, Error> {
+        Ok(Arc::new(Self {
+            id: TableId(crate::session::next_id(&LAST_TABLE_ID)?),
+            version,
+            schema: name.0.clone(),
+            name: name.1.clone(),
+            columns,
+        }))
+    }
+}
+
 impl Catalog {
+    fn install_table(&mut self, name: Name, table: Arc<Table>) {
+        self.rows.insert(table.id, Stored::default());
+        self.tables.insert(name, table);
+    }
+
+    fn remove_table(&mut self, name: &Name, table: &Table) {
+        self.tables.remove(name);
+        self.privileges.remove_table(table);
+        self.rows.remove(&table.id);
+    }
+
     fn current(&self, table: &Table) -> Result<&Arc<Table>, Error> {
         let name = (table.schema.clone(), table.name.clone());
         self.tables
