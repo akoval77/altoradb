@@ -129,7 +129,7 @@ assert!(b.release_stmt(sb));
 
 [Дисковая база](storage.md) сохраняет `DatabaseId` между открытиями. `Database::new()` создаёт временную базу со своим ID. Каждый вызов `Instance::new` выдаёт новый `InstanceId`. Идентификаторы сессий, операторов и курсоров действуют только в текущем процессе. При исчерпании их номеров создание нового объекта завершается ошибкой `ID_EXHAUSTED`. Обращение с чужим или устаревшим ID возвращает `NO_STATEMENT` или `NO_CURSOR`. При закрытии такой ID даёт `false` и не затрагивает текущий объект.
 
-Тесты в `tests/sessions.rs` и `tests/prepared.rs` проверяют публичный API. Модульные тесты проверяют время жизни экземпляра и независимые обходы снимка на тестовом каталоге. Для пользовательских таблиц доступны [CREATE TABLE, DROP TABLE, INSERT, UPDATE, DELETE, поиск по ключу и снимки строк](tables.md). Для чтения используй [табличный SELECT](select-tables.md). [TCP-сервер](../altorad/) использует API сессии во всех версиях протокола. В версиях 3 и 4 он передаёт клиенту числовые ID через `number()`. Методы `statement_id` и `cursor_id` сопоставляют номера только с действующими объектами данной сессии.
+Тесты в `tests/sessions.rs` и `tests/prepared.rs` проверяют публичный API. Модульные тесты проверяют время жизни экземпляра и независимые обходы снимка на тестовом каталоге. Для пользовательских таблиц доступны [CREATE TABLE, DROP TABLE, INSERT, UPDATE, DELETE, поиск по ключу и снимки строк](tables.md). Для чтения используй [табличный SELECT](select-tables.md). [TCP-сервер](../altorad/) использует API сессии во всех версиях протокола. В версиях 3–5 он передаёт клиенту числовые ID через `number()`. Методы `statement_id` и `cursor_id` сопоставляют номера только с действующими объектами данной сессии.
 
 
 ### Подготовленные операторы
@@ -154,3 +154,29 @@ assert_eq!(s.fetch(c, 1)?, [[Null]]);
 `execute_prepared` принимает срез `Value`. У SELECT все привязки числовые, включая параметры в WHERE. Строка или NULL вместо числа даёт `TYPE_MISMATCH`. Для сравнения с VARCHAR2 в SELECT доступен строковый литерал. Привязки DML поддерживают числа, текст и NULL по правилам таблицы. Успешный INSERT возвращает `Outcome::Affected(1)`, UPDATE и DELETE возвращают число подходящих строк, включая ноль. DML не создаёт курсора. Методы `execute` и `analyze` отклоняют ID оператора записи с `NOT_SELECT`.
 
 Планы таблиц сохраняют ID и версию определения. При выполнении ядро сверяет их с каталогом под той же блокировкой, под которой получает снимок SELECT или применяет DML. DROP и повторный CREATE делают прежние планы непригодными для выполнения (`STALE_TABLE`). Открытый курсор другого плана дочитывает материализованный результат.
+
+## Транзакции сессии
+
+По умолчанию успешный DML фиксируется автоматически (Auto, в том числе TCP v4). Вызов `enable_transactions()` включает ручную фиксацию до конца сессии (Manual, TCP v5). Повторный вызов сохраняет работу. В обоих режимах чтение получает снимок на начало оператора.
+
+```rust
+use altora_core::{Database, Instance};
+
+let db = Instance::new(Database::new()?)?;
+let mut a = db.open_session()?;
+let b = db.open_session()?;
+a.enable_transactions();
+a.execute_ddl("create table t (id number primary key)")?;
+let t = b.table("t")?;
+a.execute_insert("insert into t values (1)", &[])?;
+a.savepoint("keep")?;
+a.execute_insert("insert into t values (2)", &[])?;
+a.execute_tx("rollback to keep")?;
+assert_eq!(a.row_snapshot(&t)?.scan().len(), 1);
+assert_eq!(b.row_snapshot(&t)?.scan().len(), 0);
+a.commit()?;
+assert_eq!(b.row_snapshot(&t)?.scan().len(), 1);
+# Ok::<(), altora_core::Error>(())
+```
+
+Команды `commit`, `rollback`, `savepoint`, `rollback_to` и их SQL-формы через `execute_tx` доступны в Manual. В Auto они возвращают `TX_DISABLED`. После успешного разбора CREATE или DROP ядро фиксирует предшествующую транзакцию до проверки каталога. Данные и точки сохранения остаются в памяти процесса. [Правила видимости, отката и публикации](transactions.md) проверяются в `tests/transactions.rs`.

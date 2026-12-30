@@ -7,6 +7,7 @@ pub(super) mod ddl;
 pub(super) mod dml;
 pub(super) mod insert;
 pub(super) mod select;
+pub(super) mod tx;
 
 const SYNTAX: Error = Error("SYNTAX");
 const POSITION: Error = Error("ORDER_POSITION");
