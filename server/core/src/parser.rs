@@ -4,7 +4,9 @@ use super::{
 };
 
 pub(super) mod ddl;
+mod decimal;
 pub(super) mod dml;
+pub(crate) mod dual;
 pub(super) mod insert;
 pub(super) mod output;
 pub(super) mod select;
@@ -287,6 +289,32 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn builtin_item(&mut self, user: &str) -> Result<(Projection, Option<&'static str>), Error> {
+        let mut name = None;
+
+        let projection = if self.bind_types.is_some() && self.consume(Token::Word("CAST"))? {
+            self.cast_text()?
+        } else if self.consume(Token::Word("USER"))? {
+            name = Some("USER");
+            Projection::Text(user.into())
+        } else if self.consume(Token::Word(BANNER.name))? {
+            name = Some(BANNER.name);
+            Projection::Column(BANNER)
+        } else if let Token::Text(raw) = self.current {
+            let text = raw.replace("''", "'");
+            if text.len() > 4000 {
+                return Err(Error("STRING_LENGTH"));
+            }
+            self.advance()?;
+            Projection::Text(text)
+        } else {
+            let mut expr = Vec::new();
+            self.expression(&mut expr, 0, 0)?;
+            Projection::Number(expr)
+        };
+        Ok((projection, name))
+    }
+
     fn select_from(
         &mut self,
         columns: &mut Vec<String>,
@@ -327,29 +355,11 @@ impl<'a> Parser<'a> {
             if expressions.len() == 32 {
                 return Err(Error("COLUMN_LIMIT"));
             }
-            let mut name = None;
             let start = self.start;
-            let projection = if self.bind_types.is_some() && self.consume(Token::Word("CAST"))? {
-                self.cast_text()?
-            } else if self.consume(Token::Word("USER"))? {
-                name = Some("USER");
-                Projection::Text(user.into())
-            } else if self.consume(Token::Word(BANNER.name))? {
+            let (projection, name) = self.builtin_item(user)?;
+            if matches!(projection, Projection::Column(_)) {
                 banner_start.get_or_insert(start);
-                name = Some(BANNER.name);
-                Projection::Column(BANNER)
-            } else if let Token::Text(raw) = self.current {
-                let text = raw.replace("''", "'");
-                if text.len() > 4000 {
-                    return Err(Error("STRING_LENGTH"));
-                }
-                self.advance()?;
-                Projection::Text(text)
-            } else {
-                let mut expr = Vec::new();
-                self.expression(&mut expr, 0, 0)?;
-                Projection::Number(expr)
-            };
+            }
             expressions.push(projection);
             self.column_alias(columns, first, name)?;
             if !self.consume(Token::Symbol(b','))? {

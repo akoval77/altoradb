@@ -1,0 +1,134 @@
+//! Проекция v7 выбирается только при наличии новой константы.
+//! Обычный SQL остаётся на пути v6, включая CAST строкового параметра.
+use super::{parser, statement, Parser, StatementPlan, Token, DUAL};
+use crate::result::dual::{Dual, Item};
+use crate::{select::Plan, Error, Projection, Session, TYPE_MISMATCH};
+use Token::{Symbol, Word};
+
+pub(crate) fn prepare(session: &Session, sql: &str) -> Result<StatementPlan, Error> {
+    let mut p = parser(sql)?;
+    if !p.at(Word("SELECT")) {
+        // За именем CAST может стоять вызов обычной пакетной процедуры.
+        return statement(session, sql, true).or_else(|error| {
+            if extended(&mut p)? {
+                Err(TYPE_MISMATCH)
+            } else {
+                Err(error)
+            }
+        });
+    }
+    if !extended(&mut p)? {
+        return statement(session, sql, true);
+    }
+    let mut p = parser(sql)?;
+    p.bind_types = Some(Vec::new());
+    p.expect(Word("SELECT"))?;
+    let mut columns = Vec::new();
+    let mut items = Vec::new();
+    loop {
+        if items.len() == 32 {
+            return Err(Error("COLUMN_LIMIT"));
+        }
+        let (item, name) = if let Some(constant) = p.constant()? {
+            if matches!(p.current, Symbol(b'+' | b'-' | b'*' | b'/')) {
+                return Err(TYPE_MISMATCH);
+            }
+            (constant, None)
+        } else {
+            let (item, name) = p.builtin_item(session.user())?;
+            if matches!(item, Projection::Column(_)) {
+                return Err(Error("UNKNOWN_NAME"));
+            }
+            (Item::Legacy(item), name)
+        };
+        p.column_alias(&mut columns, true, name)?;
+        items.push(item);
+        if !p.consume(Symbol(b','))? {
+            break;
+        }
+    }
+    if p.source()?.name != DUAL.name {
+        return Err(TYPE_MISMATCH);
+    }
+    p.consume(Symbol(b';'))?;
+    p.expect(Token::End)?;
+    Ok(StatementPlan::Select(Plan::Dual(Dual::new(
+        columns,
+        items,
+        p.params,
+        p.bind_types.unwrap(),
+    ))))
+}
+
+// Первый проход отличает функцию от одноимённых идентификаторов и проверяет
+// область применения до разрешения имён таблиц, переменных и процедур.
+fn extended(p: &mut Parser<'_>) -> Result<bool, Error> {
+    p.comparisons = true;
+    let mut allowed = p.at(Word("SELECT"));
+    let mut source = false;
+    let mut found = false;
+    let mut item_start = false;
+    let mut depth = 0usize;
+    while !p.at(Token::End) {
+        if p.constant()?.is_some() {
+            if source || !allowed || !item_start || depth != 0 {
+                return Err(TYPE_MISMATCH);
+            }
+            found = true;
+            item_start = false;
+            continue;
+        }
+        item_start = p.at(Symbol(b',')) || p.at(Word("SELECT"));
+        if p.at(Symbol(b'(')) {
+            depth += 1;
+        }
+        if p.at(Symbol(b')')) {
+            depth = depth.saturating_sub(1);
+        }
+        if p.at(Word("FROM")) {
+            p.advance()?;
+            source = true;
+            if p.consume(Word("SYS"))? && !p.consume(Symbol(b'.'))? {
+                allowed = false;
+            }
+            if !p.at(Word("DUAL")) {
+                allowed = false;
+            }
+            if found && !allowed {
+                return Err(TYPE_MISMATCH);
+            }
+            item_start = false;
+            continue;
+        }
+        if source
+            && ["UNION", "ORDER", "WHERE", "JOIN", "GROUP", "HAVING"]
+                .iter()
+                .any(|w| p.at(Word(w)))
+        {
+            if found {
+                return Err(TYPE_MISMATCH);
+            }
+            allowed = false;
+        }
+        p.advance()?;
+    }
+    Ok(found)
+}
+
+impl Parser<'_> {
+    fn constant(&mut self) -> Result<Option<Item>, Error> {
+        if !self.at(Word("CAST")) {
+            return Ok(None);
+        }
+        let cursor = (self.current, self.start, self.rest);
+        self.advance()?;
+        if self.consume(Symbol(b'('))?
+            && (self.at(Word("NULL"))
+                || matches!(self.current, Token::Number(_) | Symbol(b'-' | b'+')))
+        {
+            return self.decimal().map(Some);
+        }
+        (self.current, self.start, self.rest) = cursor;
+        Ok(None)
+    }
+}

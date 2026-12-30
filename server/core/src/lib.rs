@@ -39,7 +39,7 @@ pub use parser::{
     output::{BindDirection, BlockError, OutputBind, OutputParam, OutputPlan},
     prepare,
 };
-pub use result::{Descriptor, Nullability, ResultType, ResultValue};
+pub use result::{Descriptor, Nullability, ResultDescription, ResultType, ResultValue};
 pub use rows::{RowId, RowSnapshot};
 pub use session::{
     CursorId, Database, DatabaseId, Description, Instance, InstanceId, OpenError, Outcome, Session,
