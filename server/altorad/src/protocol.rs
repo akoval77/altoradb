@@ -4,15 +4,19 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+mod output;
+
 const V1: u8 = 1;
 const V2: u8 = 2;
 const V3: u8 = 3;
 const V4: u8 = 4;
 const V5: u8 = 5;
+const V6: u8 = 6;
 const MULTI_STATEMENT: u32 = 1;
 const CANCEL_SIGNAL: u32 = 2;
 const USER_TABLES: u32 = 4;
 const TRANSACTIONS: u32 = 8;
+const OUTPUT_BLOCKS: u32 = 16;
 const CELL_NULL: u8 = 0;
 const CELL_NUMBER: u8 = 1;
 const CELL_TEXT: u8 = 2;
@@ -158,7 +162,7 @@ impl Connection {
     ) -> Reply<()> {
         match op {
             b'H' if self.version != 0 => return Err("ALREADY_OPEN"),
-            b'H' if matches!(payload, [V1 | V2 | V3 | V4 | V5]) => {
+            b'H' if matches!(payload, [V1 | V2 | V3 | V4 | V5 | V6]) => {
                 reply.push(payload[0]);
                 if payload[0] >= V3 {
                     getrandom::fill(&mut self.secret).map_err(|_| "NO_ENTROPY")?;
@@ -166,9 +170,12 @@ impl Connection {
                     if payload[0] >= V4 {
                         capabilities |= USER_TABLES;
                     }
-                    if payload[0] == V5 {
+                    if payload[0] >= V5 {
                         self.session.enable_transactions();
                         capabilities |= TRANSACTIONS;
+                    }
+                    if payload[0] >= V6 {
+                        capabilities |= OUTPUT_BLOCKS;
                     }
                     reply.extend_from_slice(&capabilities.to_le_bytes());
                     reply.extend_from_slice(&self.session.id().number().to_le_bytes());
@@ -183,7 +190,7 @@ impl Connection {
                 let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
                 self.session.execute_ddl(sql).map_err(|e| e.code())?;
             }
-            b'T' if self.version == V5 => {
+            b'T' if self.version >= V5 => {
                 let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
                 self.session.execute_tx(sql).map_err(|e| e.code())?;
             }
@@ -198,6 +205,22 @@ impl Connection {
                 } else {
                     (self.legacy.ok_or("NO_STATEMENT")?, payload)
                 };
+                if self.version >= V6 {
+                    if let Some(params) = self.session.output_params(id).map_err(|e| e.code())? {
+                        let binds = output::decode(params, args, reply.len())?;
+                        before_execute()?;
+                        let values = self
+                            .session
+                            .execute_output_prepared(id, &binds)
+                            .map_err(|e| e.code())?;
+                        reply.push(3);
+                        reply.extend_from_slice(&(values.len() as u32).to_le_bytes());
+                        for value in values {
+                            encode_cell(reply, value);
+                        }
+                        return Ok(());
+                    }
+                }
                 if let Some(cursor) = self.session.current_cursor(id) {
                     self.session.close_cursor(cursor);
                 }
@@ -236,7 +259,7 @@ impl Connection {
             }
             b'C' if !payload.is_empty() => return Err("BAD_REQUEST"),
             b'C' => {
-                if self.version == V5 {
+                if self.version >= V5 {
                     self.session.rollback().map_err(|e| e.code())?;
                 }
             }
@@ -251,13 +274,19 @@ impl Connection {
         }
         let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
         let id = if self.version >= V4 {
-            let (id, kind) = self.session.prepare_statement(sql).map_err(|e| e.code())?;
+            let (id, kind) = if self.version >= V6 {
+                self.session.prepare_with_output(sql)
+            } else {
+                self.session.prepare_statement(sql)
+            }
+            .map_err(|e| e.code())?;
             reply.extend_from_slice(&id.number().to_le_bytes());
             reply.push(match kind {
                 StatementKind::Select => 1,
                 StatementKind::Insert => 2,
                 StatementKind::Update => 3,
                 StatementKind::Delete => 4,
+                StatementKind::Output => 5,
             });
             id
         } else if self.version == V3 {
@@ -286,6 +315,11 @@ impl Connection {
                 reply.extend_from_slice(&width.to_le_bytes());
             }
         }
+        if self.version >= V6 {
+            if let Some(params) = self.session.output_params(id).map_err(|e| e.code())? {
+                output::describe(reply, params);
+            }
+        }
         if self.version < V3 {
             self.legacy = Some(id);
         }
@@ -311,18 +345,8 @@ impl Connection {
         reply.extend_from_slice(&(rows.len() as u32).to_le_bytes());
         for value in rows.into_iter().flatten() {
             match value {
-                Value::Number(n) => {
-                    if self.version >= V2 {
-                        reply.push(CELL_NUMBER);
-                    }
-                    reply.extend_from_slice(&n.to_le_bytes());
-                }
-                Value::Text(text) => {
-                    reply.push(CELL_TEXT);
-                    reply.extend_from_slice(&(text.len() as u32).to_le_bytes());
-                    reply.extend_from_slice(text.as_bytes());
-                }
-                Value::Null => reply.push(CELL_NULL),
+                Value::Number(n) if self.version == V1 => reply.extend_from_slice(&n.to_le_bytes()),
+                _ => encode_cell(reply, value),
             }
             if reply.len() > max {
                 self.session.close_cursor(id);
@@ -371,37 +395,60 @@ fn typed_binds(payload: &[u8]) -> Reply<Vec<Value>> {
     }
     let mut values = Vec::with_capacity(count);
     for _ in 0..count {
-        let (&tag, rest) = bytes.split_first().ok_or("BAD_REQUEST")?;
-        bytes = rest;
-        let value = match tag {
-            CELL_NULL => Value::Null,
-            CELL_NUMBER => {
-                let (number, rest) = bytes.split_first_chunk::<8>().ok_or("BAD_REQUEST")?;
-                bytes = rest;
-                Value::Number(i64::from_le_bytes(*number))
-            }
-            CELL_TEXT => {
-                let (len, body) = bytes.split_first_chunk::<4>().ok_or("BAD_REQUEST")?;
-                let len = u32::from_le_bytes(*len) as usize;
-                if !(1..=4000).contains(&len) {
-                    return Err("BAD_REQUEST");
-                }
-                let (text, rest) = body.split_at_checked(len).ok_or("BAD_REQUEST")?;
-                bytes = rest;
-                let text = std::str::from_utf8(text).map_err(|_| "BAD_ENCODING")?;
-                if text.contains('\0') {
-                    return Err("BAD_REQUEST");
-                }
-                Value::Text(text.to_owned())
-            }
-            _ => return Err("BAD_REQUEST"),
-        };
-        values.push(value);
+        values.push(decode_cell(&mut bytes, 4000)?);
     }
     if !bytes.is_empty() {
         return Err("BAD_REQUEST");
     }
     Ok(values)
+}
+
+fn encode_cell(reply: &mut Vec<u8>, value: Value) {
+    match value {
+        Value::Null => reply.push(CELL_NULL),
+        Value::Number(n) => {
+            reply.push(CELL_NUMBER);
+            reply.extend_from_slice(&n.to_le_bytes());
+        }
+        Value::Text(text) => {
+            reply.push(CELL_TEXT);
+            reply.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            reply.extend_from_slice(text.as_bytes());
+        }
+    }
+}
+
+fn read_u32(bytes: &mut &[u8]) -> Reply<usize> {
+    let (number, rest) = bytes.split_first_chunk().ok_or("BAD_REQUEST")?;
+    *bytes = rest;
+    Ok(u32::from_le_bytes(*number) as usize)
+}
+
+fn decode_cell(bytes: &mut &[u8], max_text: usize) -> Reply<Value> {
+    let (&tag, rest) = bytes.split_first().ok_or("BAD_REQUEST")?;
+    *bytes = rest;
+    match tag {
+        CELL_NULL => Ok(Value::Null),
+        CELL_NUMBER => {
+            let (number, rest) = bytes.split_first_chunk().ok_or("BAD_REQUEST")?;
+            *bytes = rest;
+            Ok(Value::Number(i64::from_le_bytes(*number)))
+        }
+        CELL_TEXT => {
+            let len = read_u32(bytes)?;
+            if !(1..=max_text).contains(&len) {
+                return Err("BAD_REQUEST");
+            }
+            let (text, rest) = bytes.split_at_checked(len).ok_or("BAD_REQUEST")?;
+            *bytes = rest;
+            let text = std::str::from_utf8(text).map_err(|_| "BAD_ENCODING")?;
+            if text.contains('\0') {
+                return Err("BAD_REQUEST");
+            }
+            Ok(Value::Text(text.to_owned()))
+        }
+        _ => Err("BAD_REQUEST"),
+    }
 }
 
 #[cfg(test)]

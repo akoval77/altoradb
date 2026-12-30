@@ -2,7 +2,8 @@
 use crate::{
     parser::{self, StatementPlan},
     select::Plan,
-    storage, ColumnType, DbmsOutput, Error, TypedCursor, Value, TYPE_MISMATCH,
+    storage, ColumnType, DbmsOutput, Error, OutputBind, OutputParam, TypedCursor, Value,
+    TYPE_MISMATCH,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,6 +140,7 @@ pub enum StatementKind {
     Insert,
     Update,
     Delete,
+    Output,
 }
 
 /// SELECT открывает курсор, DML возвращает число изменённых строк.
@@ -154,6 +156,7 @@ impl StatementPlan {
             Self::Select(_) => StatementKind::Select,
             Self::Insert(_, _) => StatementKind::Insert,
             Self::Change(plan) => plan.kind(),
+            Self::Output(_) => StatementKind::Output,
         }
     }
 
@@ -162,6 +165,7 @@ impl StatementPlan {
             Self::Select(plan) => return plan.describe(),
             Self::Insert(_, plan) => &plan.params,
             Self::Change(plan) => plan.params(),
+            Self::Output(plan) => &plan.names,
         };
         Description {
             columns: &[],
@@ -243,7 +247,15 @@ impl Session {
 
     /// Добавляет SELECT, INSERT, UPDATE или DELETE, сохраняя прежние планы и курсоры.
     pub fn prepare_statement(&mut self, sql: &str) -> Result<(StatementId, StatementKind), Error> {
-        self.add_plan(|session| parser::statement(session, sql))
+        self.add_plan(|session| parser::statement(session, sql, false))
+    }
+
+    /// Добавляет обычный SQL или блок BEGIN с вызовами DBMS_OUTPUT в общий реестр.
+    pub fn prepare_with_output(
+        &mut self,
+        sql: &str,
+    ) -> Result<(StatementId, StatementKind), Error> {
+        self.add_plan(|session| parser::statement(session, sql, true))
     }
 
     /// Как prepare, но ограничивает запрос встроенными источниками для TCP v1–3.
@@ -307,13 +319,37 @@ impl Session {
             .map(|r| r.id)
     }
 
-    pub fn describe(&self, id: StatementId) -> Result<Description<'_>, Error> {
-        let prepared = self
-            .prepared
+    fn registered_plan(&self, id: StatementId) -> Result<&StatementPlan, Error> {
+        self.prepared
             .iter()
             .find(|p| p.id == id)
-            .ok_or(NO_STATEMENT)?;
-        Ok(prepared.plan.describe())
+            .map(|p| &p.plan)
+            .ok_or(NO_STATEMENT)
+    }
+
+    pub fn describe(&self, id: StatementId) -> Result<Description<'_>, Error> {
+        Ok(self.registered_plan(id)?.describe())
+    }
+
+    /// Для блока возвращает слоты в порядке describe().params, для SQL — None.
+    pub fn output_params(&self, id: StatementId) -> Result<Option<&[OutputParam]>, Error> {
+        Ok(match self.registered_plan(id)? {
+            StatementPlan::Output(plan) => Some(plan.params()),
+            _ => None,
+        })
+    }
+
+    /// Выполняет только блок из реестра. Результат не открывает курсор.
+    pub fn execute_output_prepared(
+        &mut self,
+        id: StatementId,
+        binds: &[OutputBind],
+    ) -> Result<Vec<Value>, Error> {
+        let StatementPlan::Output(plan) = self.registered_plan(id)? else {
+            return Err(Error("NOT_OUTPUT"));
+        };
+        let plan = Arc::clone(plan);
+        self.execute_output(&plan, binds)
     }
 
     /// Выполняет оператор из реестра. SELECT принимает только Value::Number.
@@ -347,6 +383,7 @@ impl Session {
                 Ok(Outcome::Affected(1))
             }
             StatementPlan::Change(plan) => self.apply_dml(plan, values).map(Outcome::Affected),
+            StatementPlan::Output(_) => Err(Error("NOT_SQL")),
         }
     }
 

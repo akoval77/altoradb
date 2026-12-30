@@ -4,6 +4,8 @@ use Cell::*;
 
 #[path = "../v5/client_v5.rs"]
 mod client_v5;
+#[path = "../v6/client_v6.rs"]
+mod client_v6;
 
 const CREATE: &str =
     "create table app.t (id number primary key, label varchar2(8), grp number not null)";
