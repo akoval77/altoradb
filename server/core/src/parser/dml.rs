@@ -98,10 +98,10 @@ impl Session {
             p.expect(Word("DELETE"))?;
             p.expect(Word("FROM"))?;
         }
-        let table = self.lookup_table(p.table_name()?, privilege(update))?;
+        let table = self.lookup_table(p.table_name()?.writable()?, privilege(update))?;
         let assignment = if update {
             p.expect(Word("SET"))?;
-            let (column, op) = p.comparison_target(&table)?;
+            let (column, op) = p.comparison_target(&table.columns)?;
             if op != Comparison::Eq {
                 return Err(SYNTAX);
             }
@@ -110,7 +110,7 @@ impl Session {
             None
         };
         p.expect(Word("WHERE"))?;
-        let (column, op) = p.comparison_target(&table)?;
+        let (column, op) = p.comparison_target(&table.columns)?;
         let rhs = if table.columns[column].column_type == ColumnType::Number
             && !p.at(Word("NULL"))
             && !matches!(p.current, Token::Text(_))

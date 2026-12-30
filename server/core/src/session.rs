@@ -224,7 +224,7 @@ impl CursorId {
 }
 
 enum ResultCursor {
-    Builtin(TypedCursor),
+    Materialized(TypedCursor),
     Table(TableCursor),
 }
 
@@ -484,9 +484,8 @@ impl Session {
             StatementPlan::Select(Plan::Table(query)) => (query.table.as_ref(), Privilege::Select),
             StatementPlan::Insert(table, _) => (table.as_ref(), Privilege::Insert),
             StatementPlan::Change(change) => change.target(),
-            StatementPlan::Select(Plan::Builtin(_)) | StatementPlan::Output(_) => {
-                return Ok(plan.describe())
-            }
+            StatementPlan::Select(Plan::Builtin(_) | Plan::Dictionary(_))
+            | StatementPlan::Output(_) => return Ok(plan.describe()),
         };
         if !self.has_privilege(table, action)? {
             return Err(Error("ACCESS_DENIED"));
@@ -649,7 +648,15 @@ impl Session {
                     report = plan.report();
                 }
                 let bytes = result_bytes(&cursor);
-                (ResultCursor::Builtin(cursor), bytes)
+                (ResultCursor::Materialized(cursor), bytes)
+            }
+            Plan::Dictionary(query) => {
+                let mut plan = query.dictionary(self, execution)?;
+                let (cursor, bytes) = plan.execute(values, remaining, execution)?;
+                if analyze.is_some() {
+                    report = plan.report();
+                }
+                (ResultCursor::Materialized(cursor), bytes)
             }
             Plan::Table(query) => {
                 let (mut plan, snapshot, rhs) =
@@ -678,7 +685,7 @@ impl Session {
             .find(|r| r.id == id)
             .ok_or(NO_CURSOR)?;
         match &mut run.cursor {
-            ResultCursor::Builtin(cursor) => cursor.fetch(limit),
+            ResultCursor::Materialized(cursor) => cursor.fetch(limit),
             ResultCursor::Table(cursor) => cursor.fetch(limit),
         }
     }

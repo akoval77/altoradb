@@ -84,6 +84,9 @@ impl Session {
             }
             StatementPlan::Change(_) | StatementPlan::Output(_) => return Err(Error("SYNTAX")),
             StatementPlan::Select(Plan::Builtin(statement)) => statement.physical().report(),
+            StatementPlan::Select(Plan::Dictionary(query)) => {
+                query.dictionary(self, &Execution::default())?.report()
+            }
             StatementPlan::Select(Plan::Table(query)) => self
                 .tables()
                 .read_rows(self, &query.table, |_, rows, _| query.explain(rows, access))?

@@ -1,7 +1,7 @@
 //! SELECT из одной таблицы. К моменту исполнения все имена заменены индексами.
 use super::{parser, Parser, Token, POSITION, SYNTAX};
 use crate::select::{Filter, Operand, Plan, TablePlan};
-use crate::{ColumnType, Error, Session, Table, Value, TYPE_MISMATCH};
+use crate::{ColumnType, Error, Session, TableColumn, Value, TYPE_MISMATCH};
 use Token::{Symbol, Word};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,7 +32,7 @@ pub(super) fn comparison(input: &str) -> Result<(Token<'_>, &str), Error> {
 pub(crate) fn prepare(session: &Session, sql: &str) -> Result<Plan, Error> {
     let p = parser(sql)?;
     if p.at(Word("SELECT")) && user_table(p.rest)? {
-        p.table_select(session).map(Plan::Table)
+        p.table_select(session)
     } else {
         p.query(session.user()).map(Plan::Builtin)
     }
@@ -63,9 +63,8 @@ fn user_table(sql: &str) -> Result<bool, Error> {
     Ok(false)
 }
 
-fn resolve(table: &Table, name: &str) -> Result<usize, Error> {
-    table
-        .columns
+fn resolve(fields: &[TableColumn], name: &str) -> Result<usize, Error> {
+    fields
         .iter()
         .position(|c| c.name == name)
         .ok_or(Error("UNKNOWN_NAME"))
@@ -74,12 +73,12 @@ fn resolve(table: &Table, name: &str) -> Result<usize, Error> {
 impl Parser<'_> {
     pub(super) fn comparison_target(
         &mut self,
-        table: &Table,
+        fields: &[TableColumn],
     ) -> Result<(usize, Comparison), Error> {
         // Разрешаем сравнение лишь в позиции после столбца WHERE или SET.
         // Для встроенных источников эти символы по-прежнему дают SYNTAX.
         self.comparisons = true;
-        let column = resolve(table, &self.ddl_name()?)?;
+        let column = resolve(fields, &self.ddl_name()?)?;
         self.comparisons = false;
         let Token::Comparison(op) = self.current else {
             return Err(SYNTAX);
@@ -88,7 +87,7 @@ impl Parser<'_> {
         Ok((column, op))
     }
 
-    fn table_select(mut self, session: &Session) -> Result<TablePlan, Error> {
+    fn table_select(mut self, session: &Session) -> Result<Plan, Error> {
         self.expect(Word("SELECT"))?;
         let mut columns = Vec::new();
         if !self.consume(Symbol(b'*'))? {
@@ -103,22 +102,35 @@ impl Parser<'_> {
             }
         }
         self.expect(Word("FROM"))?;
-        let table = session.lookup_table(self.table_name()?, crate::Privilege::Select)?;
+        let name = self.table_name()?;
+        if let Some(view) = name.dictionary() {
+            return self
+                .select_columns(view, &view.columns(), columns)
+                .map(Plan::Dictionary);
+        }
+        let table = session.lookup_table(name, crate::Privilege::Select)?;
+        self.select_columns(table.clone(), &table.columns, columns)
+            .map(Plan::Table)
+    }
+
+    fn select_columns<T>(
+        mut self,
+        table: T,
+        fields: &[TableColumn],
+        mut columns: Vec<String>,
+    ) -> Result<TablePlan<T>, Error> {
         if columns.is_empty() {
-            columns.extend(table.columns.iter().map(|c| c.name.clone()));
+            columns.extend(fields.iter().map(|c| c.name.clone()));
         }
         let projection = columns
             .iter()
-            .map(|name| resolve(&table, name))
+            .map(|name| resolve(fields, name))
             .collect::<Result<Vec<_>, _>>()?;
-        let column_types = projection
-            .iter()
-            .map(|&i| table.columns[i].column_type)
-            .collect();
+        let column_types = projection.iter().map(|&i| fields[i].column_type).collect();
 
         let filter = if self.consume(Word("WHERE"))? {
-            let (column, op) = self.comparison_target(&table)?;
-            let rhs = match (table.columns[column].column_type, self.current) {
+            let (column, op) = self.comparison_target(fields)?;
+            let rhs = match (fields[column].column_type, self.current) {
                 (ColumnType::Varchar2(_), Token::Text(raw)) => {
                     let text = raw.replace("''", "'");
                     if text.len() > 4000 {
@@ -153,7 +165,7 @@ impl Parser<'_> {
                     .get(position.checked_sub(1).ok_or(POSITION)?)
                     .ok_or(POSITION)?
             } else {
-                resolve(&table, &self.ddl_name()?)?
+                resolve(fields, &self.ddl_name()?)?
             };
             Some(self.direction(column)?)
         } else {

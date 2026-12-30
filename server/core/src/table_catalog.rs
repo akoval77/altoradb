@@ -80,6 +80,31 @@ impl TableCatalog {
         self.0.read().unwrap().active.contains_key(&session)
     }
 
+    // Фиксируем видимость и версии определений одним чтением каталога.
+    pub(super) fn dictionary_tables(
+        &self,
+        actor: PrincipalId,
+        owned_only: bool,
+        execution: &crate::Execution<'_>,
+    ) -> Result<Vec<Arc<Table>>, Error> {
+        let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let mut tables = Vec::new();
+        for (offset, table) in catalog.tables.values().enumerate() {
+            if offset > 0 && offset % crate::execution::BATCH == 0 {
+                execution.check_flag(crate::Checkpoint::Pin)?;
+            }
+            let visible = if owned_only {
+                catalog.identities.owner(&table.schema)? == actor
+            } else {
+                catalog.permits(table, actor, Privilege::Metadata)?
+            };
+            if visible {
+                tables.push(Arc::clone(table));
+            }
+        }
+        Ok(tables)
+    }
+
     pub(super) fn read_rows<T>(
         &self,
         session: &Session,
