@@ -163,6 +163,7 @@ pub(super) struct Rows {
     by_id: BTreeMap<usize, Version>,
     keys: BTreeMap<Value, RowId>,
     secondary: Option<Secondary>,
+    stats: Option<Arc<crate::cost::Distribution>>,
 }
 
 pub(super) struct PreparedInsert {
@@ -387,6 +388,7 @@ impl Rows {
     }
 
     pub(super) fn install_insert(&mut self, insert: PreparedInsert) {
+        self.stats = None;
         if let Some(key) = insert.key {
             self.keys.insert(key, insert.id);
         }
@@ -441,6 +443,8 @@ impl Rows {
         commit: Option<u64>,
     ) -> Result<Self, Error> {
         let mut rows = self.clone();
+        // Собственное чтение и публикация, в том числе чистое удаление.
+        rows.stats = None;
         for &id in delta.by_id.keys() {
             rows.remove(delta.key, id);
         }

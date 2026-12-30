@@ -62,6 +62,18 @@ fn empty(lower: Bound<&Value>, upper: Bound<&Value>) -> bool {
 }
 
 impl Rows {
+    pub(crate) fn collect_stats(&mut self) -> Result<crate::TableStats, Error> {
+        let index = self.secondary.as_ref().ok_or(Error("NO_SECONDARY_INDEX"))?;
+        let groups = index.groups.iter().map(|(key, group)| (key, group.len()));
+        let (stats, summary) = crate::cost::Distribution::collect(self.len(), groups);
+        self.stats = Some(stats.into());
+        Ok(summary)
+    }
+
+    pub(crate) fn stats(&self) -> Option<&crate::cost::Distribution> {
+        self.stats.as_deref()
+    }
+
     pub(crate) fn secondary_column(&self) -> Option<usize> {
         self.secondary.as_ref().map(|index| index.column)
     }

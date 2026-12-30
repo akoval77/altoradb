@@ -48,7 +48,11 @@ fn compare(s: &mut Session, sql: &str, binds: &[i64], total: usize, ids: &[i64])
         let (source, reads) = if path == TableScan {
             (Operation::TableScan("ALTORA.T".into()), total)
         } else {
-            assert_eq!(s.explain(sql).unwrap(), explain);
+            let mut auto = s.explain(sql).unwrap();
+            let decision = auto[0].access.as_mut().unwrap();
+            assert_eq!(decision.reason, altora_core::AccessReason::NoStatistics);
+            decision.reason = altora_core::AccessReason::Forced;
+            assert_eq!(auto, explain);
             (indexed.clone(), count)
         };
         let mut operations = vec![source, Operation::Filter];
@@ -269,6 +273,7 @@ fn authorizes_before_evaluating_bounds_and_rechecks_table_identity() {
     let mut b = db.open_session_as("guest").unwrap();
     let t = a.table("t").unwrap();
     a.grant(&t, "guest", &[Privilege::Select]).unwrap();
+    b.collect_stats(&t).unwrap();
     let sql = "select id from altora.t where v = 20 / :n";
     let stmt = b.prepare(sql).unwrap();
     assert!(b.explain(sql).is_ok());
@@ -278,6 +283,7 @@ fn authorizes_before_evaluating_bounds_and_rechecks_table_identity() {
     );
     let old = b.execute(stmt, &[1]).unwrap();
     a.revoke(&t, "guest", &[Privilege::Select]).unwrap();
+    assert_eq!(b.collect_stats(&t).unwrap_err().code(), "ACCESS_DENIED");
     assert_eq!(b.explain(sql).unwrap_err().code(), "NO_TABLE");
     assert_eq!(fetch(&mut b, old), [[Number(3)], [Number(2)]]);
     for access in [TableScan, IndexRange] {
@@ -290,6 +296,14 @@ fn authorizes_before_evaluating_bounds_and_rechecks_table_identity() {
     }
     a.execute_ddl("drop table t").unwrap();
     populate(&mut a);
+    assert_eq!(b.collect_stats(&t).unwrap_err().code(), "STALE_TABLE");
+    assert_eq!(
+        a.explain("select id from t where v=20").unwrap()[0]
+            .access
+            .unwrap()
+            .reason,
+        altora_core::AccessReason::NoStatistics
+    );
     assert_eq!(b.execute(stmt, &[0]).unwrap_err().code(), "STALE_TABLE");
 }
 

@@ -119,6 +119,7 @@ impl TableCursor {
 pub(crate) struct PhysicalTable<'a> {
     scan: Node<&'a Table>,
     range: Option<&'a Filter>,
+    decision: Option<crate::AccessDecision>,
     filter: Option<Node<&'a Filter>>,
     sort: Option<Node<&'a Order>>,
     project: Node<&'a [usize]>,
@@ -135,35 +136,76 @@ impl TablePlan {
             .transpose()
     }
 
-    pub(crate) fn physical(
+    pub(crate) fn explain(
         &self,
         rows: &Rows,
         access: AccessPath,
     ) -> Result<PhysicalTable<'_>, Error> {
-        let range = self.filter.as_ref().filter(|filter| {
-            access != AccessPath::TableScan
-                && filter.op != Comparison::Ne
-                && rows.secondary_column() == Some(filter.column)
+        // Для EXPLAIN известны только сами литералы. Даже константные
+        // арифметические выражения могут дать ошибку при выполнении.
+        let literal = match self.filter.as_ref().map(|filter| &filter.rhs) {
+            Some(Operand::Literal(value)) => Some(value.clone()),
+            Some(Operand::Number(expr)) => match expr.as_slice() {
+                [crate::Op::Literal(n)] => Some(Value::Number(*n)),
+                _ => None,
+            },
+            None => None,
+        };
+        let eligible = self.eligible(rows, access)?;
+        Ok(self.physical(rows, access, eligible, literal.as_ref()))
+    }
+
+    // После проверки прав, но до вычисления параметров, как и в EXPLAIN.
+    fn eligible(&self, rows: &Rows, access: AccessPath) -> Result<Option<&Filter>, Error> {
+        let eligible = self.filter.as_ref().filter(|filter| {
+            filter.op != Comparison::Ne && rows.secondary_column() == Some(filter.column)
         });
-        if access == AccessPath::IndexRange && range.is_none() {
+        if access == AccessPath::IndexRange && eligible.is_none() {
             return Err(Error("NO_INDEX_RANGE"));
         }
+        Ok(eligible)
+    }
+
+    fn physical<'a>(
+        &'a self,
+        rows: &Rows,
+        access: AccessPath,
+        eligible: Option<&'a Filter>,
+        rhs: Option<&Value>,
+    ) -> PhysicalTable<'a> {
         let count = rows.len();
-        let mut estimate = count;
-        let filter = self.filter.as_ref().map(|filter| {
-            estimate = match filter.op {
-                Comparison::Eq if self.table.columns[filter.column].primary_key => count.min(1),
-                _ => count.div_ceil(2),
-            };
-            Node::new(filter, estimate)
-        });
-        Ok(PhysicalTable {
+        let (range, decision) = match eligible {
+            Some(filter) => {
+                let (chosen, decision) =
+                    crate::cost::choose(count, rows.stats(), filter.op, rhs, access);
+                (
+                    (chosen == AccessPath::IndexRange).then_some(filter),
+                    Some(decision),
+                )
+            }
+            None => (None, None),
+        };
+        let estimate = match (decision, &self.filter) {
+            (Some(cost), _) => cost.candidates,
+            (_, Some(filter))
+                if filter.op == Comparison::Eq && self.table.columns[filter.column].primary_key =>
+            {
+                count.min(1)
+            }
+            (_, Some(_)) => count.div_ceil(2),
+            (_, None) => count,
+        };
+        PhysicalTable {
             scan: Node::new(&self.table, if range.is_some() { estimate } else { count }),
             range,
-            filter,
+            decision,
+            filter: self
+                .filter
+                .as_ref()
+                .map(|filter| Node::new(filter, estimate)),
             sort: self.order.as_ref().map(|order| Node::new(order, estimate)),
             project: Node::new(&self.projection, estimate),
-        })
+        }
     }
 
     // Проверка таблицы и прав, оценка и закрепление версий относятся к одному ReadView.
@@ -177,8 +219,9 @@ impl TablePlan {
         session
             .tables()
             .read_rows(session, &self.table, |current, rows, view| {
-                let plan = self.physical(rows, access)?;
+                let eligible = self.eligible(rows, access)?;
                 let rhs = self.bind(values)?;
+                let plan = self.physical(rows, access, eligible, rhs.as_ref());
                 let snapshot = match plan.range {
                     Some(filter) => {
                         let bounds = filter.op.bounds(rhs.as_ref().ok_or(Error("BIND_COUNT"))?)?;
@@ -202,7 +245,9 @@ impl PhysicalTable<'_> {
             },
             None => Operation::TableScan(name),
         };
-        let mut nodes = vec![self.scan.into_report(access)];
+        let mut source = self.scan.into_report(access);
+        source.access = self.decision;
+        let mut nodes = vec![source];
         if let Some(filter) = self.filter {
             nodes.push(filter.into_report(Operation::Filter));
         }
