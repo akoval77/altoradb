@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     journal::codec::{Change, Group, Position},
-    rows::Delta,
+    rows::{Changes, Delta, PreparedInsert, Stamp},
     Error, Session, SessionId,
 };
 use std::sync::Arc;
@@ -31,6 +31,11 @@ pub(super) enum Metadata {
 }
 
 enum Install {
+    Insert {
+        table: TableId,
+        row: PreparedInsert,
+        next: usize,
+    },
     Rows {
         replacements: Vec<(TableId, Stored)>,
         finish: Option<SessionId>,
@@ -68,6 +73,47 @@ impl Catalog {
             },
             body: Body::Metadata(change),
         })
+    }
+
+    pub(super) fn prepare_auto(
+        &self,
+        table: &Table,
+        changes: Changes,
+        next_row: usize,
+    ) -> Result<Publication, Error> {
+        let author = next(self.last_tx)?;
+        let stored = self.rows.get(&table.id).ok_or(UNAVAILABLE)?;
+        let mut stamp = Stamp {
+            author,
+            change: 1,
+            commit: None,
+        };
+        // Только INSERT выдаёт новый RowId. UPDATE и DELETE сохраняют next.
+        if next_row != stored.next {
+            if stored.next.checked_add(1) != Some(next_row) {
+                return Err(UNAVAILABLE);
+            }
+            stamp.commit = Some(next(self.position.seq)?);
+            let (row, put) = stored
+                .committed
+                .prepare_insert(table, changes, stored.next, stamp)?;
+            let state = Change::TableState {
+                object_id: table.version,
+                next_row,
+            };
+            return self.prepare_group(
+                author,
+                vec![state, put],
+                Install::Insert {
+                    table: table.id,
+                    row,
+                    next: next_row,
+                },
+            );
+        }
+        let mut delta = Delta::new(table);
+        delta.apply(changes, stamp);
+        self.prepare_rows(author, None, vec![(table.id, &delta, next_row)])
     }
 
     pub(super) fn prepare_rows(
@@ -164,6 +210,11 @@ impl Catalog {
             Body::V1(group, install) => {
                 debug_assert_eq!(group.last_tx, publication.end.last_tx);
                 match install {
+                    Install::Insert { table, row, next } => {
+                        let stored = self.rows.get_mut(&table).unwrap();
+                        stored.committed.install_insert(row);
+                        stored.next = next;
+                    }
                     Install::Rows {
                         replacements,
                         finish,

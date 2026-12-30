@@ -61,7 +61,7 @@ struct Stored {
 
 pub(super) struct TableCatalog(RwLock<Catalog>);
 
-const UNAVAILABLE: Error = Error("CATALOG_UNAVAILABLE");
+pub(super) const UNAVAILABLE: Error = Error("CATALOG_UNAVAILABLE");
 const NO_TABLE: Error = Error("NO_TABLE");
 
 impl TableCatalog {

@@ -347,3 +347,55 @@ fn ddl_overflow_after_precommit_keeps_data_and_definition() {
     assert!(!a.tables().has_transaction(a.id()));
     assert_eq!(b.row_by_key(&t, &Number(1)).unwrap().unwrap().0, row);
 }
+
+#[test]
+fn auto_insert_does_not_clone_existing_rows_during_preparation() {
+    for sql in [CREATE, "create table t (n number)"] {
+        let db = Instance::new(Database::new().unwrap()).unwrap();
+        let mut s = db.open_session().unwrap();
+        s.execute_ddl(sql).unwrap();
+        let table = s.table("t").unwrap();
+        for n in 0..32 {
+            s.execute_insert("insert into t values (:n)", &[Number(n)])
+                .unwrap();
+        }
+        let snapshot = s.row_snapshot(&table).unwrap();
+        let before = position(&s);
+        let prepared = {
+            let catalog = s.tables().0.read().unwrap();
+            let stored = &catalog.rows[&table.id];
+            let (_, changes) = stored
+                .committed
+                .insert(&table, &[Number(32)], stored.next)
+                .unwrap();
+            let next = changes.next.unwrap();
+            catalog.prepare_auto(&table, changes, next).unwrap()
+        };
+        // По одной ссылке у опубликованной таблицы и снимка. Копия карты
+        // в живом пакете удерживала бы каждую старую строку ещё раз.
+        for row in &snapshot.rows {
+            assert_eq!(row.value_references(), 2);
+        }
+        assert_eq!(position(&s), before);
+        assert_eq!(s.tables().0.read().unwrap().rows[&table.id].next, 32);
+        assert_eq!(s.row_snapshot(&table).unwrap().scan().len(), 32);
+        assert_eq!(
+            verify(&prepared).changes,
+            [
+                TableState {
+                    object_id: 1,
+                    next_row: 33
+                },
+                Put {
+                    object_id: 1,
+                    row_no: 32,
+                    change: 1,
+                    values: vec![Number(32)]
+                },
+            ]
+        );
+        publish(&s, prepared);
+        assert_eq!(s.tables().0.read().unwrap().rows[&table.id].next, 33);
+        assert_eq!(s.row_snapshot(&table).unwrap().scan().len(), 33);
+    }
+}

@@ -94,25 +94,6 @@ impl Catalog {
         })
     }
 
-    pub(super) fn prepare_auto(
-        &self,
-        table: &Table,
-        changes: Changes,
-        next_row: usize,
-    ) -> Result<Publication, Error> {
-        let author = next(self.last_tx)?;
-        let mut delta = Delta::new(table);
-        delta.apply(
-            changes,
-            Stamp {
-                author,
-                change: 1,
-                commit: None,
-            },
-        );
-        self.prepare_rows(author, None, vec![(table.id, &delta, next_row)])
-    }
-
     // Пока каталог закрыт для записи, либо применяем оператор целиком,
     // либо регистрируем одно ожидание без захвата части ресурсов.
     fn try_apply(

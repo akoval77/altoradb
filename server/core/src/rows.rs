@@ -4,7 +4,7 @@ use crate::{
     execution::BATCH,
     journal::codec::Change,
     parser::insert,
-    table_catalog::{ReadView, Resource},
+    table_catalog::{ReadView, Resource, UNAVAILABLE},
     Checkpoint, ColumnType, Error, Execution, Session, Table, TableColumn, TableId, Value,
     TYPE_MISMATCH,
 };
@@ -29,6 +29,11 @@ pub(crate) struct PinnedRow {
 }
 
 impl PinnedRow {
+    #[cfg(test)]
+    pub(crate) fn value_references(&self) -> usize {
+        Arc::strong_count(&self.values)
+    }
+
     pub(crate) fn table_id(&self) -> TableId {
         self.id.0
     }
@@ -139,6 +144,12 @@ struct Version {
 pub(super) struct Rows {
     by_id: BTreeMap<usize, Version>,
     keys: BTreeMap<Value, RowId>,
+}
+
+pub(super) struct PreparedInsert {
+    id: RowId,
+    key: Option<Value>,
+    version: Version,
 }
 
 type Edit = (RowId, Option<Arc<[Value]>>);
@@ -287,6 +298,53 @@ impl Rows {
                 duplicate,
             },
         ))
+    }
+
+    // В Auto между проверкой INSERT и публикацией нет других писателей.
+    // Для новой строки достаточно сохранить её значение и готовый ключ.
+    pub(super) fn prepare_insert(
+        &self,
+        table: &Table,
+        changes: Changes,
+        row_no: usize,
+        stamp: Stamp,
+    ) -> Result<(PreparedInsert, Change), Error> {
+        let [(id, Some(row))] = changes.edits.as_slice() else {
+            return Err(UNAVAILABLE);
+        };
+        if *id != RowId(table.id, row_no) || self.by_id.contains_key(&row_no) {
+            return Err(UNAVAILABLE);
+        }
+        let key = table
+            .columns
+            .iter()
+            .position(|c| c.primary_key)
+            .map(|i| row[i].clone());
+        if key.as_ref().is_some_and(|k| self.keys.contains_key(k)) {
+            return Err(Error("DUPLICATE_KEY"));
+        }
+        let insert = PreparedInsert {
+            id: *id,
+            key,
+            version: Version {
+                stamp,
+                value: Some(Arc::clone(row)),
+            },
+        };
+        let change = Change::Put {
+            object_id: table.version,
+            row_no,
+            change: stamp.change,
+            values: row.to_vec(),
+        };
+        Ok((insert, change))
+    }
+
+    pub(super) fn install_insert(&mut self, insert: PreparedInsert) {
+        if let Some(key) = insert.key {
+            self.keys.insert(key, insert.id);
+        }
+        self.by_id.insert(insert.id.1, insert.version);
     }
 
     // Порядок BTreeMap совпадает с порядком row_no в журнале. Удаление
