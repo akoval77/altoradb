@@ -31,7 +31,7 @@ pub use session::{
     CursorId, Database, DatabaseId, Description, Instance, InstanceId, Outcome, Session, SessionId,
     StatementId, StatementKind,
 };
-pub use table_catalog::{PrincipalId, SchemaId, Table, TableColumn, TableId};
+pub use table_catalog::{PrincipalId, Privilege, SchemaId, Table, TableColumn, TableId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(&'static str);

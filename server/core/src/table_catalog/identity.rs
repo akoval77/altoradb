@@ -24,6 +24,17 @@ impl Identities {
         self.schemas.get(name).map(|&(id, _)| id).ok_or(NO_SCHEMA)
     }
 
+    pub(super) fn owner(&self, schema: &str) -> Result<PrincipalId, Error> {
+        self.schemas
+            .get(schema)
+            .map(|&(_, owner)| owner)
+            .ok_or(NO_SCHEMA)
+    }
+
+    pub(super) fn principal(&self, name: &str) -> Result<PrincipalId, Error> {
+        self.principals.get(name).copied().ok_or(NO_PRINCIPAL)
+    }
+
     fn add_schema(&mut self, name: String, owner: PrincipalId) -> Result<SchemaId, Error> {
         if name == "SYS" || self.schemas.contains_key(&name) {
             return Err(Error("SCHEMA_EXISTS"));
@@ -59,6 +70,7 @@ impl TableCatalog {
         name: String,
     ) -> Result<PrincipalId, Error> {
         let mut catalog = self.0.write().map_err(|_| UNAVAILABLE)?;
+        let publication = catalog.prepare_publication(None)?;
         let ids = &mut catalog.identities;
         if ids.principals.contains_key(&name) {
             return Err(Error("PRINCIPAL_EXISTS"));
@@ -66,21 +78,24 @@ impl TableCatalog {
         let id = PrincipalId(database, ids.principals.len() as u64 + 1);
         ids.add_schema(name.clone(), id)?;
         ids.principals.insert(name, id);
+        catalog.publish(publication);
         Ok(id)
     }
 
     pub(crate) fn create_schema(&self, name: String, owner: &str) -> Result<SchemaId, Error> {
         let mut catalog = self.0.write().map_err(|_| UNAVAILABLE)?;
+        let publication = catalog.prepare_publication(None)?;
         let ids = &mut catalog.identities;
-        let owner = *ids.principals.get(owner).ok_or(NO_PRINCIPAL)?;
-        ids.add_schema(name, owner)
+        let owner = ids.principal(owner)?;
+        let id = ids.add_schema(name, owner)?;
+        catalog.publish(publication);
+        Ok(id)
     }
 
     pub(crate) fn principal(&self, name: &str) -> Result<(PrincipalId, SchemaId), Error> {
         let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
         let ids = &catalog.identities;
-        let principal = *ids.principals.get(name).ok_or(NO_PRINCIPAL)?;
-        Ok((principal, ids.schema(name)?))
+        Ok((ids.principal(name)?, ids.schema(name)?))
     }
 
     pub(crate) fn schema(&self, name: &str) -> Result<SchemaId, Error> {
