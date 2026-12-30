@@ -18,7 +18,11 @@ mod table_catalog;
 mod transaction;
 pub use dbms_output::DbmsOutput;
 pub use explain::{Counters, Operation, PlanNode};
-pub use parser::{dml::DmlPlan, prepare};
+pub use parser::{
+    dml::DmlPlan,
+    output::{BindDirection, OutputBind, OutputParam, OutputPlan},
+    prepare,
+};
 pub use rows::{RowId, RowSnapshot};
 pub use session::{
     CursorId, Database, DatabaseId, Description, Instance, InstanceId, Outcome, Session, SessionId,
