@@ -3,17 +3,24 @@
 #include <stdint.h>
 typedef struct AltoraConnection AltoraConnection;
 typedef struct AltoraClient AltoraClient;
+enum { ALTORA_SELECT=1, ALTORA_BLOCK=5 };
+enum { ALTORA_IN=1, ALTORA_OUT=2, ALTORA_IN_OUT=3 };
 typedef struct {
     uint32_t ncols, nparams;
     char columns[32][31], params[32][31];
     uint32_t column_bytes[32]; // 0 for NUMBER, otherwise max VARCHAR2 bytes in UTF-8
+    uint32_t kind, direction[32], param_bytes[32]; // SELECT API accepts only NUMBER IN
 } AltoraMeta;
 typedef struct {
     int64_t number;
-    const unsigned char *text; // UTF-8 without terminator, valid until next fetch or close of this statement
+    const unsigned char *text; // UTF-8 without terminator, NULL for numbers and NULL cells
     uint32_t bytes;
     int is_null;
 } AltoraCell;
+typedef struct {
+    uint32_t direction, capacity; // output bytes, ignored for IN
+    AltoraCell value; // input for IN/IN OUT, replaced on success for OUT/IN OUT
+} AltoraBind;
 // Nonzero port only for an explicit valid decimal ALTORA_OCI_TEST_PORT.
 uint16_t altora_port(void);
 // Stable numeric identifiers shared by the DLL trace and its reader.
@@ -31,13 +38,16 @@ typedef enum {
     AR_BAD_VERSION=41, AR_HANDSHAKE_REQUIRED=42, AR_BAD_ENCODING=43, AR_NO_STATEMENT=44,
     AR_NO_CURSOR=45, AR_UNKNOWN_OPCODE=46, AR_TYPE_MISMATCH=47, AR_STRING_LENGTH=48,
     AR_STATEMENT_LIMIT=49, AR_RESULT_LIMIT=50, AR_BAD_REQUEST_ID=51, AR_CANCELLED=52,
-    AR_NO_ENTROPY=53, AR_ID_EXHAUSTED=54
+    AR_NO_ENTROPY=53, AR_ID_EXHAUSTED=54, AR_BIND_DIRECTION=55, AR_OUT_CAPACITY=56,
+    AR_ORU_10027=57, AR_ORU_10028=58, AR_ACTION_LIMIT=59, AR_OUTPUT_LIMIT=60
 } AltoraReason;
 const char *altora_reason(AltoraReason reason);
 // Serialize all calls on one connection, including calls on its statements.
 // Explicit v3 session. Disconnect consumes the connection, even on error.
 // Close each statement exactly once, before or after disconnect.
 AltoraReason altora_connect(AltoraConnection **out,uint16_t port);
+// Explicit v6 session for SELECT and SYS.DBMS_OUTPUT blocks. No version fallback.
+AltoraReason altora_connect_v6(AltoraConnection **out,uint16_t port);
 AltoraReason altora_prepare_on(AltoraClient **out,AltoraConnection *connection,
                                const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_close_cursor(AltoraClient *client);
@@ -47,9 +57,13 @@ AltoraReason altora_disconnect(AltoraConnection *connection);
 AltoraReason altora_prepare_typed(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_prepare(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_execute(AltoraClient *client,const int64_t *values,uint32_t count);
+// Bind all slots in metadata order. Returned text is owned by the statement
+// until its next successful block execution or close. Empty input text means NULL.
+AltoraReason altora_execute_block(AltoraClient *client,AltoraBind *binds,uint32_t count);
 // Caller supplies space for limit * ncols cells, in row-major order.
+// Text is valid until the next fetch or close of this statement.
 AltoraReason altora_fetch_cells(AltoraClient *client,uint32_t limit,AltoraCell *rows,uint32_t *received);
-// Numeric statements only.
+// Numeric statements only. A v6 batch with NULL is consumed and returns AR_TYPE_MISMATCH.
 AltoraReason altora_fetch(AltoraClient *client,uint32_t limit,int64_t *rows,uint32_t *received);
 void altora_close(AltoraClient *client);
 #endif

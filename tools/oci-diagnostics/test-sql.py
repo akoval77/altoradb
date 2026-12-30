@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from build import SRC, OUT, CC, FLAGS
-from session_peer import probe_peer
+from session_peer import frame, probe_peer, u32, u64
 
 SERVER = SRC.parents[1] / 'server' / 'altorad'
 
@@ -33,6 +33,26 @@ def listening(command, interrupt=False):
                 child.wait(10)
             except subprocess.TimeoutExpired:
                 child.kill()
+
+
+def seed_table(port):
+    # Use v4 autocommit to give the read-only x86 client a real nullable NUMBER.
+    with socket.create_connection(('127.0.0.1', int(port)), 5) as conn, conn.makefile('rb') as reader:
+        def call(command, number=None, payload=b''):
+            rid = b'' if number is None else u64(number)
+            conn.sendall(frame(command + rid + payload))
+            size = int.from_bytes(reader.read(4), 'little')
+            assert 1 <= size <= 128
+            reply = reader.read(size)
+            assert len(reply) == size and reply.startswith(b'\0' + rid)
+            return reply[1+len(rid):]
+
+        assert call(b'H\x04').startswith(b'\x04' + u32(7))
+        assert call(b'D', 1, b'create table t_check (id number primary key, v$col number)') == b''
+        plan = call(b'P', 2, b'insert into t_check values (1, null)')
+        assert plan[8:] == b'\x02' + u32(0) + u32(0)
+        assert call(b'E', 3, plan[:8] + u32(0)) == b'\x02' + u64(1)
+        assert call(b'C', 4) == b''
 
 
 def validate(lines, count, variant=False):
@@ -206,6 +226,7 @@ def run():
                         caller.kill()
         for command in ([server], ['wine', win]):
             with listening(command) as (port, _):
+                seed_table(port)
                 subprocess.run(['wine', client], env=dict(os.environ, ALTORA_OCI_TEST_PORT=port),
                                cwd=work, timeout=30, check=True)
                 invoke(port, 'server', test='sql-diagnostics')

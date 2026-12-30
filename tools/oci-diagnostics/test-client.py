@@ -1,5 +1,6 @@
 """Verify Win32 typed wire decoding with a synthetic loopback peer."""
 import os
+from itertools import chain
 from pathlib import Path
 import socket
 import struct
@@ -60,6 +61,14 @@ def u64(n):
     return struct.pack('<Q', n)
 
 
+def request(op, number, args=b''):
+    return op + u64(number) + args
+
+
+def ok(number, data=b''):
+    return b'\0' + u64(number) + data
+
+
 def shared_cases():
     # Use IDs above 2^32 to catch truncation in Win32 clients.
     hello = b'\x03' + u32(3) + u64(1) + b'\x01\x00' + bytes(16)
@@ -68,12 +77,6 @@ def shared_cases():
     sql = b'select 7 as n from dual'
     meta = u32(1) + b'\x01N' + u32(0) + u32(0)
     a, b, ca, cb = (u64(2**32 + i) for i in range(2, 6))
-
-    def request(op, number, args=b''):
-        return op + u64(number) + args
-
-    def ok(number, data=b''):
-        return b'\0' + u64(number) + data
 
     start = [(b'H\x03', b'\0' + hello),
              (request(b'P', 1, sql), ok(1, a + meta)),
@@ -97,6 +100,59 @@ def shared_cases():
     yield 'eof', start + [(fetch, None)]
     yield 'success', start + [(fetch, ok(5, row)), (request(b'R', 6, b), ok(6)),
                               (request(b'X', 7, ca), ok(7)), (request(b'C', 8), ok(8))]
+
+
+def block_cases():
+    hello = b'\x06' + u32(31) + u64(1) + b'\x01\0' + bytes(16)
+    for bad in (hello[:-1], b'\x05' + hello[1:], b'\x06' + u32(15) + hello[5:],
+                b'\x06' + u32(63) + hello[5:]):
+        yield 'hello', [(b'H\x06', b'\0' + bad)]
+
+    query, cursor, block = (u64(2**32 + i) for i in range(2, 5))
+    meta = b'\x01' + u32(1) + b'\x01N' + u32(1) + b'\x01K' + u32(0)
+    start = [(b'H\x06', b'\0' + hello),
+             (request(b'P', 1, b'select :k as n from dual'), ok(1, query + meta))]
+    number = b'\x01' + u64(7)
+    execute = request(b'E', 2, query + u32(1) + number)
+    for bad in (cursor, b'\x02' + cursor, b'\x01' + query, b'\x01' + u64(0)):
+        yield 'cursor', start + [(execute, ok(2, bad))]
+    start.append((execute, ok(2, b'\x01' + cursor)))
+    prepare = request(b'P', 3, b'begin dbms_output.put_line(:s); dbms_output.get_line(:s,:n); end;')
+    names = b'\x05' + u32(0) + u32(2) + b'\x01S\x01N'
+    directions = b'\x03' + u32(32767) + b'\x02' + u32(0)
+    meta = names + directions
+    for bad in (u64(0), query, cursor):
+        yield 'plan', start + [(prepare, ok(3, bad + meta))]
+    for bad in (meta[:-1], meta + b'!', b'\x06' + meta[1:],
+                names[:-1] + b'S' + directions, names + b'\x04' + directions[1:],
+                names + directions[:-4] + u32(4000),
+                b'\x05' + u32(1) + b'\x01N' + meta[5:]):
+        yield 'meta', start + [(prepare, ok(3, block + bad))]
+    start.append((prepare, ok(3, block + meta)))
+
+    def text(value):
+        return b'\x02' + u32(len(value)) + value
+
+    args = block + u32(2) + b'\x03' + text(b'x') + u32(4) + b'\x02' + u32(4)
+    header = b'\x03' + u32(2)
+    zero = b'\x01' + u64(0)
+    start.append((request(b'E', 4, args), ok(4, header + text(b'x') + zero)))
+    execute = request(b'E', 5, args)
+    first = header + text(b'new')
+    valid = first + zero
+    for bad in (b'\x01' + valid[1:], b'\x03' + u32(1) + text(b'new'),
+                header + number + zero, header + text(b'12345') + zero,
+                header + text(b'a\0b') + zero, header + text(b'\xed\xa0\x80') + zero,
+                header + b'\x02' + u32(0xffffffff), first + b'\x03', first + text(b'1'),
+                first + b'\x01' + u64(2**32), valid[:-1], valid + b'!'):
+        yield 'bad-frame', start + [(execute, ok(5, bad))]
+    for response in (ok(4, valid), b'\x01' + u64(5) + b'ORU-10028\0'):
+        yield 'bad-frame', start + [(execute, response)]
+    yield 'eof', start + [(execute, None)]
+    yield 'oru', start + [(execute, b'\x01' + u64(5) + b'ORU-10028'),
+                          (request(b'F', 6, cursor + u32(1)), ok(6, u32(1) + number)),
+                          (request(b'R', 7, block), ok(7)), (request(b'R', 8, query), ok(8)),
+                          (request(b'C', 9), ok(9))]
 
 
 def serve_shared(listener, name, steps):
@@ -128,11 +184,12 @@ def run():
         listener.settimeout(25)
         env = dict(os.environ, ALTORA_OCI_TEST_PORT=str(listener.getsockname()[1]))
         names = [name for name, _, _ in cases()] + ['v3-' + name for name, _ in shared_cases()]
+        names += ['v6-' + name for name, _ in block_cases()]
         with subprocess.Popen(['wine', exe, *names], env=env, cwd=tmp) as child:
             try:
                 for _, meta, rows in cases():
                     serve(listener, meta, rows)
-                for name, steps in shared_cases():
+                for name, steps in chain(shared_cases(), block_cases()):
                     serve_shared(listener, name, steps)
                 assert child.wait(10) == 0
             finally:
