@@ -223,8 +223,7 @@ impl<'a> Parser<'a> {
         self.expect(Token::End)?;
         Ok(TablePlan {
             table,
-            columns,
-            column_types,
+            result: crate::result::ResultColumns::new(columns, column_types),
             projection,
             params: std::mem::take(&mut self.params),
             filter,

@@ -898,3 +898,37 @@ fn v2_rejects_incomplete_or_mixed_metadata_before_writing() {
         assert!(bytes.is_empty());
     }
 }
+
+#[test]
+fn result_tags_are_invalid_in_create_and_put_in_both_wal_versions() {
+    for wal in [WalVersion::V1, WalVersion::V2] {
+        let mut ddl = create();
+        if wal == WalVersion::V2 {
+            ddl.changes.push(BindSchema {
+                object_id: 1,
+                schema_id: 1,
+            });
+        }
+        let mut definition = vec![];
+        let next = encode_group(wal, START, &ddl, &mut definition).unwrap();
+        assert_eq!(decode_group(wal, START, &definition), Ok((ddl, next)));
+        let mut data = vec![];
+        let insert = put(vec![Value::Number(42)]);
+        let end = encode_group(wal, next, &insert, &mut data).unwrap();
+        assert_eq!(decode_group(wal, next, &data), Ok((insert, end)));
+        for tag in [3, 4] {
+            // CREATE содержит один столбец N. В v2 за ним следует BIND_SCHEMA.
+            let mut bad = definition.clone();
+            assert_eq!(bad[52], 1);
+            bad[52] = tag;
+            repair_record(&mut bad[..56]);
+            repair_group(&mut bad, if wal == WalVersion::V2 { 56 } else { 0 });
+            assert_eq!(decode_group(wal, START, &bad), Err(INVALID));
+            let mut bad = data.clone();
+            assert_eq!(bad[48 + 57], 1);
+            bad[48 + 57] = tag;
+            repair_group(&mut bad, 48);
+            assert_eq!(decode_group(wal, next, &bad), Err(INVALID));
+        }
+    }
+}

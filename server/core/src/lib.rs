@@ -15,6 +15,7 @@ mod execution;
 mod explain;
 mod journal;
 mod parser;
+mod result;
 mod rows;
 mod select;
 mod session;
@@ -38,6 +39,7 @@ pub use parser::{
     output::{BindDirection, BlockError, OutputBind, OutputParam, OutputPlan},
     prepare,
 };
+pub use result::{Descriptor, Nullability, ResultType, ResultValue};
 pub use rows::{RowId, RowSnapshot};
 pub use session::{
     CursorId, Database, DatabaseId, Description, Instance, InstanceId, OpenError, Outcome, Session,
@@ -60,7 +62,7 @@ impl Error {
 const OVERFLOW: Error = Error("NUMERIC_OVERFLOW");
 const TYPE_MISMATCH: Error = Error("TYPE_MISMATCH");
 
-/// Тип результата. Ширина VARCHAR2 задаётся в байтах UTF-8.
+/// Тип таблицы, параметра или совместимого результата. Ширина VARCHAR2 задаётся в байтах UTF-8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnType {
     Number,
@@ -205,8 +207,7 @@ impl Branch {
 
 /// План запроса. У каждой ветви свой источник данных.
 pub struct Statement {
-    columns: Vec<String>,
-    column_types: Vec<ColumnType>,
+    result: result::ResultColumns,
     params: Vec<String>,
     bind_types: Vec<ColumnType>,
     branches: Vec<(catalog::Relation, Branch)>,
@@ -215,12 +216,16 @@ pub struct Statement {
 
 impl Statement {
     pub fn columns(&self) -> &[String] {
-        &self.columns
+        &self.result.names
     }
 
     /// Позиции соответствуют columns(). Размеры учитывают все ветви UNION ALL.
     pub fn column_types(&self) -> &[ColumnType] {
-        &self.column_types
+        &self.result.types
+    }
+
+    pub fn descriptors(&self) -> &[Descriptor] {
+        &self.result.descriptors
     }
 
     /// Имена без двоеточия, в порядке первого появления в запросе.
@@ -230,7 +235,8 @@ impl Statement {
 
     /// Совместимый числовой интерфейс. Для строк используйте execute_typed().
     pub fn execute(&self, values: &[i64]) -> Result<Cursor, Error> {
-        if self.column_types.iter().any(|ty| *ty != ColumnType::Number) {
+        let desc = self.result.describe(self.params())?;
+        if desc.column_types.iter().any(|ty| *ty != ColumnType::Number) {
             return Err(TYPE_MISMATCH);
         }
         self.execute_typed(values).map(Cursor)

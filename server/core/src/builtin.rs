@@ -30,6 +30,7 @@ enum PhysicalBranch<'a> {
 }
 
 pub(crate) struct BuiltinPlan<'a> {
+    result: &'a crate::result::ResultColumns,
     params: usize,
     branches: Vec<PhysicalBranch<'a>>,
     union: Option<Node<usize>>,
@@ -57,6 +58,7 @@ impl Statement {
             })
             .collect::<Vec<_>>();
         BuiltinPlan {
+            result: &self.result,
             params: self.params.len(),
             union: (branches.len() > 1).then(|| Node::new(branches.len(), estimate)),
             branches,
@@ -72,6 +74,13 @@ impl BuiltinPlan<'_> {
         mut remaining: usize,
         execution: &Execution<'_>,
     ) -> Result<TypedCursor, Error> {
+        let desc = self.result.describe(&[])?;
+        for branch in &self.branches {
+            desc.check_width(match branch {
+                PhysicalBranch::Project { project, .. } => project.op.len(),
+                PhysicalBranch::MetadataCount(_) => 1,
+            })?;
+        }
         let values = inputs.numbers;
         if values.len() != self.params {
             return Err(Error("BIND_COUNT"));
@@ -135,6 +144,7 @@ impl BuiltinPlan<'_> {
                 stats.rows += rows.len() - before;
             }
         }
+        desc.check_rows(&rows)?;
         if let Some(sort) = &mut self.sort {
             sort.sort(&mut rows, execution)?;
         }

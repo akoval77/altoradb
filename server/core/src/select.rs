@@ -2,8 +2,8 @@
 //! EXECUTE закрепляет версии результата, FETCH копирует только запрошенную порцию.
 use crate::parser::select::Comparison;
 use crate::{
-    evaluate, execution::BATCH, rows::PinnedRow, table_catalog::ReadView, Checkpoint, ColumnType,
-    Description, Error, Execution, Expression, Order, RowSnapshot, Statement, Table, Value,
+    evaluate, execution::BATCH, rows::PinnedRow, table_catalog::ReadView, Checkpoint, Description,
+    Error, Execution, Expression, Order, RowSnapshot, Statement, Table, Value,
 };
 use crate::{explain::Node, rows::Rows, AccessPath, Operation, PlanNode, Session};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
@@ -21,19 +21,15 @@ pub(crate) enum Plan {
 }
 
 impl Plan {
-    pub(crate) fn describe(&self) -> Description<'_> {
+    pub(crate) fn describe(&self) -> Result<Description<'_>, Error> {
         match self {
-            Self::Builtin(p) => Description {
-                columns: p.columns(),
-                column_types: p.column_types(),
-                params: p.params(),
-            },
+            Self::Builtin(p) => p.result.describe(p.params()),
             Self::Table(p) => p.describe(),
-            Self::Join(p) => Description {
-                columns: &p.columns,
-                column_types: &p.column_types,
-                params: &[],
-            },
+            Self::Join(p) => {
+                let desc = p.result.describe(&[])?;
+                desc.check_width(p.projection.len())?;
+                Ok(desc)
+            }
             Self::Dictionary(p) => p.describe(),
         }
     }
@@ -41,8 +37,7 @@ impl Plan {
 
 pub(crate) struct TablePlan<T = Arc<Table>> {
     pub table: T,
-    pub columns: Vec<String>,
-    pub column_types: Vec<ColumnType>,
+    pub result: crate::result::ResultColumns,
     pub params: Vec<String>,
     pub projection: Vec<usize>,
     pub filter: Option<Filter>,
@@ -109,6 +104,10 @@ pub(crate) struct TableCursor {
 }
 
 impl TableCursor {
+    pub(crate) fn width(&self) -> usize {
+        self.projection.len()
+    }
+
     pub(crate) fn fetch(&mut self, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
         crate::check_fetch_limit(limit)?;
         let end = (self.offset + limit).min(self.rows.len());
@@ -134,12 +133,10 @@ pub(crate) struct PhysicalTable<'a> {
 }
 
 impl<T> TablePlan<T> {
-    fn describe(&self) -> Description<'_> {
-        Description {
-            columns: &self.columns,
-            column_types: &self.column_types,
-            params: &self.params,
-        }
+    fn describe(&self) -> Result<Description<'_>, Error> {
+        let desc = self.result.describe(&self.params)?;
+        desc.check_width(self.projection.len())?;
+        Ok(desc)
     }
 
     fn bind(&self, values: &[i64]) -> Result<Option<Value>, Error> {

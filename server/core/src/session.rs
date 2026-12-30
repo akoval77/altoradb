@@ -2,9 +2,11 @@
 use crate::{
     builtin::Inputs,
     parser::{self, StatementPlan},
+    result::{convert, ResultRows},
     select::{join::JoinCursor, Plan, TableCursor},
     storage, AccessPath, Checkpoint, ColumnType, DbmsOutput, Error, Execution, JoinOptions,
-    OutputBind, OutputParam, PrincipalId, Privilege, SchemaId, TypedCursor, Value, TYPE_MISMATCH,
+    OutputBind, OutputParam, PrincipalId, Privilege, ResultValue, SchemaId, TypedCursor, Value,
+    TYPE_MISMATCH,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,6 +205,7 @@ impl Instance {
 pub struct Description<'a> {
     pub columns: &'a [String],
     pub column_types: &'a [ColumnType],
+    pub descriptors: &'a [crate::Descriptor],
     pub params: &'a [String],
 }
 
@@ -231,18 +234,42 @@ enum ResultCursor {
 }
 
 impl ResultCursor {
-    fn fetch(&mut self, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
+    fn fetch(&mut self, desc: &Description<'_>, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
         match self {
-            ResultCursor::Materialized(cursor) => cursor.fetch(limit),
-            ResultCursor::Table(cursor) => cursor.fetch(limit),
-            ResultCursor::Join(cursor) => cursor.fetch(limit),
+            ResultCursor::Materialized(cursor) => {
+                crate::check_fetch_limit(limit)?;
+                desc.check_rows(&cursor.rows.as_slice()[..limit.min(cursor.rows.len())])?;
+                cursor.fetch(limit)
+            }
+            ResultCursor::Table(cursor) => {
+                desc.check_width(cursor.width())?;
+                cursor.fetch(limit)
+            }
+            ResultCursor::Join(cursor) => {
+                desc.check_width(cursor.width())?;
+                cursor.fetch(limit)
+            }
         }
     }
 }
 
+enum RunCursor {
+    Legacy(ResultCursor),
+    Extended(ResultRows),
+    // Таблицы, JOIN и словарь сохраняют прежний резерв проекции.
+    Converted(ResultCursor),
+}
+
+#[derive(Clone, Copy)]
+enum SelectMode {
+    Legacy,
+    Extended,
+    Analyze(AccessPath, JoinOptions),
+}
+
 struct Run {
     id: CursorId,
-    cursor: ResultCursor,
+    cursor: RunCursor,
     bytes: usize,
 }
 
@@ -273,18 +300,19 @@ impl StatementPlan {
         }
     }
 
-    fn describe(&self) -> Description<'_> {
+    fn describe(&self) -> Result<Description<'_>, Error> {
         let params = match self {
             Self::Select(plan) => return plan.describe(),
             Self::Insert(_, plan) => &plan.params,
             Self::Change(plan) => plan.params(),
             Self::Output(plan) => &plan.names,
         };
-        Description {
+        Ok(Description {
             columns: &[],
             column_types: &[],
+            descriptors: &[],
             params,
-        }
+        })
     }
 }
 
@@ -445,6 +473,7 @@ impl Session {
             return Err(Error("STATEMENT_LIMIT"));
         }
         let plan = prepare(self)?;
+        plan.describe()?;
         let kind = plan.kind();
         let id = StatementId(next_id(&LAST_ID)?);
         self.prepared.push(Prepared {
@@ -495,18 +524,18 @@ impl Session {
         let (table, action) = match plan {
             StatementPlan::Select(Plan::Join(query)) => {
                 self.tables().check_pair(self, &query.tables)?;
-                return Ok(plan.describe());
+                return plan.describe();
             }
             StatementPlan::Select(Plan::Table(query)) => (query.table.as_ref(), Privilege::Select),
             StatementPlan::Insert(table, _) => (table.as_ref(), Privilege::Insert),
             StatementPlan::Change(change) => change.target(),
             StatementPlan::Select(Plan::Builtin(_) | Plan::Dictionary(_))
-            | StatementPlan::Output(_) => return Ok(plan.describe()),
+            | StatementPlan::Output(_) => return plan.describe(),
         };
         if !self.has_privilege(table, action)? {
             return Err(Error("ACCESS_DENIED"));
         }
-        Ok(plan.describe())
+        plan.describe()
     }
 
     /// Для блока возвращает слоты в порядке describe().params, для SQL — None.
@@ -559,41 +588,9 @@ impl Session {
         let index = self.begin_execute(id)?;
         execution.check(Checkpoint::Begin)?;
         match &self.prepared[index].plan {
-            StatementPlan::Select(select) => {
-                if self.describe(id)?.params.len() != values.len() {
-                    return Err(Error("BIND_COUNT"));
-                }
-                let types = match select {
-                    Plan::Builtin(statement) => statement.bind_types.as_slice(),
-                    _ => &[],
-                };
-                let mut numbers = vec![0; values.len()];
-                for (i, value) in values.iter().enumerate() {
-                    match (types.get(i).copied().unwrap_or(ColumnType::Number), value) {
-                        (ColumnType::Number, Value::Number(n)) => numbers[i] = *n,
-                        (ColumnType::Varchar2(_), Value::Null) => (),
-                        (ColumnType::Varchar2(width), Value::Text(s)) => {
-                            if s.len() > width {
-                                return Err(Error("STRING_LENGTH"));
-                            }
-                            if s.contains('\0') {
-                                return Err(Error("BAD_ENCODING"));
-                            }
-                        }
-                        _ => return Err(TYPE_MISMATCH),
-                    }
-                }
-                self.run_select(
-                    index,
-                    Inputs {
-                        numbers: &numbers,
-                        typed: values,
-                    },
-                    None,
-                    execution,
-                )
-                .map(|(cursor, _)| Outcome::Cursor(cursor))
-            }
+            StatementPlan::Select(_) => self
+                .bound_select(index, values, SelectMode::Legacy, execution)
+                .map(Outcome::Cursor),
             StatementPlan::Insert(table, insert) => {
                 self.write_rows(
                     crate::table_catalog::Target::Plan(table),
@@ -610,6 +607,70 @@ impl Session {
         }
     }
 
+    /// Открывает SELECT для чтения через fetch_result. Привязки остаются Value.
+    pub fn execute_result(&mut self, id: StatementId, values: &[Value]) -> Result<CursorId, Error> {
+        self.execute_result_with(id, values, &Execution::default())
+    }
+
+    /// Как execute_result, с проверкой отмены до публикации курсора.
+    pub fn execute_result_with(
+        &mut self,
+        id: StatementId,
+        values: &[Value],
+        execution: &Execution<'_>,
+    ) -> Result<CursorId, Error> {
+        let index = self.begin_execute(id)?;
+        execution.check(Checkpoint::Begin)?;
+        self.bound_select(index, values, SelectMode::Extended, execution)
+    }
+
+    fn bound_select(
+        &mut self,
+        index: usize,
+        values: &[Value],
+        mode: SelectMode,
+        execution: &Execution<'_>,
+    ) -> Result<CursorId, Error> {
+        let prepared = &self.prepared[index];
+        let StatementPlan::Select(select) = &prepared.plan else {
+            return Err(Error("NOT_SELECT"));
+        };
+        let id = prepared.id;
+        if self.describe(id)?.params.len() != values.len() {
+            return Err(Error("BIND_COUNT"));
+        }
+        let types = match select {
+            Plan::Builtin(statement) => statement.bind_types.as_slice(),
+            _ => &[],
+        };
+        let mut numbers = vec![0; values.len()];
+        for (i, value) in values.iter().enumerate() {
+            match (types.get(i).copied().unwrap_or(ColumnType::Number), value) {
+                (ColumnType::Number, Value::Number(n)) => numbers[i] = *n,
+                (ColumnType::Varchar2(_), Value::Null) => (),
+                (ColumnType::Varchar2(width), Value::Text(s)) => {
+                    if s.len() > width {
+                        return Err(Error("STRING_LENGTH"));
+                    }
+                    if s.contains('\0') {
+                        return Err(Error("BAD_ENCODING"));
+                    }
+                }
+                _ => return Err(TYPE_MISMATCH),
+            }
+        }
+        self.run_select(
+            index,
+            Inputs {
+                numbers: &numbers,
+                typed: values,
+            },
+            mode,
+            execution,
+        )
+        .map(|(cursor, _)| cursor)
+    }
+
     /// Ошибка привязки или вычисления оставляет план для повтора, но закрывает курсор.
     pub fn execute(&mut self, id: StatementId, values: &[i64]) -> Result<CursorId, Error> {
         self.execute_with(id, values, &Execution::default())
@@ -624,7 +685,7 @@ impl Session {
     ) -> Result<CursorId, Error> {
         let index = self.begin_execute(id)?;
         execution.check(Checkpoint::Begin)?;
-        self.run_select(index, values.into(), None, execution)
+        self.run_select(index, values.into(), SelectMode::Legacy, execution)
             .map(|(cursor, _)| cursor)
     }
 
@@ -649,7 +710,7 @@ impl Session {
         self.run_select(
             index,
             values.into(),
-            Some((access, JoinOptions::default())),
+            SelectMode::Analyze(access, JoinOptions::default()),
             &Execution::default(),
         )
     }
@@ -671,7 +732,7 @@ impl Session {
         self.run_select(
             index,
             values.into(),
-            Some((AccessPath::Auto, options)),
+            SelectMode::Analyze(AccessPath::Auto, options),
             &Execution::default(),
         )
     }
@@ -690,13 +751,28 @@ impl Session {
         &mut self,
         index: usize,
         inputs: Inputs<'_>,
-        analyze: Option<(AccessPath, JoinOptions)>,
+        mode: SelectMode,
         execution: &Execution<'_>,
     ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
         let StatementPlan::Select(select) = &self.prepared[index].plan else {
             return Err(Error("NOT_SELECT"));
         };
-        let (cursor, bytes, report) = self.select_result(select, inputs, analyze, execution)?;
+        let analyze = match mode {
+            SelectMode::Analyze(access, options) => Some((access, options)),
+            _ => None,
+        };
+        let remaining = self.result_budget();
+        let (cursor, bytes, report) =
+            self.select_result(select, inputs, analyze, remaining, execution)?;
+        let (cursor, bytes) = match (mode, select, cursor) {
+            (SelectMode::Extended, Plan::Builtin(_), ResultCursor::Materialized(cursor)) => {
+                let rows = cursor.rows.map(convert).collect();
+                let (rows, bytes) = ResultRows::open(rows, &select.describe()?, remaining)?;
+                (RunCursor::Extended(rows), bytes)
+            }
+            (SelectMode::Extended, _, cursor) => (RunCursor::Converted(cursor), bytes),
+            (_, _, cursor) => (RunCursor::Legacy(cursor), bytes),
+        };
         execution.check(Checkpoint::Publish)?;
         let id = CursorId(next_id(&LAST_ID)?);
         self.prepared[index].cursor = Some(Run { id, cursor, bytes });
@@ -711,8 +787,9 @@ impl Session {
         values: &[i64],
         execution: &Execution<'_>,
     ) -> Result<Vec<Value>, Error> {
-        let (mut cursor, _, _) = self.select_result(select, values.into(), None, execution)?;
-        let mut rows = cursor.fetch(2)?.into_iter();
+        let (mut cursor, _, _) =
+            self.select_result(select, values.into(), None, self.result_budget(), execution)?;
+        let mut rows = cursor.fetch(&select.describe()?, 2)?.into_iter();
         let row = rows.next().ok_or(Error("NO_DATA_FOUND"))?;
         if rows.next().is_some() {
             return Err(Error("TOO_MANY_ROWS"));
@@ -720,20 +797,25 @@ impl Session {
         Ok(row)
     }
 
-    fn select_result(
-        &self,
-        select: &Plan,
-        inputs: Inputs<'_>,
-        analyze: Option<(AccessPath, JoinOptions)>,
-        execution: &Execution<'_>,
-    ) -> Result<(ResultCursor, usize, Vec<crate::PlanNode>), Error> {
+    fn result_budget(&self) -> usize {
         let used: usize = self
             .prepared
             .iter()
             .filter_map(|p| p.cursor.as_ref())
             .map(|r| r.bytes)
             .sum();
-        let remaining = MAX_RESULTS - used;
+        MAX_RESULTS - used
+    }
+
+    fn select_result(
+        &self,
+        select: &Plan,
+        inputs: Inputs<'_>,
+        analyze: Option<(AccessPath, JoinOptions)>,
+        remaining: usize,
+        execution: &Execution<'_>,
+    ) -> Result<(ResultCursor, usize, Vec<crate::PlanNode>), Error> {
+        let desc = select.describe()?;
         let values = inputs.numbers;
         let mut report = Vec::new();
         let (cursor, bytes) = match select {
@@ -761,6 +843,7 @@ impl Session {
             Plan::Dictionary(query) => {
                 let mut plan = query.dictionary(self, execution)?;
                 let (cursor, bytes) = plan.execute(values, remaining, execution)?;
+                desc.check_rows(cursor.rows.as_slice())?;
                 if analyze.is_some() {
                     report = plan.report();
                 }
@@ -795,14 +878,40 @@ impl Session {
         Ok((cursor, bytes, report))
     }
 
-    pub fn fetch(&mut self, id: CursorId, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
-        let run = self
+    fn active_cursor(&mut self, id: CursorId) -> Result<(Description<'_>, &mut RunCursor), Error> {
+        let (plan, run) = self
             .prepared
             .iter_mut()
-            .filter_map(|p| p.cursor.as_mut())
-            .find(|r| r.id == id)
+            .filter_map(|p| Some((&p.plan, p.cursor.as_mut()?)))
+            .find(|(_, run)| run.id == id)
             .ok_or(NO_CURSOR)?;
-        run.cursor.fetch(limit)
+        Ok((plan.describe()?, &mut run.cursor))
+    }
+
+    pub fn fetch(&mut self, id: CursorId, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
+        let (desc, cursor) = self.active_cursor(id)?;
+        let RunCursor::Legacy(cursor) = cursor else {
+            return Err(TYPE_MISMATCH);
+        };
+        cursor.fetch(&desc, limit)
+    }
+
+    /// Читает только запуски execute_result. Ошибка не сдвигает курсор.
+    pub fn fetch_result(
+        &mut self,
+        id: CursorId,
+        limit: usize,
+    ) -> Result<Vec<Vec<ResultValue>>, Error> {
+        let (desc, cursor) = self.active_cursor(id)?;
+        match cursor {
+            RunCursor::Legacy(_) => Err(TYPE_MISMATCH),
+            RunCursor::Extended(rows) => rows.fetch(&desc, limit),
+            RunCursor::Converted(cursor) => Ok(cursor
+                .fetch(&desc, limit)?
+                .into_iter()
+                .map(convert)
+                .collect()),
+        }
     }
 
     /// Возвращает true только для текущего курсора. План остаётся доступным.
@@ -985,6 +1094,58 @@ mod tests {
                 execute(4999, bytes - 1).err().unwrap().code(),
                 "RESULT_LIMIT"
             );
+        }
+    }
+
+    #[test]
+    fn malformed_plan_does_not_publish_or_advance_a_neighbor() {
+        fn resize<T: Clone>(values: &mut Vec<T>, grow: bool) {
+            if grow {
+                values.push(values[0].clone());
+            } else {
+                values.pop();
+            }
+        }
+
+        let instance = Instance::new(Database::new().unwrap()).unwrap();
+        for grow in [false, true] {
+            for field in 0..4 {
+                let mut s = instance.open_session().unwrap();
+                let id = s
+                    .prepare("select 1/0 from dual union all select 2 from dual")
+                    .unwrap();
+                let other = s.prepare_additional("select 3 from dual").unwrap();
+                let neighbor = s.execute(other, &[]).unwrap();
+                let StatementPlan::Select(Plan::Builtin(plan)) = &mut s.prepared[0].plan else {
+                    panic!()
+                };
+                match field {
+                    0 => resize(&mut plan.result.names, grow),
+                    1 => resize(&mut plan.result.types, grow),
+                    2 => resize(&mut plan.result.descriptors, grow),
+                    _ => {
+                        let crate::Branch::Project(items) = &mut plan.branches[1].1 else {
+                            panic!()
+                        };
+                        if grow {
+                            items.push(crate::Projection::Text("x".into()));
+                        } else {
+                            items.pop();
+                        }
+                    }
+                }
+                if field < 3 {
+                    assert_eq!(s.describe(id).unwrap_err().code(), "INVALID_PLAN");
+                }
+                // До вычисления даже первой ячейки (иначе DIVISION_BY_ZERO).
+                assert_eq!(
+                    s.execute_result(id, &[]).unwrap_err().code(),
+                    "INVALID_PLAN"
+                );
+                assert_eq!(s.execute(id, &[]).unwrap_err().code(), "INVALID_PLAN");
+                assert!(s.current_cursor(id).is_none());
+                assert_eq!(s.fetch(neighbor, 1).unwrap(), [[Number(3)]]);
+            }
         }
     }
 
