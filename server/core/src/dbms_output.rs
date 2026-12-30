@@ -1,13 +1,13 @@
 use crate::Error;
 use std::collections::VecDeque;
 
-const LINE_LIMIT: usize = 32_767;
+pub(crate) const LINE_LIMIT: usize = 32_767;
 const DEFAULT_BUFFER: usize = 20_000;
-const SESSION_BYTES: usize = 2 << 20;
+pub(crate) const SESSION_BYTES: usize = 2 << 20;
 const SESSION_LINES: usize = 65_536;
 
 /// Состояние пакета SYS.DBMS_OUTPUT одной сессии. По умолчанию вывод отключён.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DbmsOutput {
     limit: Option<usize>,
     partial: String,
@@ -74,6 +74,11 @@ impl DbmsOutput {
             self.queued_bytes = bytes;
         }
         Ok(())
+    }
+
+    /// Просмотр без перехода в режим чтения и извлечения первой строки.
+    pub(crate) fn next_line_bytes(&self) -> usize {
+        self.lines.front().map_or(0, String::len)
     }
 
     /// Возвращает текст и статус 0 для любой готовой строки, включая пустую.

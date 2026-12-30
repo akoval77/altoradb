@@ -6,6 +6,7 @@ use super::{
 pub(super) mod ddl;
 pub(super) mod dml;
 pub(super) mod insert;
+pub(super) mod output;
 pub(super) mod select;
 pub(super) mod tx;
 
@@ -19,6 +20,7 @@ enum Token<'a> {
     Text(&'a str),
     Bind(&'a str),
     Comparison(select::Comparison),
+    Named,
     Symbol(u8),
     End,
 }
@@ -90,6 +92,7 @@ fn scan(input: &str, comparisons: bool) -> Result<(Token<'_>, &str), Error> {
             let (name, rest) = identifier(&input[1..], false)?;
             Ok((Token::Bind(name), rest))
         }
+        b'=' if comparisons && input.starts_with("=>") => Ok((Token::Named, &input[2..])),
         b'=' | b'<' | b'>' | b'!' if comparisons => select::comparison(input),
         b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b',' | b';' | b'.' => {
             Ok((Token::Symbol(first), &input[1..]))
