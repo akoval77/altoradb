@@ -6,7 +6,7 @@ use std::sync::Arc;
 // Счётчик выдаёт уникальные номера, но не публикует состояние объектов.
 static LAST_ID: AtomicU64 = AtomicU64::new(0);
 
-fn next_id(counter: &AtomicU64) -> Result<u64, Error> {
+pub(super) fn next_id(counter: &AtomicU64) -> Result<u64, Error> {
     counter
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .map(|previous| previous + 1)
@@ -27,6 +27,7 @@ pub struct CursorId(u64);
 /// База передаётся одному экземпляру по значению.
 pub struct Database {
     id: DatabaseId,
+    tables: crate::table_catalog::TableCatalog,
     #[cfg(test)]
     catalog: fixture::Catalog,
 }
@@ -35,6 +36,7 @@ impl Database {
     pub fn new() -> Result<Self, Error> {
         Ok(Self {
             id: DatabaseId(next_id(&LAST_ID)?),
+            tables: Default::default(),
             #[cfg(test)]
             catalog: fixture::Catalog::default(),
         })
@@ -101,6 +103,10 @@ const NO_STATEMENT: Error = Error("NO_STATEMENT");
 const NO_CURSOR: Error = Error("NO_CURSOR");
 
 impl Session {
+    pub(super) fn tables(&self) -> &crate::table_catalog::TableCatalog {
+        &self.instance.database.tables
+    }
+
     pub fn id(&self) -> SessionId {
         self.id
     }

@@ -3,6 +3,8 @@ use super::{
     Binary, Branch, ColumnType, Error, Expression, Op, Order, Projection, Statement, OVERFLOW,
 };
 
+pub(super) mod ddl;
+
 const SYNTAX: Error = Error("SYNTAX");
 const POSITION: Error = Error("ORDER_POSITION");
 
@@ -98,6 +100,10 @@ struct Parser<'a> {
 
 /// Разбирает один оператор, проверяет его форму и назначает позиции параметров.
 pub fn prepare(sql: &str) -> Result<Statement, Error> {
+    parser(sql)?.query()
+}
+
+fn parser(sql: &str) -> Result<Parser<'_>, Error> {
     if sql.len() > 65_536 {
         return Err(Error("SQL_LENGTH"));
     }
@@ -105,12 +111,11 @@ pub fn prepare(sql: &str) -> Result<Statement, Error> {
         return Err(SYNTAX);
     }
     let (current, rest) = scan(sql)?;
-    Parser {
+    Ok(Parser {
         current,
         rest,
         params: Vec::new(),
-    }
-    .query()
+    })
 }
 
 impl<'a> Parser<'a> {
