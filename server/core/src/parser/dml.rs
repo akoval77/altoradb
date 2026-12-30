@@ -1,6 +1,8 @@
 //! Один UPDATE или DELETE. Позиции параметров общие для SET и WHERE.
 use super::{insert::Scalar, parser, select::Comparison, Token, SYNTAX};
-use crate::{evaluate, ColumnType, Error, Expression, Op, Session, Table, Value, TYPE_MISMATCH};
+use crate::{
+    evaluate, ColumnType, Error, Execution, Expression, Op, Session, Table, Value, TYPE_MISMATCH,
+};
 use std::sync::Arc;
 use Token::{Symbol, Word};
 
@@ -111,10 +113,15 @@ impl Session {
 
     /// Возвращает число подходящих строк, включая присваивания прежнего значения.
     pub fn execute_dml(&mut self, plan: &DmlPlan, values: &[Value]) -> Result<u64, Error> {
-        self.apply_dml(plan, values)
+        self.apply_dml(plan, values, &Execution::default())
     }
 
-    pub(crate) fn apply_dml(&self, plan: &DmlPlan, values: &[Value]) -> Result<u64, Error> {
+    pub(crate) fn apply_dml(
+        &self,
+        plan: &DmlPlan,
+        values: &[Value],
+        execution: &Execution<'_>,
+    ) -> Result<u64, Error> {
         if values.len() != plan.params.len() {
             return Err(Error("BIND_COUNT"));
         }
@@ -132,8 +139,9 @@ impl Session {
         }
         self.write_rows(
             crate::table_catalog::Target::Plan(&plan.table),
+            execution,
             |table, rows, view, next| {
-                rows.change(table, view, next, assignment, |row| {
+                rows.change(table, view, next, assignment, execution, |row| {
                     plan.op.matches(&row[plan.column], &rhs)
                 })
             },

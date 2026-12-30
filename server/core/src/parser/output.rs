@@ -3,7 +3,7 @@
 use super::{insert::Scalar, parser, select::Comparison, Parser, Token, PARAM_LIMIT, SYNTAX};
 use crate::{
     dbms_output::{LINE_LIMIT, SESSION_BYTES, SESSION_LINES},
-    ColumnType, DbmsOutput, Error, Session, SessionId, Value, TYPE_MISMATCH,
+    Checkpoint, ColumnType, DbmsOutput, Error, Execution, Session, SessionId, Value, TYPE_MISMATCH,
 };
 use ColumnType::Number;
 use Token::{Symbol, Word};
@@ -123,6 +123,16 @@ impl Session {
         plan: &OutputPlan,
         binds: &[OutputBind],
     ) -> Result<Vec<Value>, Error> {
+        self.execute_output_with(plan, binds, &Execution::default())
+    }
+
+    pub(crate) fn execute_output_with(
+        &mut self,
+        plan: &OutputPlan,
+        binds: &[OutputBind],
+        execution: &Execution<'_>,
+    ) -> Result<Vec<Value>, Error> {
+        execution.check(Checkpoint::Begin)?;
         if plan.owner() != self.id() {
             return Err(Error("NO_STATEMENT"));
         }
@@ -143,10 +153,25 @@ impl Session {
         match plan.actions.as_slice() {
             [Action::If { .. } | Action::GetLines { .. }] | [_, _, ..] => {
                 let mut staged = output.clone();
-                run(&plan.actions, &mut staged, &mut values, binds, &mut local)?;
+                run(
+                    &plan.actions,
+                    &mut staged,
+                    &mut values,
+                    binds,
+                    &mut local,
+                    execution,
+                )?;
+                execution.check(Checkpoint::Publish)?;
                 *output = staged;
             }
-            _ => run(&plan.actions, output, &mut values, binds, &mut local)?,
+            _ => run(
+                &plan.actions,
+                output,
+                &mut values,
+                binds,
+                &mut local,
+                execution,
+            )?,
         }
         Ok(values
             .into_iter()
@@ -483,8 +508,10 @@ fn run(
     values: &mut [Value],
     binds: &[OutputBind],
     local: &mut Locals,
+    execution: &Execution<'_>,
 ) -> Result<(), Error> {
     for action in actions {
+        execution.check(Checkpoint::Output)?;
         match action {
             Action::Enable(None) => output.enable(),
             Action::Enable(Some(size)) => output.enable_with_size(match resolve(size, values) {
@@ -553,6 +580,7 @@ fn run(
                     values,
                     binds,
                     local,
+                    execution,
                 )?;
             }
         }

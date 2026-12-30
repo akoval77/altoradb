@@ -7,6 +7,7 @@
 mod builtin;
 mod catalog;
 mod dbms_output;
+mod execution;
 mod explain;
 mod parser;
 mod rows;
@@ -17,6 +18,7 @@ mod table_catalog;
 #[cfg(test)]
 mod transaction;
 pub use dbms_output::DbmsOutput;
+pub use execution::{Checkpoint, Execution};
 pub use explain::{Counters, Operation, PlanNode};
 pub use parser::{
     dml::DmlPlan,
@@ -217,7 +219,7 @@ impl Statement {
 
     /// Значения соответствуют params(). Каждый запуск возвращает новый курсор.
     pub fn execute_typed(&self, values: &[i64]) -> Result<TypedCursor, Error> {
-        self.physical().execute(values)
+        self.physical().execute(values, &Execution::default())
     }
 }
 

@@ -1,8 +1,9 @@
 //! Описания физических операторов и счётчики одного запуска.
 use crate::{
+    execution::BATCH,
     parser::{self, StatementPlan},
     select::Plan,
-    Error, Session,
+    Checkpoint, Error, Execution, Session,
 };
 
 /// Операция физического плана. Имя таблицы включает схему.
@@ -94,11 +95,52 @@ impl<T> Node<T> {
 }
 
 impl Node<&crate::Order> {
-    pub(crate) fn sort<T: AsRef<[crate::Value]>>(&mut self, rows: &mut [T]) {
+    pub(crate) fn sort<T: AsRef<[crate::Value]>>(
+        &mut self,
+        rows: &mut Vec<T>,
+        execution: &Execution<'_>,
+    ) -> Result<(), Error> {
         let order = self.op;
         let counters = self.start();
         counters.reads += rows.len();
-        rows.sort_by(|a, b| order.compare(a.as_ref(), b.as_ref()));
+        for chunk in rows.chunks_mut(BATCH) {
+            execution.check(Checkpoint::Sort)?;
+            chunk.sort_by(|a, b| order.compare(a.as_ref(), b.as_ref()));
+        }
+
+        // Слияние перемещает строки без копирования значений. При равенстве
+        // выбираем левую часть, сохраняя порядок сканирования или UNION ALL.
+        let mut width = BATCH;
+        let mut merged = Vec::new();
+        let mut left = Vec::new();
+        while width < rows.len() {
+            merged.reserve(rows.len());
+            {
+                let mut input = rows.drain(..);
+                while !input.as_slice().is_empty() {
+                    left.extend(input.by_ref().take(width));
+                    let mut a = left.drain(..).peekable();
+                    let mut b = input.by_ref().take(width).peekable();
+                    loop {
+                        let next = match (a.peek(), b.peek()) {
+                            (Some(x), Some(y)) if order.compare(x.as_ref(), y.as_ref()).is_gt() => {
+                                b.next()
+                            }
+                            (Some(_), _) => a.next(),
+                            _ => b.next(),
+                        };
+                        let Some(row) = next else { break };
+                        merged.push(row);
+                        if merged.len() % BATCH == 0 {
+                            execution.check(Checkpoint::Merge)?;
+                        }
+                    }
+                }
+            }
+            std::mem::swap(rows, &mut merged);
+            width *= 2;
+        }
         counters.rows += rows.len();
+        Ok(())
     }
 }
