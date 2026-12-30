@@ -2,7 +2,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include "sql-test.h"
-#include "local-blocks.h"
+#include "block-map-test.h"
 
 static int rejected(Api a,Sql q,P stmt,P err,const char *sql,const char *expected) {
     EXPECT(q.prepare(stmt,err,(const unsigned char *)sql,strlen(sql),1,0)==-1);
@@ -49,9 +49,9 @@ int wmain(int argc,wchar_t **argv) {
                 EXPECT(!rejected(a,q,stmt,h.error,(const char *)sql,cases[i]));
             }
         } else {
-            const WCHAR *name=L"Local\\AltoraBlock0123456789abcdefabcdef0123456789";
-            HANDLE section=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,sizeof(LocalBlocks),name);
-            EXPECT(section && GetLastError()!=ERROR_ALREADY_EXISTS);
+            WCHAR name[TEST_MAP_CHARS];
+            HANDLE section=create_test_map(name);
+            EXPECT(section);
             LocalBlocks *map=MapViewOfFile(section,FILE_MAP_ALL_ACCESS,0,0,sizeof(*map));
             EXPECT(map && SetEnvironmentVariableW(L"ALTORA_OCI_BLOCK_MAP",name));
             map->magic=BLOCK_MAGIC;
