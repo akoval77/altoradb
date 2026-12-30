@@ -15,6 +15,7 @@ pub(crate) use dictionary::View;
 
 pub(crate) enum Plan {
     Builtin(Statement),
+    Dual(crate::result::dual::Dual),
     Table(TablePlan),
     Join(join::JoinPlan),
     Dictionary(TablePlan<View>),
@@ -23,6 +24,7 @@ pub(crate) enum Plan {
 impl Plan {
     pub(crate) fn describe(&self) -> Result<Description<'_>, Error> {
         match self {
+            Self::Dual(_) => Err(crate::TYPE_MISMATCH),
             Self::Builtin(p) => p.result.describe(p.params()),
             Self::Table(p) => p.describe(),
             Self::Join(p) => {

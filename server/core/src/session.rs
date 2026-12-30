@@ -2,7 +2,7 @@
 use crate::{
     builtin::Inputs,
     parser::{self, StatementPlan},
-    result::{convert, ResultRows},
+    result::{convert, ResultDescription, ResultRows},
     select::{join::JoinCursor, Plan, TableCursor},
     storage, AccessPath, Checkpoint, ColumnType, DbmsOutput, Error, Execution, JoinOptions,
     OutputBind, OutputParam, PrincipalId, Privilege, ResultValue, SchemaId, TypedCursor, Value,
@@ -291,6 +291,13 @@ pub enum Outcome {
 }
 
 impl StatementPlan {
+    fn describe_result(&self) -> Result<ResultDescription<'_>, Error> {
+        match self {
+            Self::Select(Plan::Dual(plan)) => plan.describe(),
+            _ => self.describe().map(Into::into),
+        }
+    }
+
     fn kind(&self) -> StatementKind {
         match self {
             Self::Select(_) => StatementKind::Select,
@@ -449,6 +456,11 @@ impl Session {
         self.add_plan(|session| parser::statement(session, sql, true))
     }
 
+    /// Добавляет проекции v7. Для них нужны describe_result, execute_result и fetch_result.
+    pub fn prepare_v7(&mut self, sql: &str) -> Result<(StatementId, StatementKind), Error> {
+        self.add_plan(|session| parser::dual::prepare(session, sql))
+    }
+
     /// Как prepare, но ограничивает запрос встроенными источниками для TCP v1–3.
     pub fn prepare_builtin(&mut self, sql: &str) -> Result<StatementId, Error> {
         self.prepared.clear();
@@ -473,7 +485,7 @@ impl Session {
             return Err(Error("STATEMENT_LIMIT"));
         }
         let plan = prepare(self)?;
-        plan.describe()?;
+        plan.describe_result()?;
         let kind = plan.kind();
         let id = StatementId(next_id(&LAST_ID)?);
         self.prepared.push(Prepared {
@@ -529,13 +541,21 @@ impl Session {
             StatementPlan::Select(Plan::Table(query)) => (query.table.as_ref(), Privilege::Select),
             StatementPlan::Insert(table, _) => (table.as_ref(), Privilege::Insert),
             StatementPlan::Change(change) => change.target(),
-            StatementPlan::Select(Plan::Builtin(_) | Plan::Dictionary(_))
+            StatementPlan::Select(Plan::Builtin(_) | Plan::Dual(_) | Plan::Dictionary(_))
             | StatementPlan::Output(_) => return plan.describe(),
         };
         if !self.has_privilege(table, action)? {
             return Err(Error("ACCESS_DENIED"));
         }
         plan.describe()
+    }
+
+    /// Включает прежние проверки доступа для таблиц и соединений.
+    pub fn describe_result(&self, id: StatementId) -> Result<ResultDescription<'_>, Error> {
+        match self.registered_plan(id)? {
+            StatementPlan::Select(Plan::Dual(plan)) => plan.describe(),
+            _ => self.describe(id).map(Into::into),
+        }
     }
 
     /// Для блока возвращает слоты в порядке describe().params, для SQL — None.
@@ -636,11 +656,15 @@ impl Session {
             return Err(Error("NOT_SELECT"));
         };
         let id = prepared.id;
-        if self.describe(id)?.params.len() != values.len() {
+        if matches!(select, Plan::Dual(_)) && !matches!(mode, SelectMode::Extended) {
+            return Err(TYPE_MISMATCH);
+        }
+        if self.describe_result(id)?.params.len() != values.len() {
             return Err(Error("BIND_COUNT"));
         }
         let types = match select {
             Plan::Builtin(statement) => statement.bind_types.as_slice(),
+            Plan::Dual(plan) => &plan.bind_types,
             _ => &[],
         };
         let mut numbers = vec![0; values.len()];
@@ -762,16 +786,28 @@ impl Session {
             _ => None,
         };
         let remaining = self.result_budget();
-        let (cursor, bytes, report) =
-            self.select_result(select, inputs, analyze, remaining, execution)?;
-        let (cursor, bytes) = match (mode, select, cursor) {
-            (SelectMode::Extended, Plan::Builtin(_), ResultCursor::Materialized(cursor)) => {
-                let rows = cursor.rows.map(convert).collect();
-                let (rows, bytes) = ResultRows::open(rows, &select.describe()?, remaining)?;
-                (RunCursor::Extended(rows), bytes)
+        let (cursor, bytes, report) = if let Plan::Dual(plan) = select {
+            if !matches!(mode, SelectMode::Extended) {
+                return Err(TYPE_MISMATCH);
             }
-            (SelectMode::Extended, _, cursor) => (RunCursor::Converted(cursor), bytes),
-            (_, _, cursor) => (RunCursor::Legacy(cursor), bytes),
+            let desc = plan.describe()?;
+            let row = plan.row(inputs, remaining)?;
+            let (rows, bytes) = ResultRows::open(vec![row], &desc, remaining)?;
+            (RunCursor::Extended(rows), bytes, Vec::new())
+        } else {
+            let (cursor, bytes, report) =
+                self.select_result(select, inputs, analyze, remaining, execution)?;
+            let (cursor, bytes) = match (mode, select, cursor) {
+                (SelectMode::Extended, Plan::Builtin(_), ResultCursor::Materialized(cursor)) => {
+                    let rows = cursor.rows.map(convert).collect();
+                    let (rows, bytes) =
+                        ResultRows::open(rows, &select.describe()?.into(), remaining)?;
+                    (RunCursor::Extended(rows), bytes)
+                }
+                (SelectMode::Extended, _, cursor) => (RunCursor::Converted(cursor), bytes),
+                (_, _, cursor) => (RunCursor::Legacy(cursor), bytes),
+            };
+            (cursor, bytes, report)
         };
         execution.check(Checkpoint::Publish)?;
         let id = CursorId(next_id(&LAST_ID)?);
@@ -840,6 +876,7 @@ impl Session {
                 let bytes = result_bytes(&cursor);
                 (ResultCursor::Materialized(cursor), bytes)
             }
+            Plan::Dual(_) => return Err(TYPE_MISMATCH),
             Plan::Dictionary(query) => {
                 let mut plan = query.dictionary(self, execution)?;
                 let (cursor, bytes) = plan.execute(values, remaining, execution)?;
@@ -878,22 +915,22 @@ impl Session {
         Ok((cursor, bytes, report))
     }
 
-    fn active_cursor(&mut self, id: CursorId) -> Result<(Description<'_>, &mut RunCursor), Error> {
+    fn active_cursor(&mut self, id: CursorId) -> Result<(&StatementPlan, &mut RunCursor), Error> {
         let (plan, run) = self
             .prepared
             .iter_mut()
             .filter_map(|p| Some((&p.plan, p.cursor.as_mut()?)))
             .find(|(_, run)| run.id == id)
             .ok_or(NO_CURSOR)?;
-        Ok((plan.describe()?, &mut run.cursor))
+        Ok((plan, &mut run.cursor))
     }
 
     pub fn fetch(&mut self, id: CursorId, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
-        let (desc, cursor) = self.active_cursor(id)?;
+        let (plan, cursor) = self.active_cursor(id)?;
         let RunCursor::Legacy(cursor) = cursor else {
             return Err(TYPE_MISMATCH);
         };
-        cursor.fetch(&desc, limit)
+        cursor.fetch(&plan.describe()?, limit)
     }
 
     /// Читает только запуски execute_result. Ошибка не сдвигает курсор.
@@ -902,12 +939,12 @@ impl Session {
         id: CursorId,
         limit: usize,
     ) -> Result<Vec<Vec<ResultValue>>, Error> {
-        let (desc, cursor) = self.active_cursor(id)?;
+        let (plan, cursor) = self.active_cursor(id)?;
         match cursor {
             RunCursor::Legacy(_) => Err(TYPE_MISMATCH),
-            RunCursor::Extended(rows) => rows.fetch(&desc, limit),
+            RunCursor::Extended(rows) => rows.fetch(&plan.describe_result()?, limit),
             RunCursor::Converted(cursor) => Ok(cursor
-                .fetch(&desc, limit)?
+                .fetch(&plan.describe()?, limit)?
                 .into_iter()
                 .map(convert)
                 .collect()),

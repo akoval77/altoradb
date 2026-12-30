@@ -105,28 +105,7 @@ impl BuiltinPlan<'_> {
                         output.reads += 1;
                         let mut row = Vec::with_capacity(items.len());
                         for item in items {
-                            row.push(match item {
-                                Projection::Number(expr) => {
-                                    Value::Number(evaluate(expr, values, &mut stack)?)
-                                }
-                                Projection::TextParam(slot, _) => match inputs.typed.get(*slot) {
-                                    Some(Value::Null) => Value::Null,
-                                    Some(Value::Text(s)) if s.is_empty() => Value::Null,
-                                    Some(Value::Text(s)) => {
-                                        // UNION ALL может многократно копировать один вход.
-                                        remaining = remaining
-                                            .checked_sub(s.len())
-                                            .ok_or(Error("RESULT_LIMIT"))?;
-                                        Value::Text(s.clone())
-                                    }
-                                    _ => return Err(crate::TYPE_MISMATCH),
-                                },
-                                Projection::Text(text) if text.is_empty() => Value::Null,
-                                Projection::Text(text) => Value::Text(text.clone()),
-                                Projection::Column(column) => {
-                                    Value::Text(column.values[index].into())
-                                }
-                            });
+                            row.push(inputs.project(item, index, &mut stack, &mut remaining)?);
                         }
                         rows.push(row);
                         output.rows += 1;
@@ -176,5 +155,34 @@ impl BuiltinPlan<'_> {
             result.push(sort.into_report(Operation::Sort));
         }
         result
+    }
+}
+
+impl Inputs<'_> {
+    pub(crate) fn project(
+        &self,
+        item: &Projection,
+        index: usize,
+        stack: &mut Vec<i64>,
+        remaining: &mut usize,
+    ) -> Result<Value, Error> {
+        Ok(match item {
+            Projection::Number(expr) => Value::Number(evaluate(expr, self.numbers, stack)?),
+            Projection::TextParam(slot, _) => match self.typed.get(*slot) {
+                Some(Value::Null) => Value::Null,
+                Some(Value::Text(s)) if s.is_empty() => Value::Null,
+                Some(Value::Text(s)) => {
+                    // UNION ALL может многократно копировать один вход.
+                    *remaining = remaining
+                        .checked_sub(s.len())
+                        .ok_or(Error("RESULT_LIMIT"))?;
+                    Value::Text(s.clone())
+                }
+                _ => return Err(crate::TYPE_MISMATCH),
+            },
+            Projection::Text(text) if text.is_empty() => Value::Null,
+            Projection::Text(text) => Value::Text(text.clone()),
+            Projection::Column(column) => Value::Text(column.values[index].into()),
+        })
     }
 }

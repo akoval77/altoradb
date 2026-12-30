@@ -96,6 +96,7 @@ impl Session {
                 vec![node(Operation::Values), node(Operation::Insert(target))]
             }
             StatementPlan::Change(_) | StatementPlan::Output(_) => return Err(Error("SYNTAX")),
+            StatementPlan::Select(Plan::Dual(_)) => return Err(crate::TYPE_MISMATCH),
             StatementPlan::Select(Plan::Builtin(statement)) => statement.physical().report(),
             StatementPlan::Select(Plan::Dictionary(query)) => {
                 query.dictionary(self, &Execution::default())?.report()

@@ -1,9 +1,11 @@
 //! Описание принадлежит плану. Расширенные ячейки существуют только на выходе SELECT.
+pub(crate) mod dual;
 use crate::{ColumnType, Description, Error, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultType {
     Number,
+    Decimal { precision: u8, scale: u8 },
     Varchar2(usize),
 }
 
@@ -21,9 +23,19 @@ pub struct Descriptor {
 }
 
 impl Descriptor {
+    fn validate(self) -> Result<(), Error> {
+        if let ResultType::Decimal { precision, scale } = self.data_type {
+            if !(1..=38).contains(&precision) || scale > precision {
+                return Err(INVALID_PLAN);
+            }
+        }
+        Ok(())
+    }
+
     pub fn precision(self) -> u8 {
         match self.data_type {
             ResultType::Number => 19,
+            ResultType::Decimal { precision, .. } => precision,
             ResultType::Varchar2(_) => 0,
         }
     }
@@ -31,6 +43,7 @@ impl Descriptor {
     pub fn scale(self) -> u8 {
         match self.data_type {
             ResultType::Number | ResultType::Varchar2(_) => 0,
+            ResultType::Decimal { scale, .. } => scale,
         }
     }
 
@@ -38,6 +51,7 @@ impl Descriptor {
     pub fn size(self) -> usize {
         match self.data_type {
             ResultType::Number => 8,
+            ResultType::Decimal { .. } => 16,
             ResultType::Varchar2(width) => width,
         }
     }
@@ -59,6 +73,7 @@ impl From<ColumnType> for Descriptor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResultValue {
     Number(i64),
+    Decimal(i128),
     Text(String),
     Null,
 }
@@ -127,14 +142,49 @@ impl Description<'_> {
         }
         Ok(())
     }
+}
+/// Описание выдачи без преобразования типов проекции в типы хранения.
+#[derive(Debug, Clone, Copy)]
+pub struct ResultDescription<'a> {
+    pub columns: &'a [String],
+    pub descriptors: &'a [Descriptor],
+    pub params: &'a [String],
+}
 
+impl<'a> From<Description<'a>> for ResultDescription<'a> {
+    fn from(d: Description<'a>) -> Self {
+        Self {
+            columns: d.columns,
+            descriptors: d.descriptors,
+            params: d.params,
+        }
+    }
+}
+
+impl ResultDescription<'_> {
     fn check_result(&self, rows: &[Vec<ResultValue>]) -> Result<(), Error> {
-        self.check_rows(rows)?;
+        let width = self.columns.len();
+        if !(1..=32).contains(&width)
+            || self.descriptors.len() != width
+            || rows.iter().any(|row| row.len() != width)
+        {
+            return Err(INVALID_PLAN);
+        }
+        for d in self.descriptors {
+            d.validate()?;
+        }
         for row in rows {
             for (cell, desc) in row.iter().zip(self.descriptors) {
                 let valid = match (cell, desc.data_type) {
                     (ResultValue::Null, _) => desc.nullability != Nullability::NotNull,
                     (ResultValue::Number(_), ResultType::Number) => true,
+                    (ResultValue::Decimal(n), ResultType::Decimal { precision, .. }) => {
+                        let bound = 10i128.pow(precision.into());
+                        if *n <= -bound || *n >= bound {
+                            return Err(crate::OVERFLOW);
+                        }
+                        true
+                    }
                     (ResultValue::Text(text), ResultType::Varchar2(width)) => {
                         !text.is_empty() && text.len() <= width && !text.contains('\0')
                     }
@@ -161,7 +211,7 @@ impl ResultRows {
     // До into_iter известна ёмкость внешнего массива, включая свободные слоты.
     pub(crate) fn open(
         rows: Vec<Vec<ResultValue>>,
-        desc: &Description<'_>,
+        desc: &ResultDescription<'_>,
         budget: usize,
     ) -> Result<(Self, usize), Error> {
         const LIMIT: Error = Error("RESULT_LIMIT");
@@ -197,7 +247,7 @@ impl ResultRows {
 
     pub(crate) fn fetch(
         &mut self,
-        desc: &Description<'_>,
+        desc: &ResultDescription<'_>,
         limit: usize,
     ) -> Result<Vec<Vec<ResultValue>>, Error> {
         crate::check_fetch_limit(limit)?;
@@ -214,7 +264,7 @@ mod tests {
     #[test]
     fn damaged_last_row_rejects_entire_batch_without_advancing() {
         let plan = ResultColumns::new(vec!["N".into()], vec![ColumnType::Number]);
-        let desc = plan.describe(&[]).unwrap();
+        let desc = plan.describe(&[]).unwrap().into();
         for bad in [vec![], vec![Null, Null]] {
             let rows = vec![vec![Text("x".into())], bad.clone()];
             // Сначала форма всех строк, затем проверка типов.
@@ -238,7 +288,7 @@ mod tests {
     #[test]
     fn counts_spare_capacity_at_each_level() {
         let plan = ResultColumns::new(vec!["V".into()], vec![ColumnType::Varchar2(1)]);
-        let desc = plan.describe(&[]).unwrap();
+        let desc = plan.describe(&[]).unwrap().into();
         let make = || {
             let mut rows = Vec::with_capacity(3);
             let mut row = Vec::with_capacity(4);
@@ -254,5 +304,34 @@ mod tests {
             ResultRows::open(make(), &desc, size - 1).err(),
             Some(Error("RESULT_LIMIT"))
         );
+    }
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    use super::*;
+
+    #[test]
+    fn minimum_i128_and_out_of_range_values_do_not_advance_fetch() {
+        let names = ["D".into()];
+        let descriptors = [Descriptor {
+            data_type: ResultType::Decimal {
+                precision: 38,
+                scale: 2,
+            },
+            nullability: Nullability::NotNull,
+        }];
+        let desc = ResultDescription {
+            columns: &names,
+            descriptors: &descriptors,
+            params: &[],
+        };
+        for n in [i128::MIN, -10i128.pow(38), 10i128.pow(38), i128::MAX] {
+            let rows = vec![vec![ResultValue::Decimal(0)], vec![ResultValue::Decimal(1)]];
+            let (mut c, _) = ResultRows::open(rows, &desc, 1024).unwrap();
+            c.rows.as_mut_slice()[1][0] = ResultValue::Decimal(n);
+            assert_eq!(c.fetch(&desc, 2), Err(crate::OVERFLOW));
+            assert_eq!(c.fetch(&desc, 1).unwrap(), [[ResultValue::Decimal(0)]]);
+        }
     }
 }
