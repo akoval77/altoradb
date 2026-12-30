@@ -113,6 +113,8 @@ struct Parser<'a> {
     rest: &'a str,
     comparisons: bool,
     params: Vec<String>,
+    // Только верхнеуровневый SELECT в v6 может принять строку при Execute.
+    bind_types: Option<Vec<ColumnType>>,
 }
 
 /// Разбирает один оператор, проверяет его форму и назначает позиции параметров.
@@ -134,15 +136,18 @@ pub(crate) enum StatementPlan {
 pub(crate) fn statement(
     session: &crate::Session,
     sql: &str,
-    allow_output: bool,
+    enable_v6: bool,
 ) -> Result<StatementPlan, Error> {
-    let p = parser(sql)?;
-    if allow_output && (p.at(Token::Word("BEGIN")) || p.at(Token::Word("DECLARE"))) {
+    let mut p = parser(sql)?;
+    if enable_v6 && (p.at(Token::Word("BEGIN")) || p.at(Token::Word("DECLARE"))) {
         Ok(StatementPlan::Output(std::sync::Arc::new(
             session.prepare_output(sql)?,
         )))
     } else if p.at(Token::Word("SELECT")) {
-        select::prepare(session, sql).map(StatementPlan::Select)
+        if enable_v6 {
+            p.bind_types = Some(Vec::new());
+        }
+        select::prepare_parser(session, &mut p).map(StatementPlan::Select)
     } else if p.at(Token::Word("INSERT")) {
         let (name, insert) = insert::parse_values(sql)?;
         let table = session.lookup_table(name, crate::Privilege::Insert)?;
@@ -171,6 +176,7 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
         rest,
         comparisons: false,
         params: Vec::new(),
+        bind_types: None,
     })
 }
 
@@ -238,6 +244,7 @@ impl<'a> Parser<'a> {
             columns,
             column_types,
             params: std::mem::take(&mut self.params),
+            bind_types: self.bind_types.take().unwrap_or_default(),
             branches,
             order,
         })
@@ -299,7 +306,9 @@ impl<'a> Parser<'a> {
             }
             let mut name = None;
             let start = self.start;
-            let projection = if self.consume(Token::Word("USER"))? {
+            let projection = if self.bind_types.is_some() && self.consume(Token::Word("CAST"))? {
+                self.cast_text()?
+            } else if self.consume(Token::Word("USER"))? {
                 name = Some("USER");
                 Projection::Text(user.into())
             } else if self.consume(Token::Word(BANNER.name))? {
@@ -325,6 +334,13 @@ impl<'a> Parser<'a> {
             }
         }
         let source = self.source()?;
+        if source.name != DUAL.name
+            && expressions
+                .iter()
+                .any(|e| matches!(e, Projection::TextParam(..)))
+        {
+            return Err(SYNTAX);
+        }
         if let Some(start) = banner_start {
             if !source.columns.contains(&BANNER) {
                 self.start = start;
@@ -396,18 +412,59 @@ impl<'a> Parser<'a> {
         Ok(Order { column, descending })
     }
 
+    fn cast_text(&mut self) -> Result<Projection, Error> {
+        self.expect(Token::Symbol(b'('))?;
+        let Token::Bind(name) = self.current else {
+            return Err(SYNTAX);
+        };
+        self.advance()?;
+        self.expect(Token::Word("AS"))?;
+        self.expect(Token::Word("VARCHAR2"))?;
+        self.expect(Token::Symbol(b'('))?;
+        let Token::Number(size) = self.current else {
+            return Err(SYNTAX);
+        };
+        let width = size
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=4000).contains(n))
+            .ok_or(Error("STRING_LENGTH"))?;
+        self.advance()?;
+        self.expect(Token::Symbol(b')'))?;
+        self.expect(Token::Symbol(b')'))?;
+        let index = self.typed_param(name, ColumnType::Varchar2(width))?;
+        Ok(Projection::TextParam(index, width))
+    }
+
     fn param(&mut self, name: &str) -> Result<usize, Error> {
+        self.typed_param(name, ColumnType::Number)
+    }
+
+    fn typed_param(&mut self, name: &str, ty: ColumnType) -> Result<usize, Error> {
         if let Some(index) = self
             .params
             .iter()
             .position(|p| p.eq_ignore_ascii_case(name))
         {
+            if let Some(types) = &mut self.bind_types {
+                // Одно значение обязано уместиться во всех местах использования.
+                types[index] = match (types[index], ty) {
+                    (ColumnType::Number, ColumnType::Number) => ty,
+                    (ColumnType::Varchar2(a), ColumnType::Varchar2(b)) => {
+                        ColumnType::Varchar2(a.min(b))
+                    }
+                    _ => return Err(super::TYPE_MISMATCH),
+                };
+            }
             return Ok(index);
         }
         let index = self.params.len();
         // Внутренние ссылки на локальные значения не занимают внешние слоты.
         if index == PARAM_LIMIT + self.locals.len() {
             return Err(Error("PARAM_LIMIT"));
+        }
+        if let Some(types) = &mut self.bind_types {
+            types.push(ty);
         }
         self.params.push(name.to_ascii_uppercase());
         Ok(index)

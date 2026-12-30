@@ -358,3 +358,49 @@ fn v6_select_into_uses_the_connection_transaction_and_reuses_failed_plan() {
     a.close();
     b.close();
 }
+
+#[test]
+fn v6_text_cast_reports_width_and_keeps_neighbor_cursor() {
+    let server = Server::start();
+    let sql = "select cast(:p as varchar2(16)) as v,:n as k from dual";
+    for version in [1, 2] {
+        let mut old = server.connect();
+        assert_eq!(old.call(&[b'H', version]), [0, version]);
+        assert_eq!(old.prepare(sql), b"\x01UNKNOWN_NAME");
+        old.close();
+    }
+    for mut old in [
+        Multi::open(&server),
+        Multi::open_v4(&server),
+        Multi::handshake(&server, 5, 15),
+    ] {
+        assert_eq!(old.call(b'P', sql.as_bytes()), b"\x01UNKNOWN_NAME");
+        old.close();
+    }
+    let mut a = Multi::open_v6(&server);
+    let plan = a.plan(sql, 1, &[("V", 16), ("K", 0)], &["P", "N"]);
+    let neighbor = a.plan("select 1 as n from dual", 1, &[("N", 0)], &[]);
+    let kept = a.cursor(neighbor, &[]);
+    for value in [Null, Text("АБВГДЕЁЖ"), Text("Я"), Null, Text("abc")] {
+        let c = a.cursor(plan, &[value, Number(-2)]);
+        a.fetch_typed(c, 2, &[[value, Number(-2)]]);
+    }
+    for (args, code) in [
+        (execution(plan, &[Number(1), Number(2)]), "TYPE_MISMATCH"),
+        (
+            execution(plan, &[Text("АБВГДЕЁЖ1"), Number(2)]),
+            "STRING_LENGTH",
+        ),
+        (execution(plan, &[Null]), "BIND_COUNT"),
+        (execution(plan, &[Text("x\0"), Number(1)]), "BAD_REQUEST"),
+    ] {
+        assert_eq!(a.call(b'E', &args), format!("\x01{code}").as_bytes());
+    }
+    let mut invalid = execution(plan, &[Null, Number(1)]);
+    invalid.splice(12..13, [2, 0, 0, 0, 0]);
+    assert_eq!(a.call(b'E', &invalid), b"\x01BAD_REQUEST");
+    let c = a.cursor(plan, &[Text("ёж"), Number(8)]);
+    a.fetch_typed(c, 2, &[[Text("ёж"), Number(8)]]);
+    a.fetch_typed(kept, 1, &[[Number(1)]]);
+    a.close();
+}

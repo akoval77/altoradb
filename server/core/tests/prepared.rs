@@ -204,3 +204,123 @@ fn failed_preparations_share_no_slots_and_bind_errors_close_only_the_target_curs
     s.prepare("select 1 from dual").unwrap();
     assert_eq!(s.describe(id).unwrap_err().code(), "NO_STATEMENT");
 }
+
+#[test]
+fn cast_text_reuses_typed_slots_without_affecting_numeric_selects() {
+    let (mut s, _) = sessions();
+    let sql = "select cast(:p as varchar2(16)) as v, :k+2 as n,
+               CAST(:P AS VARCHAR2(20)) as w from sys.dual";
+    assert!(s.prepare_statement(sql).is_err());
+    let (plan, kind) = s.prepare_with_output(sql).unwrap();
+    assert_eq!(kind, Select);
+    let desc = s.describe(plan).unwrap();
+    assert_eq!(desc.params, ["P", "K"]);
+    assert_eq!(desc.columns, ["V", "N", "W"]);
+    assert_eq!(
+        desc.column_types,
+        [
+            ColumnType::Varchar2(16),
+            ColumnType::Number,
+            ColumnType::Varchar2(20)
+        ]
+    );
+    let other = s.prepare_additional("select 42 from dual").unwrap();
+    let kept = cursor(&mut s, other, &[]);
+    for value in [
+        Null,
+        Text("Привет".into()),
+        Text("Я".repeat(8)),
+        Text(" ".into()),
+        Text(String::new()),
+        Text("ёж".into()),
+    ] {
+        let c = cursor(&mut s, plan, &[value.clone(), Number(3)]);
+        let want = if value == Text(String::new()) {
+            Null
+        } else {
+            value
+        };
+        assert_eq!(s.fetch(c, 2).unwrap(), [[want.clone(), Number(5), want]]);
+    }
+    for (values, code) in [
+        (vec![Number(1), Number(3)], "TYPE_MISMATCH"),
+        (vec![Null, Null], "TYPE_MISMATCH"),
+        (vec![Null], "BIND_COUNT"),
+        (vec![Text("Я".repeat(8) + "1"), Number(3)], "STRING_LENGTH"),
+        (vec![Text("a\0b".into()), Number(3)], "BAD_ENCODING"),
+    ] {
+        let c = cursor(&mut s, plan, &[Text("ok".into()), Number(0)]);
+        assert_eq!(s.execute_prepared(plan, &values).unwrap_err().code(), code);
+        assert_eq!(s.current_cursor(plan), None);
+        assert_eq!(s.fetch(c, 1).unwrap_err().code(), "NO_CURSOR");
+    }
+    assert_eq!(
+        s.execute(plan, &[0, 1]).unwrap_err().code(),
+        "TYPE_MISMATCH"
+    );
+    assert_eq!(s.fetch(kept, 1).unwrap(), [[Number(42)]]);
+}
+
+#[test]
+fn cast_rejects_unsupported_forms_and_conflicts_at_prepare() {
+    let (mut s, _) = sessions();
+    for projection in [
+        "cast(:p as varchar2(0))",
+        "cast(:p as varchar2(4001))",
+        "cast('x' as varchar2(1))",
+        "cast(:p as number)",
+        "cast(:p as varchar2(4)) + 1",
+        "cast(:p as varchar2)",
+        "cast(:p as varchar2(4 char))",
+    ] {
+        assert!(s
+            .prepare_with_output(&format!("select {projection} from dual"))
+            .is_err());
+    }
+    for projection in [
+        "cast(:p as varchar2(4)), 1+:P",
+        ":P, cast(:p as varchar2(4))",
+        "cast(:p as varchar2(4)), 1 from dual union all select 'x', :p",
+    ] {
+        assert_eq!(
+            s.prepare_with_output(&format!("select {projection} from dual"))
+                .unwrap_err()
+                .code(),
+            "TYPE_MISMATCH"
+        );
+    }
+    assert!(s
+        .prepare_with_output("begin select cast(:p as varchar2(8)) into :x from dual; end;")
+        .is_err());
+    let (plan,_) = s.prepare_with_output("select cast(:p as varchar2(9)) from dual union all select cast(:P as varchar2(1)) from dual").unwrap();
+    assert_eq!(
+        s.describe(plan).unwrap().column_types,
+        [ColumnType::Varchar2(9)]
+    );
+    assert_eq!(
+        s.execute_prepared(plan, &[Text("ё".into())])
+            .unwrap_err()
+            .code(),
+        "STRING_LENGTH"
+    );
+    let c = cursor(&mut s, plan, &[Text("x".into())]);
+    assert_eq!(
+        s.fetch(c, 2).unwrap(),
+        [[Text("x".into())], [Text("x".into())]]
+    );
+}
+
+#[test]
+fn repeated_cast_obeys_session_results_limit() {
+    let (mut s, _) = sessions();
+    let sql = vec!["select cast(:p as varchar2(4000)) from dual"; 600].join(" union all ");
+    let (plan, _) = s.prepare_with_output(&sql).unwrap();
+    assert_eq!(
+        s.execute_prepared(plan, &[Text("я".repeat(2000))])
+            .unwrap_err()
+            .code(),
+        "RESULT_LIMIT"
+    );
+    let c = cursor(&mut s, plan, &[Null]);
+    assert_eq!(s.fetch(c, 1).unwrap(), [[Null]]);
+}

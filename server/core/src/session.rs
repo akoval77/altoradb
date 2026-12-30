@@ -1,5 +1,6 @@
 //! Владение базой, экземпляром и ресурсами сессий. Номера сессий, операторов и курсоров уникальны в процессе.
 use crate::{
+    builtin::Inputs,
     parser::{self, StatementPlan},
     select::{join::JoinCursor, Plan, TableCursor},
     storage, AccessPath, Checkpoint, ColumnType, DbmsOutput, Error, Execution, JoinOptions,
@@ -539,7 +540,7 @@ impl Session {
         self.execute_output_with(&plan, binds, execution)
     }
 
-    /// Выполняет оператор из реестра. SELECT принимает только Value::Number.
+    /// Выполняет оператор из реестра. CAST в SELECT принимает текст или NULL.
     pub fn execute_prepared(
         &mut self,
         id: StatementId,
@@ -558,19 +559,40 @@ impl Session {
         let index = self.begin_execute(id)?;
         execution.check(Checkpoint::Begin)?;
         match &self.prepared[index].plan {
-            StatementPlan::Select(_) => {
+            StatementPlan::Select(select) => {
                 if self.describe(id)?.params.len() != values.len() {
                     return Err(Error("BIND_COUNT"));
                 }
-                let numbers = values
-                    .iter()
-                    .map(|v| match v {
-                        Value::Number(n) => Ok(*n),
-                        _ => Err(TYPE_MISMATCH),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.run_select(index, &numbers, None, execution)
-                    .map(|(cursor, _)| Outcome::Cursor(cursor))
+                let types = match select {
+                    Plan::Builtin(statement) => statement.bind_types.as_slice(),
+                    _ => &[],
+                };
+                let mut numbers = vec![0; values.len()];
+                for (i, value) in values.iter().enumerate() {
+                    match (types.get(i).copied().unwrap_or(ColumnType::Number), value) {
+                        (ColumnType::Number, Value::Number(n)) => numbers[i] = *n,
+                        (ColumnType::Varchar2(_), Value::Null) => (),
+                        (ColumnType::Varchar2(width), Value::Text(s)) => {
+                            if s.len() > width {
+                                return Err(Error("STRING_LENGTH"));
+                            }
+                            if s.contains('\0') {
+                                return Err(Error("BAD_ENCODING"));
+                            }
+                        }
+                        _ => return Err(TYPE_MISMATCH),
+                    }
+                }
+                self.run_select(
+                    index,
+                    Inputs {
+                        numbers: &numbers,
+                        typed: values,
+                    },
+                    None,
+                    execution,
+                )
+                .map(|(cursor, _)| Outcome::Cursor(cursor))
             }
             StatementPlan::Insert(table, insert) => {
                 self.write_rows(
@@ -602,7 +624,7 @@ impl Session {
     ) -> Result<CursorId, Error> {
         let index = self.begin_execute(id)?;
         execution.check(Checkpoint::Begin)?;
-        self.run_select(index, values, None, execution)
+        self.run_select(index, values.into(), None, execution)
             .map(|(cursor, _)| cursor)
     }
 
@@ -626,7 +648,7 @@ impl Session {
         access.check(&self.prepared[index].plan)?;
         self.run_select(
             index,
-            values,
+            values.into(),
             Some((access, JoinOptions::default())),
             &Execution::default(),
         )
@@ -648,7 +670,7 @@ impl Session {
         }
         self.run_select(
             index,
-            values,
+            values.into(),
             Some((AccessPath::Auto, options)),
             &Execution::default(),
         )
@@ -667,14 +689,14 @@ impl Session {
     fn run_select(
         &mut self,
         index: usize,
-        values: &[i64],
+        inputs: Inputs<'_>,
         analyze: Option<(AccessPath, JoinOptions)>,
         execution: &Execution<'_>,
     ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
         let StatementPlan::Select(select) = &self.prepared[index].plan else {
             return Err(Error("NOT_SELECT"));
         };
-        let (cursor, bytes, report) = self.select_result(select, values, analyze, execution)?;
+        let (cursor, bytes, report) = self.select_result(select, inputs, analyze, execution)?;
         execution.check(Checkpoint::Publish)?;
         let id = CursorId(next_id(&LAST_ID)?);
         self.prepared[index].cursor = Some(Run { id, cursor, bytes });
@@ -689,7 +711,7 @@ impl Session {
         values: &[i64],
         execution: &Execution<'_>,
     ) -> Result<Vec<Value>, Error> {
-        let (mut cursor, _, _) = self.select_result(select, values, None, execution)?;
+        let (mut cursor, _, _) = self.select_result(select, values.into(), None, execution)?;
         let mut rows = cursor.fetch(2)?.into_iter();
         let row = rows.next().ok_or(Error("NO_DATA_FOUND"))?;
         if rows.next().is_some() {
@@ -701,7 +723,7 @@ impl Session {
     fn select_result(
         &self,
         select: &Plan,
-        values: &[i64],
+        inputs: Inputs<'_>,
         analyze: Option<(AccessPath, JoinOptions)>,
         execution: &Execution<'_>,
     ) -> Result<(ResultCursor, usize, Vec<crate::PlanNode>), Error> {
@@ -712,11 +734,24 @@ impl Session {
             .map(|r| r.bytes)
             .sum();
         let remaining = MAX_RESULTS - used;
+        let values = inputs.numbers;
         let mut report = Vec::new();
         let (cursor, bytes) = match select {
             Plan::Builtin(statement) => {
+                if inputs.typed.is_empty()
+                    && statement
+                        .bind_types
+                        .iter()
+                        .any(|ty| matches!(ty, ColumnType::Varchar2(_)))
+                {
+                    return Err(if inputs.numbers.len() == statement.params.len() {
+                        TYPE_MISMATCH
+                    } else {
+                        Error("BIND_COUNT")
+                    });
+                }
                 let mut plan = statement.physical();
-                let cursor = plan.execute(values, execution)?;
+                let cursor = plan.execute(inputs, remaining, execution)?;
                 if analyze.is_some() {
                     report = plan.report();
                 }

@@ -5,6 +5,22 @@ use crate::{
     Execution, Operation, Order, PlanNode, Projection, Statement, TypedCursor, Value,
 };
 
+// Индексы в обоих срезах совпадают с позициями параметров плана.
+// Только CAST читает исходную строку. Числовые выражения читают numbers.
+pub(crate) struct Inputs<'a> {
+    pub numbers: &'a [i64],
+    pub typed: &'a [Value],
+}
+
+impl<'a> From<&'a [i64]> for Inputs<'a> {
+    fn from(numbers: &'a [i64]) -> Self {
+        Self {
+            numbers,
+            typed: &[],
+        }
+    }
+}
+
 enum PhysicalBranch<'a> {
     Project {
         scan: Node<&'a Relation>,
@@ -52,9 +68,11 @@ impl Statement {
 impl BuiltinPlan<'_> {
     pub(crate) fn execute(
         &mut self,
-        values: &[i64],
+        inputs: Inputs<'_>,
+        mut remaining: usize,
         execution: &Execution<'_>,
     ) -> Result<TypedCursor, Error> {
+        let values = inputs.numbers;
         if values.len() != self.params {
             return Err(Error("BIND_COUNT"));
         }
@@ -82,6 +100,18 @@ impl BuiltinPlan<'_> {
                                 Projection::Number(expr) => {
                                     Value::Number(evaluate(expr, values, &mut stack)?)
                                 }
+                                Projection::TextParam(slot, _) => match inputs.typed.get(*slot) {
+                                    Some(Value::Null) => Value::Null,
+                                    Some(Value::Text(s)) if s.is_empty() => Value::Null,
+                                    Some(Value::Text(s)) => {
+                                        // UNION ALL может многократно копировать один вход.
+                                        remaining = remaining
+                                            .checked_sub(s.len())
+                                            .ok_or(Error("RESULT_LIMIT"))?;
+                                        Value::Text(s.clone())
+                                    }
+                                    _ => return Err(crate::TYPE_MISMATCH),
+                                },
                                 Projection::Text(text) if text.is_empty() => Value::Null,
                                 Projection::Text(text) => Value::Text(text.clone()),
                                 Projection::Column(column) => {
