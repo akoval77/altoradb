@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 pub(crate) const LINE_LIMIT: usize = 32_767;
 const DEFAULT_BUFFER: usize = 20_000;
 pub(crate) const SESSION_BYTES: usize = 2 << 20;
-const SESSION_LINES: usize = 65_536;
+pub(crate) const SESSION_LINES: usize = 65_536;
 
 /// Состояние пакета SYS.DBMS_OUTPUT одной сессии. По умолчанию вывод отключён.
 #[derive(Clone, Default)]

@@ -12,6 +12,7 @@ pub(super) mod tx;
 
 const SYNTAX: Error = Error("SYNTAX");
 const POSITION: Error = Error("ORDER_POSITION");
+const PARAM_LIMIT: usize = 32;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Token<'a> {
@@ -21,6 +22,7 @@ enum Token<'a> {
     Bind(&'a str),
     Comparison(select::Comparison),
     Named,
+    Assign,
     Symbol(u8),
     End,
 }
@@ -88,6 +90,7 @@ fn scan(input: &str, comparisons: bool) -> Result<(Token<'_>, &str), Error> {
             }
             Ok((Token::Word(word), rest))
         }
+        b':' if comparisons && input.starts_with(":=") => Ok((Token::Assign, &input[2..])),
         b':' => {
             let (name, rest) = identifier(&input[1..], false)?;
             Ok((Token::Bind(name), rest))
@@ -126,7 +129,7 @@ pub(crate) fn statement(
     allow_output: bool,
 ) -> Result<StatementPlan, Error> {
     let p = parser(sql)?;
-    if allow_output && p.at(Token::Word("BEGIN")) {
+    if allow_output && (p.at(Token::Word("BEGIN")) || p.at(Token::Word("DECLARE"))) {
         Ok(StatementPlan::Output(std::sync::Arc::new(
             session.prepare_output(sql)?,
         )))
@@ -383,7 +386,7 @@ impl<'a> Parser<'a> {
             return Ok(index);
         }
         let index = self.params.len();
-        if index == 32 {
+        if index == PARAM_LIMIT {
             return Err(Error("PARAM_LIMIT"));
         }
         self.params.push(name.to_ascii_uppercase());

@@ -54,6 +54,7 @@ typedef struct Query {
     struct Handle *binds[32],*defines[32];
     uint32_t total,fetched;
     uint32_t prefetch_rows,prefetch_memory;
+    uint16_t stmt_type;
     bool executed,eof;
 } Query;
 
@@ -495,7 +496,7 @@ static int get_attribute(Handle *h,void *value,uint32_t *size,uint32_t attr,Hand
         else if (!q) return fail(err,BAD_STATE);
         else if (attr==ATTR_PARAM_COUNT) number=q->meta.ncols;
         else if (attr==ATTR_BIND_COUNT) number=q->meta.nparams;
-        else if (attr==ATTR_STMT_TYPE) { number=q->meta.kind==ALTORA_BLOCK ? 8 : 1; bytes=sizeof(uint16_t); }
+        else if (attr==ATTR_STMT_TYPE) { number=q->stmt_type; bytes=sizeof(q->stmt_type); }
         else return fail(err,UNSUPPORTED);
     } else if (h->type==D_PARAM) {
         if (!h->parent) return fail(err,BAD_STATE);
@@ -839,6 +840,9 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
             if (shape->kind==SK_PLSQL) capture_block(stmt->id,text,length);
         }
         if (rc==OK) {
+            // Protocol v6 has one block kind. Use the first token only for
+            // OCI_ATTR_STMT_TYPE after the server has accepted the block.
+            q->stmt_type=q->meta.kind==ALTORA_BLOCK ? (shape->block==SBL_DECLARE ? 9 : 8) : 1;
             if (login) attach_query(q,login);
             stmt->query=q;
         } else HeapFree(GetProcessHeap(),0,q);
@@ -991,11 +995,11 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
 
 static int register_buffer(const char *fn,uint32_t type,void *statement,void **out,void *error,
                            uint32_t pos,const unsigned char *name,int32_t size,
-                           Buffer buffer,int32_t bytes,uint16_t dtype,uint32_t mode) {
+                           Buffer buffer,int32_t bytes,uint16_t dtype,uint32_t mode,unsigned arrays) {
     AcquireSRWLockExclusive(&registry);
     Handle *err=lookup(error,H_ERROR);
     Handle *stmt=validate(statement,H_STMT,err);
-    AltoraReason reason=set_buffer(stmt,type,out,pos,name,size,buffer,bytes,dtype,mode);
+    AltoraReason reason=set_buffer(stmt,type,out,pos,name,size,buffer,bytes,dtype,mode || arrays);
     int rc;
     switch (reason) {
         case AR_OK: rc=OK; break;
@@ -1007,7 +1011,21 @@ static int register_buffer(const char *fn,uint32_t type,void *statement,void **o
                         stmt->query->meta.kind==ALTORA_BLOCK ? BLOCK_BIND : BAD_BIND);
             break;
     }
-    if (type==H_BIND || !trace_details(statement,err)) return finish_call(fn,stmt,0,rc);
+    if (!trace_details(statement,err)) return finish_call(fn,stmt,0,rc);
+    if (type==H_BIND) {
+        if (!stmt || stmt->busy || !stmt->query || stmt->query->meta.kind!=ALTORA_BLOCK)
+            return finish_call(fn,stmt,0,rc);
+        // Publish buffer metadata only. No names, pointers, lengths read from
+        // the application, indicators or data belong in a diagnostic event.
+        Event e=event(stmt);
+        unsigned fields=(buffer.indicator ? 1u : 0u) | (buffer.length ? 2u : 0u) |
+                        (buffer.rcode ? 4u : 0u) | arrays;
+        unlock();
+        trace_call("CALL %s session=%u stmt=%u exec=%u rows=0 pos=%u dtype=%u "
+                   "bytes=%d mode=%u fields=%u reason=%u rc=%d",fn,e.session,e.stmt,e.execution,
+                   pos,(unsigned)dtype,bytes,mode,fields,(unsigned)reason,rc);
+        return rc;
+    }
     Event e=event(stmt);
     unlock();
     trace_call("CALL OCIDefineByPos session=%u stmt=%u exec=%u rows=0 pos=%u dtype=%u "
@@ -1021,7 +1039,7 @@ int __cdecl OCIBindByName(void *stmt,void **out,void *err,const unsigned char *n
                          uint16_t *len,uint16_t *rcode,uint32_t max,uint32_t *current,uint32_t mode) {
     return register_buffer("OCIBindByName",H_BIND,stmt,out,err,0,name,size,
                            (Buffer){.data=data,.indicator=ind,.length=len,.rcode=rcode},
-                           bytes,dtype,max || current || mode);
+                           bytes,dtype,mode,(max ? 8u : 0u) | (current ? 16u : 0u));
 }
 
 int __cdecl OCIBindByPos(void *stmt,void **out,void *err,uint32_t pos,
@@ -1029,7 +1047,7 @@ int __cdecl OCIBindByPos(void *stmt,void **out,void *err,uint32_t pos,
                         uint16_t *len,uint16_t *rcode,uint32_t max,uint32_t *current,uint32_t mode) {
     return register_buffer("OCIBindByPos",H_BIND,stmt,out,err,pos,NULL,0,
                            (Buffer){.data=data,.indicator=ind,.length=len,.rcode=rcode},
-                           bytes,dtype,max || current || mode);
+                           bytes,dtype,mode,(max ? 8u : 0u) | (current ? 16u : 0u));
 }
 
 int __cdecl OCIDefineByPos(void *stmt,void **out,void *err,uint32_t pos,
@@ -1037,7 +1055,7 @@ int __cdecl OCIDefineByPos(void *stmt,void **out,void *err,uint32_t pos,
                           uint16_t *len,uint16_t *rcode,uint32_t mode) {
     return register_buffer("OCIDefineByPos",H_DEFINE,stmt,out,err,pos,NULL,0,
                            (Buffer){.data=data,.indicator=ind,.length=len,.rcode=rcode},
-                           bytes,dtype,mode);
+                           bytes,dtype,mode,0);
 }
 
 static bool same_description(const AltoraMeta *a,const AltoraMeta *b) {
