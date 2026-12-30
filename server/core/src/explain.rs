@@ -55,7 +55,7 @@ impl Session {
             StatementPlan::Select(Plan::Table(query)) => {
                 let count = self
                     .tables()
-                    .read_rows(self.id(), &query.table, |_, rows, _| Ok(rows.len()))?;
+                    .read_rows(self, &query.table, |_, rows, _| Ok(rows.len()))?;
                 query.physical(count).report()
             }
         })

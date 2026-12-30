@@ -93,7 +93,7 @@ enum Change {
 }
 
 impl Session {
-    /// Состояние каталога на момент вызова. SELECT и DML пока не применяют эту проверку.
+    /// Состояние каталога на момент вызова. Каждый оператор заново проверяет своё право.
     pub fn has_privilege(&self, table: &Table, action: Privilege) -> Result<bool, Error> {
         let catalog = self.tables().0.read().map_err(|_| UNAVAILABLE)?;
         catalog.permits(catalog.current(table)?, self.principal_id(), action)

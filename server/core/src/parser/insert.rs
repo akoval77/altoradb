@@ -5,12 +5,6 @@ use Token::{Symbol, Word};
 
 const BIND_COUNT: Error = Error("BIND_COUNT");
 
-pub(crate) fn parse(sql: &str, binds: &[Value]) -> Result<(TableName, Vec<Value>), Error> {
-    let (name, insert) = parse_values(sql)?;
-    let values = insert.bind(binds)?;
-    Ok((name, values))
-}
-
 pub(crate) struct Insert {
     pub params: Vec<String>,
     row: Vec<Scalar>,

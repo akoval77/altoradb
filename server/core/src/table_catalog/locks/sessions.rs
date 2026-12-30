@@ -311,6 +311,7 @@ fn retry_by_name_does_not_target_a_recreated_table() {
     let name = crate::parser::ddl::name("t").unwrap().resolve(&b);
     let result = b.write_rows(
         Target::Name(&name),
+        crate::Privilege::Insert,
         &Execution::new(&|_| false, &recreate),
         |t, rows, _, next| rows.insert(t, &[Number(1), Number(12)], next),
     );
@@ -338,4 +339,34 @@ fn without_primary_key_only_existing_rows_conflict() {
         0
     );
     counts(&auto, 0, 0);
+}
+
+#[test]
+fn revoke_while_waiting_prevents_retry_and_releases_the_waiter() {
+    use crate::Privilege::Update;
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    db.create_principal("beta").unwrap();
+    let mut admin = db.open_session().unwrap();
+    let mut holder = db.open_session().unwrap();
+    let mut beta = db.open_session_as("beta").unwrap();
+    admin.execute_ddl(CREATE).unwrap();
+    beta.execute_ddl(CREATE).unwrap();
+    write(&mut admin, "insert into t values (1,10)");
+    let t = admin.table("t").unwrap();
+    admin.grant(&t, "beta", &[Update]).unwrap();
+    holder.enable_transactions();
+    beta.enable_transactions();
+    beta.savepoint("keep").unwrap();
+    write(&mut holder, ONE);
+    let pending = Pending::start(beta, "update altora.t set v=99 where id=1");
+    counts(&admin, 2, 1);
+    admin.revoke(&t, "beta", &[Update]).unwrap();
+    holder.commit().unwrap();
+    let mut beta = pending.finish(Err(Error("ACCESS_DENIED")));
+    counts(&admin, 0, 0);
+    assert_eq!(value(&admin, 1), Some(11));
+    assert!(!beta.has_pending_writes().unwrap());
+    beta.rollback_to("keep").unwrap();
+    write(&mut beta, "insert into t values (1,22)");
+    assert_eq!(value(&beta, 1), Some(22));
 }

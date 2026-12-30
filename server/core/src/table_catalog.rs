@@ -72,13 +72,13 @@ impl TableCatalog {
 
     pub(super) fn read_rows<T>(
         &self,
-        session: SessionId,
+        session: &Session,
         table: &Table,
         read: impl FnOnce(&Table, &Rows, ReadView) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
-        let current = catalog.current(table)?;
-        let (rows, view) = catalog.visible(session, current.id)?;
+        let current = catalog.authorized(table, session.principal_id(), Privilege::Select)?;
+        let (rows, view) = catalog.visible(session.id(), current.id)?;
         read(current, &rows, view)
     }
 }
@@ -90,6 +90,36 @@ impl Catalog {
             .get(&name)
             .filter(|t| t.id == table.id && t.version == table.version)
             .ok_or(Error("STALE_TABLE"))
+    }
+
+    // Поиск по имени не различает скрытую и отсутствующую таблицу.
+    fn lookup(
+        &self,
+        name: &Name,
+        actor: PrincipalId,
+        action: Privilege,
+    ) -> Result<&Arc<Table>, Error> {
+        let table = self.tables.get(name).ok_or(NO_TABLE)?;
+        if self.permits(table, actor, action)? {
+            Ok(table)
+        } else {
+            Err(NO_TABLE)
+        }
+    }
+
+    // У готового плана сначала проверяем привязку, затем полномочия исполнителя.
+    fn authorized(
+        &self,
+        table: &Table,
+        actor: PrincipalId,
+        action: Privilege,
+    ) -> Result<&Arc<Table>, Error> {
+        let current = self.current(table)?;
+        if self.permits(current, actor, action)? {
+            Ok(current)
+        } else {
+            Err(Error("ACCESS_DENIED"))
+        }
     }
 }
 
@@ -107,26 +137,31 @@ impl Session {
 
     /// Возвращает описание на момент чтения. После DROP оно может устареть.
     pub fn table(&self, name: &str) -> Result<Arc<Table>, Error> {
-        self.lookup_table(ddl::name(name)?)
+        self.lookup_table(ddl::name(name)?, Privilege::Metadata)
     }
 
-    pub(crate) fn lookup_table(&self, name: ddl::TableName) -> Result<Arc<Table>, Error> {
+    pub(crate) fn lookup_table(
+        &self,
+        name: ddl::TableName,
+        action: Privilege,
+    ) -> Result<Arc<Table>, Error> {
         let name = name.resolve(self);
         let catalog = self.tables().0.read().map_err(|_| UNAVAILABLE)?;
-        catalog.tables.get(&name).cloned().ok_or(NO_TABLE)
+        catalog.lookup(&name, self.principal_id(), action).cloned()
     }
 
     /// Проверяет привязку к таблице в текущей базе, включая версию описания.
     pub fn check_table(&self, id: TableId, version: u64) -> Result<(), Error> {
         let catalog = self.tables().0.read().map_err(|_| UNAVAILABLE)?;
-        if catalog
+        let table = catalog
             .tables
             .values()
-            .any(|t| t.id == id && t.version == version)
-        {
+            .find(|t| t.id == id && t.version == version)
+            .ok_or(Error("STALE_TABLE"))?;
+        if catalog.permits(table, self.principal_id(), Privilege::Metadata)? {
             Ok(())
         } else {
-            Err(Error("STALE_TABLE"))
+            Err(Error("ACCESS_DENIED"))
         }
     }
 }

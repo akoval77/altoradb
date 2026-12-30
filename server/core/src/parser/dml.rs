@@ -1,13 +1,13 @@
 //! Один UPDATE или DELETE. Позиции параметров общие для SET и WHERE.
 use super::{insert::Scalar, parser, select::Comparison, Token, SYNTAX};
 use crate::{
-    evaluate, ColumnType, Error, Execution, Expression, Op, Session, Table, Value, TYPE_MISMATCH,
+    evaluate, ColumnType, Error, Execution, Expression, Op, Privilege, Session, Table, Value,
+    TYPE_MISMATCH,
 };
 use std::sync::Arc;
 use Token::{Symbol, Word};
 
 /// Повторно исполняемый оператор изменения строк конкретной таблицы.
-#[derive(Debug)]
 pub struct DmlPlan {
     table: Arc<Table>,
     params: Vec<String>,
@@ -15,6 +15,17 @@ pub struct DmlPlan {
     column: usize,
     op: Comparison,
     rhs: Operand,
+}
+
+// План может пережить отзыв прав. Даже отладочный вывод не должен
+// раскрывать определение таблицы или значения выражений.
+impl std::fmt::Debug for DmlPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmlPlan")
+            .field("kind", &self.kind())
+            .field("parameter_count", &self.params.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DmlPlan {
@@ -26,9 +37,21 @@ impl DmlPlan {
         }
     }
 
+    pub(crate) fn target(&self) -> (&Table, Privilege) {
+        (&self.table, privilege(self.assignment.is_some()))
+    }
+
     /// Имена без двоеточия, в порядке первого появления в операторе.
     pub fn params(&self) -> &[String] {
         &self.params
+    }
+}
+
+fn privilege(update: bool) -> Privilege {
+    if update {
+        Privilege::Update
+    } else {
+        Privilege::Delete
     }
 }
 
@@ -75,7 +98,7 @@ impl Session {
             p.expect(Word("DELETE"))?;
             p.expect(Word("FROM"))?;
         }
-        let table = self.lookup_table(p.table_name()?)?;
+        let table = self.lookup_table(p.table_name()?, privilege(update))?;
         let assignment = if update {
             p.expect(Word("SET"))?;
             let (column, op) = p.comparison_target(&table)?;
@@ -121,25 +144,27 @@ impl Session {
         values: &[Value],
         execution: &Execution<'_>,
     ) -> Result<u64, Error> {
-        if values.len() != plan.params.len() {
-            return Err(Error("BIND_COUNT"));
-        }
-        let assignment = plan
-            .assignment
-            .as_ref()
-            .map(|(column, value)| value.bind(values).map(|v| (*column, v)))
-            .transpose()?;
-        let rhs = plan.rhs.bind(values)?;
-        match (plan.table.columns[plan.column].column_type, &rhs) {
-            (_, Value::Null)
-            | (ColumnType::Number, Value::Number(_))
-            | (ColumnType::Varchar2(_), Value::Text(_)) => {}
-            _ => return Err(TYPE_MISMATCH),
-        }
+        let (target, action) = plan.target();
         self.write_rows(
-            crate::table_catalog::Target::Plan(&plan.table),
+            crate::table_catalog::Target::Plan(target),
+            action,
             execution,
             |table, rows, view, next| {
+                if values.len() != plan.params.len() {
+                    return Err(Error("BIND_COUNT"));
+                }
+                let assignment = plan
+                    .assignment
+                    .as_ref()
+                    .map(|(column, value)| value.bind(values).map(|v| (*column, v)))
+                    .transpose()?;
+                let rhs = plan.rhs.bind(values)?;
+                match (table.columns[plan.column].column_type, &rhs) {
+                    (_, Value::Null)
+                    | (ColumnType::Number, Value::Number(_))
+                    | (ColumnType::Varchar2(_), Value::Text(_)) => {}
+                    _ => return Err(TYPE_MISMATCH),
+                }
                 rows.change(table, view, next, assignment.as_ref(), execution, |row| {
                     plan.op.matches(&row[plan.column], &rhs)
                 })

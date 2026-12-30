@@ -3,7 +3,7 @@ use crate::{
     parser::{self, StatementPlan},
     select::{Plan, TableCursor},
     storage, Checkpoint, ColumnType, DbmsOutput, Error, Execution, OutputBind, OutputParam,
-    PrincipalId, SchemaId, TypedCursor, Value, TYPE_MISMATCH,
+    PrincipalId, Privilege, SchemaId, TypedCursor, Value, TYPE_MISMATCH,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -402,7 +402,19 @@ impl Session {
     }
 
     pub fn describe(&self, id: StatementId) -> Result<Description<'_>, Error> {
-        Ok(self.registered_plan(id)?.describe())
+        let plan = self.registered_plan(id)?;
+        let (table, action) = match plan {
+            StatementPlan::Select(Plan::Table(query)) => (query.table.as_ref(), Privilege::Select),
+            StatementPlan::Insert(table, _) => (table.as_ref(), Privilege::Insert),
+            StatementPlan::Change(change) => change.target(),
+            StatementPlan::Select(Plan::Builtin(_)) | StatementPlan::Output(_) => {
+                return Ok(plan.describe())
+            }
+        };
+        if !self.has_privilege(table, action)? {
+            return Err(Error("ACCESS_DENIED"));
+        }
+        Ok(plan.describe())
     }
 
     /// Для блока возвращает слоты в порядке describe().params, для SQL — None.
@@ -455,8 +467,8 @@ impl Session {
         let index = self.begin_execute(id)?;
         execution.check(Checkpoint::Begin)?;
         match &self.prepared[index].plan {
-            StatementPlan::Select(select) => {
-                if select.describe().params.len() != values.len() {
+            StatementPlan::Select(_) => {
+                if self.describe(id)?.params.len() != values.len() {
                     return Err(Error("BIND_COUNT"));
                 }
                 let numbers = values
@@ -470,11 +482,11 @@ impl Session {
                     .map(|(cursor, _)| Outcome::Cursor(cursor))
             }
             StatementPlan::Insert(table, insert) => {
-                let row = insert.bind(values)?;
                 self.write_rows(
                     crate::table_catalog::Target::Plan(table),
+                    Privilege::Insert,
                     execution,
-                    |table, rows, _, next| rows.insert(table, &row, next),
+                    |table, rows, _, next| rows.insert(table, &insert.bind(values)?, next),
                 )?;
                 Ok(Outcome::Affected(1))
             }

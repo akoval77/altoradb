@@ -60,12 +60,13 @@ impl RowSnapshot {
 impl Session {
     /// Вставляет одну строку, не меняя подготовленные планы и курсоры.
     pub fn execute_insert(&mut self, sql: &str, binds: &[Value]) -> Result<RowId, Error> {
-        let (name, values) = insert::parse(sql, binds)?;
+        let (name, insert) = insert::parse_values(sql)?;
         let name = name.resolve(self);
         self.write_rows(
             crate::table_catalog::Target::Name(&name),
+            crate::Privilege::Insert,
             &Execution::default(),
-            |table, rows, _, next| rows.insert(table, &values, next),
+            |table, rows, _, next| rows.insert(table, &insert.bind(binds)?, next),
         )
     }
 
@@ -75,24 +76,23 @@ impl Session {
         table: &Table,
         key: &Value,
     ) -> Result<Option<(RowId, Vec<Value>)>, Error> {
-        self.tables()
-            .read_rows(self.id(), table, |current, rows, view| {
-                let column = current
-                    .columns
-                    .iter()
-                    .find(|c| c.primary_key)
-                    .ok_or(Error("NO_PRIMARY_KEY"))?;
-                if matches!(key, Value::Text(s) if s.is_empty()) {
-                    return Err(Error("NOT_NULL"));
-                }
-                validate(column, key)?;
-                let Some(&id) = rows.keys.get(key) else {
-                    return Ok(None);
-                };
-                let version = &rows.by_id[&id.1];
-                view.check(version.stamp)?;
-                Ok(version.value.as_ref().map(|v| (id, v.to_vec())))
-            })
+        self.tables().read_rows(self, table, |current, rows, view| {
+            let column = current
+                .columns
+                .iter()
+                .find(|c| c.primary_key)
+                .ok_or(Error("NO_PRIMARY_KEY"))?;
+            if matches!(key, Value::Text(s) if s.is_empty()) {
+                return Err(Error("NOT_NULL"));
+            }
+            validate(column, key)?;
+            let Some(&id) = rows.keys.get(key) else {
+                return Ok(None);
+            };
+            let version = &rows.by_id[&id.1];
+            view.check(version.stamp)?;
+            Ok(version.value.as_ref().map(|v| (id, v.to_vec())))
+        })
     }
 
     /// Получает все строки на момент чтения, включая свои незафиксированные изменения.
@@ -105,24 +105,23 @@ impl Session {
         table: &Table,
         execution: &Execution<'_>,
     ) -> Result<RowSnapshot, Error> {
-        self.tables()
-            .read_rows(self.id(), table, |current, rows, view| {
-                let mut pinned = Vec::with_capacity(rows.len());
-                for (offset, (&id, version)) in rows.by_id.iter().enumerate() {
-                    if offset > 0 && offset % BATCH == 0 {
-                        execution.check_flag(Checkpoint::Pin)?;
-                    }
-                    view.check(version.stamp)?;
-                    if let Some(values) = &version.value {
-                        pinned.push(PinnedRow {
-                            id: RowId(current.id, id),
-                            stamp: version.stamp,
-                            values: Arc::clone(values),
-                        });
-                    }
+        self.tables().read_rows(self, table, |current, rows, view| {
+            let mut pinned = Vec::with_capacity(rows.len());
+            for (offset, (&id, version)) in rows.by_id.iter().enumerate() {
+                if offset > 0 && offset % BATCH == 0 {
+                    execution.check_flag(Checkpoint::Pin)?;
                 }
-                Ok(RowSnapshot { view, rows: pinned })
-            })
+                view.check(version.stamp)?;
+                if let Some(values) = &version.value {
+                    pinned.push(PinnedRow {
+                        id: RowId(current.id, id),
+                        stamp: version.stamp,
+                        values: Arc::clone(values),
+                    });
+                }
+            }
+            Ok(RowSnapshot { view, rows: pinned })
+        })
     }
 }
 
@@ -446,7 +445,7 @@ mod tests {
 
     fn version(s: &Session, t: &Table, id: RowId) -> Weak<[Value]> {
         s.tables()
-            .read_rows(s.id(), t, |_, rows, _| {
+            .read_rows(s, t, |_, rows, _| {
                 Ok(Arc::downgrade(rows.by_id[&id.1].value.as_ref().unwrap()))
             })
             .unwrap()
@@ -809,7 +808,7 @@ mod tests {
         let first = a.execute_insert("insert into t values (1)", &[]).unwrap();
         let stamp = |s: &Session, table: &Table, row: RowId| {
             s.tables()
-                .read_rows(s.id(), table, |_, rows, _| Ok(rows.by_id[&row.1].stamp))
+                .read_rows(s, table, |_, rows, _| Ok(rows.by_id[&row.1].stamp))
                 .unwrap()
         };
         a.enable_transactions();

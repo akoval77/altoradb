@@ -3,7 +3,7 @@ use crate::{
     journal::codec::{decode_group, encode_group},
     parser::ddl,
     Database, Instance,
-    Privilege::Select,
+    Privilege::{Metadata, Select},
     Value::Number,
 };
 use Change::{Delete, Put, TableState};
@@ -294,7 +294,7 @@ fn metadata_and_drop_only_take_effect_at_publication() {
     );
     owner.execute_ddl(CREATE).unwrap();
     let t = owner.table("t").unwrap();
-    owner.grant(&t, "reader", &[Select]).unwrap();
+    owner.grant(&t, "reader", &[Select, Metadata]).unwrap();
     let before = position(&owner);
     let drop_table = ddl(&owner, "drop table t");
     assert_eq!(verify(&drop_table).changes, [Change::Drop { object_id: 1 }]);
@@ -314,10 +314,12 @@ fn metadata_and_drop_only_take_effect_at_publication() {
     publish(&owner, ddl(&owner, "drop table t"));
     assert_eq!(reader.has_privilege(&t, Select), Err(Error("STALE_TABLE")));
     owner.execute_ddl(CREATE).unwrap();
-    let fresh = reader.table("altora.t").unwrap();
+    assert!(matches!(reader.table("altora.t"), Err(Error("NO_TABLE"))));
+    let fresh = owner.table("altora.t").unwrap();
     assert_eq!(fresh.version, 3);
     assert_ne!(fresh.id, t.id);
     assert_eq!(reader.has_privilege(&fresh, Select), Ok(false));
+    assert_eq!(reader.has_privilege(&fresh, Metadata), Ok(false));
 }
 
 #[test]

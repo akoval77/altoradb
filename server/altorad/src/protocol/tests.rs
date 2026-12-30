@@ -10,7 +10,7 @@ const WAIT: Duration = Duration::from_secs(5);
 fn overflow_includes_status_and_request_id_and_closes_only_that_cursor() {
     let instance = Instance::new(Database::new().unwrap()).unwrap();
     for version in [V1, V2, V3, V4, V5, V6] {
-        let mut connection = Connection::new(instance.open_session().unwrap());
+        let mut connection = Connection::new(instance.open_session().unwrap(), &|_| {});
         connection.version = version;
         let plan = connection.session.prepare("select 1 from dual").unwrap();
         connection.legacy = (version < V3).then_some(plan);
@@ -521,7 +521,7 @@ fn existing_protocols_keep_builtin_sources_and_errors() {
         .unwrap();
     local.prepare("select * from private_fixture").unwrap();
     for version in [V1, V2, V3] {
-        let mut connection = Connection::new(instance.open_session().unwrap());
+        let mut connection = Connection::new(instance.open_session().unwrap(), &|_| {});
         connection.version = version;
         for (sql, code) in [
             ("select * from private_fixture", "EXPECTED_DUAL"),
@@ -811,7 +811,7 @@ fn only_idle_readers_get_one_long_wait_before_the_first_byte() {
 
     let instance = Instance::new(Database::new().unwrap()).unwrap();
     for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
-        let mut conn = Connection::new(instance.open_session().unwrap());
+        let mut conn = Connection::new(instance.open_session().unwrap(), &|_| {});
         assert_eq!(READ_TIMEOUTS.header(&conn), Duration::from_secs(300));
         conn.version = V6;
         conn.session.enable_transactions();
@@ -926,7 +926,7 @@ fn v6_response_budget_includes_header_tags_and_text_lengths() {
 #[test]
 fn v6_get_line_validates_before_read_and_obeys_cancel() {
     let instance = Instance::new(Database::new().unwrap()).unwrap();
-    let mut conn = Connection::new(instance.open_session().unwrap());
+    let mut conn = Connection::new(instance.open_session().unwrap(), &|_| {});
     conn.handle(b'H', &[V6], &mut vec![0], 1, &Execution::default())
         .unwrap();
     let (id, _) = conn
@@ -989,7 +989,7 @@ fn v6_get_line_validates_before_read_and_obeys_cancel() {
 #[test]
 fn cancelled_table_execute_closes_only_its_previous_cursor() {
     let instance = Instance::new(Database::new().unwrap()).unwrap();
-    let mut conn = Connection::new(instance.open_session().unwrap());
+    let mut conn = Connection::new(instance.open_session().unwrap(), &|_| {});
     conn.version = V5;
     let s = &mut conn.session;
     s.enable_transactions();
@@ -1015,4 +1015,73 @@ fn cancelled_table_execute_closes_only_its_previous_cursor() {
     assert_eq!(conn.session.current_cursor(plan), None);
     assert_eq!(conn.session.fetch(old, 1).unwrap_err().code(), "NO_CURSOR");
     assert_eq!(conn.session.fetch(live, 1).unwrap(), [[Value::Number(7)]]);
+}
+
+#[test]
+fn trusted_session_rechecks_prepare_and_execute_without_leaking_slots() {
+    use altora_core::Privilege::Select;
+    use std::cell::{Cell, RefCell};
+
+    let (db, listener, control) = writers(1);
+    db.create_principal("beta").unwrap();
+    let reader = db.open_session_as("beta").unwrap();
+    let mut owner = db.open_session().unwrap();
+    let table = owner.table("t").unwrap();
+    let revoker = RefCell::new(db.open_session().unwrap());
+    let target = table.clone();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
+    client.set_write_timeout(Some(WAIT)).unwrap();
+    client.set_nodelay(true).unwrap();
+    let mut stream = listener.accept().unwrap().0;
+    let worker = thread::spawn(move || {
+        let attempts = Cell::new(0);
+        serve_with(
+            &mut stream,
+            reader,
+            &control,
+            READ_TIMEOUTS,
+            send,
+            |point| {
+                if point == Progress::Prepared && attempts.get() < 17 {
+                    // После регистрации, но до передачи описания клиенту.
+                    revoker
+                        .borrow_mut()
+                        .revoke(&target, "beta", &[Select])
+                        .unwrap();
+                    attempts.set(attempts.get() + 1);
+                }
+            },
+        )
+    });
+    send(&mut client, &[b'H', V6]).unwrap();
+    assert_eq!(&read(&mut client)[..2], &[0, V6]);
+    let mut request = |op, id, args: &[u8]| {
+        send(&mut client, &frame(op, id, args)).unwrap();
+        read(&mut client)
+    };
+    let sql = b"select * from altora.t";
+    assert_eq!(request(b'P', 1, sql), frame(1, 1, b"NO_TABLE"));
+    for id in 2..=18 {
+        owner.grant(&table, "beta", &[Select]).unwrap();
+        assert_eq!(request(b'P', id, sql), frame(1, id, b"ACCESS_DENIED"));
+    }
+    owner.grant(&table, "beta", &[Select]).unwrap();
+    let mut args = vec![];
+    for id in 19..=34 {
+        let reply = request(b'P', id, sql);
+        assert_eq!(&reply[..9], frame(0, id, &[]));
+        args = reply[9..17].to_vec();
+    }
+    assert_eq!(request(b'P', 35, sql), frame(1, 35, b"STATEMENT_LIMIT"));
+    args.extend_from_slice(&0u32.to_le_bytes());
+    let reply = request(b'E', 36, &args);
+    assert_eq!(&reply[..10], frame(0, 36, &[1]));
+    owner.revoke(&table, "beta", &[Select]).unwrap();
+    assert_eq!(request(b'E', 37, &args), frame(1, 37, b"ACCESS_DENIED"));
+    let mut fetch = reply[10..].to_vec();
+    fetch.extend_from_slice(&1u32.to_le_bytes());
+    assert_eq!(request(b'F', 38, &fetch), frame(1, 38, b"NO_CURSOR"));
+    assert_eq!(request(b'C', 39, &[]), frame(0, 39, &[]));
+    worker.join().unwrap().unwrap();
 }
