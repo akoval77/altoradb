@@ -9,29 +9,54 @@ use control::Control;
 use std::env;
 use std::io::{self, ErrorKind, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
 
 const MAX_SESSIONS: usize = 32;
 
-fn port() -> Option<u16> {
+enum Storage {
+    Memory,
+    Create(PathBuf),
+    Open(PathBuf),
+}
+
+fn options() -> Option<(u16, Storage)> {
     let mut args = env::args_os().skip(1);
     if args.next()? != "--port" {
         return None;
     }
     let value = args.next()?.into_string().ok()?;
-    if args.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    value.parse().ok()
+    let port = value.parse().ok()?;
+    let Some(mode) = args.next() else {
+        return Some((port, Storage::Memory));
+    };
+    let dir = args.next()?;
+    if dir.is_empty() || dir.as_encoded_bytes().starts_with(b"-") || args.next().is_some() {
+        return None;
+    }
+    let storage = match mode.to_str()? {
+        "--create" => Storage::Create(dir.into()),
+        "--open" => Storage::Open(dir.into()),
+        _ => return None,
+    };
+    Some((port, storage))
 }
 
-fn run(port: u16) -> io::Result<()> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
-    let instance = Database::new()
+fn run(port: u16, storage: Storage) -> io::Result<()> {
+    let database = match storage {
+        Storage::Memory => Database::new(),
+        Storage::Create(dir) => Database::create(dir),
+        Storage::Open(dir) => Database::open(dir),
+    };
+    let instance = database
         .and_then(Instance::new)
         .map_err(|e| io::Error::other(e.code()))?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let control_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let control = Control::new(control_listener.local_addr()?.port());
     let worker = control.clone();
@@ -97,11 +122,11 @@ fn accept(
 }
 
 fn main() -> ExitCode {
-    let Some(port) = port() else {
-        eprintln!("usage: altorad --port <0..65535>");
+    let Some((port, storage)) = options() else {
+        eprintln!("usage: altorad --port <0..65535> [--create DIR | --open DIR]");
         return ExitCode::from(2);
     };
-    match run(port) {
+    match run(port, storage) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("altorad: {e}");
