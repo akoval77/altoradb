@@ -145,7 +145,7 @@ def run():
         shutil.copyfile(OUT / dll, work / dll)
         link_probe(work / 'barrier.dll', SRC / 'sql-send-barrier.c')
         for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-marker',
-                     'sql-blocks', 'sql-diagnostics', 'sql-session', 'sql-trans']:
+                     'sql-blocks', 'sql-diagnostics', 'sql-session', 'sql-trans', 'sql-table']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
         assert (work / 'sql-text.exe').read_bytes() == (OUT / 'sql-text.exe').read_bytes()
@@ -264,12 +264,17 @@ def run():
         for command in ([server], ['wine', win]):
             with listening(command) as (port, _):
                 seed_table(port)
+                assert invoke(port, test='sql-table') == [
+                    'PASS T-007 OCI x86 CP1251', 'PASS T-007 OCI x86 UTF-16']
+                print('PASS T-007 OCI x86 ->', command[-1].name,
+                      'CP1251, UTF-16, visibility, snapshots, stale plans and metadata')
                 assert invoke(port, test='sql-trans') == ['PASS SQL transactions x86']
                 print('PASS SQL transactions x86 ->', command[-1].name, 'DML, DDL, savepoints and SQL/API visibility')
                 assert invoke(port, test='sql-blocks') == ['PASS SQL blocks x86']
                 print('PASS SQL blocks x86 ->', command[-1].name, 'CP1251, UTF-16, session state and atomic outputs')
                 subprocess.run(['wine', client], env=dict(os.environ, ALTORA_OCI_TEST_PORT=port),
                                cwd=work, timeout=30, check=True)
+                print('PASS T-007 TCP v6 x86 ->', command[-1].name)
                 invoke(port, 'server', test='sql-diagnostics')
                 assert invoke(port, 'server', test='sql-session') == ['PASS SQL shared login x86']
                 print('PASS SQL shared login x86 ->', command[-1].name, 'plan limit, ownership, cleanup')

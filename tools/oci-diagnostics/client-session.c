@@ -1,4 +1,7 @@
 // Win32 client against altorad. Only public client handles, no wire access.
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "contract.h"
 #include "altora_client.h"
 #include <assert.h>
 #include <stdio.h>
@@ -95,23 +98,100 @@ static void nullable(AltoraConnection *db) {
     altora_close(c);
 }
 
-static void table_lifecycle(AltoraConnection *a) {
-    const char *create="create table app.t(id number primary key,label varchar2(8),grp number)";
-    const char *insert="insert into app.t values (:id,:label,:grp)";
-    const char *select="select id,label,grp from app.t order by id";
-    AltoraConnection *b;
-    AltoraClient *ins,*upd,*del,*conflict,*query,*other;
+typedef AltoraConnection TableSession;
+typedef struct {
+    AltoraClient *stmt;
+    unsigned op;
+} TablePlan;
+#include "table-scenario.h"
+
+static int plan(TablePlan *p,TableSession *db,enum TableOp op,unsigned width) {
+    const unsigned kinds[]={ALTORA_SELECT,ALTORA_INSERT,ALTORA_UPDATE,ALTORA_DELETE,
+                            ALTORA_UPDATE,ALTORA_UPDATE,ALTORA_SELECT};
+    const char *const params[][3]={{NULL},{"ID","LABEL","GRP"},{"V","G"},{"ID"}};
     AltoraMeta m;
+    AltoraReason rc=prepare(db,&p->stmt,statements[op],&m);
+    if (is_query(op) && !width) {
+        EXPECT(rc==AR_NO_TABLE && !p->stmt);
+        return 0;
+    }
+    EXPECT(rc==AR_OK && p->stmt && m.kind==kinds[op]);
+    EXPECT(m.nparams==bind_count[op] && m.ncols==(is_query(op) ? 3u : 0u));
+    for (unsigned i=0;i<m.nparams;i++) {
+        EXPECT(!strcmp(m.params[i],params[op][i]) && m.direction[i]==ALTORA_IN);
+    }
+    if (is_query(op)) {
+        EXPECT(!strcmp(m.columns[0],"ID") && !strcmp(m.columns[1],"LABEL") && !strcmp(m.columns[2],"GRP"));
+        EXPECT(!m.column_bytes[0] && m.column_bytes[1]==width && !m.column_bytes[2]);
+    }
+    p->op=op;
+    return 0;
+}
+
+static int release(TablePlan *p) {
+    return altora_close(p->stmt);
+}
+
+static int execute(TablePlan *p,TableRow input,unsigned affected,const char *error) {
+    AltoraReason rc;
+    if (is_query(p->op)) rc=altora_execute(p->stmt,NULL,0);
+    else {
+        AltoraCell cells[]={{.number=input.id},
+            {.text=(const unsigned char *)input.label,.is_null=!input.label,
+             .bytes=input.label ? strlen(input.label) : 0},{.number=input.grp}};
+        uint64_t count=UINT64_MAX;
+        rc=altora_execute_dml(p->stmt,cells+(p->op==SET_LABEL),bind_count[p->op],&count);
+        EXPECT(count==(error ? UINT64_MAX : affected));
+    }
+    EXPECT(error ? !strcmp(altora_reason(rc),error) : rc==AR_OK);
+    return 0;
+}
+
+static int next_row(TablePlan *p,const TableRow *expected) {
+    AltoraCell cells[3];
+    uint32_t n;
+    EXPECT(altora_fetch_cells(p->stmt,1,cells,&n)==AR_OK && n==(unsigned)(expected!=NULL));
+    if (expected) {
+        EXPECT(!cells[0].is_null && cells[0].number==expected->id);
+        EXPECT(!cells[2].is_null && cells[2].number==expected->grp);
+        EXPECT(cells[1].is_null==!expected->label);
+        if (expected->label) {
+            EXPECT(cells[1].text && cells[1].bytes==strlen(expected->label));
+            EXPECT(!memcmp(cells[1].text,expected->label,cells[1].bytes));
+        }
+    }
+    return 0;
+}
+
+static int command(TableSession *db,const char *text,const char *error) {
+    int catalog=!strncmp(text,"create ",7) || !strncmp(text,"drop ",5);
+    AltoraReason rc=catalog ? ddl(db,text) : transaction(db,text);
+    EXPECT(error ? !strcmp(altora_reason(rc),error) : rc==AR_OK);
+    return 0;
+}
+
+static int publish(TableSession *db) { return transaction(db,"commit"); }
+static int undo(TableSession *db) { return transaction(db,"rollback"); }
+
+static int check_ddl(TableSession *a,TablePlan *reader,const TableRow *before,unsigned n) {
+    // D has no prepare phase on the wire.
+    EXPECT(!visible(reader,before,n));
+    return command(a,create16,"TABLE_EXISTS");
+}
+
+static void table_lifecycle(AltoraConnection *a) {
+    AltoraConnection *b;
     assert(altora_connect_v6(&b,altora_port())==AR_OK);
-    assert(ddl(a,create)==AR_OK);
+    assert(!lifecycle(a,b) && !snapshots(a,b));
+
+    // Additional public client contract checks, independent of the DLL.
+    AltoraClient *ins,*del,*query,*other;
+    AltoraMeta m;
+    const char *insert=statements[ADD_ROW],*select=statements[READ_ROWS];
+    assert(ddl(a,create8)==AR_OK);
     assert(prepare(b,&query,select,&m)==AR_OK && m.column_bytes[1]==8);
-    assert(prepare(a,&ins,insert,&m)==AR_OK && m.kind==ALTORA_INSERT && !m.ncols && m.nparams==3);
-    assert(!strcmp(m.params[1],"LABEL") && m.direction[1]==ALTORA_IN);
-    assert(prepare(a,&upd,"update app.t set label=:v where grp=:g",&m)==AR_OK);
-    assert(m.kind==ALTORA_UPDATE && !m.ncols && m.nparams==2);
-    assert(prepare(a,&del,"delete from app.t where id=:id",&m)==AR_OK);
-    assert(m.kind==ALTORA_DELETE && !m.ncols && m.nparams==1);
-    assert(prepare(a,&conflict,"update app.t set id=9 where grp=7",&m)==AR_OK && !m.nparams);
+    assert(prepare(a,&ins,insert,&m)==AR_OK);
+    assert(prepare(a,&del,statements[REMOVE_ROW],&m)==AR_OK);
     AltoraCell row[]={{.number=1},{.text=(const unsigned char *)"ёж",.bytes=4},{.number=7}};
     AltoraCell result[9];
     uint32_t n;
@@ -133,6 +213,7 @@ static void table_lifecycle(AltoraConnection *a) {
     assert(altora_execute(query,NULL,0)==AR_OK);
     assert(altora_fetch_cells(query,3,result,&n)==AR_OK && n==1);
     assert(result[0].number==1 && result[1].bytes==4 && !memcmp(result[1].text,row[1].text,4));
+    // Keep the multi-row v6 batch with a NULL in the middle.
     row[0].number=2;
     row[1]=(AltoraCell){.is_null=1};
     assert(altora_execute_dml(ins,row,3,&count)==AR_OK && count==1);
@@ -143,33 +224,11 @@ static void table_lifecycle(AltoraConnection *a) {
     assert(transaction(a,"commit")==AR_OK);
     assert(altora_execute(query,NULL,0)==AR_OK);
     assert(altora_fetch_cells(query,3,result,&n)==AR_OK && n==3 && result[4].is_null);
-
-    AltoraCell change[]={{.text=(const unsigned char *)"y",.bytes=1},{.number=9}};
-    assert(altora_execute_dml(upd,change,2,&count)==AR_OK && !count);
-    change[1].number=7;
-    assert(altora_execute_dml(upd,change,2,&count)==AR_OK && count==2);
-    assert(altora_execute_dml(conflict,NULL,0,&count)==AR_DUPLICATE_KEY && count==2);
-    assert(ddl(a,create)==AR_TABLE_EXISTS); // valid DDL commits the preceding update
-    AltoraCell id={.number=2};
-    assert(altora_execute_dml(del,&id,1,&count)==AR_OK && count==1);
-    assert(altora_execute_dml(del,&id,1,&count)==AR_OK && !count);
-    assert(transaction(a,"commit")==AR_OK);
-    assert(altora_execute(query,NULL,0)==AR_OK);
-    assert(altora_fetch_cells(query,1,result,&n)==AR_OK && n==1 && result[0].number==1);
-    assert(result[1].bytes==1 && *result[1].text=='y');
-    assert(ddl(a,"drop table app.t")==AR_OK);
-    assert(prepare(b,&other,select,&m)==AR_NO_TABLE && !other);
-    assert(ddl(a,"create table app.t(id number primary key,label varchar2(4000),grp number)")==AR_OK);
-    assert(altora_execute_dml(ins,row,3,&count)==AR_STALE_TABLE);
-    assert(altora_fetch_cells(query,1,result,&n)==AR_OK && n==1 && result[0].number==3);
-    assert(altora_fetch_cells(query,1,result,&n)==AR_OK && !n);
-    assert(altora_execute(query,NULL,0)==AR_STALE_TABLE);
     altora_close(query);
-    altora_close(ins);
-    altora_close(upd);
     altora_close(del);
-    altora_close(conflict);
-
+    altora_close(ins);
+    assert(ddl(a,drop_table)==AR_OK);
+    assert(ddl(a,"create table app.t(id number primary key,label varchar2(4000),grp number)")==AR_OK);
     unsigned char large[4000];
     memset(large,'x',sizeof(large));
     row[1]=(AltoraCell){.text=large,.bytes=sizeof(large)};
