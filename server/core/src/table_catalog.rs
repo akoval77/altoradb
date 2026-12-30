@@ -6,6 +6,7 @@ use crate::{ColumnType, Error, Session, SessionId};
 use std::collections::HashMap;
 use std::sync::{atomic::AtomicU64, Arc, RwLock};
 
+mod locks;
 mod tx;
 pub(super) use tx::{ReadView, Target};
 
