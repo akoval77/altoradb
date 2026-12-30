@@ -319,6 +319,33 @@ public final class PeerTest {
         });
     }
 
+    private static void dictionaryFailure() throws Exception {
+        test(socket -> {
+            send(socket, hello());
+            read(socket, 'P', 1);
+            send(socket, select());
+            read(socket, 'E', 2);
+            send(socket, ok(2).put((byte) 1).putLong(7));
+            read(socket, 'F', 3);
+            send(socket, error(3, "CANCELLED"));
+            read(socket, 'X', 4);
+            send(socket, ok(4));
+            read(socket, 'R', 5);
+            send(socket, ok(5));
+            read(socket, 'C', 6);
+            send(socket, ok(6));
+        }, port -> {
+            try (var c = DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" + port)) {
+                try {
+                    c.getMetaData().getSchemas();
+                    throw new AssertionError("Потеряна ошибка выборки словаря");
+                } catch (V6Session.ServerError e) {
+                    check("CANCELLED".equals(e.code()) && !c.isClosed());
+                }
+            }
+        });
+    }
+
     private static void jdbcDdlFailure() throws Exception {
         test(socket -> {
             send(socket, hello());
@@ -423,6 +450,7 @@ public final class PeerTest {
         jdbcCounts();
         for (Failure failure : Failure.values()) jdbcCommitFailure(failure);
         jdbcDdlFailure();
+        dictionaryFailure();
         System.out.println("OK проверка кадров, обрывов и значений v6");
     }
 }

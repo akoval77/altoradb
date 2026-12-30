@@ -290,7 +290,7 @@ final class JdbcTest {
     private static void additional(Connection a, Connection b) throws Exception {
         try (var s = a.createStatement(); var r = b.createStatement()) {
             s.execute(CREATE);
-            error("0A000", a::getMetaData);
+            error("0A000", () -> a.getMetaData().getIndexInfo(null, "APP", "T", false, false));
             error("0A000", s::executeBatch);
             error("0A000", () -> a.prepareStatement("select :p1,? from sys.dual"));
             error("0A000", () -> a.prepareStatement("begin sys.dbms_output.enable(42); end;"));

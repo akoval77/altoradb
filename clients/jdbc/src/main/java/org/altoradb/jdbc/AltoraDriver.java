@@ -12,6 +12,8 @@ import java.util.regex.Pattern;
 
 /** JDBC для локального altorad. Версия протокола и версия драйвера независимы. */
 public final class AltoraDriver implements Driver {
+    static final int MAJOR = 0;
+    static final int MINOR = 1;
     private static final Pattern URL = Pattern.compile("jdbc:altoradb://127\\.0\\.0\\.1:([0-9]{1,5})");
     private static final int TIMEOUT_MS = 60000;
 
@@ -46,15 +48,15 @@ public final class AltoraDriver implements Driver {
                 throw new SQLFeatureNotSupportedException("Параметры подключения и вход под другим именем недоступны");
             }
         }
-        return new JdbcConnection(new V6Session(port, TIMEOUT_MS)).jdbc;
+        return new JdbcConnection(new V6Session(port, TIMEOUT_MS), url).jdbc;
     }
 
     @Override public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
         return new DriverPropertyInfo[0];
     }
 
-    @Override public int getMajorVersion() { return 0; }
-    @Override public int getMinorVersion() { return 1; }
+    @Override public int getMajorVersion() { return MAJOR; }
+    @Override public int getMinorVersion() { return MINOR; }
     @Override public boolean jdbcCompliant() { return false; }
     @Override public Logger getParentLogger() throws SQLFeatureNotSupportedException {
         throw new SQLFeatureNotSupportedException("Драйвер не ведёт журнал");
