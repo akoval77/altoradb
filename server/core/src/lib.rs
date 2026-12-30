@@ -6,6 +6,8 @@ mod catalog;
 mod parser;
 mod session;
 mod table_catalog;
+#[cfg(test)]
+mod transaction;
 pub use parser::prepare;
 pub use session::{
     CursorId, Database, DatabaseId, Description, Instance, InstanceId, Session, SessionId,
