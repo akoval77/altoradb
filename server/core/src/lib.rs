@@ -3,6 +3,7 @@
 #![doc = include_str!("../select-tables.md")]
 #![doc = include_str!("../dictionary.md")]
 #![doc = include_str!("../dbms-output.md")]
+#![doc = include_str!("../packages.md")]
 #![forbid(unsafe_code)]
 
 mod builtin;
@@ -28,6 +29,10 @@ pub use execution::{Checkpoint, Execution};
 pub use explain::{AccessPath, Counters, Operation, PlanNode};
 #[cfg(any(test, feature = "journal-test"))]
 pub use journal::probe as journal_test;
+pub use parser::output::package::{
+    AlterPackage, PackageBody, PackageDependency, PackageError, PackagePart, PackageProcedure,
+    PackageSpecification,
+};
 pub use parser::{
     dml::DmlPlan,
     output::{BindDirection, BlockError, OutputBind, OutputParam, OutputPlan},

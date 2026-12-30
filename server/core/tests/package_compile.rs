@@ -1,0 +1,529 @@
+use altora_core::{
+    BindDirection::{In, Out},
+    ColumnType::{Number, Varchar2},
+    Database, Instance, OutputParam, PackageDependency, PackageError,
+    PackagePart::{self, Body, Specification},
+    Privilege::{Metadata, Select},
+    Session, Value,
+};
+
+const SPEC: &str = "CREATE PACKAGE app.echo_pkg AS
+  PROCEDURE echo_num(p_in IN NUMBER, p_out OUT NUMBER);
+END echo_pkg;";
+const BODY: &str = "CREATE PACKAGE BODY app.echo_pkg AS
+  PROCEDURE echo_num(p_in IN NUMBER, p_out OUT NUMBER) AS
+  BEGIN
+    p_out := p_in;
+  END echo_num;
+END echo_pkg;";
+const TABLE: &str = "create table app.t(id number, label varchar2(16))";
+
+fn session() -> Session {
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut s = instance.open_session().unwrap();
+    s.execute_ddl(TABLE).unwrap();
+    s
+}
+
+fn check(e: PackageError, part: PackagePart, code: &str, line: usize, column: usize) {
+    assert_eq!(
+        (e.part, e.error.code(), e.line, e.column),
+        (part, code, line, column)
+    );
+}
+
+#[test]
+fn repair_one_error_and_bind_without_running_a_query_or_changing_output() {
+    let mut s = session();
+    let spec = s
+        .compile_package_specification(
+            "create package app.counter_pkg as
+        procedure take(p_id in number, p_n out number, p_text out varchar2(16));
+        end;",
+        )
+        .unwrap();
+    let body = "CREATE OR REPLACE PACKAGE BODY app.counter_pkg AS
+  calls NUMBER := 0;
+  PROCEDURE take(p_id IN NUMBER, p_n OUT NUMBER, p_text OUT VARCHAR2(16)) AS
+  BEGIN
+    calls := calls + 1;
+    SELECT label INTO p_text FROM app.t WHERE id = p_id;
+    p_n := calls;
+    DBMS_OUTPUT.PUT_LINE(p_text);
+  END take;
+END counter_pkg;";
+    s.dbms_output().enable();
+    s.dbms_output().put_line("до").unwrap();
+    let stmt = s.prepare("select 1 from dual").unwrap();
+    let cursor = s.execute(stmt, &[]).unwrap();
+
+    let broken = body.replace("SELECT label", "SELECT absent_col");
+    let error = s.compile_package_body(&broken, &spec).unwrap_err();
+    check(error, Body, "UNKNOWN_NAME", 6, 12);
+    let fixed = broken.replace("absent_col", "label");
+    assert_eq!(fixed, body);
+    let plan = s.compile_package_body(&fixed, &spec).unwrap();
+    assert_eq!((plan.schema(), plan.name()), ("APP", "COUNTER_PKG"));
+    assert!(!spec.replace() && plan.replace());
+    assert_eq!(spec.procedures(), plan.procedures());
+    let take = &plan.procedures()[0];
+    assert_eq!(take.name, "TAKE");
+    assert_eq!(
+        take.params,
+        [
+            OutputParam {
+                name: "P_ID".into(),
+                direction: In,
+                column_type: Number
+            },
+            OutputParam {
+                name: "P_N".into(),
+                direction: Out,
+                column_type: Number
+            },
+            OutputParam {
+                name: "P_TEXT".into(),
+                direction: Out,
+                column_type: Varchar2(16)
+            },
+        ]
+    );
+    assert_eq!(
+        plan.dependencies(),
+        [PackageDependency {
+            schema: "APP".into(),
+            name: "T".into(),
+            version: s.table("app.t").unwrap().version,
+        }]
+    );
+    assert_eq!(s.fetch(cursor, 1).unwrap(), [[Value::Number(1)]]);
+    assert_eq!(s.dbms_output().get_lines(10), ["до"]);
+}
+
+#[test]
+fn both_units_require_one_matching_declaration_and_definition() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    let twice = SPEC.replace("END echo_pkg;", "  PROCEDURE ECHO_NUM;\nEND echo_pkg;");
+    check(
+        s.compile_package_specification(&twice).unwrap_err(),
+        Specification,
+        "DUPLICATE_PROCEDURE",
+        3,
+        13,
+    );
+    let extra = SPEC.replace("END echo_pkg;", "  PROCEDURE extra;\nEND echo_pkg;");
+    let two = s.compile_package_specification(&extra).unwrap();
+    check(
+        s.compile_package_body(BODY, &two).unwrap_err(),
+        Body,
+        "MISSING_IMPLEMENTATION",
+        6,
+        1,
+    );
+    let changed = s
+        .compile_package_specification(&SPEC.replace("OUT NUMBER", "IN NUMBER"))
+        .unwrap();
+    check(
+        s.compile_package_body(BODY, &changed).unwrap_err(),
+        Body,
+        "DIRECTION_MISMATCH",
+        2,
+        44,
+    );
+    for (before, after, code) in [
+        (
+            "p_in IN NUMBER, p_out OUT NUMBER",
+            "p_out OUT NUMBER, p_in IN NUMBER",
+            "PARAM_NAME_MISMATCH",
+        ),
+        (", p_out OUT NUMBER", "", "PARAM_COUNT"),
+        ("p_in IN NUMBER", "p_in IN VARCHAR2(12)", "TYPE_MISMATCH"),
+        ("p_out OUT NUMBER", "P_IN OUT NUMBER", "DUPLICATE_NAME"),
+        (
+            "END echo_pkg;",
+            "procedure ECHO_NUM as begin p_out := 0; end; end;",
+            "DUPLICATE_PROCEDURE",
+        ),
+        (
+            "END echo_pkg;",
+            "procedure other as begin p_out := 0; end; end;",
+            "UNKNOWN_NAME",
+        ),
+        ("app.echo_pkg", "other.echo_pkg", "PACKAGE_MISMATCH"),
+        ("END echo_num;", "END echo_pkg;", "END_NAME_MISMATCH"),
+        ("END echo_pkg;", "END echo_num;", "END_NAME_MISMATCH"),
+    ] {
+        assert_eq!(
+            s.compile_package_body(&BODY.replace(before, after), &spec)
+                .unwrap_err()
+                .error
+                .code(),
+            code,
+            "{after}"
+        );
+    }
+    assert!(s
+        .compile_package_body(BODY, &spec)
+        .unwrap()
+        .dependencies()
+        .is_empty());
+}
+
+#[test]
+fn diagnostics_use_original_tokens_in_skipped_branches_and_queries() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    for (stmt, code, column) in [
+        (
+            "IF 1 = 0 THEN SYS.DBMS_OUTPUT.PUT_LINE('ёж'); unknown_var := 0; END IF;",
+            "UNKNOWN_NAME",
+            51,
+        ),
+        (
+            "IF 1 = 0 THEN SYS.DBMS_OUTPUT.PUT_LINE(1); p_out := 0; END IF;",
+            "TYPE_MISMATCH",
+            44,
+        ),
+        ("IF 1 = 0 THEN p_in := 1; END IF;", "WRITE_TO_IN", 19),
+        ("SELECT id INTO p_in FROM app.t;", "WRITE_TO_IN", 20),
+        ("SELECT id INTO p_out FROM t;", "TABLE_SCHEMA_REQUIRED", 31),
+        ("p_out := 1 + :b;", "BIND_IN_PACKAGE", 18),
+        (
+            "SELECT id INTO p_out FROM app.t WHERE id = :b;",
+            "BIND_IN_PACKAGE",
+            48,
+        ),
+        (
+            "SELECT id INTO p_out FROM app.t WHERE /*ёж*/ absent = 0;",
+            "UNKNOWN_NAME",
+            50,
+        ),
+    ] {
+        let sql = BODY.replace("p_out := p_in;", stmt).replace('\n', "\r\n");
+        check(
+            s.compile_package_body(&sql, &spec).unwrap_err(),
+            Body,
+            code,
+            4,
+            column,
+        );
+    }
+}
+
+#[test]
+fn declarations_and_protocol_boundaries() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    for (find, replacement, code) in [
+        (
+            "PROCEDURE",
+            "x number; X number; PROCEDURE",
+            "DUPLICATE_NAME",
+        ),
+        ("PROCEDURE", "p_in number; PROCEDURE", "DUPLICATE_NAME"),
+        ("PROCEDURE", "echo_num number; PROCEDURE", "DUPLICATE_NAME"),
+        ("PROCEDURE", "x number := 1+2; PROCEDURE", "SYNTAX"),
+        ("PROCEDURE", "x number := 'a'; PROCEDURE", "TYPE_MISMATCH"),
+        (
+            "PROCEDURE",
+            "x varchar2(3) := 'ёж'; PROCEDURE",
+            "STRING_LENGTH",
+        ),
+        ("BEGIN", "x varchar2(3) := 'ёж'; BEGIN", "STRING_LENGTH"),
+        ("BEGIN", "p_out number; BEGIN", "DUPLICATE_NAME"),
+        (
+            "BEGIN",
+            "v number := 9223372036854775808; BEGIN",
+            "NUMERIC_OVERFLOW",
+        ),
+        ("p_in;", "'текст';", "TYPE_MISMATCH"),
+        (
+            "p_out := p_in;",
+            "select label into p_out from app.t;",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "p_out := p_in;",
+            "select id,id into p_out,p_out from app.t;",
+            "DUPLICATE_NAME",
+        ),
+        (
+            "p_out := p_in;",
+            "select * into p_out from app.t;",
+            "COLUMN_COUNT",
+        ),
+    ] {
+        assert_eq!(
+            s.compile_package_body(&BODY.replace(find, replacement), &spec)
+                .unwrap_err()
+                .error
+                .code(),
+            code,
+            "{replacement}"
+        );
+    }
+    let ambiguous = BODY
+        .replace("BEGIN", "id number; BEGIN")
+        .replace("p_out := p_in;", "select id into p_out from app.t;");
+    check(
+        s.compile_package_body(&ambiguous, &spec).unwrap_err(),
+        Body,
+        "AMBIGUOUS_NAME",
+        4,
+        12,
+    );
+    for stmt in [
+        "dbms_output.enable;",
+        "dbms_output.get_line(p_out,p_in);",
+        "other.p();",
+        "echo_num(p_in,p_out);",
+        "select 1 into p_out from sys.dual;",
+        "select table_name into p_out from sys.user_tables;",
+        "select id into p_out from app.t join app.t on t.id = t.id;",
+        "insert into app.t values(1,null);",
+        "drop table app.t;",
+        "commit;",
+        "rollback;",
+        "execute immediate 'select 1 from dual';",
+        "p_out := p_in; exception when no_data_found then p_out := 0;",
+    ] {
+        assert!(
+            s.compile_package_body(&BODY.replace("p_out := p_in;", stmt), &spec)
+                .is_err(),
+            "{stmt}"
+        );
+    }
+    for bad in [
+        SPEC.replace("app.echo_pkg", "app.Dbms_output"),
+        SPEC.replace("app.echo_pkg", "dbms_output"),
+        SPEC.replace("IN NUMBER", "IN OUT NUMBER"),
+        SPEC.replace("OUT NUMBER", "OUT VARCHAR2(32768)"),
+        SPEC.replace("PROCEDURE", "FUNCTION"),
+        SPEC.replace("OUT NUMBER", "OUT VARCHAR2(0)"),
+        SPEC.replace("p_out OUT", "p_IN OUT"),
+    ] {
+        assert!(s.compile_package_specification(&bad).is_err(), "{bad}");
+    }
+    let collection = BODY.replace("BEGIN", "batch dbms_output.chararr; BEGIN");
+    assert!(s.compile_package_body(&collection, &spec).is_err());
+}
+
+#[test]
+fn names_default_to_current_schema_and_alter_is_only_parsed() {
+    let mut s = session();
+    s.set_current_schema("app").unwrap();
+    let spec = s
+        .compile_package_specification(&SPEC.replace("app.", ""))
+        .unwrap();
+    assert_eq!((spec.schema(), spec.name()), ("APP", "ECHO_PKG"));
+    s.compile_package_body(BODY, &spec).unwrap();
+    for (name, part) in [
+        ("compile body;", Body),
+        ("CoMpIlE specification", Specification),
+    ] {
+        let cmd = s
+            .parse_alter_package(&format!("alter package missing {name}"))
+            .unwrap();
+        assert_eq!(
+            (cmd.schema.as_str(), cmd.name.as_str(), cmd.part),
+            ("APP", "MISSING", part)
+        );
+    }
+    assert_eq!(
+        s.parse_alter_package("alter package altora.p compile body")
+            .unwrap()
+            .schema,
+        "ALTORA"
+    );
+    for bad in [
+        "alter package p compile",
+        "alter package p compile spec;",
+        "alter package p compile body; commit;",
+        "alter package sys.dbms_output compile body;",
+    ] {
+        assert!(s.parse_alter_package(bad).is_err(), "{bad}");
+    }
+    check(
+        s.compile_package_body(&format!("{BODY}\nSELECT 1 FROM app.t;"), &spec)
+            .unwrap_err(),
+        Body,
+        "SYNTAX",
+        7,
+        1,
+    );
+    check(
+        s.compile_package_specification(&SPEC.replace("END", "\0END"))
+            .unwrap_err(),
+        Specification,
+        "SYNTAX",
+        3,
+        1,
+    );
+}
+
+#[test]
+fn table_privileges_and_persistent_versions_are_resolved_on_each_compilation() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    db.create_principal("reader").unwrap();
+    let mut owner = db.open_session().unwrap();
+    let s = db.open_session_as("reader").unwrap();
+    owner.execute_ddl(TABLE).unwrap();
+    let table = owner.table("app.t").unwrap();
+    let spec = s
+        .compile_package_specification(&SPEC.replace("app.", ""))
+        .unwrap();
+    let body = BODY.replace("app.echo_pkg", "echo_pkg").replace(
+        "p_out := p_in;",
+        "select id into p_out from app.t; if 0=1 then select id into p_out from APP.T; end if;",
+    );
+    owner.grant(&table, "reader", &[Metadata]).unwrap();
+    check(
+        s.compile_package_body(&body, &spec).unwrap_err(),
+        Body,
+        "NO_TABLE",
+        4,
+        31,
+    );
+    owner.grant(&table, "reader", &[Select]).unwrap();
+    let first = s.compile_package_body(&body, &spec).unwrap();
+    assert_eq!(first.dependencies().len(), 1);
+    owner.revoke(&table, "reader", &[Select]).unwrap();
+    assert!(s.compile_package_body(&body, &spec).is_err());
+    owner.execute_ddl("drop table app.t").unwrap();
+    owner.execute_ddl(TABLE).unwrap();
+    let next = owner.table("app.t").unwrap();
+    owner.grant(&next, "reader", &[Select]).unwrap();
+    let second = s.compile_package_body(&body, &spec).unwrap();
+    assert_eq!(first.dependencies()[0].version, table.version);
+    assert_eq!(second.dependencies()[0].version, next.version);
+    assert_ne!(first.dependencies(), second.dependencies());
+}
+
+#[test]
+fn reserved_package_names_do_not_depend_on_schema_qualification() {
+    let s = session();
+    for name in ["begin", "IF", "Dbms_Output", "body", "procedure"] {
+        for prefix in ["", "app."] {
+            let full = format!("{prefix}{name}");
+            let spec = format!("create package {full} as procedure echo_num; end;");
+            let alter = format!("alter package {full} compile body;");
+            assert!(s.compile_package_specification(&spec).is_err(), "{full}");
+            assert!(s.parse_alter_package(&alter).is_err(), "{full}");
+        }
+    }
+}
+
+#[test]
+fn source_limits_are_per_unit_and_count_utf8_bytes() {
+    let s = session();
+    let pad = |sql: &str| {
+        let prefix = "-- ёж\n";
+        format!(
+            "{prefix}{}{sql}",
+            " ".repeat(65536 - prefix.len() - sql.len())
+        )
+    };
+    let spec = pad(SPEC);
+    let body = pad(BODY);
+    let interface = s.compile_package_specification(&spec).unwrap();
+    s.compile_package_body(&body, &interface).unwrap();
+    check(
+        s.compile_package_specification(&format!(" {spec}"))
+            .unwrap_err(),
+        Specification,
+        "SQL_LENGTH",
+        4,
+        13,
+    );
+    check(
+        s.compile_package_body(&format!(" {body}"), &interface)
+            .unwrap_err(),
+        Body,
+        "SQL_LENGTH",
+        7,
+        13,
+    );
+    let cut = format!("--{}ё", " ".repeat(65_533));
+    check(
+        s.compile_package_specification(&cut).unwrap_err(),
+        Specification,
+        "SQL_LENGTH",
+        1,
+        65_536,
+    );
+}
+
+#[test]
+fn parameters_private_variables_locals_and_actions_have_independent_limits() {
+    let s = session();
+    let arguments = (0..32)
+        .map(|i| format!("p{i} in number"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let header = format!("procedure f({arguments})");
+    let spec = format!("create package p as {header}; end;");
+    let interface = s.compile_package_specification(&spec).unwrap();
+    let variables = |prefix: &str| {
+        (0..64)
+            .map(|i| format!("{prefix}{i} number;"))
+            .collect::<String>()
+    };
+    let body = format!(
+        "create package body p as {} {header} as {} begin {} end; end;",
+        variables("g"),
+        variables("l"),
+        "l63:=g63+p31;".repeat(1024)
+    );
+    s.compile_package_body(&body, &interface).unwrap();
+    // Первый параметр после 64 закрытых переменных не должен стать NULL.
+    let with_text = |sql: &str| sql.replace("p0 in number", "p0 in varchar2(16)");
+    let changed = s.compile_package_specification(&with_text(&spec)).unwrap();
+    let mixed = with_text(&body).replacen("g63+p31", "g63+p0", 1);
+    assert_eq!(
+        s.compile_package_body(&mixed, &changed)
+            .unwrap_err()
+            .error
+            .code(),
+        "TYPE_MISMATCH"
+    );
+    let too_many = spec.replace("p31 in number", "p31 in number, extra out number");
+    assert_eq!(
+        s.compile_package_specification(&too_many)
+            .unwrap_err()
+            .error
+            .code(),
+        "PARAM_LIMIT"
+    );
+    for (from, to, code) in [
+        ("g63 number;", "g63 number; more number;", "PRIVATE_LIMIT"),
+        ("l63 number;", "l63 number; more number;", "LOCAL_LIMIT"),
+        ("begin", "begin l0:=0;", "ACTION_LIMIT"),
+        ("l63 number;", "l63 varchar2(16);", "TYPE_MISMATCH"),
+    ] {
+        assert_eq!(
+            s.compile_package_body(&body.replace(from, to), &interface)
+                .unwrap_err()
+                .error
+                .code(),
+            code
+        );
+    }
+    let nested = |n| {
+        format!(
+            "{} l63:=0; {}",
+            "if 1=1 then ".repeat(n),
+            "end if; ".repeat(n)
+        )
+    };
+    let one = body.replace(&"l63:=g63+p31;".repeat(1024), "PLACE");
+    s.compile_package_body(&one.replace("PLACE", &nested(32)), &interface)
+        .unwrap();
+    assert_eq!(
+        s.compile_package_body(&one.replace("PLACE", &nested(33)), &interface)
+            .unwrap_err()
+            .error
+            .code(),
+        "NESTING_LIMIT"
+    );
+}
