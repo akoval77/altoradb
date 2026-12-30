@@ -3,7 +3,12 @@
 
 mod catalog;
 mod parser;
+mod session;
 pub use parser::prepare;
+pub use session::{
+    CursorId, Database, DatabaseId, Description, Instance, InstanceId, Session, SessionId,
+    StatementId,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(&'static str);
