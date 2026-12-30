@@ -10,7 +10,8 @@
 #error The pilot encodes little-endian Win32 integers.
 #endif
 
-enum { V2=2, V3=3, MAX_FRAME=1<<20, MAX_TEXT=4000, CELL_NULL=0, CELL_NUMBER=1, CELL_TEXT=2 };
+enum { V2=2, V3=3, V6=6, MAX_FRAME=1<<20, MAX_TEXT=4000, MAX_BLOCK_TEXT=32767,
+       CELL_NULL=0, CELL_NUMBER=1, CELL_TEXT=2 };
 
 struct AltoraConnection {
     SOCKET socket;
@@ -23,7 +24,8 @@ struct AltoraClient {
     AltoraConnection *connection;
     AltoraClient *next;
     uint64_t plan, cursor;
-    uint32_t columns, column_bytes[32], row_size;
+    AltoraMeta meta;
+    uint32_t row_size;
     unsigned char *batch;
     uint32_t used;
 };
@@ -61,7 +63,9 @@ static const char *const reasons[]={
     REASON(BAD_VERSION), REASON(HANDSHAKE_REQUIRED), REASON(BAD_ENCODING), REASON(NO_STATEMENT),
     REASON(NO_CURSOR), REASON(UNKNOWN_OPCODE), REASON(TYPE_MISMATCH), REASON(STRING_LENGTH),
     REASON(STATEMENT_LIMIT), REASON(RESULT_LIMIT), REASON(BAD_REQUEST_ID),
-    REASON(CANCELLED), REASON(NO_ENTROPY), REASON(ID_EXHAUSTED)
+    REASON(CANCELLED), REASON(NO_ENTROPY), REASON(ID_EXHAUSTED), REASON(BIND_DIRECTION),
+    REASON(OUT_CAPACITY), [AR_ORU_10027]="ORU-10027", [AR_ORU_10028]="ORU-10028",
+    REASON(ACTION_LIMIT), REASON(OUTPUT_LIMIT)
 };
 #undef REASON
 
@@ -104,7 +108,7 @@ static int receive_bytes(SOCKET s,void *data,uint32_t n) {
 }
 
 // Receive only into a buffer sized by the caller, never by the peer.
-// After the v3 handshake, prefix every request with its ID and, where
+// After the v3/v6 handshake, prefix every request with its ID and, where
 // applicable, the nonzero statement/cursor ID. Never retry a partial RPC.
 static AltoraReason rpc(AltoraConnection *c,unsigned char op,uint64_t target,
                         const void *request,uint32_t size,void *response,uint32_t capacity,uint32_t *used) {
@@ -112,11 +116,12 @@ static AltoraReason rpc(AltoraConnection *c,unsigned char op,uint64_t target,
     if (s==INVALID_SOCKET) return AR_CLOSED;
     uint64_t ids[2]={0,target};
     uint32_t prefix=0;
-    if (c->version==V3) {
+    if (c->version>=V3) {
         if (c->last_request==UINT64_MAX) return poison(c,AR_ID_EXHAUSTED);
         ids[0]=++c->last_request;
         prefix=target ? 16 : 8;
     }
+    if (size>MAX_FRAME-1-prefix) return AR_FRAME_SIZE;
     uint32_t n=1+prefix+size;
     if (!send_bytes(s,&n,4) || !send_bytes(s,&op,1) || !send_bytes(s,ids,prefix) ||
         !send_bytes(s,request,size) || !receive_bytes(s,&n,4)) return poison(c,AR_TRANSPORT);
@@ -135,9 +140,11 @@ static AltoraReason rpc(AltoraConnection *c,unsigned char op,uint64_t target,
         char code[40];
         if (!n || n>sizeof(code)) return poison(c,AR_PROTOCOL);
         if (!receive_bytes(s,code,n)) return poison(c,AR_TRANSPORT);
-        if (prefix) {
-            for (uint32_t i=0;i<n;i++)
+        if (prefix || op=='H') {
+            for (uint32_t i=0;i<n;i++) {
+                if (c->version==V6 && (code[i]=='-' || (code[i]>='0' && code[i]<='9'))) continue;
                 if (code[i]!='_' && (code[i]<'A' || code[i]>'Z')) return poison(c,AR_PROTOCOL);
+            }
         }
         AltoraReason err=rejection(code,n);
         return err==AR_BAD_REQUEST_ID ? poison(c,err) : err;
@@ -156,7 +163,7 @@ static AltoraReason close_id(AltoraConnection *connection,unsigned char op,uint6
 AltoraReason altora_disconnect(AltoraConnection *connection) {
     if (!connection) return AR_INPUT;
     AltoraReason err=AR_OK;
-    if (connection->version==V3) err=close_id(connection,'C',0);
+    if (connection->version>=V3) err=close_id(connection,'C',0);
     if (connection->socket!=INVALID_SOCKET) closesocket(connection->socket);
     // Statements and their published text buffers belong to the caller.
     while (connection->statements) {
@@ -189,14 +196,15 @@ void altora_close(AltoraClient *c) {
 AltoraReason altora_close_cursor(AltoraClient *c) {
     if (!c) return AR_INPUT;
     if (!c->connection || c->connection->socket==INVALID_SOCKET) return AR_CLOSED;
-    if (c->connection->version!=V3) return AR_UNSUPPORTED;
+    if (c->connection->version<V3 || c->meta.kind!=ALTORA_SELECT) return AR_UNSUPPORTED;
     if (!c->cursor) return AR_OK;
     AltoraReason err=close_id(c->connection,'X',c->cursor);
     if (!err) c->cursor=0;
     return err;
 }
 
-static int names(const unsigned char **p,const unsigned char *end,uint32_t *count,char out[][31]) {
+static int names(const unsigned char **p,const unsigned char *end,uint32_t *count,char out[][31],
+                 int allow_dollar) {
     if (end-*p<4) return 0;
     memcpy(count,*p,4); *p+=4;
     if (*count>32) return 0;
@@ -206,6 +214,7 @@ static int names(const unsigned char **p,const unsigned char *end,uint32_t *coun
         if (!n || n>30 || end-*p<(int)n) return 0;
         for (unsigned j=0;j<n;j++) {
             unsigned char ch=(*p)[j];
+            if (j && allow_dollar && ch=='$') continue;
             if (!(ch>='A' && ch<='Z') && !(j && (ch=='_' || (ch>='0' && ch<='9')))) return 0;
         }
         memcpy(out[i],*p,n); out[i][n]=0; *p+=n;
@@ -236,16 +245,17 @@ static AltoraReason open_connection(AltoraConnection **out,uint16_t port,unsigne
         connect(s,(struct sockaddr *)&a,sizeof(a))) goto fail;
     unsigned char hello[31]={0};
     uint32_t n;
-    err=rpc(c,'H',0,&version,1,hello,version==V3 ? sizeof(hello) : 1,&n);
-    if (!err && (n!=(version==V3 ? sizeof(hello) : 1) || hello[0]!=version)) err=AR_VERSION;
-    if (!err && version==V3) {
+    uint32_t expected=version>=V3 ? sizeof(hello) : 1;
+    err=rpc(c,'H',0,&version,1,hello,expected,&n);
+    if (!err && (n!=expected || hello[0]!=version)) err=AR_VERSION;
+    if (!err && version>=V3) {
         uint32_t features;
         uint64_t session;
         uint16_t control;
         memcpy(&features,hello+1,4);
         memcpy(&session,hello+5,8);
         memcpy(&control,hello+13,2);
-        if ((features&3)!=3 || !session || !control) err=AR_VERSION;
+        if ((version==V6 ? features!=31 : (features&3)!=3) || !session || !control) err=AR_VERSION;
     }
     SecureZeroMemory(hello,sizeof(hello)); // No cancellation channel in this client.
     if (err) goto fail;
@@ -261,10 +271,47 @@ AltoraReason altora_connect(AltoraConnection **out,uint16_t port) {
     return open_connection(out,port,V3);
 }
 
+AltoraReason altora_connect_v6(AltoraConnection **out,uint16_t port) {
+    return open_connection(out,port,V6);
+}
+
 static int valid_id(const AltoraConnection *connection,uint64_t id,int cursor) {
     if (!id) return 0;
-    for (AltoraClient *p=connection->statements;p;p=p->next)
-        if (id==(cursor ? p->cursor : p->plan)) return 0;
+    for (AltoraClient *p=connection->statements;p;p=p->next) {
+        if (id==p->plan && (!cursor || connection->version==V6)) return 0;
+        if (id==p->cursor && (cursor || connection->version==V6)) return 0;
+    }
+    return 1;
+}
+
+static int description(AltoraClient *c,const unsigned char *p,const unsigned char *end,int v6) {
+    AltoraMeta *m=&c->meta;
+    m->kind=ALTORA_SELECT;
+    if (v6) {
+        if (p==end) return 0;
+        m->kind=*p++;
+        if (m->kind<ALTORA_SELECT || m->kind>ALTORA_BLOCK) return 0;
+    }
+    if (!names(&p,end,&m->ncols,m->columns,v6) || !names(&p,end,&m->nparams,m->params,0) ||
+        (m->kind==ALTORA_SELECT)!=(m->ncols!=0)) return 0;
+    if (end-p!=(int)(m->kind==ALTORA_BLOCK ? 5*m->nparams : 4*m->ncols)) return 0;
+    for (uint32_t i=0;i<m->nparams;i++) {
+        for (uint32_t j=0;j<i;j++) if (!strcmp(m->params[i],m->params[j])) return 0;
+        m->direction[i]=ALTORA_IN;
+        if (m->kind==ALTORA_BLOCK) {
+            m->direction[i]=*p++;
+            memcpy(&m->param_bytes[i],p,4); p+=4;
+            if (m->direction[i]<ALTORA_IN || m->direction[i]>ALTORA_IN_OUT ||
+                (m->param_bytes[i] && m->param_bytes[i]!=MAX_BLOCK_TEXT)) return 0;
+        }
+    }
+    for (uint32_t i=0;i<m->ncols;i++) {
+        uint32_t width;
+        memcpy(&width,p,4); p+=4;
+        if (width>MAX_TEXT) return 0;
+        m->column_bytes[i]=width;
+        c->row_size+=width ? 5+width : 9;
+    }
     return 1;
 }
 
@@ -276,36 +323,32 @@ AltoraReason altora_prepare_on(AltoraClient **out,AltoraConnection *connection,
     if (connection->socket==INVALID_SOCKET) return AR_CLOSED;
     AltoraClient *c=calloc(1,sizeof(*c));
     if (!c) return AR_MEMORY;
-    unsigned char buf[8+2*(4+32*31)+32*4];
+    unsigned char buf[8+1+2*(4+32*31)+32*5];
     uint32_t n;
     AltoraReason err=rpc(connection,'P',0,sql,bytes,buf,sizeof(buf),&n);
     if (err) {free(c);return err;}
     const unsigned char *p=buf;
-    if (connection->version==V3) {
+    if (connection->version>=V3) {
         if (n>=8) memcpy(&c->plan,p,8);
         if (!valid_id(connection,c->plan,0)) {free(c);return poison(connection,AR_PROTOCOL);}
         p+=8;
     }
-    if (!names(&p,buf+n,&meta->ncols,meta->columns) || !meta->ncols ||
-        !names(&p,buf+n,&meta->nparams,meta->params) || buf+n-p!=4*(int)meta->ncols) {
-        goto malformed;
+    if (!description(c,p,buf+n,connection->version==V6)) {
+        free(c);
+        return poison(connection,AR_METADATA);
     }
-    c->columns=meta->ncols;
-    for (uint32_t i=0;i<c->columns;i++) {
-        uint32_t width;
-        memcpy(&width,p,4); p+=4;
-        if (width>MAX_TEXT) goto malformed;
-        c->column_bytes[i]=meta->column_bytes[i]=width;
-        c->row_size+=width ? 5+width : 9;
+    if (c->meta.kind!=ALTORA_SELECT && c->meta.kind!=ALTORA_BLOCK) {
+        // v6 can prepare DML. Release its plan without exposing an executable handle.
+        err=close_id(connection,'R',c->plan);
+        free(c);
+        return err ? err : AR_UNSUPPORTED;
     }
     c->connection=connection;
     c->next=connection->statements;
     connection->statements=c;
+    *meta=c->meta;
     *out=c;
     return AR_OK;
-malformed:
-    free(c);
-    return poison(connection,AR_METADATA);
 }
 
 AltoraReason altora_prepare_typed(AltoraClient **out,uint16_t port,const unsigned char *sql,
@@ -339,51 +382,198 @@ AltoraReason altora_execute(AltoraClient *c,const int64_t *values,uint32_t count
     if (!c || count>32 || (count && !values)) return AR_INPUT;
     AltoraConnection *connection=c->connection;
     if (!connection || connection->socket==INVALID_SOCKET) return AR_CLOSED;
-    unsigned char buf[4+32*8];
+    if (c->meta.kind!=ALTORA_SELECT) return AR_UNSUPPORTED;
+    int typed=connection->version==V6;
+    if (typed && count!=c->meta.nparams) {
+        // A rejected re-execution must not expose rows from the previous cursor.
+        AltoraReason err=altora_close_cursor(c);
+        return err ? poison(connection,err) : AR_BIND_COUNT;
+    }
+    unsigned char buf[4+32*9],reply[9];
     memcpy(buf,&count,4);
-    if (count) memcpy(buf+4,values,count*8);
-    uint32_t n;
+    unsigned char *p=buf+4;
+    for (uint32_t i=0;i<count;i++) {
+        if (typed) *p++=CELL_NUMBER;
+        memcpy(p,&values[i],8); p+=8;
+    }
+    uint32_t n,expected=typed ? 9 : connection->version==V3 ? 8 : 0;
     uint64_t cursor;
-    int multi=connection->version==V3;
-    AltoraReason err=rpc(connection,'E',c->plan,buf,4+count*8,&cursor,multi ? 8 : 0,&n);
-    if (err || !multi) {
+    AltoraReason err=rpc(connection,'E',c->plan,buf,(uint32_t)(p-buf),reply,expected,&n);
+    if (err || !expected) {
         c->cursor=0;
         return err;
     }
-    if (n!=8 || !valid_id(connection,cursor,1)) return poison(connection,AR_PROTOCOL);
+    if (n!=expected || (typed && reply[0]!=1)) return poison(connection,AR_PROTOCOL);
+    memcpy(&cursor,reply+typed,8);
+    if (!valid_id(connection,cursor,1)) return poison(connection,AR_PROTOCOL);
     c->cursor=cursor;
     return AR_OK;
 }
 
-// Validate the whole batch before publishing any cells to the caller.
-static int decode(const AltoraClient *c,uint32_t count,AltoraCell *cells,int64_t *numbers) {
-    const unsigned char *p=c->batch+4,*end=c->batch+c->used;
-    for (uint32_t row=0;row<count;row++) {
-        for (uint32_t col=0;col<c->columns;col++) {
-            if (p==end) return 0;
-            unsigned tag=*p++;
-            uint32_t width=c->column_bytes[col];
-            AltoraCell cell={0};
-            if (!width) {
-                if (tag!=CELL_NUMBER || end-p<8) return 0;
-                memcpy(&cell.number,p,8); p+=8;
-            } else if (tag==CELL_NULL) {
-                cell.is_null=1;
+static int valid_text(const unsigned char *p,uint32_t n) {
+    return !n || (!memchr(p,0,n) &&
+        MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(const char *)p,(int)n,NULL,0)>0);
+}
+
+static int read_cell(const unsigned char **src,const unsigned char *end,uint32_t width,
+                     int allow_empty,int validate,AltoraCell *cell) {
+    const unsigned char *p=*src;
+    if (p==end) return 0;
+    unsigned tag=*p++;
+    *cell=(AltoraCell){0};
+    if (tag==CELL_NULL) {
+        cell->is_null=1;
+    } else if (!width) {
+        if (tag!=CELL_NUMBER || end-p<8) return 0;
+        memcpy(&cell->number,p,8); p+=8;
+    } else {
+        if (tag!=CELL_TEXT || end-p<4) return 0;
+        memcpy(&cell->bytes,p,4); p+=4;
+        if ((!cell->bytes && !allow_empty) || cell->bytes>width || cell->bytes>(uint32_t)(end-p))
+            return 0;
+        if (validate && !valid_text(p,cell->bytes)) return 0;
+        cell->text=p;
+        p+=cell->bytes;
+    }
+    *src=p;
+    return 1;
+}
+
+static uint32_t number_bytes(int64_t value) {
+    return value<INT32_MIN || value>INT32_MAX ? 8 : 4;
+}
+
+// All variable lengths are bounded before addition. Even 32 maximum-size
+// slots cannot overflow a Win32 size, but can exceed the protocol frame.
+static AltoraReason block_sizes(const AltoraMeta *m,const AltoraBind *binds,
+                                uint32_t *request,uint32_t *response) {
+    *request=4;  // bind count
+    *response=5; // outcome and output count
+    for (uint32_t i=0;i<m->nparams;i++) {
+        const AltoraBind *b=&binds[i];
+        uint32_t width=m->param_bytes[i],required=width ? 0 : 4;
+        if (b->direction!=m->direction[i]) return AR_BIND_DIRECTION;
+        *request+=1;
+        if (b->direction!=ALTORA_OUT) {
+            const AltoraCell *v=&b->value;
+            *request+=1;
+            if (!v->is_null) {
+                if ((v->text!=NULL)!=(width!=0) || (!width && v->bytes)) return AR_TYPE_MISMATCH;
+                if (width) {
+                    if (v->bytes>width) return AR_STRING_LENGTH;
+                    if (!valid_text(v->text,v->bytes)) return AR_BAD_ENCODING;
+                    required=v->bytes;
+                    if (v->bytes) *request+=4+v->bytes;
+                } else {
+                    required=number_bytes(v->number);
+                    *request+=8;
+                }
+            }
+        }
+        if (b->direction!=ALTORA_IN) {
+            if (b->capacity<required) return AR_OUT_CAPACITY;
+            *request+=4;
+            *response+=width ? 5+(b->capacity<width ? b->capacity : width) : 9;
+        }
+    }
+    // Command/status and request ID on both legs, plus a plan ID on E.
+    return *request>MAX_FRAME-17 || *response>MAX_FRAME-9 ? AR_FRAME_SIZE : AR_OK;
+}
+
+static void write_block(unsigned char *p,const AltoraBind *binds,uint32_t count) {
+    memcpy(p,&count,4); p+=4;
+    for (uint32_t i=0;i<count;i++) {
+        const AltoraBind *b=&binds[i];
+        *p++=(unsigned char)b->direction;
+        if (b->direction!=ALTORA_OUT) {
+            const AltoraCell *v=&b->value;
+            if (v->is_null || (v->text && !v->bytes)) {
+                *p++=CELL_NULL;
+            } else if (v->text) {
+                *p++=CELL_TEXT;
+                memcpy(p,&v->bytes,4); p+=4;
+                memcpy(p,v->text,v->bytes); p+=v->bytes;
             } else {
-                if (tag!=CELL_TEXT || end-p<4) return 0;
-                memcpy(&cell.bytes,p,4); p+=4;
-                if (!cell.bytes || cell.bytes>width || cell.bytes>(uint32_t)(end-p)) return 0;
-                if (!cells && (memchr(p,0,cell.bytes) ||
-                    !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(const char *)p,cell.bytes,NULL,0)))
-                    return 0;
-                cell.text=p;
-                p+=cell.bytes;
+                *p++=CELL_NUMBER;
+                memcpy(p,&v->number,8); p+=8;
+            }
+        }
+        if (b->direction!=ALTORA_IN) {
+            memcpy(p,&b->capacity,4); p+=4;
+        }
+    }
+}
+
+static int read_block(const AltoraMeta *m,const AltoraBind *binds,const unsigned char *p,
+                      uint32_t n,AltoraCell *output) {
+    const unsigned char *end=p+n;
+    if (n<5 || *p++!=3) return 0;
+    uint32_t remaining;
+    memcpy(&remaining,p,4); p+=4;
+    for (uint32_t i=0;i<m->nparams;i++) {
+        if (m->direction[i]==ALTORA_IN) continue;
+        AltoraCell *v=&output[i];
+        uint32_t width=m->param_bytes[i];
+        if (!remaining || !read_cell(&p,end,width,1,1,v)) return 0;
+        if (!v->is_null && (width ? v->bytes : number_bytes(v->number))>binds[i].capacity)
+            return 0;
+        remaining--;
+    }
+    return !remaining && p==end;
+}
+
+AltoraReason altora_execute_block(AltoraClient *c,AltoraBind *binds,uint32_t count) {
+    if (!c || (count && !binds)) return AR_INPUT;
+    AltoraConnection *connection=c->connection;
+    if (!connection || connection->socket==INVALID_SOCKET) return AR_CLOSED;
+    if (c->meta.kind!=ALTORA_BLOCK) return AR_UNSUPPORTED;
+    if (count!=c->meta.nparams) return AR_BIND_COUNT;
+    uint32_t request,response,n;
+    AltoraReason err=block_sizes(&c->meta,binds,&request,&response);
+    if (err) return err;
+
+    // Allocate before E. Keep the previous text alive for IN OUT and on any
+    // failure. rpc finishes sending before receiving into the same buffer.
+    uint32_t capacity=request>response ? request : response;
+    unsigned char *buf=malloc(capacity);
+    if (!buf) return AR_MEMORY;
+    write_block(buf,binds,count);
+    err=rpc(connection,'E',c->plan,buf,request,buf,response,&n);
+    AltoraCell output[32];
+    if (!err && !read_block(&c->meta,binds,buf,n,output)) err=poison(connection,AR_PROTOCOL);
+    if (err) {
+        SecureZeroMemory(buf,capacity);
+        free(buf);
+        return err;
+    }
+    if (request>n) SecureZeroMemory(buf+n,request-n);
+    release_batch(c);
+    c->batch=buf;
+    c->used=n;
+    for (uint32_t i=0;i<count;i++)
+        if (c->meta.direction[i]!=ALTORA_IN) binds[i].value=output[i];
+    return AR_OK;
+}
+
+// Validate the whole batch before publishing any cells to the caller.
+static AltoraReason decode(const AltoraClient *c,uint32_t count,AltoraCell *cells,int64_t *numbers,
+                           int require_numbers) {
+    const unsigned char *p=c->batch+4,*end=c->batch+c->used;
+    AltoraReason result=AR_OK;
+    for (uint32_t row=0;row<count;row++) {
+        for (uint32_t col=0;col<c->meta.ncols;col++) {
+            uint32_t width=c->meta.column_bytes[col];
+            AltoraCell cell;
+            if (!read_cell(&p,end,width,0,!cells,&cell)) return AR_PROTOCOL;
+            if (!width && cell.is_null) {
+                if (c->connection->version!=V6) return AR_PROTOCOL;
+                if (require_numbers) result=AR_TYPE_MISMATCH;
             }
             if (cells) *cells++=cell;
             if (numbers) *numbers++=cell.number;
         }
     }
-    return p==end;
+    return p==end ? result : AR_PROTOCOL;
 }
 
 static AltoraReason fetch(AltoraClient *c,uint32_t limit,AltoraCell *cells,int64_t *numbers,
@@ -393,14 +583,14 @@ static AltoraReason fetch(AltoraClient *c,uint32_t limit,AltoraCell *cells,int64
     if (!c || !limit || limit>1024 || (!cells && !numbers)) return AR_INPUT;
     AltoraConnection *connection=c->connection;
     if (!connection || connection->socket==INVALID_SOCKET) return AR_CLOSED;
-    if (connection->version==V3 && !c->cursor) return AR_NO_CURSOR;
+    if (connection->version>=V3 && !c->cursor) return AR_NO_CURSOR;
     if (numbers) {
-        for (uint32_t i=0;i<c->columns;i++) if (c->column_bytes[i]) return AR_TYPE_MISMATCH;
+        for (uint32_t i=0;i<c->meta.ncols;i++) if (c->meta.column_bytes[i]) return AR_TYPE_MISMATCH;
     }
     release_batch(c);
     // At most 1024 rows x 32 columns x 4005 bytes, capped at one frame minus its envelope.
     uint32_t capacity=4+limit*c->row_size;
-    uint32_t max=MAX_FRAME-(connection->version==V3 ? 9 : 1);
+    uint32_t max=MAX_FRAME-(connection->version>=V3 ? 9 : 1);
     if (capacity>max) capacity=max;
     c->batch=malloc(capacity);
     if (!c->batch) return AR_MEMORY;
@@ -409,9 +599,10 @@ static AltoraReason fetch(AltoraClient *c,uint32_t limit,AltoraCell *cells,int64
     if (!err) {
         uint32_t count=0;
         if (c->used>=4) memcpy(&count,c->batch,4);
-        if (c->used<4 || count>limit || !decode(c,count,NULL,NULL)) err=poison(connection,AR_PROTOCOL);
-        else {
-            decode(c,count,cells,numbers);
+        err=c->used<4 || count>limit ? AR_PROTOCOL : decode(c,count,NULL,NULL,numbers!=NULL);
+        if (err==AR_PROTOCOL) poison(connection,err);
+        if (!err) {
+            decode(c,count,cells,numbers,0);
             *received=count;
         }
     }

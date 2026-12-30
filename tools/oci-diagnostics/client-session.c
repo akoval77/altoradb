@@ -14,7 +14,7 @@ static void expect_number(AltoraClient *c,int64_t expected) {
     assert(altora_fetch(c,1,&row,&n)==AR_OK && n==1 && row==expected);
 }
 
-int main(void) {
+static void shared_v3(void) {
     AltoraConnection *db;
     AltoraClient *a,*b,*other;
     AltoraMeta meta;
@@ -64,5 +64,164 @@ int main(void) {
         altora_close(plans[i]);
     }
     puts("PASS shared v3 client x86");
+}
+
+static void read_only(AltoraConnection *db) {
+    // Seeded by test-sql.py. Rejected plans must not occupy any of the 16 slots.
+    const char *dml[]={"insert into t_check values (2, 3)",
+                       "update t_check set v$col = :v where id = 1",
+                       "delete from t_check where id = 1"};
+    AltoraClient *c;
+    AltoraMeta meta;
+    for (int i=0;i<18;i++)
+        assert(prepare(db,&c,dml[i%3],&meta)==AR_UNSUPPORTED && !c);
+    assert(prepare(db,&c,"select id, v$col from t_check order by id",&meta)==AR_OK);
+    assert(!strcmp(meta.columns[1],"V$COL"));
+    assert(altora_execute(c,NULL,0)==AR_OK);
+    uint32_t n;
+    AltoraCell cells[4];
+    assert(altora_fetch_cells(c,2,cells,&n)==AR_OK && n==1);
+    assert(!cells[0].is_null && cells[0].number==1 && cells[1].is_null);
+    assert(altora_execute(c,NULL,0)==AR_OK);
+    int64_t numbers[2]={-1,-2};
+    assert(altora_fetch(c,1,numbers,&n)==AR_TYPE_MISMATCH && !n);
+    assert(numbers[0]==-1 && numbers[1]==-2);
+    altora_close(c);
+}
+
+static void check_output(AltoraBind *out,const unsigned char *text,uint32_t bytes) {
+    AltoraCell line=out[0].value, status=out[1].value;
+    assert(!status.is_null && !status.text && status.number==(text==NULL));
+    assert(line.bytes==bytes && line.is_null==(text==NULL));
+    if (text) assert(line.text && !memcmp(line.text,text,bytes));
+    else assert(!line.text);
+}
+
+static void oversized_block(AltoraConnection *db,const unsigned char *large) {
+    char sql[1200]="begin ";
+    AltoraBind in[32];
+    for (int i=0;i<32;i++) {
+        sprintf(sql+strlen(sql),"dbms_output.put_line(:s%d);",i);
+        in[i]=(AltoraBind){.direction=ALTORA_IN,.value={.text=large,.bytes=32767}};
+    }
+    strcat(sql," end;");
+    AltoraClient *c;
+    AltoraMeta meta;
+    assert(prepare(db,&c,sql,&meta)==AR_OK && meta.nparams==32);
+    assert(altora_execute_block(c,in,32)==AR_FRAME_SIZE);
+    altora_close(c);
+}
+
+static void shared_v6(void) {
+    static const unsigned char msg[]="ёж🌍";
+    const uint32_t bytes=sizeof(msg)-1;
+    AltoraConnection *db;
+    AltoraClient *query,*setup,*put,*get,*both;
+    AltoraMeta meta;
+    assert(altora_connect_v6(&db,altora_port())==AR_OK);
+    assert(prepare(db,&query,"select :k as n from dual union all select :k+1 from dual",&meta)==AR_OK);
+    assert(meta.kind==ALTORA_SELECT && meta.ncols==1 && meta.nparams==1);
+    assert(!strcmp(meta.params[0],"K") && !meta.column_bytes[0]);
+    assert(meta.direction[0]==ALTORA_IN && !meta.param_bytes[0]);
+    int64_t k=-4294967297LL;
+    assert(altora_execute(query,&k,1)==AR_OK);
+    expect_number(query,k);
+    assert(altora_execute_block(query,NULL,0)==AR_UNSUPPORTED);
+    read_only(db);
+
+    assert(prepare(db,&setup,"begin sys.dbms_output.enable; end;",&meta)==AR_OK);
+    assert(meta.kind==ALTORA_BLOCK && !meta.ncols && !meta.nparams);
+    assert(altora_execute_block(setup,NULL,0)==AR_OK);
+    altora_close(setup);
+    assert(prepare(db,&put,"begin dbms_output.put_line(:msg); end;",&meta)==AR_OK);
+    assert(meta.kind==ALTORA_BLOCK && !meta.ncols && meta.nparams==1);
+    assert(!strcmp(meta.params[0],"MSG") && meta.direction[0]==ALTORA_IN && meta.param_bytes[0]==32767);
+    assert(prepare(db,&get,"begin sys.dbms_output.get_line(:s,:rc); end;",&meta)==AR_OK);
+    assert(meta.kind==ALTORA_BLOCK && !meta.ncols && meta.nparams==2);
+    assert(!strcmp(meta.params[0],"S") && meta.direction[0]==ALTORA_OUT && meta.param_bytes[0]==32767);
+    assert(!strcmp(meta.params[1],"RC") && meta.direction[1]==ALTORA_OUT && !meta.param_bytes[1]);
+    assert(altora_execute(get,NULL,0)==AR_UNSUPPORTED);
+    assert(altora_close_cursor(get)==AR_UNSUPPORTED);
+    uint32_t n=7;
+    AltoraCell row;
+    assert(altora_fetch_cells(get,1,&row,&n)==AR_NO_CURSOR && !n);
+    AltoraBind in={.direction=ALTORA_IN,.value={.number=42}};
+    assert(altora_execute_block(put,&in,1)==AR_TYPE_MISMATCH);
+    in.value=(AltoraCell){.text=(const unsigned char *)"a\0b",.bytes=3};
+    assert(altora_execute_block(put,&in,1)==AR_BAD_ENCODING);
+    in.value=(AltoraCell){.text=msg,.bytes=bytes-1};
+    assert(altora_execute_block(put,&in,1)==AR_BAD_ENCODING);
+    static unsigned char large[32768];
+    memset(large,'x',sizeof(large));
+    oversized_block(db,large);
+    in.value=(AltoraCell){.text=large,.bytes=sizeof(large)};
+    assert(altora_execute_block(put,&in,1)==AR_STRING_LENGTH);
+    in.value.bytes--;
+    assert(altora_execute_block(put,&in,1)==AR_ORU_10027);
+    assert(!strcmp(altora_reason(AR_ORU_10027),"ORU-10027"));
+    in.value=(AltoraCell){.text=msg,.bytes=bytes};
+    assert(altora_execute_block(put,&in,1)==AR_OK);
+    assert(in.value.text==msg && in.value.bytes==bytes);
+    in.value=(AltoraCell){.is_null=1};
+    assert(altora_execute_block(put,&in,1)==AR_OK);
+    altora_close(put);
+
+    AltoraBind out[]={{.direction=ALTORA_OUT,.capacity=bytes-1,.value={.number=77}},
+                      {.direction=ALTORA_IN,.capacity=4,.value={.number=88}}};
+    assert(altora_execute_block(get,out,1)==AR_BIND_COUNT);
+    assert(altora_execute_block(get,out,2)==AR_BIND_DIRECTION);
+    out[1].direction=ALTORA_OUT;
+    assert(altora_execute_block(get,out,2)==AR_OUT_CAPACITY);
+    assert(out[0].value.number==77 && out[1].value.number==88);
+    out[0].capacity=bytes;
+    out[1].capacity=3;
+    assert(altora_execute_block(get,out,2)==AR_OUT_CAPACITY);
+    out[1].capacity=4;
+    assert(altora_execute_block(get,out,2)==AR_OK);
+    expect_number(query,k+1);
+    check_output(out,msg,bytes);
+    out[0].capacity=UINT32_MAX;
+    assert(altora_execute_block(get,out,2)==AR_OK);
+    check_output(out,(const unsigned char *)"",0);
+    assert(altora_execute_block(get,out,2)==AR_OK);
+    check_output(out,NULL,0);
+
+    assert(prepare(db,&both,"begin if :rc = 1 then dbms_output.put_line(:s); "
+                   "dbms_output.get_line(:S,:RC); end if; end;",&meta)==AR_OK);
+    assert(meta.nparams==2 && meta.direction[0]==ALTORA_IN_OUT && !meta.param_bytes[0]);
+    assert(meta.direction[1]==ALTORA_IN_OUT && meta.param_bytes[1]==32767);
+    AltoraBind io[]={{.direction=ALTORA_IN_OUT,.capacity=4,.value={.number=k}},
+                     {.direction=ALTORA_IN_OUT,.capacity=bytes,.value={.text=msg,.bytes=bytes}}};
+    assert(altora_execute_block(both,io,2)==AR_OUT_CAPACITY);
+    io[0].capacity=8;
+    io[1].capacity=bytes-1;
+    assert(altora_execute_block(both,io,2)==AR_OUT_CAPACITY);
+    io[1].capacity=bytes;
+    assert(altora_execute_block(both,io,2)==AR_OK && io[0].value.number==k);
+    // Reuse the previous result directly as an input on the same statement.
+    io[0].value.number=1;
+    assert(altora_execute_block(both,io,2)==AR_OK);
+    assert(io[0].value.number==0 && !io[0].value.is_null && io[1].value.bytes==bytes);
+    assert(!memcmp(io[1].value.text,msg,bytes));
+    io[1].value=(AltoraCell){.text=msg,.bytes=0};
+    assert(altora_execute_block(both,io,2)==AR_OK && io[1].value.is_null);
+    altora_close(both);
+    assert(altora_execute(query,&k,1)==AR_OK);
+    expect_number(query,k);
+    assert(altora_execute(query,NULL,0)==AR_BIND_COUNT);
+    assert(altora_fetch_cells(query,1,&row,&n)==AR_NO_CURSOR && !n);
+    assert(altora_execute(query,&k,1)==AR_OK);
+    expect_number(query,k);
+    assert(altora_close_cursor(query)==AR_OK);
+    assert(altora_disconnect(db)==AR_OK);
+    assert(altora_execute_block(get,out,2)==AR_CLOSED);
+    altora_close(get);
+    altora_close(query);
+    puts("PASS shared v6 client x86");
+}
+
+int main(void) {
+    shared_v3();
+    shared_v6();
     return 0;
 }

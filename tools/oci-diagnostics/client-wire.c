@@ -93,9 +93,65 @@ static void shared(const char *test) {
     altora_close(b);
 }
 
+static void blocks(const char *test) {
+    static const unsigned char sql[]="select :k as n from dual";
+    static const unsigned char block[]="begin dbms_output.put_line(:s); dbms_output.get_line(:s,:n); end;";
+    AltoraConnection *db;
+    AltoraReason err=altora_connect_v6(&db,altora_port());
+    if (!strcmp(test,"hello")) {
+        assert(err==AR_VERSION && !db);
+        return;
+    }
+    assert(err==AR_OK);
+    AltoraClient *query,*call=NULL;
+    AltoraMeta meta;
+    assert(altora_prepare_on(&query,db,sql,sizeof(sql)-1,&meta)==AR_OK);
+    int64_t k=7;
+    err=altora_execute(query,&k,1);
+    uint32_t n=42;
+    int64_t row=-1;
+    if (!strcmp(test,"cursor")) {
+        assert(err==AR_PROTOCOL);
+    } else {
+        assert(err==AR_OK);
+        err=altora_prepare_on(&call,db,block,sizeof(block)-1,&meta);
+        if (!strcmp(test,"meta") || !strcmp(test,"plan")) {
+            assert(!call && err==(!strcmp(test,"meta") ? AR_METADATA : AR_PROTOCOL));
+        } else {
+            assert(err==AR_OK);
+            AltoraBind slots[]={{.direction=ALTORA_IN_OUT,.capacity=4,
+                                 .value={.text=(const unsigned char *)"x",.bytes=1}},
+                                {.direction=ALTORA_OUT,.capacity=4}};
+            assert(altora_execute_block(call,slots,2)==AR_OK);
+            assert(slots[0].value.bytes==1 && *slots[0].value.text=='x');
+            assert(!slots[1].value.is_null && slots[1].value.number==0);
+            // A rejected second result must leave the first text and both slots intact.
+            unsigned char before[sizeof(slots)];
+            memcpy(before,slots,sizeof(slots));
+            err=altora_execute_block(call,slots,2);
+            assert(!memcmp(before,slots,sizeof(slots)) && *slots[0].value.text=='x');
+            if (!strcmp(test,"oru")) {
+                assert(err==AR_ORU_10028 && !strcmp(altora_reason(err),"ORU-10028"));
+                assert(altora_fetch(query,1,&row,&n)==AR_OK && n==1 && row==7);
+                altora_close(call);
+                altora_close(query);
+                assert(altora_disconnect(db)==AR_OK);
+                return;
+            }
+            assert(err==(!strcmp(test,"eof") ? AR_TRANSPORT : AR_PROTOCOL));
+            assert(altora_execute_block(call,slots,2)==AR_CLOSED);
+        }
+    }
+    assert(altora_fetch(query,1,&row,&n)==AR_CLOSED && !n && row==-1);
+    altora_close(call);
+    altora_close(query);
+    assert(altora_disconnect(db)==AR_CLOSED);
+}
+
 int main(int argc,char **argv) {
     for (int i=1;i<argc;i++) {
         if (!strncmp(argv[i],"v3-",3)) shared(argv[i]+3);
+        else if (!strncmp(argv[i],"v6-",3)) blocks(argv[i]+3);
         else check(argv[i]);
     }
     puts("PASS typed TCP client x86");
