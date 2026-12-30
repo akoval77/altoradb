@@ -66,7 +66,7 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
             case "wasNull":
                 if (wasNull == null) throw new SQLException("Сначала прочитайте значение");
                 return wasNull;
-            case "getObject", "getString", "getBigDecimal", "getInt", "getLong", "getShort", "getByte":
+            case "getObject", "getString", "getBoolean", "getBigDecimal", "getInt", "getLong", "getShort", "getByte":
                 return value(method, args);
             default: throw unsupported(method);
         }
@@ -100,6 +100,7 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
                 return raw instanceof Long n ? BigDecimal.valueOf(n) : raw;
             }
             if (args[1] == String.class) method = "getString";
+            else if (args[1] == Boolean.class) method = "getBoolean";
             else if (args[1] == Long.class) method = "getLong";
             else if (args[1] == Short.class) method = "getShort";
             else if (args[1] == Integer.class) method = "getInt";
@@ -110,6 +111,12 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
             throw unsupported(method);
         }
         if (method.equals("getString")) return raw == null ? null : raw.toString();
+        if (method.equals("getBoolean")) {
+            if (raw == null) return false;
+            if (raw instanceof Boolean flag) return flag;
+            throw unsupported(method);
+        }
+        if (raw instanceof Boolean flag) raw = flag ? 1 : 0;
         if (method.equals("getBigDecimal") && raw == null) return null;
         try {
             BigDecimal number = raw == null ? BigDecimal.ZERO

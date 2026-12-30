@@ -287,6 +287,22 @@ final class JdbcTest {
         }
     }
 
+    private static void schemaAndTypes(Connection c) throws SQLException {
+        try (var s = c.createStatement()) {
+            error("0A000", () -> c.setSchema("APP"));
+            error("SYNTAX", () -> s.execute("create table probe(n number(19,0))"));
+            error("SYNTAX", () -> s.execute("create table probe(v varchar2)"));
+            error("STRING_LENGTH", () -> s.execute("create table probe(v varchar2(0))"));
+            error("STRING_LENGTH", () -> s.execute("create table probe(v varchar2(4001))"));
+            s.execute("create table probe(n number, a varchar2(1), b varchar2(4000))");
+            try (var tables = c.getMetaData().getTables(null, null, "PROBE", null)) {
+                check(tables.next() && tables.getString("TABLE_SCHEM").equals(c.getSchema()));
+                end(tables);
+            }
+            s.execute("drop table probe");
+        }
+    }
+
     private static void additional(Connection a, Connection b) throws Exception {
         try (var s = a.createStatement(); var r = b.createStatement()) {
             s.execute(CREATE);
@@ -386,6 +402,7 @@ final class JdbcTest {
         error("0A000", () -> DriverManager.getConnection(url, "OTHER", ""));
         try (var a = DriverManager.getConnection(url); var b = DriverManager.getConnection(url, "ALTORA", "")) {
             check(a.getAutoCommit() && b.getAutoCommit());
+            schemaAndTypes(a);
             a.setAutoCommit(false);
             b.setAutoCommit(false);
             numericTargets(a);

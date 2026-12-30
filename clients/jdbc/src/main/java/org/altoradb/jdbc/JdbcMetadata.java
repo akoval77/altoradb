@@ -84,6 +84,7 @@ final class JdbcMetadata extends JdbcHandle<DatabaseMetaData> {
                     "supportsANSI92IntermediateSQL", "supportsANSI92FullSQL", "supportsMinimumSQLGrammar",
                     "supportsCoreSQLGrammar", "supportsExtendedSQLGrammar" -> false;
             case "getCatalogs" -> connection.snapshot(JdbcDictionary.CATALOGS, List.of());
+            case "getTypeInfo" -> dictionary.typeInfo();
             case "getTableTypes" -> connection.snapshot(JdbcDictionary.TYPES, List.of(List.of("TABLE")));
             case "getSchemas" -> args.length == 0 ? dictionary.schemas(null, null)
                     : dictionary.schemas((String) args[0], (String) args[1]);
