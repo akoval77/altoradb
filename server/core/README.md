@@ -1,6 +1,6 @@
 # Ядро AltoraDB
 
-Библиотека `altora_core` выполняет запросы к [пользовательским таблицам](select-tables.md), `DUAL` и `V$VERSION` с колонками `NUMBER` и `VARCHAR2`. Для автономной проверки нужны Rust, rustfmt и Clippy. Проверено с Rust 1.88 на Linux. Из корня репозитория выполни команды ниже.
+Библиотека `altora_core` выполняет запросы к [пользовательским таблицам](select-tables.md), [представлениям словаря](dictionary.md), `DUAL` и `V$VERSION` с колонками `NUMBER` и `VARCHAR2`. Для автономной проверки нужны Rust, rustfmt и Clippy. Проверено с Rust 1.88 на Linux. Из корня репозитория выполни команды ниже.
 
 ```sh
 cd server/core

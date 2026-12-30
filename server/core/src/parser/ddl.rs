@@ -19,6 +19,20 @@ pub(crate) struct TableName {
 }
 
 impl TableName {
+    pub(super) fn dictionary(&self) -> Option<crate::select::View> {
+        match self.schema.as_deref() {
+            None | Some("SYS") => crate::select::View::lookup(&self.table),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn writable(self) -> Result<Self, Error> {
+        if self.dictionary().is_some() {
+            return Err(Error("BUILTIN_TABLE"));
+        }
+        Ok(self)
+    }
+
     pub(crate) fn resolve(self, session: &crate::Session) -> Name {
         (
             self.schema

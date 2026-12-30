@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![doc = include_str!("../tables.md")]
 #![doc = include_str!("../select-tables.md")]
+#![doc = include_str!("../dictionary.md")]
 #![doc = include_str!("../dbms-output.md")]
 #![forbid(unsafe_code)]
 

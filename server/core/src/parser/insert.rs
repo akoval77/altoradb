@@ -27,7 +27,7 @@ pub(crate) fn parse_values(sql: &str) -> Result<(TableName, Insert), Error> {
     let mut p = parser(sql)?;
     p.expect(Word("INSERT"))?;
     p.expect(Word("INTO"))?;
-    let name = p.table_name()?;
+    let name = p.table_name()?.writable()?;
     p.expect(Word("VALUES"))?;
     p.expect(Symbol(b'('))?;
     let mut row = vec![p.scalar()?];

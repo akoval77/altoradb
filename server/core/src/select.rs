@@ -9,9 +9,13 @@ use crate::{explain::Node, rows::Rows, AccessPath, Operation, PlanNode, Session}
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::Arc;
 
+mod dictionary;
+pub(crate) use dictionary::View;
+
 pub(crate) enum Plan {
     Builtin(Statement),
     Table(TablePlan),
+    Dictionary(TablePlan<View>),
 }
 
 impl Plan {
@@ -22,17 +26,14 @@ impl Plan {
                 column_types: p.column_types(),
                 params: p.params(),
             },
-            Self::Table(p) => Description {
-                columns: &p.columns,
-                column_types: &p.column_types,
-                params: &p.params,
-            },
+            Self::Table(p) => p.describe(),
+            Self::Dictionary(p) => p.describe(),
         }
     }
 }
 
-pub(crate) struct TablePlan {
-    pub table: Arc<Table>,
+pub(crate) struct TablePlan<T = Arc<Table>> {
+    pub table: T,
     pub columns: Vec<String>,
     pub column_types: Vec<ColumnType>,
     pub params: Vec<String>,
@@ -125,7 +126,15 @@ pub(crate) struct PhysicalTable<'a> {
     project: Node<&'a [usize]>,
 }
 
-impl TablePlan {
+impl<T> TablePlan<T> {
+    fn describe(&self) -> Description<'_> {
+        Description {
+            columns: &self.columns,
+            column_types: &self.column_types,
+            params: &self.params,
+        }
+    }
+
     fn bind(&self, values: &[i64]) -> Result<Option<Value>, Error> {
         if values.len() != self.params.len() {
             return Err(Error("BIND_COUNT"));
@@ -135,7 +144,9 @@ impl TablePlan {
             .map(|filter| filter.bind(values))
             .transpose()
     }
+}
 
+impl TablePlan {
     pub(crate) fn explain(
         &self,
         rows: &Rows,
@@ -279,9 +290,6 @@ impl PhysicalTable<'_> {
         let table = self.scan.op.id;
         let scan = self.scan.start();
         let projection = self.project.op;
-        // Резервируем логический объём проекции, включая повторы столбцов.
-        // Длина проекции ограничена 32, каждый элемент занимает ровно size_of::<Value>().
-        let fixed = size_of::<Vec<Value>>() + projection.len() * size_of::<Value>();
         let mut selected = Vec::new();
         for row in snapshot.rows {
             if scan.reads > 0 && scan.reads % BATCH == 0 {
@@ -298,14 +306,7 @@ impl PhysicalTable<'_> {
                 }
                 stats.rows += 1;
             }
-            remaining = remaining.checked_sub(fixed).ok_or(Error("RESULT_LIMIT"))?;
-            for &column in projection {
-                if let Value::Text(text) = &values[column] {
-                    remaining = remaining
-                        .checked_sub(text.len())
-                        .ok_or(Error("RESULT_LIMIT"))?;
-                }
-            }
+            reserve_projection(&mut remaining, projection, values)?;
             selected.push(row);
         }
         if let Some(sort) = &mut self.sort {
@@ -322,4 +323,23 @@ impl PhysicalTable<'_> {
         };
         Ok((cursor, budget - remaining))
     }
+}
+
+// Резервируем логический объём проекции, включая повторы столбцов.
+// Длина проекции ограничена 32, каждый элемент занимает ровно size_of::<Value>().
+fn reserve_projection(
+    remaining: &mut usize,
+    projection: &[usize],
+    values: &[Value],
+) -> Result<(), Error> {
+    let fixed = size_of::<Vec<Value>>() + projection.len() * size_of::<Value>();
+    *remaining = remaining.checked_sub(fixed).ok_or(Error("RESULT_LIMIT"))?;
+    for &column in projection {
+        if let Value::Text(text) = &values[column] {
+            *remaining = remaining
+                .checked_sub(text.len())
+                .ok_or(Error("RESULT_LIMIT"))?;
+        }
+    }
+    Ok(())
 }
