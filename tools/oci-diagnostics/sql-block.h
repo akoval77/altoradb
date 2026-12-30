@@ -1,12 +1,15 @@
 #ifndef ALTORA_SQL_BLOCK_H
 #define ALTORA_SQL_BLOCK_H
 
-// A Block exists for just one Execute. Pin the Query (including all bind
+// Staged block or DML binds exist for just one Execute. Pin the Query (including all bind
 // descriptors) while working outside the registry. Never keep application
 // values or converted output in the Query across calls.
 enum { LINE_UTF8=32767 };
 typedef struct {
-    AltoraBind slots[32];
+    union {
+        AltoraBind slots[32];
+        AltoraCell dml[32];
+    };
     Converted output[32];
     size_t size;
     unsigned char *cp1251;
@@ -52,7 +55,8 @@ static bool reverse_cp1251(Block *block) {
     return true;
 }
 
-static AltoraReason read_input(Buffer b,bool wide,WCHAR *scratch,unsigned char *utf8,AltoraCell *cell) {
+static AltoraReason read_input(Buffer b,bool wide,WCHAR *scratch,unsigned char *utf8,int max_bytes,
+                               AltoraCell *cell) {
     int16_t indicator=0;
     if (b.indicator) memcpy(&indicator,b.indicator,sizeof(indicator));
     if (indicator==-1) {
@@ -88,13 +92,13 @@ static AltoraReason read_input(Buffer b,bool wide,WCHAR *scratch,unsigned char *
     }
     // Each input unit needs at least one UTF-8 byte.
     int units=bytes/unit;
-    if (units>LINE_UTF8) return AR_STRING_LENGTH;
+    if (units>max_bytes) return AR_STRING_LENGTH;
     if (wide) memcpy(scratch,data,bytes);
     else if (memchr(data,0x98,bytes) ||
              MultiByteToWideChar(PROFILE_CP,MB_ERR_INVALID_CHARS,(const char *)data,bytes,
                                  scratch,units)!=units) return AR_BAD_ENCODING;
     int len=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,scratch,units,
-                                (char *)utf8,LINE_UTF8,NULL,NULL);
+                                (char *)utf8,max_bytes,NULL,NULL);
     if (!len) return GetLastError()==ERROR_INSUFFICIENT_BUFFER ? AR_STRING_LENGTH : AR_BAD_ENCODING;
     if (memchr(utf8,0,len)) return AR_BAD_ENCODING;
     cell->text=utf8;
@@ -102,11 +106,13 @@ static AltoraReason read_input(Buffer b,bool wide,WCHAR *scratch,unsigned char *
     return AR_OK;
 }
 
-static AltoraReason stage_block_inputs(const Query *q,bool wide,Block **out) {
+static AltoraReason stage_inputs(const Query *q,bool wide,Block **out) {
     const AltoraMeta *m=&q->meta;
     BindRange ranges[4*32];
     unsigned count=0;
     bool text=false,reverse=false;
+    bool dml=m->kind!=ALTORA_BLOCK;
+    unsigned max_bytes=dml ? TEXT_MAX_UTF8 : LINE_UTF8;
     // At most 32 inputs of LINE_UTF8 bytes and 32 outputs of UINT16_MAX
     // bytes, plus one UTF-16 scratch area and one optional lookup table.
     _Static_assert(sizeof(Block)+32ull*(LINE_UTF8+UINT16_MAX)+
@@ -121,16 +127,16 @@ static AltoraReason stage_block_inputs(const Query *q,bool wide,Block **out) {
             !add_range(ranges,&count,b.indicator,2,write) ||
             !add_range(ranges,&count,b.length,2,write) ||
             !add_range(ranges,&count,b.rcode,2,true)) return AR_INPUT;
-        if (m->param_bytes[i]) {
+        if (b.type!=SQLT_INT) {
             text=true;
-            if (m->direction[i]!=ALTORA_OUT) size+=LINE_UTF8;
+            if (m->direction[i]!=ALTORA_OUT) size+=max_bytes;
             if (write) {
                 size+=b.stride;
                 reverse=!wide;
             }
         }
     }
-    unsigned units=text ? LINE_UTF8 : 0;
+    unsigned units=text ? max_bytes : 0;
     size+=units*sizeof(WCHAR)+(reverse ? 65536 : 0);
     Block *block=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,size);
     if (!block) return AR_MEMORY;
@@ -145,13 +151,14 @@ static AltoraReason stage_block_inputs(const Query *q,bool wide,Block **out) {
     for (uint32_t i=0;i<m->nparams;i++) {
         Buffer b=q->binds[i]->buffer;
         AltoraBind *slot=&block->slots[i];
-        slot->direction=m->direction[i];
-        if (slot->direction!=ALTORA_OUT) {
-            AltoraReason reason=read_input(b,wide,block->scratch,next,&slot->value);
+        if (!dml) slot->direction=m->direction[i];
+        if (m->direction[i]!=ALTORA_OUT) {
+            AltoraCell *cell=dml ? &block->dml[i] : &slot->value;
+            AltoraReason reason=read_input(b,wide,block->scratch,next,max_bytes,cell);
             if (reason) return reason;
-            if (m->param_bytes[i]) next+=LINE_UTF8;
+            if (b.type!=SQLT_INT) next+=max_bytes;
         }
-        if (slot->direction==ALTORA_IN) continue;
+        if (dml || slot->direction==ALTORA_IN) continue;
         slot->capacity=4;
         if (m->param_bytes[i]) {
             // The server checks UTF-8 capacity before committing the read.
@@ -162,7 +169,7 @@ static AltoraReason stage_block_inputs(const Query *q,bool wide,Block **out) {
             next+=b.stride;
         }
     }
-    return altora_check_block(m,block->slots,m->nparams);
+    return dml ? AR_OK : altora_check_block(m,block->slots,m->nparams);
 }
 
 // The client has checked the frame, types, UTF-8 and individual capacities.

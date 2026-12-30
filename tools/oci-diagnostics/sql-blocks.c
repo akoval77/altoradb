@@ -59,7 +59,7 @@ static int number(Slot *v,I n) {
     return !v->ind && !v->rc && v->len==4 && v->number==n;
 }
 
-static int block_metadata(P st,U slots,U type) {
+static int stmt_metadata(P st,U slots,U type) {
     const U attributes[][3]={{190,4,slots},{18,4,0},{197,4,0},{9,4,0},{24,2,type}};
     for (U i=0;i<ARRAYSIZE(attributes);i++) {
         U n=0,bytes=0;
@@ -70,15 +70,14 @@ static int block_metadata(P st,U slots,U type) {
 }
 
 static int metadata(P st,U slots) {
-    return block_metadata(st,slots,8);
+    return stmt_metadata(st,slots,8);
 }
 
 static int nullable(P st) {
-    // The standalone C client accepts DML. OCI must reject and free each plan.
+    // Reprepare more than the plan limit without running any DML.
     const WCHAR *dml[]={L"insert into t_check values (2,3)",L"update t_check set v$col=:v where id=1",
                         L"delete from t_check where id=1"};
-    for (int i=0;i<18;i++) EXPECT(prepare(st,dml[i%3])==-1 && !failure(7,"REJECTED"));
-    EXPECT(execute(st)==-1 && !failure(4,NULL));
+    for (int i=0;i<18;i++) EXPECT(!prepare(st,dml[i%3]));
     EXPECT(!prepare(st,L"select id, v$col from t_check order by id"));
     Slot v[2],before[2];
     memset(v,0x69,sizeof(v));
@@ -93,6 +92,7 @@ static int nullable(P st) {
         } else {
             EXPECT(!q.fetch(st,h.error,1,2,0) && number(v,1));
             EXPECT(v[1].ind==-1 && !v[1].len && !v[1].rc && v[1].number==before[1].number);
+            EXPECT(q.fetch(st,h.error,1,2,0)==100);
         }
     }
     return 0;
@@ -424,7 +424,7 @@ static int batch(P st,P read,P write,P toggle) {
     }
     wcscat(sql,L"end;");
     EXPECT(!prepare(read,sql));
-    EXPECT(!block_metadata(read,11,9));
+    EXPECT(!stmt_metadata(read,11,9));
     Slot v[11],before[11],flag={0},limit={0};
     memset(v,0x6b,sizeof(v));
     P b=NULL;
@@ -473,7 +473,7 @@ static int batch(P st,P read,P write,P toggle) {
     // The last output needs four UTF-8 bytes plus the STR terminator.
     EXPECT(execute(read)==-1 && !failure(7,"OUT_CAPACITY") && !memcmp(v,before,sizeof(v)));
     EXPECT(!bind_slot(read,11,v+10,5*unit,SQLT_STR));
-    EXPECT(!execute(read) && number(v,10) && !block_metadata(read,11,9));
+    EXPECT(!execute(read) && number(v,10) && !stmt_metadata(read,11,9));
     for (U i=1;i<=9;i++) {
         EXPECT(!v[i].ind && !v[i].rc && v[i].len==unit && v[i].data[0]=='a'+i-1);
         EXPECT((unit==1 || !v[i].data[1]) && v[i].data[unit]==0x53);
@@ -494,7 +494,7 @@ static int batch(P st,P read,P write,P toggle) {
     EXPECT(!prepare(read,L"declare buf dbms_output.chararr; begin "
                          L"dbms_output.get_lines(numlines=>:take,lines=>buf); "
                          L"if :take > 0 then :head := buf(1); end if; end;"));
-    EXPECT(!block_metadata(read,2,9) && !bind_slot(read,1,v,4,SQLT_INT));
+    EXPECT(!stmt_metadata(read,2,9) && !bind_slot(read,1,v,4,SQLT_INT));
     EXPECT(!bind_slot(read,2,v+1,3*unit,SQLT_STR));
     EXPECT(!prepare(write,L"begin dbms_output.put_line('XY'); end;") && !execute(write));
     v[0].number=-1;
@@ -526,7 +526,7 @@ static int sessions(P st,P get) {
     LoginHandles other=h;
     EXPECT(!a.alloc(h.env,&other.svc,3,0,NULL) && !a.alloc(h.env,&other.session,9,0,NULL));
     EXPECT(!begin(other));
-    EXPECT(prepare(st,L"delete from t_check where id=1")==-1 && !failure(7,"REJECTED"));
+    EXPECT(!prepare(st,L"delete from t_check where id=1") && !stmt_metadata(st,0,3));
     EXPECT(!prepare(st,read_line));
     EXPECT(q.execute(h.svc,st,h.error,1,0,NULL,NULL,16)==-1 && !failure(3,NULL));
     EXPECT(execute(st)==-1 && !failure(10,NULL));

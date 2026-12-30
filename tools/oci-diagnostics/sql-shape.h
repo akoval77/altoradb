@@ -51,8 +51,14 @@ enum {
     SQL_HANDLER=256, SQL_MULTIPLE=512
 };
 
+// Only these commands have a direct v6 operation without a prepared plan.
+typedef enum {
+    SD_NONE, SD_CREATE_TABLE, SD_DROP_TABLE, SD_COMMIT, SD_ROLLBACK, SD_SAVEPOINT
+} SqlDirect;
+
 typedef struct {
     SqlKind kind;
+    SqlDirect direct;
     SqlObject obj;
     SqlFunction func;
     uint32_t block, action, routine, binds, features;

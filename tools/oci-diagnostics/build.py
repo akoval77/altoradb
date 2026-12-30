@@ -37,6 +37,7 @@ def build():
                    'OCIAttrGet','OCISessionBegin','OCISessionEnd','OCIErrorGet','OCIClientVersion',
                    'OCIServerVersion','OCIServerRelease','OCIDescriptorAlloc','OCIDescriptorFree',
                    'OCIStmtPrepare','OCIBindByPos','OCIBindByName','OCIStmtExecute','OCIParamGet',
+                   'OCITransCommit','OCITransRollback',
                    'OCIDefineByPos','OCIStmtFetch','OCIStmtFetch2'}
     variants = {
         'PTR': ['OCIStringPtr','OCIRawPtr','OCIXmlDbInitXmlCtx'],

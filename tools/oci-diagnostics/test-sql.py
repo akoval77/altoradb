@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from build import SRC, OUT, CC, FLAGS
-from session_peer import frame, probe_peer, u32, u64
+from session_peer import connect, frame, number, probe_peer, u32, u64
 
 SERVER = SRC.parents[1] / 'server' / 'altorad'
 
@@ -116,13 +116,35 @@ def check_diagnostics(trace, case):
     assert calls == expected, 'unsafe or incomplete diagnostics'
 
 
+def check_affected(invoke):
+    def overflow(child):
+        plan = u64(47)
+        with connect(listener) as peer:
+            peer.rpc(b'Pinsert into t values (:id,:v)',
+                     plan + b'\x02' + u32(0) + u32(2) + b'\x02ID\x01V')
+            execute = b'E' + plan + u32(2) + number(7) + b'\x02' + u32(1) + b'x'
+            # Invalid final bind and invalid modes send no E. The overflowing
+            # count has already been applied and must never trigger a retry.
+            for n in (2**32 - 1, 2**32):
+                peer.rpc(execute, b'\x02' + u64(n))
+            peer.rpc(b'Trollback')
+            peer.finish(plan)
+
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(20)
+        assert invoke(str(listener.getsockname()[1]), 'peer', test='sql-trans',
+                      interact=overflow) == ['PASS SQL transactions x86']
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix='Altora SQL ') as tmp:
         work = Path(tmp)
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
         for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-marker',
-                     'sql-blocks', 'sql-diagnostics', 'sql-session']:
+                     'sql-blocks', 'sql-diagnostics', 'sql-session', 'sql-trans']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
         assert (work / 'sql-text.exe').read_bytes() == (OUT / 'sql-text.exe').read_bytes()
@@ -201,6 +223,7 @@ def run():
             return output.splitlines()
 
         invoke('', 'local', test='sql-diagnostics')
+        check_affected(invoke)
         probe_peer(invoke)
         print('PASS SQL legacy trace, untrusted server replies and transport failures')
         # Hold a non-listening port to avoid a race with other test processes.
@@ -238,6 +261,8 @@ def run():
         for command in ([server], ['wine', win]):
             with listening(command) as (port, _):
                 seed_table(port)
+                assert invoke(port, test='sql-trans') == ['PASS SQL transactions x86']
+                print('PASS SQL transactions x86 ->', command[-1].name, 'DML, DDL, savepoints and SQL/API visibility')
                 assert invoke(port, test='sql-blocks') == ['PASS SQL blocks x86']
                 print('PASS SQL blocks x86 ->', command[-1].name, 'CP1251, UTF-16, session state and atomic outputs')
                 subprocess.run(['wine', client], env=dict(os.environ, ALTORA_OCI_TEST_PORT=port),
