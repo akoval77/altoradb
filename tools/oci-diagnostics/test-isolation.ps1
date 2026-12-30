@@ -1,11 +1,11 @@
 # Linux pwsh. Exercise the complete host flow with simulated Windows process / registry APIs.
-param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.12.0-windows-x86'),
+param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.13.0-windows-x86'),
       [string]$Control=(Join-Path $Bundle 'Test-AltoraIsolation.ps1'),
       [string]$ReportFile)
 $ErrorActionPreference='Stop'
 if ($env:OS -eq 'Windows_NT') {throw 'Use a Linux test environment'}
 $base=Join-Path ([IO.Path]::GetTempPath()) ('altora тест '+[guid]::NewGuid())
-$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.12.0-windows-x86'
+$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.13.0-windows-x86'
 $builds=Join-Path $base 'builds/windows'
 $runId='AltoraP0123456789abc'
 $reportText="Altora P0 | diagnostic 0.6.0 | GetProcAddress x86`nIDE local | attachOK=1 serverBound=1 sessionBegin=1 ALT-00002 returned=1`nEnd of test"
@@ -14,13 +14,14 @@ if ($ReportFile) {
     $runId=([IO.Path]::GetFileNameWithoutExtension($ReportFile)).Substring('P0-Diagnostic-'.Length)
     if ($runId -notmatch '^AltoraP0[0-9a-f]{12}$') {throw 'report name'}
 }
-$old=@($env:ALTORA_OCI_TEST_PORT,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)})
+$old=@($env:ALTORA_OCI_BLOCK_MAP,$env:ALTORA_OCI_TEST_PORT,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)})
 function Put($path,$value,$enc='UTF8') {
     [void](New-Item -ItemType Directory -Force -Path (Split-Path $path))
     Set-Content -LiteralPath $path -Value $value -Encoding $enc
 }
 try {
     $env:ALTORA_OCI_TEST_PORT='54321'
+    $env:ALTORA_OCI_BLOCK_MAP='SECRET_inherited'
     $env:APPDATA=Join-Path $base 'profile'
     $env:LOCALAPPDATA=Join-Path $base 'local'
     ${env:ProgramFiles(x86)}=Join-Path $base 'program'
@@ -165,6 +166,13 @@ function Simulate-Start($info) {
     Copy-Item (Join-Path $Bundle 'altora_oci_probe.dll') $bundleCopy -Force
     Remove-Item -LiteralPath (Join-Path $env:APPDATA 'PLSQL Developer 15/Preferences/new.ini')
     $suiteStub=@'
+function New-BlockView {[pscustomobject]@{Name='SECRET_map';Owner=0}}
+function Set-BlockViewProcess($view,$pidNumber) {$view.Owner=$pidNumber}
+function Show-BlockView($view,$pidNumber) {
+    if (!$test.HasExited -or $script:standards -ne 2 -or $pidNumber -ne 82 -or $view.Owner -ne 82) {throw 'viewer order'}
+    Write-Host 'VIEWER displayed'
+}
+function Close-BlockView($view) {Write-Host 'VIEWER cleared'}
 function Initialize-Windows {}
 function Find-PlainShortcut {'fake.lnk'}
 function Test-Roles($proc) {return $true}
@@ -187,6 +195,9 @@ function Fake-Process($number) {
                     'CALL OCIStmtExecute session=3 stmt=2 exec=1 rows=0 rc=0'
                     'CALL OCIDefineByPos session=3 stmt=2 exec=1 rows=0 pos=1 dtype=2 bytes=-1 mode=0 reason=10 rc=-1'
                     'CALL OCIStmtPrepare session=3 stmt=3 exec=0 rows=0 kind=1 obj=1 func=2 reason=21 rc=-1'
+                    'CALL OCIStmtPrepare session=3 stmt=5 exec=0 rows=0 kind=3 obj=0 func=15 block=1 action=5 routine=1 binds=0 features=48 reason=21 rc=-1'
+                    'CALL OCIStmtExecute session=3 stmt=2 exec=2 rows=0 iters=0 offset=0 mode=16 snap=0 code=3 reason=3 rc=-1'
+                    'CALL OCIStmtPrepare session=3 stmt=6 exec=0 rows=0 kind=3 obj=0 func=0 block=1 action=5 routine=SECRET binds=0 features=0 reason=21 rc=-1'
                     'CALL OCIStmtPrepare session=3 stmt=4 exec=0 rows=0 kind=1 obj=SECRET func=2 reason=21 rc=-1'
                     'CALL OCISessionEnd mode=0 session=3 rc=0'
                     'CALL OCIServerDetach mode=0 rc=0')
@@ -252,6 +263,9 @@ function Get-Client($proc) {
 function Simulate-Start($info) {
     $name=[IO.Path]::GetFileName($info.FileName)
     $vars=$info.EnvironmentVariables
+    if ($InspectBlocks -and $name -eq 'plsqldev.exe') {
+        if ($vars['ALTORA_OCI_BLOCK_MAP'] -cne 'SECRET_map') {throw 'viewer missing'}
+    } elseif ($vars.ContainsKey('ALTORA_OCI_BLOCK_MAP')) {throw 'inherited viewer'}
     if ($Sql -and $name -in 'sql-check.exe','sql-text.exe','plsqldev.exe') {
         if ($vars['ALTORA_OCI_TEST_PORT'] -ne '41807' -or $vars['ALTORA_OCI_LOCAL_SESSION'] -ne '1' -or
             $vars['ALTORA_OCI_LOCAL_ATTACH'] -ne '1' -or $server.HasExited) {throw 'SQL flags'}
@@ -431,6 +445,9 @@ $script:late=$false
     $rejected=$false
     try {& $testFile -Sql} catch {$rejected=$_.Exception.Message -like 'Use -Lifecycle -Sql*'}
     if (!$rejected) {throw 'SQL requires Lifecycle'}
+    $rejected=$false
+    try {& $testFile -Lifecycle -InspectBlocks} catch {$rejected=$_.Exception.Message -like 'Use -Lifecycle -Sql*'}
+    if (!$rejected) {throw 'InspectBlocks requires SQL'}
     $short=$src.Replace('$line.Wait(15000)','$line.Wait(1000)').Replace('$child.WaitForExit(30000)','$child.WaitForExit(1000)')
     Set-Content $testFile $short
     foreach ($mode in 'sql','sql-diagnostic','sql-partial','sql-blocked-login','blocked','bad-ready','ready-zero','ready-prefix','ready-timeout',
@@ -441,7 +458,10 @@ $script:late=$false
         if ($mode -eq 'tamper-client') {Put (Join-Path $bundleCopy 'sql-check.exe') 'altered'}
         if ($mode -eq 'tamper-text') {Put (Join-Path $bundleCopy 'sql-text.exe') 'altered'}
         $runningChecks=@{}
-        $trace=& $testFile -Lifecycle -Sql 6>&1 | Out-String
+        $inspect=$mode -in 'sql-diagnostic','blocked'
+        $trace=& $testFile -Lifecycle -Sql -InspectBlocks:$inspect 6>&1 | Out-String
+        if ($trace.Contains('VIEWER displayed') -ne ($mode -eq 'sql-diagnostic') -or
+            $trace.Contains('VIEWER cleared') -ne $inspect) {throw "Viewer lifecycle $mode $trace"}
         $report=@(Get-ChildItem $docs -Filter 'ALT-6-session-*.txt')
         if ($report.Count -ne 1) {throw 'SQL report count'}
         $log=Get-Content -LiteralPath $report[0].FullName -Raw
@@ -471,9 +491,11 @@ $script:late=$false
                 'IDE idle | through log line=4',
                 'pos=1 dtype=2 bytes=-1 mode=0 reason=10 rc=-1',
                 'IDE reason | before-ready OCIStmtPrepare SYNTAX count=1',
-                'IDE reason | after-ready OCIStmtPrepare SYNTAX count=1',
+                'IDE reason | after-ready OCIStmtPrepare SYNTAX count=2',
+                'IDE block | stmt=5 after-ready BEGIN CALL DBMS_OUTPUT_ENABLE binds=0 features=48 SYNTAX',
+                'IDE reason | after-ready OCIStmtExecute UNSUPPORTED count=1',
                 'IDE reason | after-ready OCIDefineByPos SIZE count=1',
-                'failures=3 skipped=1','PARTIAL IDE','PASS LIFECYCLE')) {
+                'failures=5 skipped=2','PARTIAL IDE','PASS LIFECYCLE')) {
                 if (!$log.Contains($expected)) {throw "Missing $expected in diagnostic report"}
             }
         } elseif ($mode -in 'sql','sql-partial','blocked') {
@@ -508,6 +530,6 @@ $script:late=$false
         Write-Host "PASS $mode"
     }
 } finally {
-    $env:ALTORA_OCI_TEST_PORT,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)}=$old
+    $env:ALTORA_OCI_BLOCK_MAP,$env:ALTORA_OCI_TEST_PORT,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)}=$old
     if (Test-Path $base) {Remove-Item -LiteralPath $base -Recurse -Force}
 }

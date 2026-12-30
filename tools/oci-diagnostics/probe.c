@@ -25,7 +25,7 @@ static void append(const char *row) {
 // log addresses, SQL, connection strings or any caller-supplied strings.
 void trace_call(const char *format, ...) {
     DWORD error=GetLastError();
-    char line[224];
+    char line[320];
     va_list args;
     va_start(args,format);
     int n=vsnprintf(line,sizeof(line)-1,format,args);
@@ -70,7 +70,7 @@ BOOL WINAPI DllMain(HINSTANCE mod,DWORD reason,LPVOID reserved) {
 void __cdecl OCIClientVersion(int32_t *a,int32_t *b,int32_t *c,int32_t *d,int32_t *e) {
     trace_call("CALL_VERSION OCIClientVersion");
     int32_t *out[]={a,b,c,d,e};
-    for(int i=0;i<5;i++) if(out[i]) *out[i]=(i==1 ? 12 : 0);
+    for(int i=0;i<5;i++) if(out[i]) *out[i]=(i==1 ? 13 : 0);
 }
 
 // Only x86 caller-cleanup stubs. No incoming arguments are inspected.

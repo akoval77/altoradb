@@ -8,7 +8,7 @@ import shutil
 import subprocess
 
 SRC = Path(__file__).resolve().parent
-OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.12.0-windows-x86'
+OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.13.0-windows-x86'
 CC = 'i686-w64-mingw32-gcc'
 FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Os', '-s', '-Wl,--no-insert-timestamp',
          f'-ffile-prefix-map={SRC.parents[1]}=.']
@@ -81,6 +81,9 @@ def build():
         stamp=hashlib.sha256(manifest.encode()).hexdigest()
         (OUT/'Diagnose.ps1').write_text((SRC/'Diagnose.ps1').read_text().replace('@MANIFEST@',stamp))
     launcher=(SRC/'Test-AltoraIsolation.ps1').read_text()
+    if launcher.count('# @LOCAL_BLOCK_VIEW@')!=1:
+        raise ValueError('Missing local viewer placeholder')
+    launcher=launcher.replace('# @LOCAL_BLOCK_VIEW@',(SRC/'local-blocks.ps1').read_text(encoding='ascii'))
     for token,file in [('@DLL_SHA256@',lib),('@CHECK_SHA256@',OUT/'diag-check.exe'),
                        ('@SERVER_SHA256@',OUT/'altorad.exe'),('@SQL_SHA256@',OUT/'sql-check.exe'),
                        ('@SQL_TEXT_SHA256@',OUT/'sql-text.exe')]:
@@ -93,6 +96,9 @@ def build():
             ('SQL_REASONS', 'altora_client.h', 'AR', 'OK'),
             ('SQL_KINDS', 'sql-shape.h', 'SK', 'NONE'),
             ('SQL_OBJECTS', 'sql-shape.h', 'SO', 'NONE'),
+            ('SQL_BLOCKS', 'sql-shape.h', 'SBL', 'NONE'),
+            ('SQL_ACTIONS', 'sql-shape.h', 'SA', 'NONE'),
+            ('SQL_ROUTINES', 'sql-shape.h', 'SR', 'NONE'),
             ('SQL_FUNCTIONS', 'sql-shape.h', 'SF', 'NONE')]:
         token = f'@{field}@'
         entries = re.findall(rf'\b{prefix}_([A-Z_][A-Z0-9_]*)\s*=\s*(\d+)\b',

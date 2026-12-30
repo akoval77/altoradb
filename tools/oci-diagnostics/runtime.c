@@ -11,6 +11,7 @@
 #include "sql-output.h"
 #include "sql-shape.h"
 #include "sql-charset.h"
+#include "local-blocks.h"
 
 void trace_call(const char *format, ...) __attribute__((format(printf,1,2)));
 
@@ -714,7 +715,10 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
         rc=end_io(stmt,err,reason);
         // Snapshot the ID under the registry lock. The statement may be
         // reused or freed before the caller retrieves this diagnostic.
-        if (reason==AR_SYNTAX) err->diagnostic_stmt=stmt->id;
+        if (reason==AR_SYNTAX) {
+            err->diagnostic_stmt=stmt->id;
+            if (shape->kind==SK_PLSQL) capture_block(stmt->id,text,length);
+        }
         if (rc==OK) stmt->query=q;
         else HeapFree(GetProcessHeap(),0,q);
     } else rc=fail(err,OUT_OF_MEMORY);
@@ -730,13 +734,14 @@ static bool trace_details(void *statement,Handle *err) {
     return h && h->env->port;
 }
 
-static AltoraReason prepare_reason(Handle *stmt,Handle *err) {
+static AltoraReason statement_reason(Handle *stmt,Handle *err) {
     if (!stmt) return AR_INVALID_HANDLE;
     switch (err->error_code) {
         case NO_ERROR_CODE: return AR_OK;
         case QUERY_FAILED: return err->reason;
         case OUT_OF_MEMORY: return AR_MEMORY;
         case UNSUPPORTED: return AR_UNSUPPORTED;
+        case BAD_BIND: return AR_INPUT;
         default: return AR_BAD_STATE;
     }
 }
@@ -751,10 +756,15 @@ int __cdecl OCIStmtPrepare(void *statement,void *error,const unsigned char *sql,
     // Failed prepares leave no service pointer that could outlive its handle.
     Event e=event(stmt);
     bool details=trace_details(statement,err);
-    unsigned reason=prepare_reason(stmt,err);
+    unsigned reason=statement_reason(stmt,err);
     if (stmt && !stmt->query && !stmt->busy) stmt->owner=NULL;
     unlock();
-    if (details)
+    if (details && shape.kind==SK_PLSQL)
+        trace_call("CALL OCIStmtPrepare session=%u stmt=%u exec=%u rows=0 "
+                   "kind=%u obj=%u func=%u block=%u action=%u routine=%u binds=%u features=%u reason=%u rc=%d",
+                   e.session,e.stmt,e.execution,shape.kind,shape.obj,shape.func,
+                   shape.block,shape.action,shape.routine,shape.binds,shape.features,reason,rc);
+    else if (details)
         trace_call("CALL OCIStmtPrepare session=%u stmt=%u exec=%u rows=0 "
                    "kind=%u obj=%u func=%u reason=%u rc=%d",
                    e.session,e.stmt,e.execution,shape.kind,shape.obj,shape.func,reason,rc);
@@ -940,6 +950,17 @@ int __cdecl OCIStmtExecute(void *service,void *statement,void *error,uint32_t it
     int rc=INVALID;
     if (stmt && svc && stmt->env==svc->env)
         rc=execute_query(svc,stmt,err,iters || offset || snap_in || snap_out || mode);
+    if (rc<0 && trace_details(statement,err)) {
+        Event e=event(stmt);
+        unsigned code=rc==INVALID ? 0 : err->error_code;
+        unsigned reason=rc==INVALID ? AR_INVALID_HANDLE : statement_reason(stmt,err);
+        unsigned snap=(snap_in ? 1u : 0u) | (snap_out ? 2u : 0u);
+        unlock();
+        trace_call("CALL OCIStmtExecute session=%u stmt=%u exec=%u rows=0 "
+                   "iters=%u offset=%u mode=%u snap=%u code=%u reason=%u rc=%d",
+                   e.session,e.stmt,e.execution,iters,offset,mode,snap,code,reason,rc);
+        return rc;
+    }
     return finish_call("OCIStmtExecute",stmt,0,rc);
 }
 

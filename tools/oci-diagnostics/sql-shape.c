@@ -155,12 +155,170 @@ static SqlFunction function(Token t,Token after) {
     return SF_NONE;
 }
 
+static SqlRoutine routine(Token package,Token method) {
+    static const struct { const char *package,*method; SqlRoutine code; } pairs[]={
+#define PAIR(pkg,name) {#pkg,#name,SR_##pkg##_##name}
+        PAIR(DBMS_OUTPUT,ENABLE), PAIR(DBMS_OUTPUT,DISABLE),
+        PAIR(DBMS_OUTPUT,GET_LINE), PAIR(DBMS_OUTPUT,GET_LINES),
+        PAIR(DBMS_APPLICATION_INFO,SET_MODULE), PAIR(DBMS_APPLICATION_INFO,SET_ACTION),
+        PAIR(DBMS_APPLICATION_INFO,SET_CLIENT_INFO), PAIR(DBMS_SESSION,SET_IDENTIFIER),
+        PAIR(DBMS_SESSION,CLEAR_IDENTIFIER), PAIR(DBMS_UTILITY,NAME_RESOLVE),
+        PAIR(DBMS_SQL,PARSE), PAIR(DBMS_TRANSACTION,LOCAL_TRANSACTION_ID)
+#undef PAIR
+    };
+    for (size_t i=0;i<sizeof(pairs)/sizeof(*pairs);i++)
+        if (is(package,pairs[i].package) && is(method,pairs[i].method)) return pairs[i].code;
+    return SR_NONE;
+}
+
+// Keep the original scanner's lookahead unchanged for kind, obj and func.
+static Token pl_next(const char **p,const char *end) {
+    Token t=next(p,end);
+    if (*p<end && ((is(t,":") && (**p=='=' || **p=='"')) || (is(t,"N") && **p=='\''))) {
+        if (**p=='=') ++*p;
+        else *p=quoted(*p,end,false);
+        t.n=*p-t.p;
+    }
+    return t;
+}
+
+static bool bind_token(Token t) {
+    return t.n>1 && *t.p==':' && t.p[1]!='=';
+}
+
+static bool identifier(Token t) {
+    if (!t.n || upper(*t.p)<'A' || upper(*t.p)>'Z') return false;
+    return !memchr(t.p,'\'',t.n);
+}
+
+static bool constant(Token t) {
+    if (!t.n || *t.p=='"') return false;
+    if (is(t,"NULL") || is(t,"TRUE") || is(t,"FALSE")) return true;
+    if (*t.p=='\'' || (t.n>1 && t.p[1]=='\'') || (t.n>2 && t.p[2]=='\'')) return true;
+    for (size_t i=0;i<t.n;i++)
+        if (t.p[i]<'0' || t.p[i]>'9') return false;
+    return true;
+}
+
+// Inspect one expression or standalone call up to the first statement boundary.
+static void expression(SqlShape *s,const char *p,const char *end,bool rhs) {
+    Token first=pl_next(&p,end),after=pl_next(&p,end);
+    if (rhs) {
+        s->features|=RHS_UNKNOWN;
+        if (!first.n) return;
+        if (bind_token(first) || constant(first)) {
+            s->features=(s->features&~7u) |
+                (after.n ? RHS_OTHER : bind_token(first) ? RHS_BIND : RHS_CONSTANT);
+            return;
+        }
+    }
+    if (!identifier(first)) return;
+    Token package={0},name=first;
+    unsigned parts=1;
+    while (is(after,".")) {
+        if (++parts>3) return;
+        package=name;
+        name=pl_next(&p,end);
+        if (!identifier(name)) return;
+        after=pl_next(&p,end);
+    }
+    bool parens=is(after,"(");
+    if (after.n && !parens) {
+        if (rhs) s->features=(s->features&~7u)|RHS_OTHER;
+        else if (!is(after,"=>")) s->action=SA_OTHER;
+        return;
+    }
+    unsigned args=0;
+    if (parens) {
+        unsigned depth=1;
+        while (depth) {
+            Token t=pl_next(&p,end);
+            if (!t.n) return;
+            if (is(t,")")) --depth;
+            else if (is(t,"(")) ++depth;
+            else if (depth==1 && is(t,",") && args<3) ++args;
+            if (depth && !args) args=1;
+        }
+        if (pl_next(&p,end).n) {
+            if (rhs) s->features=(s->features&~7u)|RHS_OTHER;
+            return;
+        }
+    }
+    bool sys=parts==3 && is(first,"SYS");
+    SqlRoutine code=parts==2 || sys ? routine(package,name) : SR_NONE;
+    bool builtin=parts==1 && function(first,after)!=SF_NONE;
+    if (rhs) {
+        // An unrecognised bare name may equally be a variable.
+        if (!parens && !builtin && !code) return;
+        s->features=(s->features&~7u)|(builtin ? RHS_BUILTIN : RHS_CALL);
+    } else s->action=SA_CALL;
+    s->routine=code;
+    s->features|=(parts==1 ? SQ_SIMPLE : sys ? SQ_SYS : SQ_QUALIFIED)<<SQL_QUAL_SHIFT;
+    s->features|=args<<SQL_ARGS_SHIFT;
+}
+
+static void plsql(SqlShape *s,const char *p,const char *end) {
+    Token t=pl_next(&p,end);
+    s->block=is(t,"BEGIN") ? SBL_BEGIN : SBL_DECLARE;
+    s->action=SA_UNKNOWN;
+    while (!is(t,"BEGIN")) {
+        // The first BEGIN inside a local subprogram does not start the outer body.
+        if (!t.n || is(t,"PROCEDURE") || is(t,"FUNCTION")) return;
+        t=pl_next(&p,end);
+    }
+    const char *start=p;
+    Token first=pl_next(&p,end);
+    if (!first.n || is(first,"END") || is(first,"EXCEPTION")) return;
+    if (is(first,"IF") || is(first,"CASE") || is(first,"FOR") || is(first,"WHILE")
+        || is(first,"LOOP") || is(first,"BEGIN") || is(first,"DECLARE")
+        || is(first,"RETURN") || is(first,"RAISE") || is(first,"GOTO")) {
+        s->action=SA_CONTROL;
+        return;
+    }
+    const char *look=p;
+    Token second=pl_next(&look,end);
+    bool into=false;
+    unsigned depth=0;
+    for (t=first;!is(t,";");t=pl_next(&p,end)) {
+        if (!t.n || is(t,"END")) return;
+        if (is(t,"(")) ++depth;
+        if (is(t,")")) {
+            if (!depth) return;
+            --depth;
+        }
+        if (!depth && is(t,"INTO")) into=true;
+    }
+    if (depth) return;
+    Token following=pl_next(&p,end);
+    if (following.n && !is(following,"END") && !is(following,"EXCEPTION"))
+        s->features|=SQL_MULTIPLE;
+    if (is(first,"NULL") && is(second,";")) s->action=SA_NULL;
+    else if (is(first,"SELECT")) s->action=into ? SA_SELECT_INTO : SA_OTHER;
+    else if (is(second,":=") && (bind_token(first) || identifier(first) || *first.p=='"')) {
+        s->action=bind_token(first) ? SA_BIND_ASSIGN : SA_LOCAL_ASSIGN;
+        expression(s,look,t.p,true);
+    } else if (is(first,"EXECUTE") || is(first,"COMMIT") || is(first,"ROLLBACK")
+               || is(first,"OPEN") || is(first,"CLOSE") || is(first,"FETCH"))
+        s->action=SA_OTHER;
+    else expression(s,start,t.p,false);
+}
+
 SqlShape sql_shape(const char *text,size_t length) {
     if (!text || !length || length>65536) return (SqlShape){0};
     const char *p=text,*end=text+length;
     Token prev={0},t=next(&p,end),after=next(&p,end);
     SqlShape shape={.kind=kind(t,after)};
+    if (shape.kind==SK_PLSQL) plsql(&shape,text,end);
+    unsigned depth=0;
     while (t.n) {
+        if (shape.block) {
+            if (shape.binds<3 && (bind_token(t) || (is(t,":") && after.n && *after.p=='"')))
+                ++shape.binds;
+            if (is(t,"(")) ++depth;
+            if (depth && is(t,")")) --depth;
+            if (depth && is(t,"=>")) shape.features|=SQL_NAMED;
+            if (is(t,"EXCEPTION") && is(after,"WHEN")) shape.features|=SQL_HANDLER;
+        }
         if ((is(prev,"FROM") || is(prev,"JOIN")) && !is(t,"(")) {
             SqlObject obj=source(t);
             if (is(after,".")) {

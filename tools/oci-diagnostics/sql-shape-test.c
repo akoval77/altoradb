@@ -9,7 +9,68 @@
     assert(s.kind==SK_##k && s.obj==SO_##o && s.func==SF_##f); \
 } while (0)
 
+#define PL(sql,b,a,r,n,f) do { \
+    SqlShape s=sql_shape(sql,sizeof(sql)-1); \
+    assert(s.block==SBL_##b && s.action==SA_##a && s.routine==SR_##r); \
+    assert(s.binds==(n) && s.features==(f)); \
+} while (0)
+#define QUAL(q) (SQ_##q<<SQL_QUAL_SHIFT)
+#define ARGS(n) ((n)<<SQL_ARGS_SHIFT)
+
+static void plsql_cases(void) {
+    PL("select :x from dual",NONE,NONE,NONE,0,0);
+    PL("declare x date := SYSDATE; begin null; end;",DECLARE,NULL,NONE,0,0);
+    PL("declare procedure f is begin null; end; begin f; end;",DECLARE,UNKNOWN,NONE,0,0);
+    PL("begin :user := user; end;",BEGIN,BIND_ASSIGN,NONE,1,RHS_BUILTIN|QUAL(SIMPLE));
+    PL("begin :1 := :\"USER\"; end;",BEGIN,BIND_ASSIGN,NONE,2,RHS_BIND);
+    PL("begin x := N':a => ;'; end;",BEGIN,LOCAL_ASSIGN,NONE,0,RHS_CONSTANT);
+    PL("begin y := \"a'b\"; end;",BEGIN,LOCAL_ASSIGN,NONE,0,RHS_UNKNOWN);
+    PL("begin y := 123; end;",BEGIN,LOCAL_ASSIGN,NONE,0,RHS_CONSTANT);
+    PL("begin x := :a + 1; end;",BEGIN,LOCAL_ASSIGN,NONE,1,RHS_OTHER);
+    PL("begin :a => :b; end;",BEGIN,UNKNOWN,NONE,2,0);
+    PL("begin select USER into :v from dual; end;",BEGIN,SELECT_INTO,NONE,1,0);
+    PL("begin if :x then null; end if; end;",BEGIN,CONTROL,NONE,1,0);
+    PL("begin execute immediate q'[alter session set x=':a'; DBMS_SQL.PARSE(:b);]'; end;",
+       BEGIN,OTHER,NONE,0,0);
+    PL("begin :v := q'[DBMS_OUTPUT.ENABLE(:x); =>]'; end;",
+       BEGIN,BIND_ASSIGN,NONE,1,RHS_CONSTANT);
+    PL("begin :v := q'[DBMS_OUTPUT.ENABLE(:x); =>; end;",BEGIN,UNKNOWN,NONE,1,0);
+    PL("begin \"DBMS_OUTPUT\".ENABLE(:a); end;",BEGIN,UNKNOWN,NONE,1,0);
+    PL("begin dbms_output.\"ENABLE\"(:a); end;",BEGIN,UNKNOWN,NONE,1,0);
+    PL("begin a.dbms_output.enable(:x); end;",BEGIN,CALL,NONE,1,QUAL(QUALIFIED)|ARGS(1));
+    PL("begin sys.dbms_output.enable_extra(:x); end;",BEGIN,CALL,NONE,1,QUAL(SYS)|ARGS(1));
+    PL("begin dbms_output.enable(:x); end;",BEGIN,CALL,DBMS_OUTPUT_ENABLE,1,QUAL(QUALIFIED)|ARGS(1));
+    PL("begin sys /*x*/ . dbms_output.disable; end;",BEGIN,CALL,DBMS_OUTPUT_DISABLE,0,QUAL(SYS));
+    PL("begin dbms_output.get_line(:x,:y); end;",BEGIN,CALL,DBMS_OUTPUT_GET_LINE,2,QUAL(QUALIFIED)|ARGS(2));
+    PL("begin dbms_output.get_lines(:x,:y); end;",BEGIN,CALL,DBMS_OUTPUT_GET_LINES,2,QUAL(QUALIFIED)|ARGS(2));
+    PL("begin dbms_application_info.set_module(:x,:y); end;",
+       BEGIN,CALL,DBMS_APPLICATION_INFO_SET_MODULE,2,QUAL(QUALIFIED)|ARGS(2));
+    PL("begin dbms_application_info.set_action(:x); end;",
+       BEGIN,CALL,DBMS_APPLICATION_INFO_SET_ACTION,1,QUAL(QUALIFIED)|ARGS(1));
+    PL("begin dbms_application_info.set_client_info(:x); end;",
+       BEGIN,CALL,DBMS_APPLICATION_INFO_SET_CLIENT_INFO,1,QUAL(QUALIFIED)|ARGS(1));
+    PL("begin dbms_session.set_identifier(USER); end;",
+       BEGIN,CALL,DBMS_SESSION_SET_IDENTIFIER,0,QUAL(QUALIFIED)|ARGS(1));
+    PL("begin dbms_session.clear_identifier(); end;",
+       BEGIN,CALL,DBMS_SESSION_CLEAR_IDENTIFIER,0,QUAL(QUALIFIED));
+    PL("begin dbms_utility.name_resolve(:1,:2,:3,:4); end;",
+       BEGIN,CALL,DBMS_UTILITY_NAME_RESOLVE,3,QUAL(QUALIFIED)|ARGS(3));
+    PL("begin SYS.dbms_sql.parse(:x, q'!;:x=>!', :y); end;",
+       BEGIN,CALL,DBMS_SQL_PARSE,2,QUAL(SYS)|ARGS(3));
+    PL("declare x varchar2(9) := user; begin :ret := sys.dbms_transaction.local_transaction_id; end;",
+       DECLARE,BIND_ASSIGN,DBMS_TRANSACTION_LOCAL_TRANSACTION_ID,1,RHS_CALL|QUAL(SYS));
+    PL("begin :ret := dbms_transaction.local_transaction_id(false); end;",
+       BEGIN,BIND_ASSIGN,DBMS_TRANSACTION_LOCAL_TRANSACTION_ID,1,RHS_CALL|QUAL(QUALIFIED)|ARGS(1));
+    PL("begin f(a=>g(1,2),b=>:xx); null; exception when others then null; end;",
+       BEGIN,CALL,NONE,1,QUAL(SIMPLE)|ARGS(2)|SQL_NAMED|SQL_MULTIPLE|SQL_HANDLER);
+    PL("begin other(foo=>h(3,4),bar=>:yy); null; exception when others then null; end;",
+       BEGIN,CALL,NONE,1,QUAL(SIMPLE)|ARGS(2)|SQL_NAMED|SQL_MULTIPLE|SQL_HANDLER);
+    PL("begin null; -- dbms_sql.parse(:x)\n exception when others then null; end;",
+       BEGIN,NULL,NONE,0,SQL_HANDLER);
+}
+
 int main(void) {
+    plsql_cases();
     CHECK("",NONE,NONE,NONE);
     CHECK(" -- BEGIN\n /* select USER from DUAL",NONE,NONE,NONE);
     CHECK("/*+ from v$session */ -- user\rsElEct USeR from sys /*x*/ . dual",SELECT,DUAL,USER);
