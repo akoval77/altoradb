@@ -103,7 +103,7 @@ impl Parser<'_> {
             }
         }
         self.expect(Word("FROM"))?;
-        let table = session.lookup_table(self.table_name()?)?;
+        let table = session.lookup_table(self.table_name()?, crate::Privilege::Select)?;
         if columns.is_empty() {
             columns.extend(table.columns.iter().map(|c| c.name.clone()));
         }

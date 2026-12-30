@@ -303,3 +303,20 @@ fn v6_chararr_batches_use_scalar_slots_and_keep_live_select() {
     a.close();
     b.close();
 }
+
+#[test]
+fn v6_clients_cannot_choose_a_principal_or_use_a_peers_plan() {
+    let server = Server::start();
+    assert_eq!(server.connect().call(b"H\x06ALPHA"), b"\x01BAD_VERSION");
+    let mut a = Multi::open_v6(&server);
+    let mut b = Multi::open_v6(&server);
+    let user = "select user from dual";
+    let plan = a.plan(user, 1, &[("USER", 6)], &[]);
+    assert_eq!(b.call(b'E', &execution(plan, &[])), b"\x01NO_STATEMENT");
+    assert_eq!(b.call(b'P', b"set user beta"), b"\x01SYNTAX");
+    let other = b.plan(user, 1, &[("USER", 6)], &[]);
+    a.check_rows(plan, &[[Text("ALTORA")]]);
+    b.check_rows(other, &[[Text("ALTORA")]]);
+    a.close();
+    b.close();
+}

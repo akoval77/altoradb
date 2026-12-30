@@ -2,7 +2,7 @@
 //! переживает запрос, сама блокировка — только исполнение оператора.
 use super::locks::{Decision, Resource, Wait};
 use super::publication::Publication;
-use super::{Catalog, Name, Rows, Table, TableId, NO_TABLE, UNAVAILABLE};
+use super::{Catalog, Name, Privilege, Rows, Table, TableId, UNAVAILABLE};
 use crate::parser::tx::{self, Command};
 use crate::rows::{Changes, Delta, Stamp, Undo};
 use crate::{Checkpoint, Error, Execution, Session, SessionId};
@@ -278,14 +278,15 @@ impl Session {
     pub(crate) fn write_rows<T>(
         &self,
         target: Target<'_>,
+        action: Privilege,
         execution: &Execution<'_>,
         prepare: impl Fn(&Table, &Rows, ReadView, usize) -> Result<(T, Changes), Error>,
     ) -> Result<T, Error> {
         self.require_writable()?;
         let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
         let table = match target {
-            Target::Name(name) => catalog.tables.get(name).ok_or(NO_TABLE)?,
-            Target::Plan(plan) => catalog.current(plan)?,
+            Target::Name(name) => catalog.lookup(name, self.principal_id(), action)?,
+            Target::Plan(plan) => catalog.authorized(plan, self.principal_id(), action)?,
         }
         .clone();
         loop {
@@ -312,7 +313,7 @@ impl Session {
             )?;
             catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
             // В том числе для прямого INSERT по имени сохраняем первое определение.
-            catalog.current(&table)?;
+            catalog.authorized(&table, self.principal_id(), action)?;
         }
     }
 }

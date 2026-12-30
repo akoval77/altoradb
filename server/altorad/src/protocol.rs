@@ -59,6 +59,7 @@ pub fn serve(stream: &mut TcpStream, session: Session, control: &Control) -> io:
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Progress {
+    Prepared,
     Check(Checkpoint),
     Completed,
 }
@@ -74,7 +75,7 @@ fn serve_with(
     stream.set_read_timeout(Some(timeouts.frame))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     stream.set_nodelay(true)?;
-    let mut connection = Connection::new(session);
+    let mut connection = Connection::new(session, &observe);
     loop {
         let idle = timeouts.header(&connection);
         if idle != timeouts.frame {
@@ -162,7 +163,7 @@ fn serve_with(
 }
 
 impl ReadTimeouts {
-    fn header(&self, connection: &Connection) -> Duration {
+    fn header(&self, connection: &Connection<'_>) -> Duration {
         if connection.version != 0 && connection.session.has_pending_writes() == Ok(false) {
             self.idle
         } else {
@@ -191,7 +192,8 @@ fn read_length<R: Read>(
     Ok(u32::from_le_bytes(header) as usize)
 }
 
-struct Connection {
+struct Connection<'a> {
+    observe: &'a dyn Fn(Progress),
     session: Session,
     version: u8,
     legacy: Option<StatementId>,
@@ -199,9 +201,10 @@ struct Connection {
     secret: Secret,
 }
 
-impl Connection {
-    fn new(session: Session) -> Self {
+impl<'a> Connection<'a> {
+    fn new(session: Session, observe: &'a dyn Fn(Progress)) -> Self {
         Self {
+            observe,
             session,
             version: 0,
             legacy: None,
@@ -357,7 +360,14 @@ impl Connection {
         } else {
             self.session.prepare_builtin(sql).map_err(|e| e.code())?
         };
-        let description = self.session.describe(id).map_err(|e| e.code())?;
+        (self.observe)(Progress::Prepared);
+        let description = match self.session.describe(id) {
+            Ok(description) => description,
+            Err(error) => {
+                self.session.release_stmt(id);
+                return Err(error.code());
+            }
+        };
         names(reply, description.columns);
         names(reply, description.params);
         for ty in description.column_types {

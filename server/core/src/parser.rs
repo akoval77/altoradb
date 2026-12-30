@@ -141,7 +141,7 @@ pub(crate) fn statement(
         select::prepare(session, sql).map(StatementPlan::Select)
     } else if p.at(Token::Word("INSERT")) {
         let (name, insert) = insert::parse_values(sql)?;
-        let table = session.lookup_table(name)?;
+        let table = session.lookup_table(name, crate::Privilege::Insert)?;
         if table.columns.len() != insert.width() {
             return Err(Error("COLUMN_COUNT"));
         }
