@@ -8,9 +8,11 @@ use std::sync::{atomic::AtomicU64, Arc, RwLock};
 
 mod identity;
 mod locks;
+mod privileges;
 mod tx;
 pub use identity::{PrincipalId, SchemaId};
 pub(super) use locks::Resource;
+pub use privileges::Privilege;
 pub(super) use tx::{ReadView, Target};
 
 static LAST_TABLE_ID: AtomicU64 = AtomicU64::new(0);
@@ -40,6 +42,7 @@ pub struct Table {
 #[derive(Default)]
 struct Catalog {
     identities: identity::Identities,
+    privileges: privileges::Privileges,
     version: u64,
     tables: HashMap<Name, Arc<Table>>,
     rows: HashMap<TableId, Stored>,
@@ -112,7 +115,7 @@ impl Session {
                 if matches!(name.1.as_str(), "DUAL" | "V$VERSION") {
                     return Err(Error("BUILTIN_TABLE"));
                 }
-                catalog.identities.schema(&name.0)?;
+                catalog.require_owner(&name.0, self.principal_id())?;
                 if catalog.tables.contains_key(&name) {
                     return Err(Error("TABLE_EXISTS"));
                 }
@@ -129,7 +132,9 @@ impl Session {
             }
             Ddl::Drop(name) => {
                 let name = name.resolve(self);
+                catalog.require_owner(&name.0, self.principal_id())?;
                 let table = catalog.tables.remove(&name).ok_or(NO_TABLE)?;
+                catalog.privileges.remove_table(&table);
                 catalog.rows.remove(&table.id);
             }
         }
