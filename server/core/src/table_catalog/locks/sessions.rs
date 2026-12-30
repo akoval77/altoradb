@@ -308,7 +308,7 @@ fn retry_by_name_does_not_target_a_recreated_table() {
         a.execute_ddl(CREATE).unwrap();
         false
     };
-    let name = crate::parser::ddl::name("t").unwrap();
+    let name = crate::parser::ddl::name("t").unwrap().resolve(&b);
     let result = b.write_rows(
         Target::Name(&name),
         &Execution::new(&|_| false, &recreate),

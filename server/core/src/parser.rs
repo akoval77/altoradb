@@ -113,7 +113,11 @@ struct Parser<'a> {
 
 /// Разбирает один оператор, проверяет его форму и назначает позиции параметров.
 pub fn prepare(sql: &str) -> Result<Statement, Error> {
-    parser(sql)?.query()
+    prepare_builtin(sql, LOCAL_USER)
+}
+
+pub(crate) fn prepare_builtin(sql: &str, user: &str) -> Result<Statement, Error> {
+    parser(sql)?.query(user)
 }
 
 pub(crate) enum StatementPlan {
@@ -136,9 +140,8 @@ pub(crate) fn statement(
     } else if p.at(Token::Word("SELECT")) {
         select::prepare(session, sql).map(StatementPlan::Select)
     } else if p.at(Token::Word("INSERT")) {
-        let insert = insert::parse_values(sql)?;
-        let (schema, name) = &insert.name;
-        let table = session.table(&format!("{schema}.{name}"))?;
+        let (name, insert) = insert::parse_values(sql)?;
+        let table = session.lookup_table(name)?;
         if table.columns.len() != insert.width() {
             return Err(Error("COLUMN_COUNT"));
         }
@@ -193,7 +196,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn query(mut self) -> Result<Statement, Error> {
+    fn query(mut self, user: &str) -> Result<Statement, Error> {
         let mut columns = Vec::new();
         let mut branches = Vec::new();
         let mut column_types: Vec<ColumnType> = Vec::new();
@@ -202,7 +205,7 @@ impl<'a> Parser<'a> {
                 return Err(Error("BRANCH_LIMIT"));
             }
             self.expect(Token::Word("SELECT"))?;
-            let (source, branch) = self.select_from(&mut columns)?;
+            let (source, branch) = self.select_from(&mut columns, user)?;
             let types = branch.column_types();
             if types.len() != columns.len() {
                 return Err(Error("COLUMN_COUNT"));
@@ -246,7 +249,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn select_from(&mut self, columns: &mut Vec<String>) -> Result<(Relation, Branch), Error> {
+    fn select_from(
+        &mut self,
+        columns: &mut Vec<String>,
+        user: &str,
+    ) -> Result<(Relation, Branch), Error> {
         let first = columns.is_empty();
         if self.consume(Token::Symbol(b'*'))? {
             let source = self.source()?;
@@ -282,7 +289,7 @@ impl<'a> Parser<'a> {
             let mut name = None;
             let projection = if self.consume(Token::Word("USER"))? {
                 name = Some("USER");
-                Projection::Text(LOCAL_USER.into())
+                Projection::Text(user.into())
             } else if self.consume(Token::Word(BANNER.name))? {
                 name = Some(BANNER.name);
                 Projection::Column(BANNER)

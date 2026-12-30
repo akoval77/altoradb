@@ -34,7 +34,7 @@ pub(crate) fn prepare(session: &Session, sql: &str) -> Result<Plan, Error> {
     if p.at(Word("SELECT")) && user_table(p.rest)? {
         p.table_select(session).map(Plan::Table)
     } else {
-        p.query().map(Plan::Builtin)
+        p.query(session.user()).map(Plan::Builtin)
     }
 }
 
@@ -103,8 +103,7 @@ impl Parser<'_> {
             }
         }
         self.expect(Word("FROM"))?;
-        let (schema, name) = self.table_name()?;
-        let table = session.table(&format!("{schema}.{name}"))?;
+        let table = session.lookup_table(self.table_name()?)?;
         if columns.is_empty() {
             columns.extend(table.columns.iter().map(|c| c.name.clone()));
         }

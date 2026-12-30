@@ -3,7 +3,7 @@ use crate::{
     parser::{self, StatementPlan},
     select::{Plan, TableCursor},
     storage, Checkpoint, ColumnType, DbmsOutput, Error, Execution, OutputBind, OutputParam,
-    TypedCursor, Value, TYPE_MISMATCH,
+    PrincipalId, SchemaId, TypedCursor, Value, TYPE_MISMATCH,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,8 +56,8 @@ impl Database {
 
     fn from_storage(storage: storage::Storage) -> Self {
         Self {
+            tables: crate::table_catalog::TableCatalog::new(DatabaseId(storage.id)),
             storage,
-            tables: Default::default(),
             #[cfg(test)]
             catalog: fixture::Catalog::default(),
         }
@@ -90,10 +90,37 @@ impl Instance {
         self.database.id()
     }
 
+    /// Доверенный инициализатор создаёт пользователя вместе с одноимённой схемой.
+    pub fn create_principal(&self, name: &str) -> Result<PrincipalId, Error> {
+        self.database
+            .tables
+            .create_principal(self.database_id(), parser::ddl::identifier(name)?)
+    }
+
+    /// Создаёт дополнительную схему существующего пользователя.
+    pub fn create_schema(&self, name: &str, owner: &str) -> Result<SchemaId, Error> {
+        self.database.tables.create_schema(
+            parser::ddl::identifier(name)?,
+            &parser::ddl::identifier(owner)?,
+        )
+    }
+
+    /// Совместимый локальный сеанс ALTORA, в том числе для TCP.
     pub fn open_session(self: &Arc<Self>) -> Result<Session, Error> {
+        self.open_session_as(crate::catalog::LOCAL_USER)
+    }
+
+    /// Только для доверенного кода, который уже установил личность пользователя.
+    pub fn open_session_as(self: &Arc<Self>, user: &str) -> Result<Session, Error> {
+        let user = parser::ddl::identifier(user)?;
+        let (principal, schema_id) = self.database.tables.principal(&user)?;
         Ok(Session {
             id: SessionId(next_id(&LAST_ID)?),
             instance: Arc::clone(self),
+            principal,
+            schema_id,
+            schema: user.clone(),
+            user,
             manual: false,
             prepared: Vec::new(),
             dbms_output: DbmsOutput::default(),
@@ -189,6 +216,10 @@ struct Prepared {
 /// Каждый план владеет не более чем одним запуском. Drop освобождает все планы.
 pub struct Session {
     id: SessionId,
+    principal: PrincipalId,
+    user: String,
+    schema_id: SchemaId,
+    schema: String,
     instance: Arc<Instance>,
     pub(super) manual: bool,
     prepared: Vec<Prepared>,
@@ -228,6 +259,30 @@ impl Session {
 
     pub fn id(&self) -> SessionId {
         self.id
+    }
+
+    pub fn principal_id(&self) -> PrincipalId {
+        self.principal
+    }
+
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    pub fn schema_id(&self) -> SchemaId {
+        self.schema_id
+    }
+
+    pub fn current_schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// Выбор для новых имён без схемы. Планы, курсоры и транзакция сохраняются.
+    pub fn set_current_schema(&mut self, name: &str) -> Result<(), Error> {
+        let name = parser::ddl::identifier(name)?;
+        self.schema_id = self.tables().schema(&name)?;
+        self.schema = name;
+        Ok(())
     }
 
     pub fn instance_id(&self) -> InstanceId {
@@ -271,8 +326,8 @@ impl Session {
 
     /// Как prepare_additional, но не обращается к пользовательским таблицам.
     pub fn prepare_additional_builtin(&mut self, sql: &str) -> Result<StatementId, Error> {
-        self.add_plan(|_| {
-            parser::prepare(sql)
+        self.add_plan(|session| {
+            parser::prepare_builtin(sql, session.user())
                 .map(Plan::Builtin)
                 .map(StatementPlan::Select)
         })

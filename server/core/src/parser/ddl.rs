@@ -3,11 +3,34 @@ use super::{parser, Parser, Token, SYNTAX};
 use crate::{ColumnType, Error, TableColumn};
 use Token::{Symbol, Word};
 
+pub(crate) fn identifier(input: &str) -> Result<String, Error> {
+    let name = parser(input)?.ddl_name()?;
+    if input.len() != name.len() {
+        return Err(SYNTAX);
+    }
+    Ok(name)
+}
+
 pub(crate) type Name = (String, String);
 
+pub(crate) struct TableName {
+    schema: Option<String>,
+    table: String,
+}
+
+impl TableName {
+    pub(crate) fn resolve(self, session: &crate::Session) -> Name {
+        (
+            self.schema
+                .unwrap_or_else(|| session.current_schema().to_owned()),
+            self.table,
+        )
+    }
+}
+
 pub(crate) enum Ddl {
-    Create(Name, Vec<TableColumn>, Option<String>),
-    Drop(Name),
+    Create(TableName, Vec<TableColumn>, Option<String>),
+    Drop(TableName),
 }
 
 pub(crate) fn parse(sql: &str) -> Result<Ddl, Error> {
@@ -45,7 +68,7 @@ pub(crate) fn parse(sql: &str) -> Result<Ddl, Error> {
     Ok(ddl)
 }
 
-pub(crate) fn name(input: &str) -> Result<Name, Error> {
+pub(crate) fn name(input: &str) -> Result<TableName, Error> {
     let mut p = parser(input)?;
     let name = p.table_name()?;
     p.expect(Token::End)?;
@@ -86,12 +109,18 @@ impl Parser<'_> {
         Ok(name)
     }
 
-    pub(super) fn table_name(&mut self) -> Result<Name, Error> {
+    pub(super) fn table_name(&mut self) -> Result<TableName, Error> {
         let first = self.ddl_name()?;
         if self.consume(Symbol(b'.'))? {
-            Ok((first, self.ddl_name()?))
+            Ok(TableName {
+                schema: Some(first),
+                table: self.ddl_name()?,
+            })
         } else {
-            Ok(("ALTORA".into(), first))
+            Ok(TableName {
+                schema: None,
+                table: first,
+            })
         }
     }
 
