@@ -95,7 +95,7 @@ def check_diagnostics(trace, case):
             expected.append(f'CALL OCIDefineByPos session=1 stmt=5 exec=0 rows=0 pos={pos} '
                             f'dtype={dtype} bytes={size} mode={mode} reason={reason} rc={rc}')
         expected.extend([
-            prepare(6, 1, 1, 1, 23), prepare(7, 2, 0, 0, 21), prepare(8, 3, 0, 2, 21),
+            prepare(6, 1, 1, 1, 21), prepare(7, 2, 0, 0, 21), prepare(8, 3, 0, 2, 21),
             prepare(9, 1, 5, 0, 21), prepare(10, 1, 3, 0, 21), prepare(11, 1, 4, 3, 23),
             prepare(12, 0, 0, 0, 3), prepare(13, 0, 0, 0, 3),
         ])

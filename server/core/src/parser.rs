@@ -1,3 +1,4 @@
+use super::catalog::{Relation, BANNER, DUAL, LOCAL_USER, VERSION};
 use super::{
     Binary, Branch, ColumnType, Error, Expression, Op, Order, Projection, Statement, OVERFLOW,
 };
@@ -15,13 +16,13 @@ enum Token<'a> {
     End,
 }
 
-fn identifier(input: &str) -> Result<(&str, &str), Error> {
+fn identifier(input: &str, allow_dollar: bool) -> Result<(&str, &str), Error> {
     if !input.starts_with(|c: char| c.is_ascii_alphabetic()) {
         return Err(SYNTAX);
     }
     let len = input
         .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || (allow_dollar && *b == b'$'))
         .count();
     if len > 30 {
         return Err(Error("NAME_LENGTH"));
@@ -69,7 +70,7 @@ fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
         }
         b'\'' => quoted(&input[1..]),
         b'A'..=b'Z' | b'a'..=b'z' => {
-            let (word, rest) = identifier(input)?;
+            let (word, rest) = identifier(input, true)?;
             // Alternative quoting is not part of the supported literal grammar.
             if rest.starts_with('\'')
                 && (word.eq_ignore_ascii_case("q") || word.eq_ignore_ascii_case("nq"))
@@ -79,7 +80,7 @@ fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
             Ok((Token::Word(word), rest))
         }
         b':' => {
-            let (name, rest) = identifier(&input[1..])?;
+            let (name, rest) = identifier(&input[1..], false)?;
             Ok((Token::Bind(name), rest))
         }
         b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b',' | b';' | b'.' => {
@@ -150,7 +151,7 @@ impl<'a> Parser<'a> {
                 return Err(Error("BRANCH_LIMIT"));
             }
             self.expect(Token::Word("SELECT"))?;
-            let branch = self.select_list(&mut columns)?;
+            let (source, branch) = self.select_from(&mut columns)?;
             let types = branch.column_types();
             if types.len() != columns.len() {
                 return Err(Error("COLUMN_COUNT"));
@@ -162,14 +163,7 @@ impl<'a> Parser<'a> {
                     *ty = ty.merge(next)?;
                 }
             }
-            self.expect(Token::Word("FROM"))?;
-            if self.consume(Token::Word("SYS"))? && !self.consume(Token::Symbol(b'.'))? {
-                return Err(Error("EXPECTED_DUAL"));
-            }
-            if !self.consume(Token::Word("DUAL"))? {
-                return Err(Error("EXPECTED_DUAL"));
-            }
-            branches.push(branch);
+            branches.push((source, branch));
             if !self.consume(Token::Word("UNION"))? {
                 break;
             }
@@ -187,16 +181,46 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn select_list(&mut self, columns: &mut Vec<String>) -> Result<Branch, Error> {
+    fn source(&mut self) -> Result<Relation, Error> {
+        self.expect(Token::Word("FROM"))?;
+        if self.consume(Token::Word("SYS"))? && !self.consume(Token::Symbol(b'.'))? {
+            return Err(Error("EXPECTED_DUAL"));
+        }
+        if self.consume(Token::Word("DUAL"))? {
+            Ok(DUAL)
+        } else if self.consume(Token::Word("V$VERSION"))? {
+            Ok(VERSION)
+        } else {
+            Err(Error("EXPECTED_DUAL"))
+        }
+    }
+
+    fn select_from(&mut self, columns: &mut Vec<String>) -> Result<(Relation, Branch), Error> {
         let first = columns.is_empty();
+        if self.consume(Token::Symbol(b'*'))? {
+            let source = self.source()?;
+            if source.columns.is_empty() {
+                return Err(SYNTAX);
+            }
+            if first {
+                columns.extend(source.columns.iter().map(|column| column.name.to_owned()));
+            }
+            let items = source
+                .columns
+                .iter()
+                .copied()
+                .map(Projection::Column)
+                .collect();
+            return Ok((source, Branch::Project(items)));
+        }
         if self.consume(Token::Word("COUNT"))? {
             if !self.consume(Token::Symbol(b'('))? {
                 return Err(Error("UNKNOWN_NAME"));
             }
             self.expect(Token::Symbol(b'*'))?;
             self.expect(Token::Symbol(b')'))?;
-            self.column_alias(columns, first)?;
-            return Ok(Branch::CountStar);
+            self.column_alias(columns, first, None)?;
+            return Ok((self.source()?, Branch::CountStar));
         }
 
         let mut expressions = Vec::new();
@@ -204,7 +228,14 @@ impl<'a> Parser<'a> {
             if expressions.len() == 32 {
                 return Err(Error("COLUMN_LIMIT"));
             }
-            let projection = if let Token::Text(raw) = self.current {
+            let mut name = None;
+            let projection = if self.consume(Token::Word("USER"))? {
+                name = Some("USER");
+                Projection::Text(LOCAL_USER.into())
+            } else if self.consume(Token::Word(BANNER.name))? {
+                name = Some(BANNER.name);
+                Projection::Column(BANNER)
+            } else if let Token::Text(raw) = self.current {
                 let text = raw.replace("''", "'");
                 if text.len() > 4000 {
                     return Err(Error("STRING_LENGTH"));
@@ -217,18 +248,31 @@ impl<'a> Parser<'a> {
                 Projection::Number(expr)
             };
             expressions.push(projection);
-            self.column_alias(columns, first)?;
+            self.column_alias(columns, first, name)?;
             if !self.consume(Token::Symbol(b','))? {
                 break;
             }
         }
-        Ok(Branch::Project(expressions))
+        let source = self.source()?;
+        for item in &expressions {
+            if let Projection::Column(field) = item {
+                if !source.columns.contains(field) {
+                    return Err(Error("UNKNOWN_NAME"));
+                }
+            }
+        }
+        Ok((source, Branch::Project(expressions)))
     }
 
-    fn column_alias(&mut self, columns: &mut Vec<String>, first: bool) -> Result<(), Error> {
+    fn column_alias(
+        &mut self,
+        columns: &mut Vec<String>,
+        first: bool,
+        default: Option<&str>,
+    ) -> Result<(), Error> {
         let alias = self.alias()?;
         if first {
-            columns.push(match alias {
+            columns.push(match alias.or(default) {
                 Some(name) => name.to_ascii_uppercase(),
                 None => format!("EXPR_{}", columns.len() + 1),
             });
@@ -242,7 +286,7 @@ impl<'a> Parser<'a> {
         }
         self.consume(Token::Word("AS"))?;
         match self.current {
-            Token::Word(name) => {
+            Token::Word(name) if !name.contains('$') => {
                 if [
                     "SELECT", "FROM", "AS", "UNION", "ALL", "ORDER", "BY", "ASC", "DESC",
                 ]
