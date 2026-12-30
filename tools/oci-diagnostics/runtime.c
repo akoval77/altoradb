@@ -10,6 +10,7 @@
 #include "altora_client.h"
 #include "sql-output.h"
 #include "sql-shape.h"
+#include "sql-charset.h"
 
 void trace_call(const char *format, ...) __attribute__((format(printf,1,2)));
 
@@ -48,7 +49,7 @@ typedef struct Handle {
     struct Handle *owner,*parent;
     Query *query;
     Buffer buffer;
-    uint32_t id,execution,name_bytes,pending;
+    uint32_t id,execution,name_bytes,pending,text_width;
     uint16_t port;
     bool wide, local_attach, local_session, attached, test_user, busy;
     uint8_t error_code;
@@ -430,8 +431,9 @@ static int get_attribute(Handle *h,void *value,uint32_t *size,uint32_t attr,Hand
         else return fail(err,UNSUPPORTED);
     } else if (h->type==D_PARAM) {
         if (!h->parent) return fail(err,BAD_STATE);
-        // Implicit describe reports NUMBER(19,0) independent of the requested
-        // external buffer conversion. Column names live with their descriptor.
+        // UTF-8 byte width bounds the client character capacity. UTF-16
+        // buffers need at most twice this many bytes, including surrogates.
+        uint32_t width=h->text_width;
         switch (attr) {
         case ATTR_NAME: {
             void *name=h+1;
@@ -439,12 +441,16 @@ static int get_attribute(Handle *h,void *value,uint32_t *size,uint32_t attr,Hand
             if (size) *size=h->name_bytes;
             return OK;
         }
-        case ATTR_DATA_SIZE: number=22; bytes=2; break;
-        case ATTR_DATA_TYPE: number=SQLT_NUM; bytes=2; break;
-        case ATTR_PRECISION: number=19; bytes=2; break;
-        // NUMBER has no character length, character set or character form.
-        case ATTR_CHAR_SIZE: case ATTR_CHARSET_ID: number=0; bytes=2; break;
-        case ATTR_CHARSET_FORM: case ATTR_SCALE: case ATTR_IS_NULL: number=0; bytes=1; break;
+        case ATTR_DATA_SIZE: number=width ? width*(h->wide ? 2 : 1) : 22; bytes=2; break;
+        case ATTR_DATA_TYPE: number=width ? SQLT_CHR : SQLT_NUM; bytes=2; break;
+        case ATTR_PRECISION: number=width ? 0 : 19; bytes=2; break;
+        case ATTR_CHAR_SIZE: number=width; bytes=2; break;
+        case ATTR_CHARSET_ID:
+            number=width ? (h->wide ? UTF16_CHARSET : PROFILE_CHARSET) : 0;
+            bytes=2;
+            break;
+        case ATTR_CHARSET_FORM: case ATTR_IS_NULL: number=width!=0; bytes=1; break;
+        case ATTR_SCALE: number=0; bytes=1; break;
         default: return fail(err,UNSUPPORTED);
         }
     } else return fail(err,UNSUPPORTED);
@@ -685,23 +691,25 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
     unsigned unit=stmt->wide ? 2 : 1;
     if (syntax!=NATIVE_SYNTAX || mode || !sql || !bytes || bytes>65536*unit)
         return fail(err,UNSUPPORTED);
-    char *text=HeapAlloc(GetProcessHeap(),0,bytes/unit+1);
+    char *text=HeapAlloc(GetProcessHeap(),0,SQL_MAX_UTF8+1);
     if (!text) return fail(err,OUT_OF_MEMORY);
-    if (!ascii_text(sql,bytes,stmt->wide,text)) {
+    int length=sql_utf8(sql,bytes,stmt->wide,text);
+    if (length<=0) {
+        SecureZeroMemory(text,SQL_MAX_UTF8+1);
         HeapFree(GetProcessHeap(),0,text);
-        return fail(err,UNSUPPORTED);
+        return fail(err,length<0 ? OUT_OF_MEMORY : UNSUPPORTED);
     }
     Query *q=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(*q));
     int rc;
     if (q) {
         begin_io(stmt,err);
-        *shape=sql_shape(text,bytes/unit);
-        AltoraReason reason=altora_prepare(&q->client,env->port,(unsigned char *)text,bytes/unit,&q->meta);
+        *shape=sql_shape(text,length);
+        AltoraReason reason=altora_prepare_typed(&q->client,env->port,(unsigned char *)text,length,&q->meta);
         rc=end_io(stmt,err,reason);
         if (rc==OK) stmt->query=q;
         else HeapFree(GetProcessHeap(),0,q);
     } else rc=fail(err,OUT_OF_MEMORY);
-    SecureZeroMemory(text,bytes/unit);
+    SecureZeroMemory(text,length);
     HeapFree(GetProcessHeap(),0,text);
     return rc;
 }
@@ -767,6 +775,7 @@ int __cdecl OCIParamGet(const void *statement,uint32_t type,void *error,void **o
                 Handle *param=*out;
                 param->parent=stmt;
                 param->name_bytes=bytes-unit;
+                param->text_width=q->meta.column_bytes[pos-1];
                 copy_message(buffer,bytes,stmt->wide,name);
             } else fail(err,OUT_OF_MEMORY);
         }
@@ -798,6 +807,7 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
     if (!buffer.data) return AR_DATA;
     if (mode) return AR_MODE;
     if (bind ? dtype!=SQLT_INT : !define_type(dtype)) return AR_TYPE;
+    if (!bind && q->meta.column_bytes[pos-1] && dtype!=SQLT_CHR && dtype!=SQLT_STR) return AR_TYPE;
     if (bind ? bytes!=4 : !define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
     Handle **slot=bind ? &q->binds[pos-1] : &q->defines[pos-1];
     // Some clients reuse the output variable across positions. Accept
@@ -924,21 +934,43 @@ int __cdecl OCIStmtExecute(void *service,void *statement,void *error,uint32_t it
     return finish_call("OCIStmtExecute",stmt,0,rc);
 }
 
-static int deliver(Query *q,Handle *err,const int64_t *rows,uint32_t count,uint32_t limit) {
+static int deliver(Query *q,Handle *err,const AltoraCell *rows,uint32_t count,uint32_t limit) {
     uint32_t cols=q->meta.ncols;
-    // Do not publish partially converted arrays when a later column overflows.
     if (count>UINT32_MAX-q->total) return fail(err,OUT_OF_RANGE);
+    // Each text cell is validated by the client and bounded by the frame.
+    // Reserve up to two bytes per UTF-8 byte for UTF-16 output.
+    size_t capacity=0;
+    for (uint32_t i=0;i<count*cols;i++) capacity+=2*rows[i].bytes;
+    size_t size=sizeof(Converted)*count*cols+capacity;
+    Converted *out=count ? HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,size) : NULL;
+    if (count && !out) return fail(err,OUT_OF_MEMORY);
+    unsigned char *scratch=count ? (unsigned char *)(out+count*cols) : NULL;
+    int rc=ERROR_STATUS;
     for (uint32_t c=0;c<cols;c++) {
         Handle *def=q->defines[c];
-        for (uint32_t r=0;r<count;r++)
-            if (!fits_output(def->buffer,def->wide,rows[r*cols+c])) return fail(err,OUT_OF_RANGE);
+        for (uint32_t r=0;r<count;r++) {
+            uint32_t i=r*cols+c;
+            if (q->meta.column_bytes[c]) {
+                if (!convert_cell(&rows[i],def->wide,def->buffer,&out[i],scratch)) goto done;
+                scratch+=out[i].bytes;
+            } else if (!fits_output(def->buffer,def->wide,rows[i].number)) goto done;
+        }
     }
     for (uint32_t c=0;c<cols;c++) {
         Handle *def=q->defines[c];
         Buffer b=def->buffer;
         for (uint32_t r=0;r<count;r++) {
-            uint16_t bytes=write_output(b,def->wide,r,rows[r*cols+c]);
-            if (b.indicator) b.indicator[r]=0;
+            uint32_t i=r*cols+c;
+            uint16_t bytes=0;
+            if (!q->meta.column_bytes[c]) {
+                bytes=write_output(b,def->wide,r,rows[i].number);
+            } else if (!rows[i].is_null) {
+                unsigned char *dest=(unsigned char *)b.data+r*b.stride;
+                bytes=out[i].bytes;
+                memcpy(dest,out[i].text,bytes);
+                if (b.type==SQLT_STR) memset(dest+bytes,0,def->wide ? 2 : 1);
+            }
+            if (b.indicator) b.indicator[r]=rows[i].is_null ? -1 : 0;
             if (b.length) b.length[r]=bytes;
             if (b.rcode) b.rcode[r]=0;
         }
@@ -946,7 +978,18 @@ static int deliver(Query *q,Handle *err,const int64_t *rows,uint32_t count,uint3
     q->fetched=count;
     q->total+=count;
     q->eof=count<limit;
-    return q->eof ? OCI_NO_DATA : OK;
+    rc=q->eof ? OCI_NO_DATA : OK;
+done:
+    if (out) {
+        SecureZeroMemory(out,size);
+        HeapFree(GetProcessHeap(),0,out);
+    }
+    if (rc==ERROR_STATUS) {
+        // The wire cursor already advanced. Require another Execute.
+        q->executed=false;
+        return fail(err,OUT_OF_RANGE);
+    }
+    return rc;
 }
 
 static int fetch_query(Handle *stmt,Handle *err,uint32_t limit,uint16_t orientation,
@@ -961,12 +1004,12 @@ static int fetch_query(Handle *stmt,Handle *err,uint32_t limit,uint16_t orientat
     for (uint32_t c=0;c<q->meta.ncols;c++)
         if (!q->defines[c]) return fail(err,BAD_DEFINE);
 
-    size_t bytes=limit*q->meta.ncols*sizeof(int64_t);
-    int64_t *rows=HeapAlloc(GetProcessHeap(),0,bytes);
+    size_t bytes=limit*q->meta.ncols*sizeof(AltoraCell);
+    AltoraCell *rows=HeapAlloc(GetProcessHeap(),0,bytes);
     if (!rows) return fail(err,OUT_OF_MEMORY);
     uint32_t count=0;
     begin_io(stmt,err);
-    AltoraReason reason=altora_fetch(q->client,limit,rows,&count);
+    AltoraReason reason=altora_fetch_cells(q->client,limit,rows,&count);
     int rc=end_io(stmt,err,reason);
     if (rc==OK) rc=deliver(q,err,rows,count,limit);
     if (rc==ERROR_STATUS) q->executed=false;

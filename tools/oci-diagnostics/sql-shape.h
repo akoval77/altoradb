@@ -27,6 +27,6 @@ typedef struct {
     SqlFunction func;
 } SqlShape;
 
-// Only the validated local ASCII copy, with its exact length in bytes.
+// Only the validated local UTF-8 copy, with its exact length in bytes.
 SqlShape sql_shape(const char *text,size_t length);
 #endif
