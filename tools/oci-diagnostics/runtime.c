@@ -40,6 +40,7 @@ typedef struct Login {
     LONG refs;
     SRWLOCK channel;
     AltoraConnection *connection;
+    void *volatile break_source; // Published once, stable until the last drop_login.
     uint16_t port;
 } Login;
 
@@ -125,7 +126,10 @@ static void drop_login(Login *login,bool unload) {
     if (!login || InterlockedDecrement(&login->refs)) return;
     // No remaining caller can touch this channel, even if End raced
     // with an earlier Free(STMT) that was still sending R.
-    if (!unload && login->connection) altora_disconnect(login->connection);
+    if (login->connection) {
+        if (unload) altora_forget_control(login->connection);
+        else altora_disconnect(login->connection);
+    }
     HeapFree(GetProcessHeap(),0,login);
 }
 
@@ -669,6 +673,53 @@ static bool has_session(Handle *h) {
     return false;
 }
 
+// A SERVER may be shared. Never pick a login by list order or by which
+// service happens to be executing right now.
+static Login *break_login(Handle *h) {
+    if (h->type==H_SVC) return has_session(h) ? h->login : NULL;
+    Handle *owner=NULL;
+    for (Handle *svc=live;svc;svc=svc->next) {
+        if (svc->type!=H_SVC || svc->server!=h || !has_session(svc)) continue;
+        if (owner) return NULL;
+        owner=svc;
+    }
+    return owner ? owner->login : NULL;
+}
+
+int __cdecl OCIBreak(void *context,void *error) {
+    AcquireSRWLockExclusive(&registry);
+    Handle *err=lookup(error,H_ERROR);
+    Handle *h=validate(context,H_SVC,err);
+    if (!h) h=validate(context,H_SERVER,err);
+    Login *login=h ? break_login(h) : NULL;
+    int rc=INVALID;
+    Login *held=NULL;
+    if (login) {
+        AltoraConnection *source=InterlockedCompareExchangePointer(&login->break_source,NULL,NULL);
+        AltoraBreak copy;
+        AltoraReason reason=altora_break_snapshot(source,&copy);
+        if (!reason) {
+            // Pin the exact login and the error handle before dropping registry.
+            // The snapshot lock is already released. K never takes channel.
+            held=login;
+            InterlockedIncrement(&held->refs);
+            err->busy=true;
+            ++err->env->pending;
+            unlock();
+            reason=altora_break_send(source,&copy);
+            AcquireSRWLockExclusive(&registry);
+            --err->env->pending;
+            err->busy=false;
+        }
+        err->reason=reason;
+        rc=reason ? fail(err,QUERY_FAILED) : OK;
+    } else if (h) rc=fail(err,BAD_STATE);
+    unlock();
+    drop_login(held,false);
+    trace_call("CALL OCIBreak rc=%d",rc);
+    return rc;
+}
+
 static int server_info(const char *name,void *context,void *error,unsigned char *buf,
                        uint32_t bytes,uint8_t type,bool release,uint32_t *number) {
     static const char banner[]="AltoraDB Release 19.0.0.0.0 - OCI compatibility test";
@@ -771,12 +822,19 @@ static AltoraReason prepare_oci(AltoraClient **client,AltoraConnection *connecti
 
 // The caller holds login->channel. A poisoned connection is retained so
 // that later operations fail closed until a new OCISessionBegin.
-static AltoraReason prepare_plan(Login *login,AltoraClient **client,AltoraMeta *meta,
-                                 const unsigned char *sql,uint32_t bytes) {
+static AltoraReason ensure_connection(Login *login) {
     if (!login->connection) {
         AltoraReason reason=altora_connect_v6(&login->connection,login->port);
         if (reason) return reason;
+        InterlockedExchangePointer(&login->break_source,login->connection);
     }
+    return AR_OK;
+}
+
+static AltoraReason prepare_plan(Login *login,AltoraClient **client,AltoraMeta *meta,
+                                 const unsigned char *sql,uint32_t bytes) {
+    AltoraReason reason=ensure_connection(login);
+    if (reason) return reason;
     return prepare_oci(client,login->connection,sql,bytes,meta);
 }
 

@@ -11,6 +11,7 @@
 #endif
 
 enum { V2=2, V3=3, V6=6, MAX_FRAME=1<<20, MAX_TEXT=4000, MAX_BLOCK_TEXT=32767,
+       IO_TIMEOUT=5000, EXECUTE_TIMEOUT=30000,
        CELL_NULL=0, CELL_NUMBER=1, CELL_TEXT=2,
        RESULT_CURSOR=1, RESULT_COUNT=2, RESULT_BLOCK=3 };
 
@@ -18,6 +19,10 @@ struct AltoraConnection {
     SOCKET socket;
     unsigned char version;
     uint64_t last_request;
+    SRWLOCK control;
+    CONDITION_VARIABLE sent;
+    int sending;
+    AltoraBreak active; // H credentials and the current E only, never a queued request
     AltoraClient *statements;
 };
 
@@ -87,7 +92,49 @@ static AltoraReason rejection(const char *code,uint32_t n) {
     return AR_REJECTED;
 }
 
+void altora_forget_control(AltoraConnection *c) {
+    AcquireSRWLockExclusive(&c->control);
+    SecureZeroMemory(&c->active,sizeof(c->active));
+    c->sending=0;
+    WakeAllConditionVariable(&c->sent);
+    ReleaseSRWLockExclusive(&c->control);
+}
+
+static void publish_execute(AltoraConnection *c,uint64_t request,int sending) {
+    AcquireSRWLockExclusive(&c->control);
+    c->active.request=request;
+    c->sending=sending;
+    if (!sending) WakeAllConditionVariable(&c->sent);
+    ReleaseSRWLockExclusive(&c->control);
+}
+
+// OCIBreak has dropped registry and pinned this connection. Wait only for
+// the final send of the snapshotted E, never for a response or another E.
+static int execute_sent(AltoraConnection *c,uint64_t request) {
+    ULONGLONG deadline=GetTickCount64()+IO_TIMEOUT;
+    AcquireSRWLockExclusive(&c->control);
+    while (c->active.request==request && c->sending) {
+        ULONGLONG now=GetTickCount64();
+        if (now>=deadline || !SleepConditionVariableSRW(&c->sent,&c->control,
+                                                        (DWORD)(deadline-now),0)) break;
+    }
+    int sent=c->active.request==request && !c->sending;
+    ReleaseSRWLockExclusive(&c->control);
+    return sent;
+}
+
+AltoraReason altora_break_snapshot(AltoraConnection *c,AltoraBreak *copy) {
+    if (!copy) return AR_INPUT;
+    SecureZeroMemory(copy,sizeof(*copy));
+    if (!c) return AR_NO_REQUEST;
+    AcquireSRWLockShared(&c->control);
+    if (c->active.request) memcpy(copy,&c->active,sizeof(*copy));
+    ReleaseSRWLockShared(&c->control);
+    return copy->request ? AR_OK : AR_NO_REQUEST;
+}
+
 static AltoraReason poison(AltoraConnection *c,AltoraReason reason) {
+    altora_forget_control(c);
     if (c->socket!=INVALID_SOCKET) closesocket(c->socket);
     c->socket=INVALID_SOCKET;
     return reason;
@@ -103,9 +150,25 @@ static int send_bytes(SOCKET s,const void *data,uint32_t n) {
     return 1;
 }
 
-static int receive_bytes(SOCKET s,void *data,uint32_t n) {
+// Use an absolute deadline across every part of a reply. No other reader
+// can consume a ready byte on this stream. Keep SO_RCVTIMEO unchanged.
+static int ready(SOCKET s,int connecting,ULONGLONG deadline) {
+    ULONGLONG now=GetTickCount64();
+    if (now>=deadline) return 0;
+    DWORD left=(DWORD)(deadline-now);
+    struct timeval limit={left/1000,(left%1000)*1000};
+    fd_set io,errors;
+    FD_ZERO(&io);
+    FD_SET(s,&io);
+    errors=io;
+    int n=select(0,connecting ? NULL : &io,connecting ? &io : NULL,&errors,&limit);
+    return n>0 && !FD_ISSET(s,&errors) && FD_ISSET(s,&io);
+}
+
+static int receive_bytes(SOCKET s,void *data,uint32_t n,ULONGLONG deadline) {
     char *p=data;
     while (n) {
+        if (deadline && !ready(s,0,deadline)) return 0;
         int k=recv(s,p,(int)n,0);
         if (k<=0) return 0;
         p+=k; n-=(uint32_t)k;
@@ -114,6 +177,41 @@ static int receive_bytes(SOCKET s,void *data,uint32_t n) {
 }
 
 // Receive only into a buffer sized by the caller, never by the peer.
+static AltoraReason reply(AltoraConnection *c,unsigned char op,uint64_t expected,
+                          void *response,uint32_t capacity,uint32_t *used,ULONGLONG deadline) {
+    SOCKET s=c->socket;
+    uint32_t n;
+    if (!receive_bytes(s,&n,4,deadline)) return poison(c,AR_TRANSPORT);
+    if (!n || n>MAX_FRAME) return poison(c,AR_PROTOCOL);
+    unsigned char status;
+    if (!receive_bytes(s,&status,1,deadline)) return poison(c,AR_TRANSPORT);
+    n--;
+    if (expected) {
+        uint64_t id;
+        if (n<8) return poison(c,AR_PROTOCOL);
+        if (!receive_bytes(s,&id,8,deadline)) return poison(c,AR_TRANSPORT);
+        if (id!=expected) return poison(c,AR_PROTOCOL);
+        n-=8;
+    }
+    if (status==1) {
+        char code[40];
+        if (!n || n>sizeof(code)) return poison(c,AR_PROTOCOL);
+        if (!receive_bytes(s,code,n,deadline)) return poison(c,AR_TRANSPORT);
+        if (expected || op=='H') {
+            for (uint32_t i=0;i<n;i++) {
+                if (c->version==V6 && (code[i]=='-' || (code[i]>='0' && code[i]<='9'))) continue;
+                if (code[i]!='_' && (code[i]<'A' || code[i]>'Z')) return poison(c,AR_PROTOCOL);
+            }
+        }
+        AltoraReason err=rejection(code,n);
+        return err==AR_BAD_REQUEST_ID ? poison(c,err) : err;
+    }
+    if (status || n>capacity) return poison(c,AR_PROTOCOL);
+    if (!receive_bytes(s,response,n,deadline)) return poison(c,AR_TRANSPORT);
+    *used=n;
+    return AR_OK;
+}
+
 // After the v3/v6 handshake, prefix every request with its ID and, where
 // applicable, the nonzero statement/cursor ID. Never retry a partial RPC.
 static AltoraReason rpc(AltoraConnection *c,unsigned char op,uint64_t target,
@@ -129,36 +227,23 @@ static AltoraReason rpc(AltoraConnection *c,unsigned char op,uint64_t target,
     }
     if (size>MAX_FRAME-1-prefix) return AR_FRAME_SIZE;
     uint32_t n=1+prefix+size;
-    if (!send_bytes(s,&n,4) || !send_bytes(s,&op,1) || !send_bytes(s,ids,prefix) ||
-        !send_bytes(s,request,size) || !receive_bytes(s,&n,4)) return poison(c,AR_TRANSPORT);
-    if (!n || n>MAX_FRAME) return poison(c,AR_PROTOCOL);
-    unsigned char status;
-    if (!receive_bytes(s,&status,1)) return poison(c,AR_TRANSPORT);
-    n--;
-    if (prefix) {
-        uint64_t id;
-        if (n<8) return poison(c,AR_PROTOCOL);
-        if (!receive_bytes(s,&id,8)) return poison(c,AR_TRANSPORT);
-        if (id!=ids[0]) return poison(c,AR_PROTOCOL);
-        n-=8;
-    }
-    if (status==1) {
-        char code[40];
-        if (!n || n>sizeof(code)) return poison(c,AR_PROTOCOL);
-        if (!receive_bytes(s,code,n)) return poison(c,AR_TRANSPORT);
-        if (prefix || op=='H') {
-            for (uint32_t i=0;i<n;i++) {
-                if (c->version==V6 && (code[i]=='-' || (code[i]>='0' && code[i]<='9'))) continue;
-                if (code[i]!='_' && (code[i]<'A' || code[i]>'Z')) return poison(c,AR_PROTOCOL);
-            }
-        }
-        AltoraReason err=rejection(code,n);
-        return err==AR_BAD_REQUEST_ID ? poison(c,err) : err;
-    }
-    if (status || n>capacity) return poison(c,AR_PROTOCOL);
-    if (!receive_bytes(s,response,n)) return poison(c,AR_TRANSPORT);
-    *used=n;
-    return AR_OK;
+    int sent=send_bytes(s,&n,4) && send_bytes(s,&op,1) && send_bytes(s,ids,prefix);
+    SecureZeroMemory(ids,sizeof(ids));
+    if (!sent) return poison(c,AR_TRANSPORT);
+    // A peer can read the last byte before send returns. Reserve the address
+    // before sending the E payload (at least the bind count). Only a successful
+    // send enables K. No control or registry lock spans network I/O.
+    int execute=op=='E' && c->version==V6;
+    if (execute) publish_execute(c,c->last_request,1);
+    if (!send_bytes(s,request,size)) return poison(c,AR_TRANSPORT);
+    ULONGLONG deadline=0;
+    if (execute) {
+        publish_execute(c,c->last_request,0);
+        deadline=GetTickCount64()+EXECUTE_TIMEOUT;
+    } else if (op=='K') deadline=GetTickCount64()+IO_TIMEOUT;
+    AltoraReason result=reply(c,op,c->last_request,response,capacity,used,deadline);
+    if (execute) publish_execute(c,0,0);
+    return result;
 }
 
 static AltoraReason close_id(AltoraConnection *connection,unsigned char op,uint64_t id) {
@@ -174,7 +259,7 @@ AltoraReason altora_disconnect(AltoraConnection *connection) {
     if (!connection) return AR_INPUT;
     AltoraReason err=AR_OK;
     if (connection->version>=V3) err=close_id(connection,'C',0);
-    if (connection->socket!=INVALID_SOCKET) closesocket(connection->socket);
+    poison(connection,err);
     // Statements and their published text buffers belong to the caller.
     while (connection->statements) {
         AltoraClient *c=connection->statements;
@@ -234,6 +319,56 @@ static int names(const unsigned char **p,const unsigned char *end,uint32_t *coun
     return 1;
 }
 
+static SOCKET loopback(uint16_t port) {
+    SOCKET s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+    struct sockaddr_in a={0};
+    a.sin_family=AF_INET;
+    a.sin_port=htons(port);
+    a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    DWORD timeout=IO_TIMEOUT;
+    int one=1;
+    u_long async=1;
+    if (s==INVALID_SOCKET ||
+        setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout)) ||
+        setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(const char *)&timeout,sizeof(timeout)) ||
+        setsockopt(s,IPPROTO_TCP,TCP_NODELAY,(const char *)&one,sizeof(one)) ||
+        ioctlsocket(s,FIONBIO,&async)) goto fail;
+    if (connect(s,(struct sockaddr *)&a,sizeof(a))) {
+        if (WSAGetLastError()!=WSAEWOULDBLOCK || !ready(s,1,GetTickCount64()+IO_TIMEOUT)) goto fail;
+        int error=0,len=sizeof(error);
+        if (getsockopt(s,SOL_SOCKET,SO_ERROR,(char *)&error,&len) || error) goto fail;
+    }
+    async=0;
+    if (ioctlsocket(s,FIONBIO,&async)) goto fail;
+    return s;
+fail:
+    if (s!=INVALID_SOCKET) closesocket(s);
+    return INVALID_SOCKET;
+}
+
+AltoraReason altora_break_send(AltoraConnection *source,AltoraBreak *copy) {
+    if (!copy) return AR_INPUT;
+    AltoraReason result=AR_NO_REQUEST;
+    if (source && copy->request && copy->session && copy->port &&
+        execute_sent(source,copy->request)) {
+        // No H on the control socket. Reuse RPC framing and echo validation
+        // with the exact E number, even if the main stream has moved on.
+        AltoraConnection control={0};
+        control.version=V6;
+        control.last_request=copy->request-1;
+        control.socket=loopback(copy->port);
+        result=AR_CONNECT;
+        if (control.socket!=INVALID_SOCKET) {
+            uint32_t n;
+            result=rpc(&control,'K',copy->session,copy->secret,sizeof(copy->secret),NULL,0,&n);
+            if (control.socket!=INVALID_SOCKET) closesocket(control.socket);
+        }
+        SecureZeroMemory(&control,sizeof(control));
+    }
+    SecureZeroMemory(copy,sizeof(*copy));
+    return result;
+}
+
 static AltoraReason open_connection(AltoraConnection **out,uint16_t port,unsigned char version) {
     if (!out) return AR_INPUT;
     *out=NULL;
@@ -242,19 +377,11 @@ static AltoraReason open_connection(AltoraConnection **out,uint16_t port,unsigne
     if (WSAStartup(MAKEWORD(2,2),&w)) return AR_WSA;
     AltoraConnection *c=calloc(1,sizeof(*c));
     if (!c) {WSACleanup();return AR_MEMORY;}
-    SOCKET s=c->socket=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
-    struct sockaddr_in a={0};
-    a.sin_family=AF_INET;
-    a.sin_port=htons(port);
-    a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-    DWORD timeout=5000;
-    int one=1;
+    InitializeSRWLock(&c->control);
+    InitializeConditionVariable(&c->sent);
     AltoraReason err=AR_CONNECT;
-    if (s==INVALID_SOCKET ||
-        setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout)) ||
-        setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(const char *)&timeout,sizeof(timeout)) ||
-        setsockopt(s,IPPROTO_TCP,TCP_NODELAY,(const char *)&one,sizeof(one)) ||
-        connect(s,(struct sockaddr *)&a,sizeof(a))) goto fail;
+    c->socket=loopback(port);
+    if (c->socket==INVALID_SOCKET) goto fail;
     unsigned char hello[31]={0};
     uint32_t n;
     uint32_t expected=version>=V3 ? sizeof(hello) : 1;
@@ -262,14 +389,15 @@ static AltoraReason open_connection(AltoraConnection **out,uint16_t port,unsigne
     if (!err && (n!=expected || hello[0]!=version)) err=AR_VERSION;
     if (!err && version>=V3) {
         uint32_t features;
-        uint64_t session;
-        uint16_t control;
         memcpy(&features,hello+1,4);
-        memcpy(&session,hello+5,8);
-        memcpy(&control,hello+13,2);
-        if ((version==V6 ? features!=31 : (features&3)!=3) || !session || !control) err=AR_VERSION;
+        memcpy(&c->active.session,hello+5,8);
+        memcpy(&c->active.port,hello+13,2);
+        if ((version==V6 ? features!=31 : (features&3)!=3) ||
+            !c->active.session || !c->active.port) err=AR_VERSION;
+        else if (version==V6) memcpy(c->active.secret,hello+15,sizeof(c->active.secret));
+        else altora_forget_control(c);
     }
-    SecureZeroMemory(hello,sizeof(hello)); // No cancellation channel in this client.
+    SecureZeroMemory(hello,sizeof(hello));
     if (err) goto fail;
     c->version=version;
     *out=c;
