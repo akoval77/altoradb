@@ -47,7 +47,7 @@ fn quoted(input: &str) -> Result<(Token<'_>, &str), Error> {
     Err(SYNTAX)
 }
 
-fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
+fn scan(input: &str, comparisons: bool) -> Result<(Token<'_>, &str), Error> {
     let mut input = input.trim_ascii_start();
     loop {
         if let Some(comment) = input.strip_prefix("--") {
@@ -88,7 +88,7 @@ fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
             let (name, rest) = identifier(&input[1..], false)?;
             Ok((Token::Bind(name), rest))
         }
-        b'=' | b'<' | b'>' | b'!' => select::comparison(input),
+        b'=' | b'<' | b'>' | b'!' if comparisons => select::comparison(input),
         b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b',' | b';' | b'.' => {
             Ok((Token::Symbol(first), &input[1..]))
         }
@@ -99,6 +99,7 @@ fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
 struct Parser<'a> {
     current: Token<'a>,
     rest: &'a str,
+    comparisons: bool,
     params: Vec<String>,
 }
 
@@ -114,17 +115,18 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
     if sql.contains('\0') {
         return Err(SYNTAX);
     }
-    let (current, rest) = scan(sql)?;
+    let (current, rest) = scan(sql, false)?;
     Ok(Parser {
         current,
         rest,
+        comparisons: false,
         params: Vec::new(),
     })
 }
 
 impl<'a> Parser<'a> {
     fn advance(&mut self) -> Result<(), Error> {
-        (self.current, self.rest) = scan(self.rest)?;
+        (self.current, self.rest) = scan(self.rest, self.comparisons)?;
         Ok(())
     }
 

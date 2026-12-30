@@ -158,6 +158,8 @@ fn existing_protocols_keep_builtin_sources_and_errors() {
             ("select private_fixture from dual", "UNKNOWN_NAME"),
             ("select sysdate from nls_session_parameters", "UNKNOWN_NAME"),
             ("select user from dual where 1=1", "SYNTAX"),
+            ("select dummy = 1 from dual", "SYNTAX"),
+            ("select 1 from dual order by =", "SYNTAX"),
         ] {
             assert_eq!(
                 connection.prepare(sql.as_bytes(), &mut vec![]),

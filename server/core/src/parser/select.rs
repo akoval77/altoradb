@@ -102,7 +102,11 @@ impl Parser<'_> {
             .collect();
 
         let filter = if self.consume(Word("WHERE"))? {
+            // Разрешаем сравнение лишь в позиции после столбца WHERE.
+            // Для встроенных источников эти символы по-прежнему дают SYNTAX.
+            self.comparisons = true;
             let column = resolve(&table, &self.ddl_name()?)?;
+            self.comparisons = false;
             let Token::Comparison(op) = self.current else {
                 return Err(SYNTAX);
             };
