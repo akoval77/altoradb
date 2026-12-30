@@ -1,5 +1,9 @@
 //! Описания физических операторов и счётчики одного запуска.
-use crate::{parser, select::Plan, Error, Session};
+use crate::{
+    parser::{self, StatementPlan},
+    select::Plan,
+    Error, Session,
+};
 
 /// Операция физического плана. Имя таблицы включает схему.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,26 +39,19 @@ pub struct PlanNode {
 impl Session {
     /// EXPLAIN одного SELECT или INSERT без привязки параметров и выполнения.
     pub fn explain(&self, sql: &str) -> Result<Vec<PlanNode>, Error> {
-        if parser::is_insert(sql)? {
-            let insert = parser::insert::parse_values(sql)?;
-            let (schema, name) = &insert.name;
-            let target = format!("{schema}.{name}");
-            if self.table(&target)?.columns.len() != insert.width() {
-                return Err(Error("COLUMN_COUNT"));
+        Ok(match parser::statement(self, sql)? {
+            StatementPlan::Insert(table, _) => {
+                let target = format!("{}.{}", table.schema, table.name);
+                let node = |operation| PlanNode {
+                    operation,
+                    estimated_rows: 1,
+                    actual: None,
+                };
+                vec![node(Operation::Values), node(Operation::Insert(target))]
             }
-            let node = |operation| PlanNode {
-                operation,
-                estimated_rows: 1,
-                actual: None,
-            };
-            return Ok(vec![
-                node(Operation::Values),
-                node(Operation::Insert(target)),
-            ]);
-        }
-        Ok(match parser::select::prepare(self, sql)? {
-            Plan::Builtin(statement) => statement.physical().report(),
-            Plan::Table(query) => {
+            StatementPlan::Change(_) => return Err(Error("SYNTAX")),
+            StatementPlan::Select(Plan::Builtin(statement)) => statement.physical().report(),
+            StatementPlan::Select(Plan::Table(query)) => {
                 let count = self
                     .tables()
                     .read_rows(&query.table, |_, rows| Ok(rows.len()))?;

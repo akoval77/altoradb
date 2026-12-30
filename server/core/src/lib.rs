@@ -21,8 +21,8 @@ pub use explain::{Counters, Operation, PlanNode};
 pub use parser::{dml::DmlPlan, prepare};
 pub use rows::{RowId, RowSnapshot};
 pub use session::{
-    CursorId, Database, DatabaseId, Description, Instance, InstanceId, Session, SessionId,
-    StatementId,
+    CursorId, Database, DatabaseId, Description, Instance, InstanceId, Outcome, Session, SessionId,
+    StatementId, StatementKind,
 };
 pub use table_catalog::{Table, TableColumn, TableId};
 

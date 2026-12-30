@@ -16,6 +16,14 @@ pub struct DmlPlan {
 }
 
 impl DmlPlan {
+    pub(crate) fn kind(&self) -> crate::StatementKind {
+        if self.assignment.is_some() {
+            crate::StatementKind::Update
+        } else {
+            crate::StatementKind::Delete
+        }
+    }
+
     /// Имена без двоеточия, в порядке первого появления в операторе.
     pub fn params(&self) -> &[String] {
         &self.params
@@ -103,6 +111,10 @@ impl Session {
 
     /// Возвращает число подходящих строк, включая присваивания прежнего значения.
     pub fn execute_dml(&mut self, plan: &DmlPlan, values: &[Value]) -> Result<u64, Error> {
+        self.apply_dml(plan, values)
+    }
+
+    pub(crate) fn apply_dml(&self, plan: &DmlPlan, values: &[Value]) -> Result<u64, Error> {
         if values.len() != plan.params.len() {
             return Err(Error("BIND_COUNT"));
         }
@@ -118,8 +130,10 @@ impl Session {
             | (ColumnType::Varchar2(_), Value::Text(_)) => {}
             _ => return Err(TYPE_MISMATCH),
         }
-        self.tables().change_rows(&plan.table, assignment, |row| {
-            plan.op.matches(&row[plan.column], &rhs)
+        self.tables().write_rows(&plan.table, |table, rows| {
+            rows.change(table, assignment, |row| {
+                plan.op.matches(&row[plan.column], &rhs)
+            })
         })
     }
 }

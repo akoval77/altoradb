@@ -1,5 +1,9 @@
 //! Владение базой, экземпляром и ресурсами сессий. Номера сессий, операторов и курсоров уникальны в процессе.
-use crate::{parser, select::Plan, storage, ColumnType, DbmsOutput, Error, TypedCursor, Value};
+use crate::{
+    parser::{self, StatementPlan},
+    select::Plan,
+    storage, ColumnType, DbmsOutput, Error, TypedCursor, Value, TYPE_MISMATCH,
+};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -127,9 +131,48 @@ struct Run {
     bytes: usize,
 }
 
+/// Вид оператора в реестре сессии.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementKind {
+    Select,
+    Insert,
+    Update,
+    Delete,
+}
+
+/// SELECT открывает курсор, DML возвращает число изменённых строк.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Cursor(CursorId),
+    Affected(u64),
+}
+
+impl StatementPlan {
+    fn kind(&self) -> StatementKind {
+        match self {
+            Self::Select(_) => StatementKind::Select,
+            Self::Insert(_, _) => StatementKind::Insert,
+            Self::Change(plan) => plan.kind(),
+        }
+    }
+
+    fn describe(&self) -> Description<'_> {
+        let params = match self {
+            Self::Select(plan) => return plan.describe(),
+            Self::Insert(_, plan) => &plan.params,
+            Self::Change(plan) => plan.params(),
+        };
+        Description {
+            columns: &[],
+            column_types: &[],
+            params,
+        }
+    }
+}
+
 struct Prepared {
     id: StatementId,
-    plan: Plan,
+    plan: StatementPlan,
     cursor: Option<Run>,
 }
 
@@ -192,7 +235,13 @@ impl Session {
 
     /// Сохраняет другие планы и их курсоры, в том числе при ошибке подготовки.
     pub fn prepare_additional(&mut self, sql: &str) -> Result<StatementId, Error> {
-        self.add_plan(|session| parser::select::prepare(session, sql))
+        self.add_plan(|session| parser::select::prepare(session, sql).map(StatementPlan::Select))
+            .map(|(id, _)| id)
+    }
+
+    /// Добавляет SELECT, INSERT, UPDATE или DELETE, сохраняя прежние планы и курсоры.
+    pub fn prepare_statement(&mut self, sql: &str) -> Result<(StatementId, StatementKind), Error> {
+        self.add_plan(|session| parser::statement(session, sql))
     }
 
     /// Как prepare, но ограничивает запрос встроенными источниками для TCP v1–3.
@@ -203,24 +252,30 @@ impl Session {
 
     /// Как prepare_additional, но не обращается к пользовательским таблицам.
     pub fn prepare_additional_builtin(&mut self, sql: &str) -> Result<StatementId, Error> {
-        self.add_plan(|_| parser::prepare(sql).map(Plan::Builtin))
+        self.add_plan(|_| {
+            parser::prepare(sql)
+                .map(Plan::Builtin)
+                .map(StatementPlan::Select)
+        })
+        .map(|(id, _)| id)
     }
 
     fn add_plan(
         &mut self,
-        prepare: impl FnOnce(&Self) -> Result<Plan, Error>,
-    ) -> Result<StatementId, Error> {
+        prepare: impl FnOnce(&Self) -> Result<StatementPlan, Error>,
+    ) -> Result<(StatementId, StatementKind), Error> {
         if self.prepared.len() >= MAX_STATEMENTS {
             return Err(Error("STATEMENT_LIMIT"));
         }
         let plan = prepare(self)?;
+        let kind = plan.kind();
         let id = StatementId(next_id(&LAST_ID)?);
         self.prepared.push(Prepared {
             id,
             plan,
             cursor: None,
         });
-        Ok(id)
+        Ok((id, kind))
     }
 
     /// Числовые ссылки извне разрешаются только в пределах текущей сессии.
@@ -259,9 +314,43 @@ impl Session {
         Ok(prepared.plan.describe())
     }
 
+    /// Выполняет оператор из реестра. SELECT принимает только Value::Number.
+    pub fn execute_prepared(
+        &mut self,
+        id: StatementId,
+        values: &[Value],
+    ) -> Result<Outcome, Error> {
+        let index = self.begin_execute(id)?;
+        match &self.prepared[index].plan {
+            StatementPlan::Select(select) => {
+                if select.describe().params.len() != values.len() {
+                    return Err(Error("BIND_COUNT"));
+                }
+                let numbers = values
+                    .iter()
+                    .map(|v| match v {
+                        Value::Number(n) => Ok(*n),
+                        _ => Err(TYPE_MISMATCH),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.run_select(index, &numbers, false)
+                    .map(|(cursor, _)| Outcome::Cursor(cursor))
+            }
+            StatementPlan::Insert(table, insert) => {
+                let row = insert.bind(values)?;
+                self.tables()
+                    .write_rows(table, |table, rows| rows.insert(table, row))?;
+                Ok(Outcome::Affected(1))
+            }
+            StatementPlan::Change(plan) => self.apply_dml(plan, values).map(Outcome::Affected),
+        }
+    }
+
     /// Ошибка привязки или вычисления оставляет план для повтора, но закрывает курсор.
     pub fn execute(&mut self, id: StatementId, values: &[i64]) -> Result<CursorId, Error> {
-        self.run(id, values, false).map(|(cursor, _)| cursor)
+        let index = self.begin_execute(id)?;
+        self.run_select(index, values, false)
+            .map(|(cursor, _)| cursor)
     }
 
     /// Выполняет подготовленный SELECT и возвращает его курсор и план со счётчиками.
@@ -270,21 +359,26 @@ impl Session {
         id: StatementId,
         values: &[i64],
     ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
-        self.run(id, values, true)
+        let index = self.begin_execute(id)?;
+        self.run_select(index, values, true)
     }
 
-    fn run(
-        &mut self,
-        id: StatementId,
-        values: &[i64],
-        analyze: bool,
-    ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
+    fn begin_execute(&mut self, id: StatementId) -> Result<usize, Error> {
         let index = self
             .prepared
             .iter()
             .position(|p| p.id == id)
             .ok_or(NO_STATEMENT)?;
         self.prepared[index].cursor = None;
+        Ok(index)
+    }
+
+    fn run_select(
+        &mut self,
+        index: usize,
+        values: &[i64],
+        analyze: bool,
+    ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
         let used: usize = self
             .prepared
             .iter()
@@ -293,7 +387,10 @@ impl Session {
             .sum();
         let remaining = MAX_RESULTS - used;
         let mut report = Vec::new();
-        let cursor = match &self.prepared[index].plan {
+        let StatementPlan::Select(select) = &self.prepared[index].plan else {
+            return Err(Error("NOT_SELECT"));
+        };
+        let cursor = match select {
             Plan::Builtin(statement) => {
                 let mut plan = statement.physical();
                 let cursor = plan.execute(values)?;
