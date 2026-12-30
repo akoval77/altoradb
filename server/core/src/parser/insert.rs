@@ -12,12 +12,12 @@ pub(crate) fn parse(sql: &str, binds: &[Value]) -> Result<(Name, Vec<Value>), Er
     let name = p.table_name()?;
     p.expect(Word("VALUES"))?;
     p.expect(Symbol(b'('))?;
-    let mut row = vec![p.insert_value(binds)?];
+    let mut row = vec![p.scalar()?.bind(binds)?];
     while p.consume(Symbol(b','))? {
         if row.len() == 32 {
             return Err(Error("COLUMN_LIMIT"));
         }
-        row.push(p.insert_value(binds)?);
+        row.push(p.scalar()?.bind(binds)?);
     }
     p.expect(Symbol(b')'))?;
     p.consume(Symbol(b';'))?;
@@ -28,15 +28,33 @@ pub(crate) fn parse(sql: &str, binds: &[Value]) -> Result<(Name, Vec<Value>), Er
     Ok((name, row))
 }
 
+#[derive(Debug)]
+pub(super) enum Scalar {
+    Literal(Value),
+    Bind(usize),
+}
+
+impl Scalar {
+    pub(super) fn bind(&self, binds: &[Value]) -> Result<Value, Error> {
+        let value = match self {
+            Self::Literal(value) => value,
+            Self::Bind(index) => binds.get(*index).ok_or(BIND_COUNT)?,
+        };
+        match value {
+            Value::Text(s) if s.len() > 4000 => Err(Error("STRING_LENGTH")),
+            Value::Text(s) if s.is_empty() => Ok(Value::Null),
+            value => Ok(value.clone()),
+        }
+    }
+}
+
 impl Parser<'_> {
-    fn insert_value(&mut self, binds: &[Value]) -> Result<Value, Error> {
+    pub(super) fn scalar(&mut self) -> Result<Scalar, Error> {
         let value = match self.current {
             Token::Bind(name) => {
-                let value = binds.get(self.param(name)?).ok_or(BIND_COUNT)?;
-                if matches!(value, Value::Text(s) if s.len() > 4000) {
-                    return Err(Error("STRING_LENGTH"));
-                }
-                value.clone()
+                let index = self.param(name)?;
+                self.advance()?;
+                return Ok(Scalar::Bind(index));
             }
             Token::Text(raw) => Value::Text(raw.replace("''", "'")),
             Word(word) if word.eq_ignore_ascii_case("NULL") => Value::Null,
@@ -53,9 +71,6 @@ impl Parser<'_> {
             }
         };
         self.advance()?;
-        Ok(match value {
-            Value::Text(s) if s.is_empty() => Value::Null,
-            value => value,
-        })
+        Ok(Scalar::Literal(value))
     }
 }

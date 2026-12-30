@@ -46,20 +46,23 @@ impl Session {
             Ok(rows
                 .keys
                 .get(key)
-                .map(|&id| (id, rows.values[id.1].to_vec())))
+                .map(|&id| (id, rows.by_id[&id.1].to_vec())))
         })
     }
 
     /// Получает все строки на момент чтения, включая вставки других сессий.
     pub fn row_snapshot(&self, table: &Table) -> Result<RowSnapshot, Error> {
-        self.tables()
-            .read_rows(table, |_, rows| Ok(RowSnapshot(rows.values.clone())))
+        self.tables().read_rows(table, |_, rows| {
+            Ok(RowSnapshot(rows.by_id.values().cloned().collect()))
+        })
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Rows {
-    values: Vec<Arc<[Value]>>,
+    // Удаление не сдвигает оставшиеся RowId, новые строки не переиспользуют их.
+    next: usize,
+    by_id: BTreeMap<usize, Arc<[Value]>>,
     keys: BTreeMap<Value, RowId>,
 }
 
@@ -75,15 +78,64 @@ impl Rows {
                 key = Some(value);
             }
         }
-        let id = RowId(table.id, self.values.len());
+        let id = RowId(table.id, self.next);
+        let next = self.next.checked_add(1).ok_or(Error("ID_EXHAUSTED"))?;
         if let Some(key) = key {
             if self.keys.contains_key(key) {
                 return Err(Error("DUPLICATE_KEY"));
             }
             self.keys.insert(key.clone(), id);
         }
-        self.values.push(values.into());
+        self.by_id.insert(id.1, values.into());
+        self.next = next;
         Ok(id)
+    }
+
+    pub(super) fn change(
+        &mut self,
+        table: &Table,
+        assignment: Option<(usize, Value)>,
+        matches: impl Fn(&[Value]) -> bool,
+    ) -> Result<u64, Error> {
+        if let Some((column, value)) = &assignment {
+            validate(&table.columns[*column], value)?;
+        }
+        let selected: Vec<_> = self
+            .by_id
+            .iter()
+            .filter_map(|(&id, row)| matches(row).then_some(id))
+            .collect();
+        if selected.is_empty() {
+            return Ok(0);
+        }
+        // Исходные строки остаются у читателей. Индекс и строки публикуем вместе.
+        let mut staged = self.clone();
+        let key = table.columns.iter().position(|c| c.primary_key);
+        if let Some(k) = key {
+            for id in &selected {
+                staged.keys.remove(&self.by_id[id][k]);
+            }
+        }
+        for &id in &selected {
+            if let Some((column, value)) = &assignment {
+                let mut row = self.by_id[&id].to_vec();
+                row[*column] = value.clone();
+                if let Some(k) = key {
+                    if staged
+                        .keys
+                        .insert(row[k].clone(), RowId(table.id, id))
+                        .is_some()
+                    {
+                        return Err(Error("DUPLICATE_KEY"));
+                    }
+                }
+                staged.by_id.insert(id, row.into());
+            } else {
+                staged.by_id.remove(&id);
+            }
+        }
+        *self = staged;
+        Ok(selected.len() as u64)
     }
 }
 

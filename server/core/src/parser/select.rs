@@ -4,7 +4,7 @@ use crate::select::{Filter, Operand, Plan, TablePlan};
 use crate::{ColumnType, Error, Session, Table, Value, TYPE_MISMATCH};
 use Token::{Symbol, Word};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Comparison {
     Eq,
     Ne,
@@ -72,6 +72,22 @@ fn resolve(table: &Table, name: &str) -> Result<usize, Error> {
 }
 
 impl Parser<'_> {
+    pub(super) fn comparison_target(
+        &mut self,
+        table: &Table,
+    ) -> Result<(usize, Comparison), Error> {
+        // Разрешаем сравнение лишь в позиции после столбца WHERE или SET.
+        // Для встроенных источников эти символы по-прежнему дают SYNTAX.
+        self.comparisons = true;
+        let column = resolve(table, &self.ddl_name()?)?;
+        self.comparisons = false;
+        let Token::Comparison(op) = self.current else {
+            return Err(SYNTAX);
+        };
+        self.advance()?;
+        Ok((column, op))
+    }
+
     fn table_select(mut self, session: &Session) -> Result<TablePlan, Error> {
         self.expect(Word("SELECT"))?;
         let mut columns = Vec::new();
@@ -102,15 +118,7 @@ impl Parser<'_> {
             .collect();
 
         let filter = if self.consume(Word("WHERE"))? {
-            // Разрешаем сравнение лишь в позиции после столбца WHERE.
-            // Для встроенных источников эти символы по-прежнему дают SYNTAX.
-            self.comparisons = true;
-            let column = resolve(&table, &self.ddl_name()?)?;
-            self.comparisons = false;
-            let Token::Comparison(op) = self.current else {
-                return Err(SYNTAX);
-            };
-            self.advance()?;
+            let (column, op) = self.comparison_target(&table)?;
             let rhs = match (table.columns[column].column_type, self.current) {
                 (ColumnType::Varchar2(_), Token::Text(raw)) => {
                     let text = raw.replace("''", "'");

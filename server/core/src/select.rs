@@ -59,11 +59,16 @@ impl Filter {
     }
 
     fn matches(&self, row: &[Value], rhs: &Value) -> bool {
-        let lhs = &row[self.column];
+        self.op.matches(&row[self.column], rhs)
+    }
+}
+
+impl Comparison {
+    pub(super) fn matches(self, lhs: &Value, rhs: &Value) -> bool {
         if lhs == &Value::Null || rhs == &Value::Null {
             return false;
         }
-        match self.op {
+        match self {
             Comparison::Eq => lhs == rhs,
             Comparison::Ne => lhs != rhs,
             Comparison::Lt => lhs < rhs,

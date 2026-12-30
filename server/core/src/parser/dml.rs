@@ -1,0 +1,125 @@
+//! Один UPDATE или DELETE. Позиции параметров общие для SET и WHERE.
+use super::{insert::Scalar, parser, select::Comparison, Token, SYNTAX};
+use crate::{evaluate, ColumnType, Error, Expression, Op, Session, Table, Value, TYPE_MISMATCH};
+use std::sync::Arc;
+use Token::{Symbol, Word};
+
+/// Повторно исполняемый оператор изменения строк конкретной таблицы.
+#[derive(Debug)]
+pub struct DmlPlan {
+    table: Arc<Table>,
+    params: Vec<String>,
+    assignment: Option<(usize, Scalar)>,
+    column: usize,
+    op: Comparison,
+    rhs: Operand,
+}
+
+impl DmlPlan {
+    /// Имена без двоеточия, в порядке первого появления в операторе.
+    pub fn params(&self) -> &[String] {
+        &self.params
+    }
+}
+
+#[derive(Debug)]
+enum Operand {
+    Scalar(Scalar),
+    Number(Expression),
+}
+
+impl Operand {
+    fn bind(&self, values: &[Value]) -> Result<Value, Error> {
+        match self {
+            Self::Scalar(value) => value.bind(values),
+            Self::Number(expr) => {
+                // В SET может быть строковая привязка. Проверяем только параметры
+                // выражения, сохраняя их позиции в общем массиве.
+                let mut numbers = vec![0; values.len()];
+                let mut null = false;
+                for op in expr {
+                    if let Op::Param(i) = op {
+                        match &values[*i] {
+                            Value::Number(n) => numbers[*i] = *n,
+                            Value::Null => null = true,
+                            Value::Text(s) if s.is_empty() => null = true,
+                            Value::Text(_) => return Err(TYPE_MISMATCH),
+                        }
+                    }
+                }
+                if null {
+                    return Ok(Value::Null);
+                }
+                evaluate(expr, &numbers, &mut Vec::new()).map(Value::Number)
+            }
+        }
+    }
+}
+
+impl Session {
+    /// Разбирает UPDATE с одним присваиванием или DELETE. WHERE обязателен.
+    pub fn prepare_dml(&self, sql: &str) -> Result<DmlPlan, Error> {
+        let mut p = parser(sql)?;
+        let update = p.consume(Word("UPDATE"))?;
+        if !update {
+            p.expect(Word("DELETE"))?;
+            p.expect(Word("FROM"))?;
+        }
+        let (schema, name) = p.table_name()?;
+        let table = self.table(&format!("{schema}.{name}"))?;
+        let assignment = if update {
+            p.expect(Word("SET"))?;
+            let (column, op) = p.comparison_target(&table)?;
+            if op != Comparison::Eq {
+                return Err(SYNTAX);
+            }
+            Some((column, p.scalar()?))
+        } else {
+            None
+        };
+        p.expect(Word("WHERE"))?;
+        let (column, op) = p.comparison_target(&table)?;
+        let rhs = if table.columns[column].column_type == ColumnType::Number
+            && !p.at(Word("NULL"))
+            && !matches!(p.current, Token::Text(_))
+        {
+            let mut expr = Vec::new();
+            p.expression(&mut expr, 0, 0)?;
+            Operand::Number(expr)
+        } else {
+            Operand::Scalar(p.scalar()?)
+        };
+        p.consume(Symbol(b';'))?;
+        p.expect(Token::End)?;
+        Ok(DmlPlan {
+            table,
+            params: p.params,
+            assignment,
+            column,
+            op,
+            rhs,
+        })
+    }
+
+    /// Возвращает число подходящих строк, включая присваивания прежнего значения.
+    pub fn execute_dml(&mut self, plan: &DmlPlan, values: &[Value]) -> Result<u64, Error> {
+        if values.len() != plan.params.len() {
+            return Err(Error("BIND_COUNT"));
+        }
+        let assignment = plan
+            .assignment
+            .as_ref()
+            .map(|(column, value)| value.bind(values).map(|v| (*column, v)))
+            .transpose()?;
+        let rhs = plan.rhs.bind(values)?;
+        match (plan.table.columns[plan.column].column_type, &rhs) {
+            (_, Value::Null)
+            | (ColumnType::Number, Value::Number(_))
+            | (ColumnType::Varchar2(_), Value::Text(_)) => {}
+            _ => return Err(TYPE_MISMATCH),
+        }
+        self.tables().change_rows(&plan.table, assignment, |row| {
+            plan.op.matches(&row[plan.column], &rhs)
+        })
+    }
+}

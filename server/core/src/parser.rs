@@ -4,6 +4,7 @@ use super::{
 };
 
 pub(super) mod ddl;
+pub(super) mod dml;
 pub(super) mod insert;
 pub(super) mod select;
 
