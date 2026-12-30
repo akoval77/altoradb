@@ -66,38 +66,48 @@ fn prefix(
     position: &mut Position,
     crc: &mut crc32fast::Hasher,
     loaded: &Loaded,
-    tables: &TableCatalog,
+    tables: TableCatalog,
     limit: u64,
-) -> Result<(), Error> {
+) -> Result<Replay, Error> {
     let boundary = loaded.snapshot.position;
     if boundary.lsn > limit {
         return Err(checkpoint::INVALID);
     }
-    let mut catalog = Replay::new(tables.empty_copy()?);
+    let mut catalog = Replay::new(tables);
     let mut checked = Checked {
         inner: reader,
         crc: crc32fast::Hasher::new(),
     };
-    let version = loaded.snapshot.version();
+    let version = loaded.snapshot.version;
     while position.lsn < boundary.lsn {
+        let mut package = None;
         let group = scan(version, &mut checked, *position, boundary.lsn, |edit| {
-            // Отдельный каталог проверяет связи и права тем же путём, что и
-            // восстановление WAL. До COMMIT он недоступен даже основному Replay.
+            // Каталог пока доступен только потоку открытия. Пакет устанавливаем
+            // после COMMIT с фактическим номером публикации.
             if matches!(edit, Change::Put { .. } | Change::Delete { .. }) {
+                return Ok(());
+            }
+            if matches!(edit, Change::Package(_)) {
+                package = Some(edit);
                 return Ok(());
             }
             catalog.visit(Pass::Install { tx: 0, seq: 0 }, edit)
         })?;
-        let Scan::Complete { end, .. } = group else {
+        let Scan::Complete { tx, end, .. } = group else {
             return Err(INVALID);
         };
+        if let Some(edit) = package {
+            catalog.visit(Pass::Install { tx, seq: end.seq }, edit)?;
+        }
+        catalog.commit(end)?;
         *position = end;
     }
-    let expected = catalog.finish().snapshot(version)?;
+    let expected = catalog.tables().snapshot(version)?;
     *crc = checked.crc;
     if *position != boundary
         || crc.clone().finalize() != loaded.wal_crc
         || expected.rights != loaded.snapshot.rights
+        || expected.packages != loaded.snapshot.packages
         || expected.tables.len() != loaded.snapshot.tables.len()
         || expected
             .tables
@@ -107,7 +117,7 @@ fn prefix(
     {
         return Err(checkpoint::INVALID);
     }
-    Ok(())
+    Ok(catalog)
 }
 
 fn rebuild(
@@ -123,11 +133,12 @@ fn rebuild(
     let mut reader = BufReader::new(&mut *wal);
     reader.seek(SeekFrom::Start(position.lsn)).map_err(|_| IO)?;
     let mut replay = if let Some(loaded) = snapshot {
-        if version != loaded.snapshot.version() {
+        if version != loaded.snapshot.version {
             return Err(checkpoint::INVALID);
         }
-        prefix(&mut reader, position, crc, &loaded, &tables, limit)?;
-        Replay::from_snapshot(tables, loaded.snapshot)?
+        let mut replay = prefix(&mut reader, position, crc, &loaded, tables, limit)?;
+        replay.load_snapshot(loaded.snapshot)?;
+        replay
     } else {
         Replay::new(tables)
     };

@@ -35,13 +35,12 @@ pub(crate) struct JournalFile {
 }
 
 impl Journal {
-    pub(crate) fn create(dir: &Path, id: [u8; 16]) -> Result<Self, Error> {
+    pub(crate) fn create(dir: &Path, id: [u8; 16], version: WalVersion) -> Result<Self, Error> {
         let mut file = File::options()
             .create_new(true)
             .append(true)
             .open(dir.join(NAME))
             .map_err(|_| IO)?;
-        let version = WalVersion::V2;
         file.write_all(&codec::encode_header(version, id))
             .map_err(|_| WRITE)?;
         file.sync_all().map_err(|_| SYNC)?;

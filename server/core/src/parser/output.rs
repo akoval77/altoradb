@@ -1,6 +1,11 @@
 //! Анонимные блоки. Подготовка разрешает все имена и типы, в том числе
 //! в пропускаемых ветвях IF и обработчиках исключений.
-use super::{insert::Scalar, parser, select::Comparison, Parser, Token, PARAM_LIMIT, SYNTAX};
+use super::{
+    insert::Scalar,
+    parser,
+    select::{Comparison, Context},
+    Parser, Token, PARAM_LIMIT, SYNTAX,
+};
 use crate::{
     dbms_output::{LINE_LIMIT, SESSION_BYTES, SESSION_LINES},
     Checkpoint, ColumnType, DbmsOutput, Error, Execution, Session, SessionId, Value, TYPE_MISMATCH,
@@ -143,7 +148,7 @@ enum Action {
 }
 
 struct BlockParser<'a> {
-    session: &'a Session,
+    context: Context<'a>,
     sql: &'a str,
     p: Parser<'a>,
     action_count: usize,
@@ -166,13 +171,13 @@ impl Session {
 
     /// Как prepare_output, с координатами ошибки в исходном блоке.
     pub fn prepare_output_with_diagnostics(&self, sql: &str) -> Result<OutputPlan, BlockError> {
-        let mut block = BlockParser::new(self, sql)?;
-        block.parse().map_err(|error| block.diagnostic(error))
+        let mut block = BlockParser::new(Context::Session(self), sql)?;
+        block.parse(self).map_err(|error| block.diagnostic(error))
     }
 }
 
 impl<'a> BlockParser<'a> {
-    fn new(session: &'a Session, sql: &'a str) -> Result<Self, BlockError> {
+    fn new(context: Context<'a>, sql: &'a str) -> Result<Self, BlockError> {
         let p = parser(sql).map_err(|error| {
             let mut start = sql;
             let offset = if error == Error("SQL_LENGTH") {
@@ -184,7 +189,7 @@ impl<'a> BlockParser<'a> {
             BlockError::at(sql, offset, error)
         })?;
         Ok(Self {
-            session,
+            context,
             procedure: None,
             sql,
             p,
@@ -233,7 +238,7 @@ impl BlockParser<'_> {
         self.sql.len() - self.p.start.len()
     }
 
-    fn parse(&mut self) -> Result<OutputPlan, Error> {
+    fn parse(&mut self, session: &Session) -> Result<OutputPlan, Error> {
         self.p.comparisons = true;
         let mut actions = Vec::new();
         if self.p.consume(Word("DECLARE"))? {
@@ -270,7 +275,7 @@ impl BlockParser<'_> {
         self.p.expect(Token::End)?;
         let params = self.finish_params()?;
         Ok(OutputPlan {
-            owner: self.session.id(),
+            owner: session.id(),
             names: params.iter().map(|p| p.name.clone()).collect(),
             params,
             sql: self.sql.to_owned(),

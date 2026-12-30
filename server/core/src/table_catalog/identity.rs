@@ -83,6 +83,19 @@ impl Identities {
         self.principals.len() > 1
     }
 
+    pub(super) fn possible_schema(&self, bytes: &[u8]) -> bool {
+        self.schemas
+            .values()
+            .any(|(id, _)| id.1.to_le_bytes().starts_with(bytes))
+    }
+
+    pub(super) fn schema_name(&self, number: u64) -> Result<&str, Error> {
+        self.schemas
+            .iter()
+            .find_map(|(name, (id, _))| (id.1 == number).then_some(name.as_str()))
+            .ok_or(NO_SCHEMA)
+    }
+
     pub(super) fn possible_principal(&self, bytes: &[u8], except: Option<PrincipalId>) -> bool {
         self.principals
             .values()
@@ -110,10 +123,6 @@ impl Identities {
         Ok(())
     }
 
-    pub(super) fn database(&self) -> Result<DatabaseId, Error> {
-        Ok(self.principal(LOCAL_USER)?.0)
-    }
-
     pub(super) fn snapshot(&self, rights: &mut super::snapshot::Rights) {
         rights.principals = self
             .principals
@@ -127,30 +136,6 @@ impl Identities {
             .map(|(name, (id, owner))| (id.1, name.clone(), owner.1))
             .collect();
         rights.schemas.sort_unstable_by_key(|(id, _, _)| *id);
-    }
-
-    // Только после сравнения всех четырёх списков с проверенным префиксом.
-    pub(super) fn restore_identities(
-        &mut self,
-        rights: &super::snapshot::Rights,
-    ) -> Result<(), Error> {
-        let database = self.database()?;
-        self.principals = rights
-            .principals
-            .iter()
-            .map(|(id, name)| (name.clone(), PrincipalId(database, *id)))
-            .collect();
-        self.schemas = rights
-            .schemas
-            .iter()
-            .map(|(id, name, owner)| {
-                (
-                    name.clone(),
-                    (SchemaId(database, *id), PrincipalId(database, *owner)),
-                )
-            })
-            .collect();
-        Ok(())
     }
 
     // Удаление и переименование отсутствуют. Исходные ID и владельцы неизменяемы.

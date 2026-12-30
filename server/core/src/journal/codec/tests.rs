@@ -107,7 +107,7 @@ fn header_binds_version_size_checksum_and_database() {
         bad[byte] ^= 1;
         assert_eq!(check_header(&bad, id), Err(Error("INVALID_JOURNAL_HEADER")));
     }
-    header[8] = 3;
+    header[8] = 4;
     let crc = crc32fast::hash(&header[..28]);
     header[28..].copy_from_slice(&crc.to_le_bytes());
     assert_eq!(

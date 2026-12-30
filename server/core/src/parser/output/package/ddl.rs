@@ -16,7 +16,7 @@ fn operand_name(name: &str) -> Result<(), Error> {
 
 impl Session {
     pub(crate) fn parse_package_name(&self, name: &str) -> Result<(String, String), Error> {
-        let mut b = BlockParser::new(self, name).map_err(|e| e.error)?;
+        let mut b = BlockParser::new(Context::Session(self), name).map_err(|e| e.error)?;
         let key = b.package_name(self.current_schema())?;
         b.p.expect(Token::End)?;
         Ok(key)
@@ -27,49 +27,66 @@ impl Session {
         &self,
         sql: &str,
     ) -> Result<(AlterPackage, Option<bool>), Error> {
-        let mut b = BlockParser::new(self, sql).map_err(|e| e.error)?;
+        let mut b = BlockParser::new(Context::Session(self), sql).map_err(|e| e.error)?;
         if b.p.at(Word("ALTER")) {
             return self
                 .parse_alter_package(sql)
                 .map(|key| (key, None))
                 .map_err(|e| e.error);
         }
-        b.p.comparisons = true;
-        b.p.allow_binds = false;
-        b.p.unbound_name = Some(operand_name);
-        let replace = b.create_prefix()?;
-        // BODY.p — имя в схеме BODY. Смотрим следующий токен,
-        // чтобы пропустить пробелы и комментарии перед точкой.
-        let mut tail = b.p.rest;
-        let body = b.p.at(Word("BODY"))
-            && !matches!(crate::parser::scan(&mut tail, true)?.0, Symbol(b'.'));
-        if body {
-            b.p.advance()?;
-        }
-        let (schema, name) = b.package_name(self.current_schema())?;
-        b.p.expect(Word("AS"))?;
-        let part = if body {
-            while !b.p.at(Word("PROCEDURE")) && !b.p.at(Word("END")) {
-                b.declaration_syntax(true)?;
-            }
-            while b.p.at(Word("PROCEDURE")) {
-                b.procedure_syntax(true)?;
-            }
-            PackagePart::Body
-        } else {
-            b.procedure_syntax(false)?;
-            while b.p.at(Word("PROCEDURE")) {
-                b.procedure_syntax(false)?;
-            }
-            PackagePart::Specification
-        };
-        b.end_named(&name)?;
-        b.p.expect(Token::End)?;
-        Ok((AlterPackage { schema, name, part }, Some(replace)))
+        b.create_syntax(self.current_schema())
+            .map(|(key, replace)| (key, Some(replace)))
+    }
+}
+
+impl Context<'_> {
+    pub(crate) fn parse_package_create(
+        self,
+        sql: &str,
+        schema: &str,
+    ) -> Result<(AlterPackage, bool), Error> {
+        BlockParser::new(self, sql)
+            .map_err(|e| e.error)?
+            .create_syntax(schema)
     }
 }
 
 impl BlockParser<'_> {
+    fn create_syntax(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
+        self.p.comparisons = true;
+        self.p.allow_binds = false;
+        self.p.unbound_name = Some(operand_name);
+        let replace = self.create_prefix()?;
+        // BODY.p — имя в схеме BODY. Смотрим следующий токен,
+        // чтобы пропустить пробелы и комментарии перед точкой.
+        let mut tail = self.p.rest;
+        let body = self.p.at(Word("BODY"))
+            && !matches!(crate::parser::scan(&mut tail, true)?.0, Symbol(b'.'));
+        if body {
+            self.p.advance()?;
+        }
+        let (schema, name) = self.package_name(default_schema)?;
+        self.p.expect(Word("AS"))?;
+        let part = if body {
+            while !self.p.at(Word("PROCEDURE")) && !self.p.at(Word("END")) {
+                self.declaration_syntax(true)?;
+            }
+            while self.p.at(Word("PROCEDURE")) {
+                self.procedure_syntax(true)?;
+            }
+            PackagePart::Body
+        } else {
+            self.procedure_syntax(false)?;
+            while self.p.at(Word("PROCEDURE")) {
+                self.procedure_syntax(false)?;
+            }
+            PackagePart::Specification
+        };
+        self.end_named(&name)?;
+        self.p.expect(Token::End)?;
+        Ok((AlterPackage { schema, name, part }, replace))
+    }
+
     fn declaration_syntax(&mut self, private: bool) -> Result<(), Error> {
         self.member_name()?;
         self.scalar_type()?;

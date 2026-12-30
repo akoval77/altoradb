@@ -47,6 +47,16 @@ impl Replay {
         let catalog = self.tables.0.get_mut().map_err(|_| UNAVAILABLE)?;
         let change = match check {
             Check::Complete(change) => change,
+            Check::PackageSchema(bytes) => {
+                verify(catalog.identities.possible_schema(bytes))?;
+                return Ok(None);
+            }
+            Check::PackagePrefix(image, header) => {
+                match catalog.recover_package(&image, Some(header)) {
+                    Ok(_) | Err(crate::journal::codec::TRUNCATED) => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
             Check::PrincipalId(bytes) => {
                 verify(
                     catalog
@@ -154,6 +164,15 @@ impl Replay {
     pub(crate) fn visit(&mut self, pass: Pass, change: Change) -> Result<(), Error> {
         let catalog = self.tables.0.get_mut().map_err(|_| UNAVAILABLE)?;
         match change {
+            Change::Package(image) => {
+                if !matches!(pass, Pass::Remove) {
+                    let (key, definition) = catalog.recover_package(&image, None)?;
+                    if let Pass::Install { seq, .. } = pass {
+                        verify(catalog.position.seq.checked_add(1) == Some(seq))?;
+                        catalog.packages.insert(key, definition);
+                    }
+                }
+            }
             Change::Principal { id, name } => {
                 verify(
                     id == catalog.identities.next_principal()?
@@ -312,6 +331,10 @@ impl Replay {
 
     pub(crate) fn position(&mut self) -> Result<Position, Error> {
         Ok(self.tables.0.get_mut().map_err(|_| UNAVAILABLE)?.position)
+    }
+
+    pub(crate) fn tables(&self) -> &TableCatalog {
+        &self.tables
     }
 
     pub(crate) fn finish(self) -> TableCatalog {

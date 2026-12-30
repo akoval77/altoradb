@@ -33,6 +33,13 @@ impl TableName {
         Ok(self)
     }
 
+    pub(crate) fn qualified(self) -> Result<Name, Error> {
+        Ok((
+            self.schema.ok_or(Error("TABLE_SCHEMA_REQUIRED"))?,
+            self.table,
+        ))
+    }
+
     pub(crate) fn resolve(self, session: &crate::Session) -> Name {
         (
             self.schema

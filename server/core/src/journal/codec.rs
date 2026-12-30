@@ -1,7 +1,8 @@
-//! Журнал v1 и v2. Отдельный файл и блокировка для работы с байтами не нужны.
+//! Журнал v1–v3. Отдельный файл и блокировка для работы с байтами не нужны.
 use crate::{ColumnType, Error, TableColumn, Value};
 
 mod decode;
+pub(crate) use decode::PackageImage;
 mod encode;
 #[cfg(test)]
 pub(crate) use decode::decode_group;
@@ -18,6 +19,7 @@ const MAGIC: &[u8; 8] = b"AltoraWL";
 pub(crate) enum WalVersion {
     V1 = 1,
     V2 = 2,
+    V3 = 3,
 }
 const PREFIX: usize = 32;
 pub(crate) const MAX_RECORD: usize = 1 << 20;
@@ -36,10 +38,11 @@ const PRINCIPAL: u8 = 7;
 const SCHEMA: u8 = 8;
 const BIND_SCHEMA: u8 = 9;
 const SET_PRIVILEGES: u8 = 10;
+const PACKAGE: u8 = 11;
 pub(crate) const PRIVILEGE_MASK: u8 = 0x1f;
 
 const INVALID: Error = Error("INVALID_JOURNAL");
-const TRUNCATED: Error = Error("INCOMPLETE_JOURNAL_GROUP");
+pub(crate) const TRUNCATED: Error = Error("INCOMPLETE_JOURNAL_GROUP");
 const OVERFLOW: Error = Error("JOURNAL_OVERFLOW");
 
 pub(crate) fn encode_header(wal: WalVersion, id: [u8; 16]) -> [u8; HEADER_LEN] {
@@ -64,6 +67,7 @@ pub(crate) fn check_header(bytes: &[u8], id: [u8; 16]) -> Result<WalVersion, Err
     let wal = match u16::from_le_bytes([bytes[8], bytes[9]]) {
         1 => WalVersion::V1,
         2 => WalVersion::V2,
+        3 => WalVersion::V3,
         _ => return Err(Error("UNSUPPORTED_JOURNAL_FORMAT")),
     };
     if bytes[12..28] != id {
@@ -105,6 +109,7 @@ pub(crate) struct Group {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Change {
+    Package(PackageImage),
     Principal {
         id: u64,
         name: String,
@@ -181,6 +186,7 @@ enum Order {
     },
     NeedBinding(u64),
     Metadata,
+    Package,
     Ddl,
     Rows {
         table: u64,
@@ -194,16 +200,19 @@ impl Order {
         match self {
             Self::First(_) | Self::NeedSchema { .. } | Self::NeedBinding(_) => Err(INVALID),
             Self::Ddl => version.checked_add(1).ok_or(OVERFLOW),
-            Self::Rows { .. } | Self::Metadata => Ok(version),
+            Self::Rows { .. } | Self::Metadata | Self::Package => Ok(version),
         }
     }
 
     fn objects(&self, kind: u8, version: u64) -> Result<(u64, u64), Error> {
         match (self, kind) {
-            (Self::First(WalVersion::V2), PRINCIPAL | SCHEMA)
+            (Self::First(WalVersion::V2 | WalVersion::V3), PRINCIPAL | SCHEMA)
             | (Self::NeedSchema { .. }, SCHEMA) => Ok((1, u64::MAX)),
-            (Self::First(WalVersion::V2), SET_PRIVILEGES) if version > 0 => Ok((1, version)),
+            (Self::First(WalVersion::V2 | WalVersion::V3), SET_PRIVILEGES) if version > 0 => {
+                Ok((1, version))
+            }
             (Self::NeedBinding(id), BIND_SCHEMA) => Ok((*id, *id)),
+            (Self::First(WalVersion::V3), PACKAGE) => Ok((1, u64::MAX)),
             (Self::First(_), CREATE) => {
                 let id = version.checked_add(1).ok_or(OVERFLOW)?;
                 Ok((id, id))
@@ -233,6 +242,7 @@ impl Order {
 
     fn push(&mut self, version: u64, edit: &Change) -> Result<(), Error> {
         let (kind, id) = match *edit {
+            Change::Package(ref image) => (PACKAGE, image.schema_id),
             Change::Principal { id, .. } => (PRINCIPAL, id),
             Change::Schema { id, .. } => (SCHEMA, id),
             Change::BindSchema { object_id, .. } => (BIND_SCHEMA, object_id),
@@ -248,6 +258,7 @@ impl Order {
             return Err(INVALID);
         }
         match edit {
+            Change::Package(_) => *self = Self::Package,
             Change::Principal { name, .. } => {
                 if !valid_name(name) {
                     return Err(INVALID);
@@ -291,7 +302,7 @@ impl Order {
                 if !valid_name(schema) || !valid_name(table) || !valid_columns(columns) {
                     return Err(INVALID);
                 }
-                *self = if matches!(self, Self::First(WalVersion::V2)) {
+                *self = if matches!(self, Self::First(WalVersion::V2 | WalVersion::V3)) {
                     Self::NeedBinding(id)
                 } else {
                     Self::Ddl
@@ -337,6 +348,10 @@ impl Group {
         let mut order = Order::First(wal);
         for edit in &self.changes {
             order.push(start.schema_version, edit)?;
+        }
+        if matches!(order, Order::Package) && (self.tx <= start.last_tx || self.tx != self.last_tx)
+        {
+            return Err(INVALID);
         }
         order.schema_version(start.schema_version)
     }

@@ -58,6 +58,10 @@ fn body(buf: &mut Vec<u8>, edit: &Change) -> Result<u8, Error> {
     buf.clear();
     buf.resize(PREFIX, 0);
     let kind = match edit {
+        Change::Package(image) => {
+            buf.extend_from_slice(image.bytes());
+            PACKAGE
+        }
         Change::Principal { id, name: user } => {
             buf.extend_from_slice(&id.to_le_bytes());
             name(buf, user);

@@ -1,8 +1,8 @@
-//! Снимок удерживает только подтверждённые версии строк и определения таблиц.
+//! Снимок удерживает подтверждённые строки и определения каталога без планов.
 use super::{Pass, Replay, TableCatalog, UNAVAILABLE};
 use crate::{
     checkpoint::INVALID,
-    journal::codec::{Change, Position, WalVersion},
+    journal::codec::{Change, PackageImage, Position, WalVersion},
     rows::Stamp,
     Error, Value,
 };
@@ -19,6 +19,8 @@ pub(crate) struct Rights {
 }
 
 pub(crate) struct Snapshot<V> {
+    pub version: WalVersion,
+    pub packages: Vec<PackageImage>,
     pub rights: Option<Rights>,
     pub position: Position,
     pub tables: Vec<TableImage<V>>,
@@ -36,25 +38,10 @@ pub(crate) struct Row<V> {
     pub values: V,
 }
 
-impl<V> Snapshot<V> {
-    pub(crate) fn version(&self) -> WalVersion {
-        if self.rights.is_some() {
-            WalVersion::V2
-        } else {
-            WalVersion::V1
-        }
-    }
-}
-
 impl TableCatalog {
-    pub(crate) fn empty_copy(&self) -> Result<Self, Error> {
-        let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
-        Ok(Self::new(catalog.identities.database()?))
-    }
-
     pub(crate) fn snapshot(&self, version: WalVersion) -> Result<Snapshot<Arc<[Value]>>, Error> {
         let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
-        if !catalog.packages.is_empty() {
+        if version != WalVersion::V3 && !catalog.packages.is_empty() {
             return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
         }
         let mut rights = match version {
@@ -64,7 +51,7 @@ impl TableCatalog {
                 }
                 None
             }
-            WalVersion::V2 => {
+            WalVersion::V2 | WalVersion::V3 => {
                 let mut rights = Rights::default();
                 catalog.identities.snapshot(&mut rights);
                 rights.grants = catalog.privileges.snapshot();
@@ -93,7 +80,15 @@ impl TableCatalog {
                 rows: stored.committed.snapshot_rows()?,
             });
         }
+        let mut packages = catalog
+            .packages
+            .iter()
+            .map(|((schema, _), definition)| definition.image(*schema))
+            .collect::<Result<Vec<_>, _>>()?;
+        packages.sort_unstable_by(|a, b| (a.schema_id, &a.name).cmp(&(b.schema_id, &b.name)));
         Ok(Snapshot {
+            version,
+            packages,
             rights,
             position: catalog.position,
             tables,
@@ -102,69 +97,31 @@ impl TableCatalog {
 }
 
 impl Replay {
-    pub(crate) fn from_snapshot(
-        mut tables: TableCatalog,
-        snapshot: Snapshot<Vec<Value>>,
-    ) -> Result<Self, Error> {
-        let catalog = tables.0.get_mut().map_err(|_| UNAVAILABLE)?;
-        catalog.position = snapshot.position;
-        catalog.last_tx = snapshot.position.last_tx;
-        if let Some(rights) = &snapshot.rights {
-            catalog.identities.restore_identities(rights)?;
-        }
-        let mut replay = Self::new(tables);
-        let install = Pass::Install {
-            tx: snapshot.position.last_tx,
-            seq: snapshot.position.seq,
-        };
+    // Префикс уже создал новый каталог со всеми правами, номерами строк
+    // и локальными TableId. Устанавливаем строки на те же объекты, с которыми
+    // связаны проверенные планы пакетов, только после сверки всего снимка.
+    pub(crate) fn load_snapshot(&mut self, snapshot: Snapshot<Vec<Value>>) -> Result<(), Error> {
         for table in snapshot.tables {
             let Change::Create { object_id, .. } = table.create else {
                 return Err(INVALID);
             };
-            // Для CREATE и TABLE_STATE метка не нужна. Выполняем штатные
-            // проверки имён, назначение TableId и установку счётчика.
-            replay.visit(install, table.create).map_err(|_| INVALID)?;
-            replay
-                .visit(
-                    install,
-                    Change::TableState {
-                        object_id,
-                        next_row: table.next,
-                    },
-                )
-                .map_err(|_| INVALID)?;
             for row in table.rows {
                 let pass = Pass::Install {
                     tx: row.stamp.author,
                     seq: row.stamp.commit.ok_or(INVALID)?,
                 };
-                replay
-                    .visit(
-                        pass,
-                        Change::Put {
-                            object_id,
-                            row_no: row.number,
-                            change: row.stamp.change,
-                            values: row.values,
-                        },
-                    )
-                    .map_err(|_| INVALID)?;
+                self.visit(
+                    pass,
+                    Change::Put {
+                        object_id,
+                        row_no: row.number,
+                        change: row.stamp.change,
+                        values: row.values,
+                    },
+                )
+                .map_err(|_| INVALID)?;
             }
         }
-        if let Some(rights) = snapshot.rights {
-            for (object_id, principal_id, mask) in rights.grants {
-                replay
-                    .visit(
-                        install,
-                        Change::SetPrivileges {
-                            object_id,
-                            principal_id,
-                            mask,
-                        },
-                    )
-                    .map_err(|_| INVALID)?;
-            }
-        }
-        Ok(replay)
+        Ok(())
     }
 }

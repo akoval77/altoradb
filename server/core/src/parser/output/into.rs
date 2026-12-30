@@ -78,7 +78,7 @@ impl<'a> BlockParser<'a> {
         // Регистрируем только ссылки, распознанные грамматикой SELECT.
         // Например, DESC в ORDER BY id DESC не является именем.
         query.local_refs = self.procedure.as_ref().map(|_| Vec::new());
-        let plan = super::super::select::prepare_parser(self.session, &mut query)
+        let plan = super::super::select::prepare_context(self.context, &mut query)
             .inspect_err(|_| self.error_offset = Some(start + sql.len() - query.start.len()))?;
         let refs = query.local_refs.unwrap_or_default();
         let offset_of = |remaining| start + sql.len() - remaining;

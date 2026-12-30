@@ -105,6 +105,12 @@ impl Storage {
     }
 
     pub(super) fn create(dir: &Path) -> Result<Self, Error> {
+        Self::create_version(dir, crate::journal::codec::WalVersion::V2)
+    }
+    pub(super) fn create_version(
+        dir: &Path,
+        version: crate::journal::codec::WalVersion,
+    ) -> Result<Self, Error> {
         // Рабочий каталог общий для всех потоков процесса. Привязываем
         // относительное имя один раз до первой операции с файлами базы.
         let target = std::path::absolute(dir).map_err(|_| IO)?;
@@ -120,7 +126,7 @@ impl Storage {
         let pending = dir.join("altora.tmp");
         let file = File::create_new(&pending).map_err(|_| IO)?;
         let header = lock(file)?;
-        let journal = Journal::create(dir, id)?;
+        let journal = Journal::create(dir, id, version)?;
         #[cfg(unix)]
         sync_dir(dir)?;
         let mut file = &header.0;

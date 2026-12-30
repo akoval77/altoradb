@@ -1,0 +1,725 @@
+//! Одноразовые базы v3. Публикация через публичный API ядра.
+use altora_core::{
+    Database, Instance,
+    PackageInvalidation::*,
+    PackageStatus::*,
+    Privilege::{Metadata, Select},
+    Session,
+    Value::Number,
+};
+use std::{env, fs, path::PathBuf, sync::Arc};
+
+const WAL: &str = "altora.wal";
+#[cfg(unix)]
+const CKP: &str = "altora.ckp";
+const TABLE: &str = "create table app.t(n number)";
+const SPEC: &str = "create package p as procedure q(v out number); end;";
+const BODY: &str = "create or replace package body p as\r\nprocedure q(v out number) as begin\r\n/* ёж */ select n into v from app.t; end; end;";
+const COMPILE: &str = "alter package ada.p compile body";
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn create() -> Self {
+        let dir =
+            Self(env::temp_dir().join(format!("altora-pkg-{:016x}", getrandom::u64().unwrap())));
+        drop(Database::create_with_packages(&dir.0).unwrap());
+        assert_eq!(&dir.read("altora.db")[8..10], &[2, 0]);
+        assert_eq!(&dir.read(WAL)[8..10], &[3, 0]);
+        dir
+    }
+    fn open(&self) -> Arc<Instance> {
+        Instance::new(Database::open_with_diagnostics(&self.0).unwrap()).unwrap()
+    }
+    fn read(&self, file: &str) -> Vec<u8> {
+        fs::read(self.0.join(file)).unwrap()
+    }
+    fn write(&self, file: &str, bytes: &[u8]) {
+        fs::write(self.0.join(file), bytes).unwrap()
+    }
+    fn files(&self) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fs::read_dir(&self.0)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect()
+    }
+    #[track_caller]
+    fn reject(&self, file: &str, bytes: &[u8], code: &str, lsn: Option<usize>) {
+        self.write(file, bytes);
+        let before = self.files();
+        for _ in 0..2 {
+            let err = Database::open_with_diagnostics(&self.0)
+                .err()
+                .expect("corruption accepted");
+            assert_eq!(err.error.code(), code);
+            if let Some(at) = lsn {
+                assert_eq!(err.group_lsn, Some(at as u64));
+            }
+            assert_eq!(self.files(), before);
+        }
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn rights_dependencies_and_first_invalidation_survive_checkpoint_and_tail() {
+    let dir = Dir::create();
+    let db = dir.open();
+    db.create_principal("ada").unwrap();
+    let mut owner = db.open_session().unwrap();
+    let mut a = db.open_session_as("ada").unwrap();
+    owner.execute_ddl(TABLE).unwrap();
+    let t = owner.table("app.t").unwrap();
+    owner.grant(&t, "ada", &[Metadata]).unwrap();
+    let mut copies = Vec::new();
+    let mut save = |seq: usize, s: &Session| {
+        let info = s.package_info("ada.p").unwrap();
+        #[cfg(feature = "journal-test")]
+        assert_eq!(
+            s.journal_position().unwrap(),
+            (seq as u64, dir.read(WAL).len() as u64)
+        );
+        let mut copy = |at, files| copies.push((seq, at, files, info.clone()));
+        let mut files = dir.files();
+        files.retain(|path, _| !path.ends_with("altora.ckp"));
+        copy(0, files);
+        #[cfg(unix)]
+        {
+            db.checkpoint().unwrap();
+            assert_eq!(&dir.read(CKP)[8..12], &[3, 0, 3, 0]);
+            copy(seq, dir.files());
+        }
+    };
+    let spec = a.execute_package_ddl(SPEC).unwrap();
+    assert_eq!(spec.specification.generation, 4);
+    save(4, &a);
+    let bad = a.execute_package_ddl(BODY).unwrap();
+    let d = bad.body.as_ref().unwrap().diagnostic.unwrap();
+    assert_eq!((d.error.code(), d.line, d.column), ("NO_TABLE", 3, 31));
+    save(5, &a);
+    a.set_current_schema("app").unwrap();
+    owner.grant(&t, "ada", &[Select]).unwrap();
+    assert_eq!(a.package_info("ada.p").unwrap(), bad);
+    save(6, &a);
+    let good = a.execute_package_ddl(COMPILE).unwrap();
+    let b = good.body.as_ref().unwrap();
+    assert_eq!(
+        (b.generation, b.status, b.specification_generation),
+        (7, Valid, Some(4))
+    );
+    assert_eq!(b.dependencies[0].version, 1);
+    assert_eq!(&*b.source, BODY);
+    save(7, &a);
+    owner.revoke(&t, "ada", &[Select]).unwrap();
+    owner.grant(&t, "ada", &[Select]).unwrap();
+    let invalid = a.package_info("ada.p").unwrap();
+    assert_eq!(
+        invalid.body.as_ref().unwrap().invalidation,
+        Some(SelectRevoked)
+    );
+    save(9, &a);
+    a.execute_package_ddl(COMPILE).unwrap();
+    let replaced = a
+        .execute_package_ddl("alter package ada.p compile specification")
+        .unwrap();
+    let b = replaced.body.as_ref().unwrap();
+    assert_eq!(
+        (b.generation, b.invalidation, b.specification_generation),
+        (10, Some(SpecificationChanged), Some(4))
+    );
+    save(11, &a);
+    a.execute_package_ddl(COMPILE).unwrap();
+    owner.execute_ddl("drop table app.t").unwrap();
+    owner.execute_ddl(TABLE).unwrap();
+    let dropped = a.package_info("ada.p").unwrap();
+    let b = dropped.body.as_ref().unwrap();
+    assert_eq!(
+        (b.generation, b.invalidation, b.dependencies[0].version),
+        (12, Some(TableDropped), 1)
+    );
+    save(14, &a);
+    let newer = owner.table("app.t").unwrap();
+    owner.grant(&newer, "ada", &[Select]).unwrap();
+    let final_info = a.execute_package_ddl(COMPILE).unwrap();
+    let b = final_info.body.as_ref().unwrap();
+    assert_eq!(
+        (
+            b.generation,
+            b.specification_generation,
+            b.dependencies[0].version
+        ),
+        (16, Some(11), 3)
+    );
+    a.dbms_output().enable();
+    a.dbms_output().put_line("session-only").unwrap();
+    save(16, &a);
+    #[cfg(unix)]
+    {
+        let mut tail = dir.files();
+        let cp = &copies.iter().find(|(_, at, _, _)| *at == 7).unwrap().2[&dir.0.join(CKP)];
+        tail.insert(dir.0.join(CKP), cp.clone());
+        copies.push((16, 7, tail, final_info));
+    }
+    drop((a, owner, db));
+    for (seq, _at, files, info) in copies {
+        for path in dir.files().keys() {
+            if !files.contains_key(path) {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        for (path, bytes) in &files {
+            assert!(!bytes.windows(12).any(|w| w == b"session-only"));
+            fs::write(path, bytes).unwrap();
+        }
+        for _ in 0..2 {
+            let db = Database::open_with_diagnostics(&dir.0).unwrap();
+            #[cfg(feature = "journal-test")]
+            assert_eq!(db.journal_probe().unwrap().replayed(), seq - _at);
+            let db = Instance::new(db).unwrap();
+            let mut ada = db.open_session_as("ada").unwrap();
+            let other = db.open_session().unwrap();
+            assert_eq!(
+                other.package_info("ada.p").unwrap_err().code(),
+                "NO_PACKAGE"
+            );
+            assert_eq!(ada.package_info("p").unwrap(), info);
+            assert_ne!(other.table("app.t").unwrap().id, t.id);
+            assert_eq!(
+                ada.has_privilege(&other.table("app.t").unwrap(), Select)
+                    .unwrap(),
+                matches!(seq, 6..=11 | 16)
+            );
+            assert_eq!(ada.dbms_output().get_line(), (None, 1));
+            ada.dbms_output().put_line("ignored").unwrap();
+            assert_eq!(ada.dbms_output().get_line(), (None, 1));
+            assert_eq!(dir.files(), files);
+        }
+    }
+}
+
+#[test]
+fn package_image_has_a_stable_signature_and_is_shared_by_wal_and_snapshot() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut s = db.open_session().unwrap();
+    let source = "create package p as procedure q(x in number, v out varchar2(32767)); end;";
+    s.execute_package_ddl(source).unwrap();
+    let mut expected = Vec::from(1u64.to_le_bytes());
+    expected.extend_from_slice(&[1, b'P']);
+    expected.extend_from_slice(&1u64.to_le_bytes());
+    expected.push(1);
+    expected.extend_from_slice(&(source.len() as u32).to_le_bytes());
+    expected.extend_from_slice(source.as_bytes());
+    expected.extend_from_slice(&17u32.to_le_bytes());
+    expected.extend_from_slice(&[
+        1, 0, 1, b'Q', 2, 1, b'X', 1, 1, 0, 0, 1, b'V', 2, 2, 255, 127,
+    ]);
+    expected.push(0);
+    let wal = dir.read(WAL);
+    assert_eq!(&wal[64..wal.len() - 76], expected);
+    #[cfg(unix)]
+    {
+        db.checkpoint().unwrap();
+        let ckp = dir.read(CKP);
+        assert_eq!(
+            &ckp[ckp.len() - 4 - expected.len()..ckp.len() - 4],
+            expected
+        );
+    }
+}
+
+#[test]
+fn every_cut_excludes_the_whole_ddl_but_retains_precommit() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut a = db.open_session().unwrap();
+    a.execute_ddl(TABLE).unwrap();
+    let first = dir.read(WAL).len();
+    let before = a.execute_package_ddl(SPEC).unwrap();
+    let second = dir.read(WAL).len();
+    a.enable_transactions();
+    a.execute_insert("insert into app.t values (7)", &[])
+        .unwrap();
+    let after = a.execute_package_ddl(BODY).unwrap();
+    assert_eq!(after.body.as_ref().unwrap().generation, 4);
+    drop((db, a));
+    let wal = dir.read(WAL);
+    let commit = wal.len() - 76;
+    let start = u64::from_le_bytes(wal[commit + 40..commit + 48].try_into().unwrap()) as usize;
+    for (from, to) in [(first, second), (start, wal.len())] {
+        assert_eq!(wal[from + 24], 11);
+        for cut in from..=to {
+            dir.write(WAL, &wal[..cut]);
+            for _ in 0..2 {
+                let s = dir.open().open_session().unwrap();
+                let info = s.package_info("p").ok();
+                let expected = match (from == first, cut == to) {
+                    (true, false) => None,
+                    (false, true) => Some(&after),
+                    _ => Some(&before),
+                };
+                assert_eq!(info.as_ref(), expected, "cut {cut}");
+                let table = s.table("app.t").unwrap();
+                assert_eq!(
+                    s.row_snapshot(&table).unwrap().scan().next(),
+                    (from == start).then_some(&[Number(7)][..])
+                );
+                assert_eq!(dir.read(WAL), wal[..if cut == to { to } else { from }]);
+            }
+        }
+    }
+}
+
+#[test]
+fn source_limit_and_invalid_specification_round_trip() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut s = db.open_session().unwrap();
+    let mut snapshots = Vec::new();
+    for n in [65535, 65536, 65537] {
+        let base = "create or replace package p as procedure q; procedure q; end;";
+        let sql = format!("{}{}", base, " ".repeat(n - base.len()));
+        let result = s.execute_package_ddl(&sql);
+        if n == 65537 {
+            assert_eq!(result.unwrap_err().code(), "SQL_LENGTH");
+        } else {
+            let info = result.unwrap();
+            assert_eq!(info.specification.status, Invalid);
+            assert_eq!(
+                info.specification.diagnostic.unwrap().error.code(),
+                "DUPLICATE_PROCEDURE"
+            );
+            snapshots.push((dir.read(WAL), info));
+        }
+    }
+    drop((db, s));
+    for (wal, info) in snapshots {
+        dir.write(WAL, &wal);
+        for _ in 0..2 {
+            assert_eq!(
+                dir.open()
+                    .open_session()
+                    .unwrap()
+                    .package_info("p")
+                    .unwrap(),
+                info
+            );
+        }
+    }
+}
+
+fn fix_record(record: &mut [u8]) {
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&record[..28]);
+    crc.update(&record[32..]);
+    record[28..32].copy_from_slice(&crc.finalize().to_le_bytes());
+}
+
+fn fix_group(wal: &mut [u8], start: usize, commit: usize) {
+    fix_record(&mut wal[start..commit]);
+    let group = crc32fast::hash(&wal[start..commit]);
+    wal[commit + 72..commit + 76].copy_from_slice(&group.to_le_bytes());
+    fix_record(&mut wal[commit..commit + 76]);
+}
+
+fn offset(bytes: &[u8], text: &str) -> usize {
+    bytes
+        .windows(text.len())
+        .position(|w| w == text.as_bytes())
+        .unwrap()
+}
+
+#[test]
+fn impossible_prefixes_and_semantic_damage_fail_even_with_fresh_checksums() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl(TABLE).unwrap();
+    s.execute_package_ddl(SPEC).unwrap();
+    let start = dir.read(WAL).len();
+    s.execute_package_ddl(BODY).unwrap();
+    let commit = dir.read(WAL).len() - 76;
+    // Следующая подтверждённая группа и допустимый обрыв не маскируют порчу.
+    s.execute_ddl("create table u (n number)").unwrap();
+    drop((db, s));
+    let mut wal = dir.read(WAL);
+    wal.push(40);
+    let sql = offset(&wal, BODY);
+    let spec = start + offset(&wal[start..], SPEC);
+    let utf = offset(&wal, "ёж");
+    let reject = |data: &[u8]| dir.reject(WAL, data, "INVALID_JOURNAL", Some(start));
+    for (at, byte) in [
+        (start + 32, 255),
+        (start + 41, b'R'),
+        (spec - 13, 0),
+        (spec, b'-'),
+        (spec + SPEC.len() + 6, 0),
+        (sql - 13, 1),
+        (sql - 5, 3),
+        (sql - 2, 1),
+        (utf, 0xff),
+        (utf, 0),
+        (commit - 24, 99),
+        (commit - 10, b'U'),
+        (commit - 8, 2),
+    ] {
+        assert_ne!(wal[at], byte);
+        let mut bad = wal.clone();
+        bad[at] = byte;
+        reject(&bad);
+        // Смену имени пакета доказывает первый байт старого поколения.
+        reject(&bad[..(at + 1).max(spec - 12)]);
+        fix_group(&mut bad, start, commit);
+        reject(&bad);
+        reject(&bad[..commit]);
+    }
+    for (record, cut) in [(start, commit - 1), (commit, commit + 32)] {
+        let mut bad = wal[..cut].to_vec();
+        bad[record + 28] ^= 1;
+        reject(&bad);
+    }
+    let mut bad = wal.clone();
+    bad[commit + 56] += 1;
+    fix_record(&mut bad[commit..commit + 76]);
+    reject(&bad);
+    reject(&bad[..commit + 57]);
+    for version in [1, 2, 4] {
+        let mut bytes = wal.clone();
+        bytes[8] = version;
+        let crc = crc32fast::hash(&bytes[..28]);
+        bytes[28..32].copy_from_slice(&crc.to_le_bytes());
+        if version == 4 {
+            dir.reject(WAL, &bytes, "UNSUPPORTED_JOURNAL_FORMAT", None);
+        } else {
+            dir.reject(WAL, &bytes, "INVALID_JOURNAL", None);
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn checkpoint_must_match_invalid_text_diagnostics_interface_and_order() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut s = db.open_session().unwrap();
+    db.checkpoint().unwrap();
+    let empty = dir.read(CKP);
+    s.execute_package_ddl(SPEC).unwrap();
+    let invalid = s.execute_package_ddl(BODY).unwrap();
+    let other = s
+        .execute_package_ddl("create package app.other as procedure f; end;")
+        .unwrap();
+    db.checkpoint().unwrap();
+    drop((db, s));
+    let mut wal = dir.read(WAL);
+    wal.push(40);
+    dir.write(WAL, &wal);
+    let ckp = dir.read(CKP);
+    let spec = offset(&ckp, SPEC);
+    let sql = offset(&ckp, BODY);
+    let diag = offset(&ckp, "NO_TABLE");
+    for at in [
+        8,
+        10,
+        spec + SPEC.len() + 6,
+        sql - 5,
+        sql + offset(BODY.as_bytes(), "ёж"),
+        diag,
+        diag + 8,
+        diag + 12,
+        ckp.len() - 5,
+    ] {
+        let mut bad = ckp.clone();
+        bad[at] ^= 1;
+        let last = bad.len() - 4;
+        let crc = crc32fast::hash(&bad[..last]);
+        bad[last..].copy_from_slice(&crc.to_le_bytes());
+        dir.reject(CKP, &bad, "INVALID_CHECKPOINT", None);
+    }
+    // Независимая разметка секции с двумя определениями.
+    let first = spec - (4 + 8 + 2 + 13);
+    let second = first + 4 + u32::from_le_bytes(ckp[first..first + 4].try_into().unwrap()) as usize;
+    let a = &ckp[first..second];
+    let b = &ckp[second..ckp.len() - 4];
+    for images in [vec![b, a], vec![a, a], vec![b]] {
+        let mut bad = ckp[..first - 8].to_vec();
+        bad.extend_from_slice(&(images.len() as u64).to_le_bytes());
+        for image in images {
+            bad.extend_from_slice(image);
+        }
+        let body = (bad.len() - 80) as u64;
+        bad[64..72].copy_from_slice(&body.to_le_bytes());
+        bad.extend_from_slice(&crc32fast::hash(&bad).to_le_bytes());
+        dir.reject(CKP, &bad, "INVALID_CHECKPOINT", None);
+    }
+    for bytes in [ckp, empty] {
+        dir.write(CKP, &bytes);
+        for _ in 0..2 {
+            let s = dir.open().open_session().unwrap();
+            assert_eq!(s.package_info("p").unwrap(), invalid);
+            assert_eq!(s.package_info("app.other").unwrap(), other);
+        }
+    }
+}
+
+#[cfg(feature = "journal-test")]
+mod crash {
+    use super::*;
+    use altora_core::journal_test::{
+        Fault,
+        Step::{self, *},
+    };
+    use std::{
+        io::{self, BufRead, Read, Write},
+        process::{Command, Stdio},
+        thread,
+    };
+
+    #[test]
+    fn failed_ddl_keeps_last_version_readable_and_blocks_writes_until_open() {
+        for (fault, code, complete) in [
+            (Fault::ShortWrite(0), "JOURNAL_WRITE_FAILED", false),
+            (Fault::WriteAfter(70), "JOURNAL_WRITE_FAILED", false),
+            (Fault::BeforeSync, "JOURNAL_SYNC_FAILED", true),
+            (Fault::AfterSync, "JOURNAL_SYNC_FAILED", true),
+        ] {
+            let dir = Dir::create();
+            let db = Database::open(&dir.0).unwrap();
+            let probe = db.journal_probe().unwrap();
+            let db = Instance::new(db).unwrap();
+            let mut s = db.open_session().unwrap();
+            let before = s.execute_package_ddl(SPEC).unwrap();
+            probe.set_fault(Some((2, fault)));
+            assert_eq!(s.execute_package_ddl(BODY).unwrap_err().code(), code);
+            assert_eq!(s.package_info("p").unwrap(), before);
+            assert_eq!(
+                s.execute_package_ddl(BODY).unwrap_err().code(),
+                "RECOVERY_REQUIRED"
+            );
+            drop((db, s));
+            for _ in 0..2 {
+                let s = dir.open().open_session().unwrap();
+                assert_eq!(s.package_info("p").unwrap().body.is_some(), complete);
+                assert_eq!(
+                    s.journal_position().unwrap().0,
+                    if complete { 2 } else { 1 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn old_pair_is_visible_until_install_and_no_retry_on_lost_reply() {
+        let dir = Dir::create();
+        let db = Database::open(&dir.0).unwrap();
+        let probe = db.journal_probe().unwrap();
+        let db = Instance::new(db).unwrap();
+        let mut s = db.open_session().unwrap();
+        let old = s.execute_package_ddl(SPEC).unwrap();
+        let peer = db.open_session().unwrap();
+        probe.set_fault(Some((2, Fault::ShortWrite(3))));
+        let synced = probe.pause(2, Synced);
+        let worker = thread::spawn(move || s.execute_package_ddl(BODY).unwrap());
+        synced.wait();
+        assert_eq!(peer.package_info("p").unwrap(), old);
+        drop(synced);
+        let new = worker.join().unwrap();
+        assert_eq!(peer.package_info("p").unwrap(), new);
+        probe.set_fault(Some((2, Fault::Reply)));
+        assert!(probe.attempt(2, 2).reply(|| Ok(())).is_err());
+        let steps: Vec<Step> = probe
+            .events()
+            .iter()
+            .filter(|e| e.seq == 2)
+            .map(|e| e.step)
+            .collect();
+        assert_eq!(steps, [BeforeSync, Synced, Published, ReplyFailed]);
+        drop((peer, db));
+        for _ in 0..2 {
+            let s = dir.open().open_session().unwrap();
+            assert_eq!(s.package_info("p").unwrap(), new);
+            assert_eq!(s.journal_position().unwrap().0, 2);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checkpoint_failure_keeps_an_entire_old_or_new_image() {
+        for (fault, tail) in [(Fault::Rename, 1), (Fault::DirectorySync, 0)] {
+            let dir = Dir::create();
+            let db = Database::open(&dir.0).unwrap();
+            let probe = db.journal_probe().unwrap();
+            let db = Instance::new(db).unwrap();
+            let mut session = db.open_session().unwrap();
+            session.execute_package_ddl(SPEC).unwrap();
+            db.checkpoint().unwrap();
+            let old = dir.read(CKP);
+            let current = session.execute_package_ddl(BODY).unwrap();
+            probe.set_fault(Some((2, fault)));
+            assert_eq!(db.checkpoint().unwrap_err().code(), "STORAGE_IO");
+            assert_eq!(dir.read(CKP) == old, tail == 1);
+            drop((session, db));
+            for _ in 0..2 {
+                let db = Database::open(&dir.0).unwrap();
+                assert_eq!(db.journal_probe().unwrap().replayed(), tail);
+                let reopened = Instance::new(db).unwrap().open_session().unwrap();
+                assert_eq!(reopened.package_info("p").unwrap(), current);
+            }
+        }
+    }
+
+    const PATH: &str = "ALTORA_TEST_PKG_PATH";
+    const STAGE: &str = "ALTORA_TEST_PKG_STAGE";
+    #[test]
+    #[ignore = "вспомогательный процесс"]
+    fn child() {
+        let Ok(path) = env::var(PATH) else { return };
+        let db = Database::open(path).unwrap();
+        let probe = db.journal_probe().unwrap();
+        let db = Instance::new(db).unwrap();
+        let mut s = db.open_session().unwrap();
+        let stage = env::var(STAGE).unwrap();
+        let step = [Synced, Published, BeforeRename, Renamed, DirectorySynced]
+            .into_iter()
+            .find(|step| format!("{step:?}") == stage);
+        let pause = step.map(|step| probe.pause(2, step));
+        let worker = thread::spawn(move || {
+            s.execute_package_ddl(BODY).unwrap();
+            if matches!(step, Some(BeforeRename | Renamed | DirectorySynced)) {
+                db.checkpoint().unwrap();
+            }
+            db
+        });
+        let _owner = match &pause {
+            Some(p) => {
+                p.wait();
+                None
+            }
+            None => Some(worker.join().unwrap()),
+        };
+        println!("\nALTORA_PACKAGE_READY");
+        io::stdout().flush().unwrap();
+        let _ = io::stdin().read(&mut [0]);
+    }
+
+    #[test]
+    fn process_dies_after_sync_after_publish_after_return_and_during_checkpoint() {
+        for stage in [
+            "Synced",
+            "Published",
+            "Returned",
+            #[cfg(unix)]
+            "BeforeRename",
+            #[cfg(unix)]
+            "Renamed",
+            #[cfg(unix)]
+            "DirectorySynced",
+        ] {
+            let dir = Dir::create();
+            let db = dir.open();
+            let mut s = db.open_session().unwrap();
+            s.execute_package_ddl(SPEC).unwrap();
+            #[cfg(unix)]
+            db.checkpoint().unwrap();
+            drop((s, db));
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "crash::child", "--nocapture"])
+                .env(PATH, &dir.0)
+                .env(STAGE, stage)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let (notify, ready) = std::sync::mpsc::channel();
+            let reader = thread::spawn(move || {
+                for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if line == "ALTORA_PACKAGE_READY" {
+                        let _ = notify.send(());
+                        break;
+                    }
+                }
+            });
+            let result = ready.recv_timeout(std::time::Duration::from_secs(15));
+            let _ = child.kill();
+            child.wait().unwrap();
+            reader.join().unwrap();
+            assert!(result.is_ok(), "{stage}");
+            for _ in 0..2 {
+                let s = dir.open().open_session().unwrap();
+                let info = s.package_info("p").unwrap();
+                assert_eq!(info.body.as_ref().unwrap().generation, 2);
+                assert_eq!(s.journal_position().unwrap().0, 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn torn_package_commit_checks_each_available_checksum_byte() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut s = db.open_session().unwrap();
+    let start = dir.read(WAL).len();
+    s.execute_package_ddl(SPEC).unwrap();
+    drop((s, db));
+    let wal = dir.read(WAL);
+    let commit = wal.len() - 76;
+    for count in 1..=3 {
+        for index in 0..count {
+            let mut bad = wal[..commit + 28 + count].to_vec();
+            bad[commit + 28 + index] ^= 1;
+            dir.reject(WAL, &bad, "INVALID_JOURNAL", Some(start));
+        }
+    }
+}
+
+#[test]
+fn torn_package_requires_a_possible_dependency_list() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl(TABLE).unwrap();
+    s.execute_package_ddl(SPEC).unwrap();
+    let start = dir.read(WAL).len();
+    s.execute_package_ddl(BODY).unwrap();
+    drop((s, db));
+    let wal = dir.read(WAL);
+    let sql = offset(&wal, BODY);
+    assert_eq!(wal.len() - 76 - sql - BODY.len(), 24);
+    for len in 11..=21 {
+        let mut bad = wal[..sql].to_vec();
+        let claimed = (BODY.len() + 24 - len) as u32;
+        bad[sql - 4..].copy_from_slice(&claimed.to_le_bytes());
+        for cut in 0..4 {
+            dir.reject(WAL, &bad[..sql - cut], "INVALID_JOURNAL", Some(start));
+        }
+    }
+}
+
+#[test]
+fn torn_package_rejects_reserved_names_before_source() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut s = db.open_session().unwrap();
+    let start = dir.read(WAL).len();
+    s.execute_package_ddl(&SPEC.replace("package p ", "package px "))
+        .unwrap();
+    drop((s, db));
+    let wal = dir.read(WAL);
+    let end = start + 32 + 8 + 1 + 2;
+    assert_eq!(&wal[end - 2..end], b"PX");
+    for name in [b"AS", b"IF", b"IN"] {
+        let mut bad = wal[..end].to_vec();
+        bad[end - 2..].copy_from_slice(name);
+        dir.reject(WAL, &bad, "INVALID_JOURNAL", Some(start));
+    }
+}
