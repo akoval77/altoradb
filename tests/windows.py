@@ -34,14 +34,22 @@ def inspect(path):
         check(exports == API, exports)
 
 
+def capture_wine(command, **kwargs):
+    # Wine services can keep a pipe open after the command exits. Read the
+    # file through a separate handle so we don't move their write offset.
+    with tempfile.NamedTemporaryFile() as output:
+        result = subprocess.run(command, stdout=output, **kwargs)
+        result.stdout = Path(output.name).read_text()
+        return result
+
+
 def run(exe, cwd, marker_dir=None):
     env = os.environ.copy()
     env.pop("ALTORA_OCI_PROBE_DIR", None)
     if marker_dir:
         env["ALTORA_OCI_PROBE_DIR"] = marker_dir
-    result = subprocess.run(
-        ["wine", exe], cwd=cwd, env=env, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, timeout=90,
+    result = capture_wine(
+        ["wine", exe], cwd=cwd, env=env, stderr=subprocess.STDOUT, timeout=90,
     )
     if result.returncode == 0:
         print(result.stdout.strip(), flush=True)
@@ -65,8 +73,9 @@ def main(out):
         (root / DLL).rename(app / DLL)
         check(run(exe, root).returncode == 0, "default mode")
         check(not list(root.rglob("altora-*")), "unexpected diagnostics")
-        win_dir = subprocess.check_output(["winepath", "-w", root], text=True).strip()
-        logged = run(exe, root, win_dir)
+        win_dir = capture_wine(["winepath", "-w", root])
+        win_dir.check_returncode()
+        logged = run(exe, root, win_dir.stdout.strip())
         pid = re.search(r"PID (\d+)", logged.stdout)
         check(logged.returncode == 0 and pid, logged)
         markers = set(root.glob("*.called"))
