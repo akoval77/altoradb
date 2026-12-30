@@ -130,6 +130,9 @@ def run():
         subprocess.run([CC, *FLAGS, SRC / 'local-blocks-test.c', '-o',
                         work / 'local-blocks-test.exe'], check=True)
         subprocess.run(['wine', work / 'local-blocks-test.exe'], check=True, cwd=work, timeout=30)
+        client = work / 'client-session.exe'
+        subprocess.run([CC, *FLAGS, SRC/'client-session.c', SRC/'altora_client.c',
+                        '-lws2_32', '-o', client], check=True)
         path = subprocess.check_output(['winepath', '-w', tmp], text=True).strip()
 
         def invoke(port, *args, test='sql-check'):
@@ -209,6 +212,8 @@ def run():
                         caller.kill()
         for command in ([server], ['wine', win]):
             with listening(command) as (port, _):
+                subprocess.run(['wine', client], env=dict(os.environ, ALTORA_OCI_TEST_PORT=port),
+                               cwd=work, timeout=30, check=True)
                 invoke(port, 'server', test='sql-diagnostics')
                 assert invoke(port, test='sql-marker') == ['PASS SQL marker x86']
                 print('PASS SQL marker x86 ->', command[-1].name, 'Prepare error and statement correlation')
