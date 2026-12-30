@@ -500,7 +500,21 @@ mod publication {
                 wal_v1::create(&source.0)
             };
             let db = Instance::new(database).unwrap();
-            let mut s = db.open_session().unwrap();
+            let database_id = db.database_id();
+            let instance_id = db.id();
+            let schema = if v2 { "extra" } else { "altora" };
+            let name = if v2 { "author" } else { "altora" };
+            if v2 {
+                db.create_principal(name).unwrap();
+                db.create_schema(schema, name).unwrap();
+            }
+            let as_owner = |db: &Arc<Instance>| {
+                let mut s = db.open_session_as(name).unwrap();
+                s.set_current_schema(schema).unwrap();
+                s
+            };
+            let mut s = as_owner(&db);
+            let ids = (s.principal_id(), s.schema_id());
             create(&mut s);
             let t = s.table("t").unwrap();
             let grantee = v2.then(|| {
@@ -568,25 +582,59 @@ mod publication {
                     assert!(dir.0.join(CKP).is_file());
                     0
                 };
+                let mut previous = (instance_id, t.id);
                 for _ in 0..2 {
                     let db = replayed(&dir, count);
-                    let owner = db.open_session().unwrap();
+                    let owner = as_owner(&db);
+                    assert_eq!(db.database_id(), database_id);
+                    assert_eq!((owner.principal_id(), owner.schema_id()), ids);
                     assert_eq!(owner.journal_position().unwrap(), (seq, lsn));
+                    let current = owner.table("t").unwrap();
+                    assert_ne!(db.id(), previous.0);
+                    assert_ne!(current.id, previous.1);
+                    previous = (db.id(), current.id);
+                    assert_eq!(current.schema, schema.to_ascii_uppercase());
+                    assert_eq!(current.name, "T");
+                    assert_eq!(current.version, t.version);
+                    assert_eq!(current.columns, t.columns);
+                    assert!(owner.has_privilege(&current, Update).unwrap());
                     assert_eq!(rows(&owner, "t"), [[Number(42)]]);
+                    assert_eq!(
+                        owner.row_by_key(&current, &Number(42)).unwrap().unwrap().1,
+                        [Number(42)]
+                    );
                     if let Some(id) = grantee {
                         let r = db.open_session_as("reader").unwrap();
                         assert_eq!(r.principal_id(), id);
-                        let current = owner.table("t").unwrap();
-                        assert_eq!(rows(&r, "altora.t"), [[Number(42)]]);
+                        assert_eq!(rows(&r, "extra.t"), [[Number(42)]]);
                         assert!(!r.has_privilege(&current, Update).unwrap());
+                        assert!(!db
+                            .open_session()
+                            .unwrap()
+                            .has_privilege(&current, Update)
+                            .unwrap());
                     }
                     assert_eq!(dir.read(WAL), source.read(WAL));
                     assert_eq!(dir.read(DB), source.read(DB));
                 }
-                insert(&mut dir.open().open_session().unwrap(), 43);
-                assert_eq!(
-                    rows(&replayed(&dir, count + 1).open_session().unwrap(), "t"),
-                    [[Number(42)], [Number(43)]]
+                let end = {
+                    let mut owner = as_owner(&dir.open());
+                    insert(&mut owner, 43);
+                    owner.execute_ddl("create table u (k number)").unwrap();
+                    let pos = owner.journal_position().unwrap();
+                    assert_eq!(pos.0, seq + 2);
+                    assert!(pos.1 > lsn);
+                    assert!(dir.read(WAL).starts_with(&source.read(WAL)));
+                    pos
+                };
+                let db = replayed(&dir, count + 2);
+                let owner = as_owner(&db);
+                assert_eq!(owner.journal_position().unwrap(), end);
+                assert_eq!(end.1, dir.read(WAL).len() as u64);
+                assert_eq!(owner.table("u").unwrap().version, t.version + 1);
+                assert_eq!(rows(&owner, "t"), [[Number(42)], [Number(43)]]);
+                println!(
+                    "checkpoint v2={v2} replace={replace} step={step:?} verified=2 continued=1"
                 );
             }
         }
