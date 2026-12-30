@@ -121,7 +121,6 @@ struct Version {
 #[derive(Clone, Default)]
 pub(super) struct Rows {
     by_id: BTreeMap<usize, Version>,
-    live: usize,
     keys: BTreeMap<Value, RowId>,
 }
 
@@ -132,14 +131,50 @@ pub(super) struct Changes {
     pub next: usize,
 }
 
-pub(super) struct Undo {
+// Только последние собственные изменения. Отсутствие записи означает,
+// что строку нужно брать из текущего опубликованного состояния.
+pub(super) struct Delta {
     key: Option<usize>,
-    before: Vec<(RowId, Option<Version>)>,
+    by_id: BTreeMap<usize, Version>,
+}
+
+pub(super) struct Undo(Vec<(usize, Option<Version>)>);
+
+impl Delta {
+    pub(super) fn new(table: &Table) -> Self {
+        Self {
+            key: table.columns.iter().position(|c| c.primary_key),
+            by_id: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn apply(&mut self, changes: Changes, stamp: Stamp) -> Undo {
+        let mut before = Vec::with_capacity(changes.edits.len());
+        for (id, value) in changes.edits {
+            let prior = self.by_id.insert(id.1, Version { stamp, value });
+            before.push((id.1, prior));
+        }
+        Undo(before)
+    }
+
+    pub(super) fn undo(&mut self, undo: Undo) {
+        for (id, prior) in undo.0 {
+            if let Some(version) = prior {
+                self.by_id.insert(id, version);
+            } else {
+                self.by_id.remove(&id);
+            }
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
 }
 
 impl Rows {
     pub(super) fn len(&self) -> usize {
-        self.live
+        self.by_id.len()
     }
 
     pub(super) fn insert(
@@ -210,60 +245,56 @@ impl Rows {
         Ok((edits.len() as u64, Changes { edits, next }))
     }
 
-    // Все проверки закончены. Прежние версии перемещаем в undo.
-    pub(super) fn apply(&mut self, table: &Table, changes: Changes, stamp: Stamp) -> Undo {
+    // В Auto набор изменений уже проверен на этой же версии таблицы.
+    pub(super) fn apply(&mut self, table: &Table, changes: Changes, stamp: Stamp) {
         let key = table.columns.iter().position(|c| c.primary_key);
-        let mut before = Vec::with_capacity(changes.edits.len());
-        for (id, value) in changes.edits {
-            let version = if stamp.commit.is_some() && value.is_none() {
-                None
-            } else {
-                Some(Version { stamp, value })
-            };
-            before.push((id, self.replace(key, id, version)));
+        for (id, _) in &changes.edits {
+            self.remove(key, id.1);
         }
-        Undo { key, before }
+        for (id, value) in changes.edits {
+            self.put(key, id, Version { stamp, value });
+        }
     }
 
-    fn replace(
-        &mut self,
-        key: Option<usize>,
-        id: RowId,
-        version: Option<Version>,
-    ) -> Option<Version> {
-        let prior = self.by_id.remove(&id.1);
-        if let Some(row) = prior.as_ref().and_then(|v| v.value.as_ref()) {
-            self.live -= 1;
-            if let Some(k) = key {
-                self.keys.remove(&row[k]);
-            }
+    // Чтение и подготовка COMMIT используют одну и ту же основу. Снимаем
+    // все старые ключи до установки новых, в том числе при обмене ключами.
+    pub(super) fn merge(
+        &self,
+        table: TableId,
+        delta: &Delta,
+        commit: Option<u64>,
+    ) -> Result<Self, Error> {
+        let mut rows = self.clone();
+        for &id in delta.by_id.keys() {
+            rows.remove(delta.key, id);
         }
-        if let Some(version) = version {
-            if let Some(row) = &version.value {
-                self.live += 1;
-                if let Some(k) = key {
-                    self.keys.insert(row[k].clone(), id);
+        for (&id, version) in &delta.by_id {
+            let mut version = version.clone();
+            version.stamp.commit = commit;
+            if let (Some(k), Some(row)) = (delta.key, &version.value) {
+                if rows.keys.contains_key(&row[k]) {
+                    return Err(Error("DUPLICATE_KEY"));
                 }
+            }
+            rows.put(delta.key, RowId(table, id), version);
+        }
+        Ok(rows)
+    }
+
+    fn remove(&mut self, key: Option<usize>, id: usize) {
+        let prior = self.by_id.remove(&id);
+        if let (Some(k), Some(row)) = (key, prior.and_then(|v| v.value)) {
+            self.keys.remove(&row[k]);
+        }
+    }
+
+    fn put(&mut self, key: Option<usize>, id: RowId, version: Version) {
+        if let Some(row) = &version.value {
+            if let Some(k) = key {
+                self.keys.insert(row[k].clone(), id);
             }
             self.by_id.insert(id.1, version);
         }
-        prior
-    }
-
-    pub(super) fn undo(&mut self, undo: Undo) {
-        for (id, version) in undo.before {
-            self.replace(undo.key, id, version);
-        }
-    }
-
-    pub(super) fn publish(&mut self, author: u64, change: u64, seq: u64) {
-        self.by_id.retain(|_, version| {
-            if version.stamp.author == author {
-                debug_assert!(version.stamp.change <= change);
-                version.stamp.commit = Some(seq);
-            }
-            version.value.is_some()
-        });
     }
 }
 
@@ -466,6 +497,47 @@ mod tests {
         assert_eq!(b.execute(p, &[]), Err(Error("STALE_TABLE")));
         assert!(original.upgrade().is_none());
         assert_eq!(b.fetch(old, 1), Err(Error("NO_CURSOR")));
+    }
+
+    #[test]
+    fn swapped_keys_delete_and_reinsert_share_one_index() {
+        let (mut a, b, t, one) = sessions();
+        let two = a
+            .execute_insert("insert into t values (2,20)", &[])
+            .unwrap();
+        a.commit().unwrap();
+        change(&mut a, "update t set id=3 where id=1");
+        change(&mut a, "update t set id=1 where id=2");
+        change(&mut a, "update t set id=2 where id=3");
+        let check = |s: &Session, id, v| {
+            assert_eq!(
+                s.row_by_key(&t, &Number(1)).unwrap(),
+                Some((id, vec![Number(1), Number(v)]))
+            );
+            assert_eq!(
+                s.row_by_key(&t, &Number(2)).unwrap(),
+                Some((one, vec![Number(2), Number(10)]))
+            );
+            assert_eq!(s.row_by_key(&t, &Number(3)).unwrap(), None);
+        };
+        check(&a, two, 20);
+        a.commit().unwrap();
+        check(&b, two, 20);
+        change(&mut a, "delete from t where id=1");
+        a.savepoint("deleted").unwrap();
+        let discarded = a
+            .execute_insert("insert into t values (1,30)", &[])
+            .unwrap();
+        check(&a, discarded, 30);
+        a.rollback_to("deleted").unwrap();
+        assert_eq!(a.row_by_key(&t, &Number(1)).unwrap(), None);
+        let new = a
+            .execute_insert("insert into t values (1,40)", &[])
+            .unwrap();
+        assert_ne!(discarded, new);
+        assert_ne!(two, new);
+        a.commit().unwrap();
+        check(&b, new, 40);
     }
 
     #[test]

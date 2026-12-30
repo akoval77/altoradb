@@ -2,8 +2,9 @@
 //! переживает запрос, сама блокировка — только исполнение оператора.
 use super::{Catalog, Name, Rows, Table, TableId, NO_TABLE, UNAVAILABLE};
 use crate::parser::tx::{self, Command};
-use crate::rows::{Changes, Stamp, Undo};
+use crate::rows::{Changes, Delta, Stamp, Undo};
 use crate::{Error, Session, SessionId};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Граница одного оператора. Чтение без транзакции не выдаёт TxId.
@@ -14,8 +15,7 @@ pub(crate) struct ReadView {
 }
 
 impl ReadView {
-    // При одном писателе выбранная таблица уже содержит ровно нужные
-    // версии. Невидимая вершина означает нарушение этого инварианта.
+    // После слияния каждая оставшаяся версия должна входить в снимок.
     pub(crate) fn check(self, stamp: Stamp) -> Result<(), Error> {
         let visible = match self.own {
             Some((author, change)) if author == stamp.author => stamp.change <= change,
@@ -38,14 +38,13 @@ pub(crate) enum Target<'a> {
 pub(super) struct Transaction {
     id: u64,
     change: u64,
-    working: HashMap<TableId, Rows>,
+    deltas: HashMap<TableId, Delta>,
     undo: Vec<Entry>,
     points: Vec<(String, usize)>,
 }
 
 struct Entry {
     table: TableId,
-    first: bool,
     rows: Undo,
 }
 
@@ -63,16 +62,17 @@ impl Catalog {
         &self,
         session: SessionId,
         table: TableId,
-    ) -> Result<(&Rows, ReadView), Error> {
+    ) -> Result<(Cow<'_, Rows>, ReadView), Error> {
         let active = self.active.get(&session);
         let view = ReadView {
             published: self.published,
             own: active.map(|tx| (tx.id, tx.change)),
         };
-        let rows = active
-            .and_then(|tx| tx.working.get(&table))
-            .or_else(|| self.rows.get(&table).map(|stored| &stored.committed))
-            .ok_or(UNAVAILABLE)?;
+        let committed = &self.rows.get(&table).ok_or(UNAVAILABLE)?.committed;
+        let rows = match active.and_then(|tx| tx.deltas.get(&table)) {
+            Some(delta) => Cow::Owned(committed.merge(table, delta, None)?),
+            None => Cow::Borrowed(committed),
+        };
         Ok((rows, view))
     }
 
@@ -103,14 +103,7 @@ impl Catalog {
         active: Option<&Transaction>,
     ) -> Result<Publication, Error> {
         let tx = match active {
-            Some(tx) => {
-                // DROP не может пройти, пока занят писатель. Проверяем все
-                // назначения до публикации первой таблицы.
-                if tx.working.keys().any(|id| !self.rows.contains_key(id)) {
-                    return Err(UNAVAILABLE);
-                }
-                tx.id
-            }
+            Some(tx) => tx.id,
             None => next(self.last_tx)?,
         };
         Ok(Publication {
@@ -139,9 +132,8 @@ impl Catalog {
             };
             let stored = self.rows.get_mut(&table.id).ok_or(UNAVAILABLE)?;
             stored.next = changes.next;
-            let undo = stored.committed.apply(table, changes, stamp);
+            stored.committed.apply(table, changes, stamp);
             self.publish(publication);
-            drop(undo);
             return Ok(());
         }
 
@@ -153,16 +145,14 @@ impl Catalog {
         };
         let stored = self.rows.get_mut(&table.id).ok_or(UNAVAILABLE)?;
         let tx = self.active.get_mut(&id).ok_or(UNAVAILABLE)?;
-        let first = !tx.working.contains_key(&table.id);
-        let rows = tx
-            .working
+        let delta = tx
+            .deltas
             .entry(table.id)
-            .or_insert_with(|| stored.committed.clone());
+            .or_insert_with(|| Delta::new(table));
         stored.next = changes.next;
         tx.undo.push(Entry {
             table: table.id,
-            first,
-            rows: rows.apply(table, changes, stamp),
+            rows: delta.apply(changes, stamp),
         });
         tx.change = stamp.change;
         self.writer = Some(id);
@@ -177,22 +167,26 @@ impl Catalog {
     }
 
     pub(super) fn commit(&mut self, session: SessionId) -> Result<(), Error> {
-        if self.writer != Some(session) {
+        let Some(tx) = self.active.get(&session).filter(|tx| !tx.deltas.is_empty()) else {
             self.finish(session);
             return Ok(());
-        }
-        let tx = self.active.get(&session).ok_or(UNAVAILABLE)?;
+        };
         let publication = self.prepare_publication(Some(tx))?;
-        let tx = self.finish(session).ok_or(UNAVAILABLE)?;
-        for (table, mut rows) in tx.working {
-            rows.publish(tx.id, tx.change, publication.seq);
-            if let Some(stored) = self.rows.get_mut(&table) {
-                stored.committed = rows;
-            }
+        let mut prepared = Vec::with_capacity(tx.deltas.len());
+        for (&table, delta) in &tx.deltas {
+            let stored = self.rows.get(&table).ok_or(UNAVAILABLE)?;
+            let rows = stored
+                .committed
+                .merge(table, delta, Some(publication.seq))?;
+            prepared.push((table, rows));
+        }
+        // Все таблицы проверены под одной блокировкой. До этого места
+        // любая ошибка оставляет транзакцию и опубликованные строки целыми.
+        for (table, rows) in prepared {
+            self.rows.get_mut(&table).unwrap().committed = rows;
         }
         self.publish(publication);
-        // После публикации старые массивы нужны только живым читателям.
-        drop(tx.undo);
+        self.finish(session);
         Ok(())
     }
 
@@ -206,10 +200,10 @@ impl Catalog {
             .ok_or(missing)?;
         tx.points.truncate(index + 1);
         for entry in tx.undo.drain(tx.points[index].1..).rev() {
-            if entry.first {
-                tx.working.remove(&entry.table);
-            } else if let Some(rows) = tx.working.get_mut(&entry.table) {
-                rows.undo(entry.rows);
+            let delta = tx.deltas.get_mut(&entry.table).unwrap();
+            delta.undo(entry.rows);
+            if delta.is_empty() {
+                tx.deltas.remove(&entry.table);
             }
         }
         if tx.undo.is_empty() && self.writer == Some(session) {
@@ -289,7 +283,7 @@ impl Session {
         .clone();
         let (rows, view) = catalog.visible(self.id(), table.id)?;
         let next = catalog.rows.get(&table.id).ok_or(UNAVAILABLE)?.next;
-        let (result, changes) = prepare(&table, rows, view, next)?;
+        let (result, changes) = prepare(&table, &rows, view, next)?;
         catalog.apply(self, &table, changes)?;
         Ok(result)
     }
@@ -308,11 +302,154 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Database, Instance};
+    use crate::{Database, Instance, Value::Number};
 
     fn counters(s: &Session) -> (u64, u64) {
         let catalog = s.tables().0.read().unwrap();
         (catalog.published, catalog.version)
+    }
+
+    // Только на уровне каталога пропускаем проверку единственного писателя.
+    fn stage_update(s: &Session, t: &Table, key: i64, value: i64) {
+        let mut catalog = s.tables().0.write().unwrap();
+        let (rows, view) = catalog.visible(s.id(), t.id).unwrap();
+        let next = catalog.rows[&t.id].next;
+        let (count, changes) = rows
+            .change(t, view, next, Some((1, Number(value))), |r| {
+                r[0] == Number(key)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        catalog.apply(s, t, changes).unwrap();
+    }
+
+    #[test]
+    fn independent_edits_merge_in_either_commit_order() {
+        for b_first in [true, false] {
+            let db = Instance::new(Database::new().unwrap()).unwrap();
+            let mut a = db.open_session().unwrap();
+            let mut b = db.open_session().unwrap();
+            a.execute_ddl("create table t (id number primary key, v number)")
+                .unwrap();
+            let t = a.table("t").unwrap();
+            let one = a
+                .execute_insert("insert into t values (1,10)", &[])
+                .unwrap();
+            let two = a
+                .execute_insert("insert into t values (2,20)", &[])
+                .unwrap();
+            a.enable_transactions();
+            b.enable_transactions();
+            stage_update(&a, &t, 1, 11);
+            stage_update(&b, &t, 2, 22);
+            let check = |s: &Session, v1, v2| {
+                let expected = [[Number(1), Number(v1)], [Number(2), Number(v2)]];
+                let snapshot = s.row_snapshot(&t).unwrap();
+                assert_eq!(snapshot.scan().collect::<Vec<_>>(), expected);
+                for (id, row) in [one, two].into_iter().zip(expected) {
+                    assert_eq!(s.row_by_key(&t, &row[0]).unwrap(), Some((id, row.to_vec())));
+                }
+            };
+            check(&a, 11, 20);
+            check(&b, 10, 22);
+            let (first, second, previous) = if b_first {
+                (&mut b, &mut a, [11, 20])
+            } else {
+                (&mut a, &mut b, [10, 22])
+            };
+            let sql = "select v from t order by id";
+            let plan = second.prepare(sql).unwrap();
+            let old = second.execute(plan, &[]).unwrap();
+            first.commit().unwrap();
+            check(second, 11, 22);
+            let another = second.prepare_additional(sql).unwrap();
+            let fresh = second.execute(another, &[]).unwrap();
+            assert_eq!(
+                second.fetch(fresh, 2).unwrap(),
+                [[Number(11)], [Number(22)]]
+            );
+            second.commit().unwrap();
+            check(first, 11, 22);
+            assert_eq!(second.fetch(old, 2).unwrap(), previous.map(|v| [Number(v)]));
+        }
+    }
+
+    #[test]
+    fn undo_first_edit_follows_new_publications_and_keeps_prior_edits() {
+        let db = Instance::new(Database::new().unwrap()).unwrap();
+        let mut a = db.open_session().unwrap();
+        let mut b = db.open_session().unwrap();
+        a.execute_ddl("create table t (id number primary key, v number)")
+            .unwrap();
+        let t = a.table("t").unwrap();
+        let first = a
+            .execute_insert("insert into t values (1,10)", &[])
+            .unwrap();
+        a.execute_insert("insert into t values (2,20)", &[])
+            .unwrap();
+        a.enable_transactions();
+        b.enable_transactions();
+        stage_update(&a, &t, 1, 11);
+        a.savepoint("keep").unwrap();
+        stage_update(&a, &t, 1, 12);
+        stage_update(&a, &t, 2, 23);
+        a.rollback_to("keep").unwrap();
+        stage_update(&b, &t, 2, 22);
+        b.commit().unwrap();
+        let delete = a.prepare_dml("delete from t where v = 22").unwrap();
+        assert_eq!(a.execute_dml(&delete, &[]), Ok(1));
+        assert_eq!(a.explain("select * from t").unwrap()[0].estimated_rows, 1);
+        assert_eq!(a.row_by_key(&t, &Number(2)).unwrap(), None);
+        a.commit().unwrap();
+        assert_eq!(b.row_by_key(&t, &Number(2)).unwrap(), None);
+        assert_eq!(
+            b.row_by_key(&t, &Number(1)).unwrap(),
+            Some((first, vec![Number(1), Number(11)]))
+        );
+    }
+
+    #[test]
+    fn conflicting_publication_preserves_all_tables_savepoint_and_writer() {
+        let db = Instance::new(Database::new().unwrap()).unwrap();
+        let mut a = db.open_session().unwrap();
+        let mut b = db.open_session().unwrap();
+        a.execute_ddl("create table t (id number primary key)")
+            .unwrap();
+        a.execute_ddl("create table u (id number)").unwrap();
+        let t = a.table("t").unwrap();
+        let u = a.table("u").unwrap();
+        a.enable_transactions();
+        a.execute_insert("insert into u values (9)", &[]).unwrap();
+        a.savepoint("keep").unwrap();
+        let lost = a.execute_insert("insert into t values (1)", &[]).unwrap();
+        // Имитируем публикацию того же ключа в обход запрета на второго писателя.
+        let winner = {
+            let mut catalog = b.tables().0.write().unwrap();
+            let stored = &catalog.rows[&t.id];
+            let (id, changes) = stored
+                .committed
+                .insert(&t, vec![Number(1)], stored.next)
+                .unwrap();
+            catalog.apply(&b, &t, changes).unwrap();
+            id
+        };
+        assert_ne!(winner, lost);
+        let before = counters(&b);
+        assert_eq!(a.commit(), Err(Error("DUPLICATE_KEY")));
+        assert_eq!(counters(&b), before);
+        assert_eq!(b.row_snapshot(&u).unwrap().scan().len(), 0);
+        assert_eq!(a.row_snapshot(&u).unwrap().scan().len(), 1);
+        assert_eq!(
+            b.execute_insert("insert into u values (2)", &[]),
+            Err(Error("WRITE_BUSY"))
+        );
+        a.rollback_to("keep").unwrap();
+        a.commit().unwrap();
+        assert_eq!(b.row_snapshot(&u).unwrap().scan().len(), 1);
+        assert_eq!(
+            b.row_by_key(&t, &Number(1)).unwrap(),
+            Some((winner, vec![Number(1)]))
+        );
     }
 
     #[test]
