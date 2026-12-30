@@ -106,6 +106,8 @@ fn scan<'a>(start: &mut &'a str, comparisons: bool) -> Result<(Token<'a>, &'a st
     }
 }
 
+type CheckName = fn(&str) -> Result<(), Error>;
+
 struct Parser<'a> {
     current: Token<'a>,
     start: &'a str,
@@ -118,6 +120,8 @@ struct Parser<'a> {
     comparisons: bool,
     // Хранимые процедуры получают только формальные параметры.
     allow_binds: bool,
+    // Предварительный разбор CREATE PACKAGE ещё не связывает имена.
+    unbound_name: Option<CheckName>,
     params: Vec<String>,
     // Только верхнеуровневый SELECT в v6 может принять строку при Execute.
     bind_types: Option<Vec<ColumnType>>,
@@ -183,6 +187,7 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
         rest,
         comparisons: false,
         allow_binds: true,
+        unbound_name: None,
         params: Vec::new(),
         bind_types: None,
     })
@@ -520,6 +525,12 @@ impl<'a> Parser<'a> {
         let token = self.current;
         let start = self.start;
         self.advance()?;
+        if let (Token::Word(name), Some(validate)) = (token, self.unbound_name) {
+            if self.at(Token::Symbol(b'(')) {
+                return Err(SYNTAX);
+            }
+            return validate(name);
+        }
         match token {
             Token::Number(text) => {
                 let number = text.parse().map_err(|_| {

@@ -1,0 +1,583 @@
+//! Жизненный цикл пакета через публичный API. Две сессии ADA, второй
+//! владелец BEN и общая таблица APP.T с отдельными правами для каждого.
+mod common;
+#[path = "common/wal_v1.rs"]
+mod wal_v1;
+
+use altora_core::{
+    Database, Error, Instance, PackageInfo,
+    PackageInvalidation::{self, SelectRevoked, SpecificationChanged, TableDropped},
+    PackagePart::{Body, Specification},
+    PackageStatus::{Invalid, Valid},
+    Privilege::{Metadata, Select},
+    Session,
+    Value::Number,
+};
+use std::{collections::BTreeMap, env, ffi::OsString, fs, path::PathBuf, sync::Arc};
+
+const TABLE: &str = "CREATE TABLE app.t(n NUMBER)";
+const DROP: &str = "DROP TABLE app.t";
+const SPEC: &str = "CREATE PACKAGE p AS\r\n  PROCEDURE read_n(v OUT NUMBER);\r\nEND p;";
+const BODY: &str = concat!(
+    "CREATE PACKAGE BODY p AS\r\n",
+    "  PROCEDURE read_n(v OUT NUMBER) AS\r\n",
+    "  BEGIN\r\n",
+    "    SELECT n INTO v FROM ada.u;\r\n",
+    "    DBMS_OUTPUT.PUT_LINE('ёж'); SELECT n INTO v FROM app.t;\r\n",
+    "    IF 0 = 1 THEN SELECT n INTO v FROM APP.T; END IF;\r\n",
+    "  END read_n;\r\n",
+    "END p;"
+);
+const COMPILE_SPEC: &str = "ALTER PACKAGE ada.p COMPILE SPECIFICATION";
+const COMPILE: &str = "ALTER PACKAGE ada.p COMPILE BODY";
+
+fn replace(sql: &str) -> String {
+    sql.replace("CREATE", "CREATE OR REPLACE")
+}
+
+fn bad_column() -> String {
+    replace(BODY).replace(
+        "SELECT n INTO v FROM app.t",
+        "SELECT missing INTO v FROM app.t",
+    )
+}
+
+fn local(sql: &str) -> String {
+    sql.replace("app.t", "ada.u").replace("APP.T", "ADA.U")
+}
+
+struct Setup {
+    db: Arc<Instance>,
+    admin: Session,
+    ada: Session,
+    peer: Session,
+    ben: Session,
+}
+
+fn setup() -> Setup {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    db.create_principal("ADA").unwrap();
+    db.create_principal("BEN").unwrap();
+    let mut admin = db.open_session().unwrap();
+    let mut ada = db.open_session_as("ADA").unwrap();
+    let peer = db.open_session_as("ADA").unwrap();
+    let mut ben = db.open_session_as("BEN").unwrap();
+    admin.execute_ddl(TABLE).unwrap();
+    ada.execute_ddl("CREATE TABLE ada.u(n NUMBER)").unwrap();
+    let t = admin.table("app.t").unwrap();
+    admin.grant(&t, "ADA", &[Metadata]).unwrap();
+    admin.grant(&t, "BEN", &[Select]).unwrap();
+    ada.execute_package_ddl(&SPEC.replace(" p", " q")).unwrap();
+    ada.execute_package_ddl(&local(BODY).replace(" p", " q"))
+        .unwrap();
+    ben.execute_package_ddl(SPEC).unwrap();
+    ben.execute_package_ddl(&BODY.replace("ada.u", "app.t"))
+        .unwrap();
+    Setup {
+        db,
+        admin,
+        ada,
+        peer,
+        ben,
+    }
+}
+
+fn installed() -> Setup {
+    let mut f = setup();
+    f.ada.execute_package_ddl(SPEC).unwrap();
+    f.ada.execute_package_ddl(BODY).unwrap();
+    let t = f.admin.table("app.t").unwrap();
+    f.admin.grant(&t, "ADA", &[Select]).unwrap();
+    let p = f.ada.execute_package_ddl(COMPILE).unwrap();
+    assert_eq!(p.body.as_ref().unwrap().status, Valid);
+    f
+}
+
+#[track_caller]
+fn rejected<T>(result: Result<T, Error>, code: &str) {
+    assert_eq!(result.err().map(|e| e.code()), Some(code));
+}
+
+#[track_caller]
+fn failed_body(p: &PackageInfo, source: &str, generation: u64, code: &str, column: usize) {
+    let b = p.body.as_ref().unwrap();
+    assert_eq!(b.source.as_bytes(), source.as_bytes());
+    assert_eq!(b.generation, generation);
+    assert_eq!(b.status, Invalid);
+    assert_eq!(b.invalidation, None);
+    assert_eq!(b.specification_generation, None);
+    assert!(b.dependencies.is_empty());
+    let d = b.diagnostic.unwrap();
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (Body, code, 5, column)
+    );
+}
+
+#[track_caller]
+fn bound_body(
+    p: &PackageInfo,
+    source: &str,
+    generation: u64,
+    bound: u64,
+    dependencies: &[(&str, &str, u64)],
+    cause: Option<PackageInvalidation>,
+) {
+    let b = p.body.as_ref().unwrap();
+    assert_eq!(b.source.as_bytes(), source.as_bytes());
+    assert_eq!(b.generation, generation);
+    assert_eq!(b.status, if cause.is_some() { Invalid } else { Valid });
+    assert_eq!(b.invalidation, cause);
+    assert_eq!(b.diagnostic, None);
+    assert_eq!(b.specification_generation, Some(bound));
+    let actual: Vec<_> = b
+        .dependencies
+        .iter()
+        .map(|d| (d.schema.as_str(), d.name.as_str(), d.version))
+        .collect();
+    assert_eq!(actual, dependencies);
+}
+
+#[test]
+fn published_versions_are_shared_and_only_explicit_compilation_repairs_a_body() {
+    let Setup {
+        db,
+        mut admin,
+        mut ada,
+        peer,
+        ben,
+    } = setup();
+    let t = admin.table("app.t").unwrap();
+    let q = peer.package_info("q").unwrap();
+    let other = ben.package_info("p").unwrap();
+    let base = other.body.as_ref().unwrap().generation;
+    let old = &[("ADA", "U", 2), ("APP", "T", 1)];
+    let spec2 = replace(SPEC);
+    let body2 = replace(BODY);
+
+    // Поколения считаем от последней публикации BEN.P до начала сценария.
+    let check = |seq: u64, spec: u64, p: &Arc<PackageInfo>| {
+        #[cfg(feature = "journal-test")]
+        assert_eq!(peer.journal_position().unwrap().0, base + seq);
+        assert_eq!(peer.package_info("aDa.P").unwrap(), *p);
+        assert_eq!((p.schema.as_str(), p.name.as_str()), ("ADA", "P"));
+        let s = &p.specification;
+        assert_eq!(s.generation, base + spec);
+        assert_eq!(s.source.as_ref(), if spec == 11 { &spec2 } else { SPEC });
+        assert_eq!(s.status, Valid);
+        assert_eq!(s.diagnostic, None);
+        assert_eq!(s.invalidation, None);
+        assert_eq!(peer.package_info("ada.q").unwrap(), q);
+        let r = ben.package_info("ben.p").unwrap();
+        if seq < 18 {
+            assert_eq!(r, other);
+        } else {
+            assert_eq!(r.specification, other.specification);
+            bound_body(
+                &r,
+                &BODY.replace("ada.u", "app.t"),
+                base,
+                base - 1,
+                &[("APP", "T", 1)],
+                Some(TableDropped),
+            );
+        }
+    };
+
+    let first = ada.execute_package_ddl(SPEC).unwrap();
+    check(1, 1, &first);
+    assert!(first.body.is_none());
+    let denied = ada.execute_package_ddl(BODY).unwrap();
+    check(2, 1, &denied);
+    failed_body(&denied, BODY, base + 2, "NO_TABLE", 54);
+    rejected(ada.execute_package_ddl(BODY), "PACKAGE_EXISTS");
+    check(2, 1, &denied);
+    admin.grant(&t, "ADA", &[Select]).unwrap();
+    check(3, 1, &denied);
+    let fixed = ada.execute_package_ddl(COMPILE).unwrap();
+    check(4, 1, &fixed);
+    bound_body(&fixed, BODY, base + 4, base + 1, old, None);
+    let bad = ada.execute_package_ddl(&bad_column()).unwrap();
+    check(5, 1, &bad);
+    failed_body(&bad, &bad_column(), base + 5, "UNKNOWN_NAME", 40);
+    for seq in [6, 7] {
+        let p = ada.execute_package_ddl(&body2).unwrap();
+        check(seq, 1, &p);
+        bound_body(&p, &body2, base + seq, base + 1, old, None);
+    }
+    let previous = peer.package_info("p").unwrap();
+    ada.set_current_schema("APP").unwrap();
+    check(7, 1, &previous);
+    let p = ada.execute_package_ddl(COMPILE).unwrap();
+    check(8, 1, &p);
+    bound_body(&p, &body2, base + 8, base + 1, old, None);
+    let p = ada.execute_package_ddl(COMPILE_SPEC).unwrap();
+    check(9, 9, &p);
+    bound_body(
+        &p,
+        &body2,
+        base + 8,
+        base + 1,
+        old,
+        Some(SpecificationChanged),
+    );
+    let p = ada.execute_package_ddl(COMPILE).unwrap();
+    check(10, 9, &p);
+    bound_body(&p, &body2, base + 10, base + 9, old, None);
+    assert_eq!(ada.current_schema(), "APP");
+    ada.set_current_schema("ADA").unwrap();
+    check(10, 9, &p);
+    let p = ada.execute_package_ddl(&spec2).unwrap();
+    check(11, 11, &p);
+    bound_body(
+        &p,
+        &body2,
+        base + 10,
+        base + 9,
+        old,
+        Some(SpecificationChanged),
+    );
+    let p = ada.execute_package_ddl(COMPILE).unwrap();
+    check(12, 11, &p);
+    bound_body(&p, &body2, base + 12, base + 11, old, None);
+    admin
+        .execute_insert("INSERT INTO app.t VALUES (19)", &[])
+        .unwrap();
+    check(13, 11, &p);
+    admin.revoke(&t, "ADA", &[Metadata]).unwrap();
+    check(14, 11, &p);
+    admin.revoke(&t, "ADA", &[Select]).unwrap();
+    let revoked = ada.package_info("p").unwrap();
+    check(15, 11, &revoked);
+    bound_body(
+        &revoked,
+        &body2,
+        base + 12,
+        base + 11,
+        old,
+        Some(SelectRevoked),
+    );
+    admin.revoke(&t, "ADA", &[Select]).unwrap();
+    check(15, 11, &revoked);
+    admin.grant(&t, "ADA", &[Select]).unwrap();
+    check(16, 11, &revoked);
+    let p = ada.execute_package_ddl(COMPILE).unwrap();
+    check(17, 11, &p);
+    bound_body(&p, &body2, base + 17, base + 11, old, None);
+    admin.execute_ddl(DROP).unwrap();
+    let dropped = ada.package_info("p").unwrap();
+    check(18, 11, &dropped);
+    bound_body(
+        &dropped,
+        &body2,
+        base + 17,
+        base + 11,
+        old,
+        Some(TableDropped),
+    );
+    admin.execute_ddl(TABLE).unwrap();
+    check(19, 11, &dropped);
+    let new = admin.table("app.t").unwrap();
+    assert_eq!(new.version, 4);
+    for user in [&ada, &ben] {
+        assert!(!user.has_privilege(&new, Select).unwrap());
+    }
+    admin.grant(&new, "ADA", &[Select]).unwrap();
+    check(20, 11, &dropped);
+    let p = ada.execute_package_ddl(COMPILE).unwrap();
+    check(21, 11, &p);
+    bound_body(
+        &p,
+        &body2,
+        base + 21,
+        base + 11,
+        &[("ADA", "U", 2), ("APP", "T", 4)],
+        None,
+    );
+    let p = ada.execute_package_ddl(&local(&body2)).unwrap();
+    check(22, 11, &p);
+    bound_body(&p, &local(&body2), base + 22, base + 11, &old[..1], None);
+    admin.revoke(&new, "ADA", &[Select]).unwrap();
+    check(23, 11, &p);
+    ada.execute_ddl("CREATE TABLE ada.after_pkg(n NUMBER)")
+        .unwrap();
+    check(24, 11, &p);
+    assert_eq!(ada.table("after_pkg").unwrap().version, 5);
+    rejected(db.checkpoint(), "CHECKPOINT_UNSUPPORTED");
+
+    assert!(first.body.is_none());
+    failed_body(&denied, BODY, base + 2, "NO_TABLE", 54);
+    bound_body(&fixed, BODY, base + 4, base + 1, old, None);
+    for snapshot in [denied, fixed] {
+        let debug = format!("{snapshot:?}");
+        assert!(!debug.contains("CREATE") && !debug.contains("ёж"));
+    }
+}
+
+#[test]
+fn switching_schema_neither_reveals_nor_authorizes_another_owners_package() {
+    let mut f = installed();
+    let own = f.ben.package_info("p").unwrap();
+    let other = f.ada.package_info("p").unwrap();
+    f.ben.set_current_schema("ADA").unwrap();
+    for name in ["p", "ADA.p", "ada.none", "none.p", "ben.none"] {
+        rejected(f.ben.package_info(name), "NO_PACKAGE");
+    }
+    for sql in [
+        SPEC,
+        &replace(SPEC),
+        &replace(BODY),
+        COMPILE,
+        &SPEC.replace(" p", " absent"),
+    ] {
+        rejected(f.ben.execute_package_ddl(sql), "ACCESS_DENIED");
+        assert_eq!(f.ada.package_info("p").unwrap(), other);
+        assert_eq!(f.ben.package_info("BeN.P").unwrap(), own);
+    }
+    rejected(f.ada.package_info("absent"), "NO_PACKAGE");
+}
+
+#[test]
+fn same_owner_can_keep_distinct_packages_in_two_schemas() {
+    let mut f = installed();
+    let first = f.peer.package_info("p").unwrap();
+    f.db.create_schema("extra", "ada").unwrap();
+    let spec = SPEC.replace("PACKAGE p", "PACKAGE ExTrA.p");
+    let body = local(BODY).replace("BODY p", "BODY extra.P");
+    rejected(f.ada.execute_ddl(&spec), "SYNTAX");
+    f.ada.execute_package_ddl(&spec).unwrap();
+    let second = f.ada.execute_package_ddl(&body).unwrap();
+    assert_eq!(second.schema, "EXTRA");
+    assert_eq!(second.body.as_ref().unwrap().status, Valid);
+    f.ada.set_current_schema("extra").unwrap();
+    assert_eq!(f.ada.package_info("p").unwrap(), second);
+    assert_eq!(f.ada.package_info("ada.p").unwrap(), first);
+    let t = f.admin.table("app.t").unwrap();
+    f.admin.revoke(&t, "ADA", &[Select]).unwrap();
+    assert_eq!(f.ada.package_info("p").unwrap(), second);
+    let changed = f.peer.package_info("p").unwrap();
+    assert_eq!(
+        changed.body.as_ref().unwrap().invalidation,
+        Some(SelectRevoked)
+    );
+}
+
+#[test]
+fn parts_must_exist_for_alter_and_an_invalid_specification_blocks_a_body() {
+    let mut f = setup();
+    for sql in [BODY, COMPILE_SPEC, COMPILE] {
+        rejected(f.ada.execute_package_ddl(sql), "NO_PACKAGE");
+        rejected(f.peer.package_info("ada.p"), "NO_PACKAGE");
+    }
+    let duplicate = SPEC.replace("END p;", "  PROCEDURE read_n;\r\nEND p;");
+    let invalid = f.ada.execute_package_ddl(&duplicate).unwrap();
+    assert_eq!(invalid.specification.source.as_ref(), duplicate);
+    assert_eq!(invalid.specification.status, Invalid);
+    let d = invalid.specification.diagnostic.unwrap();
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (Specification, "DUPLICATE_PROCEDURE", 3, 13)
+    );
+    assert!(invalid.body.is_none());
+    rejected(f.ada.execute_package_ddl(SPEC), "PACKAGE_EXISTS");
+    rejected(f.ada.execute_package_ddl(BODY), "INVALID_SPECIFICATION");
+    assert_eq!(f.peer.package_info("p").unwrap(), invalid);
+    let retry = f.ada.execute_package_ddl(COMPILE_SPEC).unwrap();
+    assert_eq!(retry.specification.diagnostic, Some(d));
+    assert_eq!(
+        retry.specification.generation,
+        invalid.specification.generation + 1
+    );
+    let fixed = f.ada.execute_package_ddl(&replace(SPEC)).unwrap();
+    assert_eq!(fixed.specification.status, Valid);
+    assert_eq!(fixed.specification.diagnostic, None);
+    rejected(f.ada.execute_package_ddl(COMPILE), "NO_PACKAGE");
+    assert_eq!(f.peer.package_info("p").unwrap(), fixed);
+}
+
+#[test]
+fn drop_does_not_overwrite_an_earlier_revocation() {
+    let mut f = installed();
+    let t = f.admin.table("app.t").unwrap();
+    f.admin.revoke(&t, "ADA", &[Select]).unwrap();
+    let revoked = f.ada.package_info("p").unwrap();
+    assert_eq!(
+        revoked.body.as_ref().unwrap().invalidation,
+        Some(SelectRevoked)
+    );
+    f.admin.execute_ddl(DROP).unwrap();
+    assert_eq!(f.peer.package_info("p").unwrap(), revoked);
+    let other = f.ben.package_info("p").unwrap();
+    assert_eq!(
+        other.body.as_ref().unwrap().invalidation,
+        Some(TableDropped)
+    );
+}
+
+fn pending(s: &mut Session, name: &str) {
+    s.enable_transactions();
+    s.execute_insert(&format!("INSERT INTO {name} VALUES (17)"), &[])
+        .unwrap();
+    s.savepoint("S").unwrap();
+}
+
+fn visible(s: &Session, name: &str) -> bool {
+    let table = s.table(name).unwrap();
+    s.row_snapshot(&table)
+        .unwrap()
+        .scan()
+        .any(|row| row == [Number(17)])
+}
+
+fn still_pending(s: &mut Session, peer: &Session, name: &str) {
+    assert!(!visible(peer, name));
+    assert!(visible(s, name));
+    s.rollback_to("S").unwrap();
+    assert!(visible(s, name));
+    s.rollback().unwrap();
+    assert!(!visible(s, name));
+}
+
+#[test]
+fn complete_syntax_check_precedes_commit_even_after_a_signature_mismatch() {
+    let mismatch = replace(BODY).replace("OUT NUMBER", "OUT VARCHAR2(8)");
+    let mut valid_syntax = installed();
+    let p = valid_syntax.ada.execute_package_ddl(&mismatch).unwrap();
+    let b = p.body.as_ref().unwrap();
+    assert_eq!(b.status, Invalid);
+    assert_eq!(b.diagnostic.unwrap().error.code(), "TYPE_MISMATCH");
+    assert_eq!(valid_syntax.peer.package_info("p").unwrap(), p);
+
+    for (sql, code) in [
+        (format!("{mismatch} ROLLBACK;"), "SYNTAX"),
+        (format!("{COMPILE}; COMMIT"), "SYNTAX"),
+        (format!("{SPEC}\0"), "SYNTAX"),
+        (
+            format!("{SPEC}{}", " ".repeat(65_537 - SPEC.len())),
+            "SQL_LENGTH",
+        ),
+    ] {
+        let mut f = installed();
+        let old = f.peer.package_info("p").unwrap();
+        pending(&mut f.ada, "ada.u");
+        #[cfg(feature = "journal-test")]
+        let position = f.peer.journal_position().unwrap();
+        rejected(f.ada.execute_package_ddl(&sql), code);
+        #[cfg(feature = "journal-test")]
+        assert_eq!(f.peer.journal_position().unwrap(), position);
+        assert_eq!(f.peer.package_info("p").unwrap(), old);
+        still_pending(&mut f.ada, &f.peer, "ada.u");
+    }
+}
+
+#[test]
+fn catalog_conflicts_follow_commit_and_invalid_compilation_publishes_once_more() {
+    for (sql, error) in [
+        (SPEC, Some("PACKAGE_EXISTS")),
+        ("ALTER PACKAGE ben.p COMPILE BODY", Some("ACCESS_DENIED")),
+        (COMPILE, Some("WRITE_BUSY")),
+        (&bad_column(), None),
+    ] {
+        let mut f = installed();
+        let old = f.peer.package_info("p").unwrap();
+        let before = old.body.as_ref().unwrap().generation;
+        pending(&mut f.ada, "ada.u");
+        let mut third = f.db.open_session_as("ADA").unwrap();
+        if error == Some("WRITE_BUSY") {
+            third.enable_transactions();
+            third
+                .execute_insert("INSERT INTO ada.u VALUES (18)", &[])
+                .unwrap();
+        }
+        let result = f.ada.execute_package_ddl(sql);
+        if let Some(code) = error {
+            rejected(result, code);
+            assert_eq!(f.peer.package_info("p").unwrap(), old);
+        } else {
+            let new = result.unwrap();
+            failed_body(&new, sql, before + 2, "UNKNOWN_NAME", 40);
+            assert_eq!(f.peer.package_info("p").unwrap(), new);
+        }
+        #[cfg(feature = "journal-test")]
+        assert_eq!(
+            f.peer.journal_position().unwrap().0,
+            before + 1 + u64::from(error.is_none())
+        );
+        assert!(visible(&f.peer, "ada.u"));
+        rejected(f.ada.rollback_to("S"), "NO_SAVEPOINT");
+    }
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn path() -> PathBuf {
+        env::temp_dir().join(format!("altora-pkg-{:016x}", getrandom::u64().unwrap()))
+    }
+
+    fn files(&self) -> BTreeMap<OsString, Vec<u8>> {
+        fs::read_dir(&self.0)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn disk_refuses_before_commit_without_touching_files_and_normal_dml_still_works() {
+    for version in [1, 2] {
+        for sql in [SPEC, BODY, COMPILE] {
+            let path = Dir::path();
+            let storage = if version == 1 {
+                wal_v1::create(&path)
+            } else {
+                Database::create(&path).unwrap()
+            };
+            let dir = Dir(path);
+            let db = Instance::new(storage).unwrap();
+            let mut s = db.open_session().unwrap();
+            let peer = db.open_session().unwrap();
+            s.execute_ddl(TABLE).unwrap();
+            pending(&mut s, "app.t");
+            let before = dir.files();
+            #[cfg(feature = "journal-test")]
+            let position = peer.journal_position().unwrap();
+            rejected(s.execute_package_ddl(sql), "UNSUPPORTED_JOURNAL_METADATA");
+            #[cfg(feature = "journal-test")]
+            assert_eq!(peer.journal_position().unwrap(), position);
+            assert_eq!(dir.files(), before);
+            still_pending(&mut s, &peer, "app.t");
+            s.execute_insert("INSERT INTO app.t VALUES (17)", &[])
+                .unwrap();
+            s.commit().unwrap();
+            assert!(visible(&peer, "app.t"));
+        }
+    }
+}
+
+#[test]
+fn legacy_refuses_without_modifying_the_header_or_creating_a_journal() {
+    for sql in [SPEC, BODY, COMPILE] {
+        let path = Dir::path();
+        common::create_v1(&path);
+        let dir = Dir(path);
+        let before = dir.files();
+        let db = Instance::new(Database::open(&dir.0).unwrap()).unwrap();
+        let mut s = db.open_session().unwrap();
+        #[cfg(feature = "journal-test")]
+        let position = s.journal_position().unwrap();
+        rejected(s.execute_package_ddl(sql), "DATABASE_UPGRADE_REQUIRED");
+        #[cfg(feature = "journal-test")]
+        assert_eq!(s.journal_position().unwrap(), position);
+        assert_eq!(dir.files(), before);
+    }
+}

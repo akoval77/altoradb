@@ -1,0 +1,342 @@
+//! Одной публикации соответствует целое определение. Снимок владельца не
+//! удерживает планы запросов и не позволяет передать их обратно для установки.
+use super::{
+    coordinator::{Access, Boundary},
+    publication::Metadata,
+    tx::next,
+    Catalog, PrincipalId, Privilege, SchemaId, Table, UNAVAILABLE,
+};
+use crate::{
+    AlterPackage, Error, PackageBody, PackageDependency, PackageError, PackagePart,
+    PackageSpecification, Session,
+};
+use std::{fmt, sync::Arc};
+
+const NO_PACKAGE: Error = Error("NO_PACKAGE");
+const STALE_PACKAGE: Error = Error("STALE_PACKAGE");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageStatus {
+    Valid,
+    Invalid,
+}
+
+/// Почему прежде проверенное тело больше нельзя исполнять.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageInvalidation {
+    SpecificationChanged,
+    TableDropped,
+    SelectRevoked,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct PackagePartInfo {
+    /// Точный текст последнего принятого CREATE, в том числе после ALTER.
+    pub source: Arc<str>,
+    pub generation: u64,
+    pub status: PackageStatus,
+    pub diagnostic: Option<PackageError>,
+    pub invalidation: Option<PackageInvalidation>,
+    /// Только для успешно связанного тела. Сохраняется при инвалидировании.
+    pub specification_generation: Option<u64>,
+    pub dependencies: Arc<[PackageDependency]>,
+}
+
+impl fmt::Debug for PackagePartInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PackagePartInfo")
+            .field("generation", &self.generation)
+            .field("status", &self.status)
+            .field("diagnostic", &self.diagnostic)
+            .field("invalidation", &self.invalidation)
+            .field("specification_generation", &self.specification_generation)
+            .field("dependencies", &self.dependencies)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageInfo {
+    pub schema: String,
+    pub name: String,
+    pub specification: PackagePartInfo,
+    pub body: Option<PackagePartInfo>,
+}
+
+pub(super) type Key = (SchemaId, String);
+pub(super) type Invalidations = Vec<(Key, Arc<Definition>)>;
+
+pub(super) struct Definition {
+    info: Arc<PackageInfo>,
+    interface: Option<Arc<PackageSpecification>>,
+    code: Option<Arc<PackageBody>>,
+}
+
+impl PackagePartInfo {
+    fn compiled<T>(
+        source: Arc<str>,
+        generation: u64,
+        result: Result<T, PackageError>,
+    ) -> Result<(Self, Option<Arc<T>>), Error> {
+        let (status, diagnostic, code) = match result {
+            Ok(code) => (PackageStatus::Valid, None, Some(Arc::new(code))),
+            Err(e) => {
+                // Отказы самого каталога не являются ошибками исходника.
+                if matches!(
+                    e.error,
+                    UNAVAILABLE | Error("STALE_TABLE") | Error("ID_EXHAUSTED")
+                ) {
+                    return Err(e.error);
+                }
+                (PackageStatus::Invalid, Some(e), None)
+            }
+        };
+        Ok((
+            Self {
+                source,
+                generation,
+                status,
+                diagnostic,
+                invalidation: None,
+                specification_generation: None,
+                dependencies: Arc::default(),
+            },
+            code,
+        ))
+    }
+
+    fn invalidate(&mut self, cause: PackageInvalidation) {
+        if self.status == PackageStatus::Valid {
+            self.status = PackageStatus::Invalid;
+            self.invalidation = Some(cause);
+        }
+    }
+}
+
+// Исходные данные для компиляции без блокировки каталога. Писатель базы
+// остаётся захваченным от предварительной фиксации до установки.
+struct Compilation {
+    key: Key,
+    target: AlterPackage,
+    previous: Option<Arc<Definition>>,
+    source: Arc<str>,
+    generation: u64,
+}
+
+impl Compilation {
+    fn compile(&self, session: &Session) -> Result<Definition, Error> {
+        let source = self.source.clone();
+        let schema = &self.target.schema;
+        let (specification, body, interface, code) = match self.target.part {
+            PackagePart::Specification => {
+                let result = session.compile_package_specification_in(&source, schema);
+                let (specification, interface) =
+                    PackagePartInfo::compiled(source, self.generation, result)?;
+                let mut body = self.previous.as_ref().and_then(|d| d.info.body.clone());
+                if let Some(body) = &mut body {
+                    body.invalidate(PackageInvalidation::SpecificationChanged);
+                }
+                (specification, body, interface, None)
+            }
+            PackagePart::Body => {
+                let previous = self.previous.as_ref().ok_or(NO_PACKAGE)?;
+                let spec = previous
+                    .interface
+                    .as_ref()
+                    .ok_or(Error("INVALID_SPECIFICATION"))?;
+                let result = session.compile_package_body_in(&source, schema, spec);
+                let (mut body, code) = PackagePartInfo::compiled(source, self.generation, result)?;
+                let specification = previous.info.specification.clone();
+                if let Some(compiled) = &code {
+                    body.specification_generation = Some(specification.generation);
+                    body.dependencies = compiled.dependencies().into();
+                }
+                (specification, Some(body), Some(spec.clone()), code)
+            }
+        };
+        Ok(Definition {
+            info: Arc::new(PackageInfo {
+                schema: schema.clone(),
+                name: self.target.name.clone(),
+                specification,
+                body,
+            }),
+            interface,
+            code,
+        })
+    }
+}
+
+impl Catalog {
+    fn compilation(
+        &self,
+        actor: PrincipalId,
+        target: AlterPackage,
+        create: Option<bool>,
+        sql: &str,
+    ) -> Result<Compilation, Error> {
+        if self.active.values().any(|tx| tx.has_writes()) {
+            return Err(Error("WRITE_BUSY"));
+        }
+        self.require_owner(&target.schema, actor)?;
+        let key = (self.identities.schema(&target.schema)?, target.name.clone());
+        let previous = self.packages.get(&key);
+        let part = previous.and_then(|d| match target.part {
+            PackagePart::Specification => Some(&d.info.specification),
+            PackagePart::Body => d.info.body.as_ref(),
+        });
+        let source = match create {
+            Some(false) if part.is_some() => return Err(Error("PACKAGE_EXISTS")),
+            Some(_) => Arc::from(sql),
+            None => part.ok_or(NO_PACKAGE)?.source.clone(),
+        };
+        Ok(Compilation {
+            key,
+            target,
+            previous: previous.cloned(),
+            source,
+            generation: next(self.position.seq)?,
+        })
+    }
+
+    fn validate_package(
+        &self,
+        actor: PrincipalId,
+        input: &Compilation,
+        definition: &Definition,
+    ) -> Result<(), Error> {
+        let info = &definition.info;
+        self.require_owner(&info.schema, actor)?;
+        // Сравнение Arc охватывает оба поколения и инвалидирование без смены номера.
+        let current = self.packages.get(&input.key);
+        if self.identities.schema(&info.schema)? != input.key.0
+            || info.name != input.key.1
+            || current.map(Arc::as_ptr) != input.previous.as_ref().map(Arc::as_ptr)
+            || next(self.position.seq)? != input.generation
+        {
+            return Err(STALE_PACKAGE);
+        }
+        if let Some(interface) = &definition.interface {
+            if interface.schema() != info.schema || interface.name() != info.name {
+                return Err(STALE_PACKAGE);
+            }
+        }
+        if let Some(code) = &definition.code {
+            if code.schema() != info.schema || code.name() != info.name {
+                return Err(STALE_PACKAGE);
+            }
+            for dependency in code.dependencies() {
+                let key = (dependency.schema.clone(), dependency.name.clone());
+                if self.lookup(&key, actor, Privilege::Select)?.version != dependency.version {
+                    return Err(Error("STALE_TABLE"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn privilege_invalidations(
+        &self,
+        table: &Table,
+        principal: PrincipalId,
+        mask: u8,
+    ) -> Result<Invalidations, Error> {
+        let before = self.privileges.mask(table, principal);
+        if before & !mask & Privilege::Select as u8 == 0 {
+            return Ok(Vec::new());
+        }
+        self.invalidations(table.version, Some(principal))
+    }
+
+    // Одно правило для подготовки DROP/REVOKE и воспроизведения COMMIT.
+    // При DROP теряют доступ все владельцы, при REVOKE — только получатель.
+    pub(super) fn invalidations(
+        &self,
+        version: u64,
+        revoked: Option<PrincipalId>,
+    ) -> Result<Invalidations, Error> {
+        let mut replacements = Vec::new();
+        for (key, definition) in &self.packages {
+            let Some(body) = &definition.info.body else {
+                continue;
+            };
+            if body.status != PackageStatus::Valid
+                || !body.dependencies.iter().any(|d| d.version == version)
+            {
+                continue;
+            }
+            let cause = if let Some(actor) = revoked {
+                if self.identities.owner(&definition.info.schema)? != actor {
+                    continue;
+                }
+                PackageInvalidation::SelectRevoked
+            } else {
+                PackageInvalidation::TableDropped
+            };
+            let mut info = (*definition.info).clone();
+            info.body.as_mut().unwrap().invalidate(cause);
+            replacements.push((
+                key.clone(),
+                Arc::new(Definition {
+                    info: Arc::new(info),
+                    interface: definition.interface.clone(),
+                    code: None,
+                }),
+            ));
+        }
+        Ok(replacements)
+    }
+
+    pub(super) fn install_invalidations(&mut self, replacements: Invalidations) {
+        for (key, definition) in replacements {
+            *self.packages.get_mut(&key).unwrap() = definition;
+        }
+    }
+}
+
+impl Session {
+    /// Снимок обеих частей на момент чтения. Доступен только владельцу схемы.
+    pub fn package_info(&self, name: &str) -> Result<Arc<PackageInfo>, Error> {
+        let (schema, name) = self.parse_package_name(name)?;
+        let catalog = self.tables().0.read().map_err(|_| UNAVAILABLE)?;
+        catalog
+            .require_owner(&schema, self.principal_id())
+            .map_err(|_| NO_PACKAGE)?;
+        let key = (catalog.identities.schema(&schema)?, name);
+        Ok(catalog.packages.get(&key).ok_or(NO_PACKAGE)?.info.clone())
+    }
+
+    /// Устанавливает CREATE [OR REPLACE] или ALTER PACKAGE COMPILE.
+    /// Семантическая ошибка даёт снимок с INVALID, отказ не меняет пакет.
+    pub fn execute_package_ddl(&mut self, sql: &str) -> Result<Arc<PackageInfo>, Error> {
+        self.publish_package(sql, || {})
+    }
+
+    fn publish_package(
+        &self,
+        sql: &str,
+        after_binding: impl FnOnce(),
+    ) -> Result<Arc<PackageInfo>, Error> {
+        let (target, create) = self.parse_package_ddl(sql)?;
+        let mut writer = self.writer(Access::Write)?;
+        writer.require_package_support()?;
+        writer.commit(Boundary::BeforeDdl)?;
+        let actor = self.principal_id();
+        let input = writer.catalog()?.compilation(actor, target, create, sql)?;
+        // SELECT внутри тела сам берёт каталог на чтение.
+        let definition = Arc::new(input.compile(self)?);
+        after_binding();
+        let mut catalog = writer.catalog()?;
+        catalog.validate_package(actor, &input, &definition)?;
+        if input.previous.is_none() {
+            catalog.packages.reserve(1);
+        }
+        let info = definition.info.clone();
+        let publication = catalog.prepare_metadata(Metadata::Package(input.key, definition))?;
+        writer.install(catalog, publication, Boundary::Final)?;
+        Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod tests;

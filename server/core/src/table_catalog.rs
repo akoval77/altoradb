@@ -9,6 +9,7 @@ use std::sync::{atomic::AtomicU64, Arc, RwLock};
 mod coordinator;
 mod identity;
 mod locks;
+mod packages;
 mod privileges;
 mod publication;
 mod recovery;
@@ -16,6 +17,7 @@ pub(crate) mod snapshot;
 mod tx;
 pub use identity::{PrincipalId, SchemaId};
 pub(super) use locks::Resource;
+pub use packages::{PackageInfo, PackageInvalidation, PackagePartInfo, PackageStatus};
 pub use privileges::Privilege;
 pub(crate) use recovery::{Pass, Replay};
 pub(super) use tx::{ReadView, Target};
@@ -50,6 +52,7 @@ struct Catalog {
     identities: identity::Identities,
     privileges: privileges::Privileges,
     position: crate::journal::codec::Position,
+    packages: HashMap<packages::Key, Arc<packages::Definition>>,
     tables: HashMap<Name, Arc<Table>>,
     rows: HashMap<TableId, Stored>,
     active: HashMap<SessionId, tx::Transaction>,

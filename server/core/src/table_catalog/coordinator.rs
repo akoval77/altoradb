@@ -103,6 +103,15 @@ impl<'a> WriteGuard<'a> {
         self.tables.0.write().map_err(|_| UNAVAILABLE)
     }
 
+    // Дисковые форматы пока не сохраняют пакеты. Проверяем до BeforeDdl,
+    // но уже после проверки состояния писателя и заголовка базы.
+    pub(super) fn require_package_support(&self) -> Result<(), Error> {
+        if !matches!(self.writer.journal, Journal::Temporary) {
+            return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
+        }
+        Ok(())
+    }
+
     pub(super) fn commit(&mut self, boundary: Boundary) -> Result<(), Error> {
         let mut catalog = self.catalog()?;
         let id = self.session.ok_or(UNAVAILABLE)?.id();

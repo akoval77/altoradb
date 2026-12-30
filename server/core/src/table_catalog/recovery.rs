@@ -209,7 +209,9 @@ impl Replay {
                         && catalog.privileges.mask(table, principal) != mask,
                 )?;
                 if matches!(pass, Pass::Install { .. }) {
+                    let invalidations = catalog.privilege_invalidations(table, principal, mask)?;
                     catalog.privileges.restore(table, principal, mask);
+                    catalog.install_invalidations(invalidations);
                 }
             }
             Change::Create {
@@ -239,7 +241,9 @@ impl Replay {
             Change::Drop { object_id } => {
                 let table = self.objects.get(&object_id).ok_or(INVALID)?;
                 if let Pass::Install { .. } = pass {
+                    let invalidations = catalog.invalidations(object_id, None)?;
                     catalog.remove_table(&(table.schema.clone(), table.name.clone()), table);
+                    catalog.install_invalidations(invalidations);
                     self.objects.remove(&object_id);
                 }
             }

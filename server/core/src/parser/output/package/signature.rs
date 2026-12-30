@@ -4,6 +4,29 @@ use super::*;
 
 const PRIVATE_LIMIT: usize = 64;
 
+pub(super) fn reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "PACKAGE"
+            | "BODY"
+            | "PROCEDURE"
+            | "FUNCTION"
+            | "DECLARE"
+            | "BEGIN"
+            | "END"
+            | "IF"
+            | "THEN"
+            | "ELSE"
+            | "EXCEPTION"
+            | "WHEN"
+            | "INTO"
+            | "IN"
+            | "OUT"
+            | "SYS"
+            | "DBMS_OUTPUT"
+    )
+}
+
 impl<'a> BlockParser<'a> {
     pub(in crate::parser::output) fn member_name(&mut self) -> Result<String, Error> {
         let offset = self.offset();
@@ -13,57 +36,44 @@ impl<'a> BlockParser<'a> {
     }
 
     fn check_member_name(&mut self, name: &str, offset: usize) -> Result<(), Error> {
-        if matches!(
-            name,
-            "PACKAGE"
-                | "BODY"
-                | "PROCEDURE"
-                | "FUNCTION"
-                | "DECLARE"
-                | "BEGIN"
-                | "END"
-                | "IF"
-                | "THEN"
-                | "ELSE"
-                | "EXCEPTION"
-                | "WHEN"
-                | "INTO"
-                | "IN"
-                | "OUT"
-                | "SYS"
-                | "DBMS_OUTPUT"
-        ) {
+        if reserved(name) {
             self.error_offset = Some(offset);
             return Err(SYNTAX);
         }
         Ok(())
     }
 
-    pub(super) fn package_name(&mut self) -> Result<(String, String), Error> {
+    pub(super) fn package_name(&mut self, default_schema: &str) -> Result<(String, String), Error> {
         let offset = self.offset();
         let first = self.p.ddl_name()?;
         if self.p.consume(Symbol(b'.'))? {
             return Ok((first, self.member_name()?));
         }
         self.check_member_name(&first, offset)?;
-        Ok((self.session.current_schema().to_owned(), first))
+        Ok((default_schema.to_owned(), first))
     }
 
-    pub(super) fn header(
-        &mut self,
-        spec: Option<&PackageSpecification>,
-    ) -> Result<PackageSpecification, Error> {
+    pub(super) fn create_prefix(&mut self) -> Result<bool, Error> {
         self.p.expect(Word("CREATE"))?;
         let replace = self.p.consume(Word("OR"))?;
         if replace {
             self.p.expect(Word("REPLACE"))?;
         }
         self.p.expect(Word("PACKAGE"))?;
+        Ok(replace)
+    }
+
+    pub(super) fn header(
+        &mut self,
+        default_schema: &str,
+        spec: Option<&PackageSpecification>,
+    ) -> Result<PackageSpecification, Error> {
+        let replace = self.create_prefix()?;
         if spec.is_some() {
             self.p.expect(Word("BODY"))?;
         }
         let offset = self.offset();
-        let (schema, name) = self.package_name()?;
+        let (schema, name) = self.package_name(default_schema)?;
         if spec.is_some_and(|s| s.schema != schema || s.name != name) {
             self.error_offset = Some(offset);
             return Err(Error("PACKAGE_MISMATCH"));

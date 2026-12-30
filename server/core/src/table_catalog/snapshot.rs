@@ -54,6 +54,9 @@ impl TableCatalog {
 
     pub(crate) fn snapshot(&self, version: WalVersion) -> Result<Snapshot<Arc<[Value]>>, Error> {
         let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
+        if !catalog.packages.is_empty() {
+            return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
+        }
         let mut rights = match version {
             WalVersion::V1 => {
                 if !catalog.identities.initial() || !catalog.privileges.is_empty() {
