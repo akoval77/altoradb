@@ -14,6 +14,12 @@ FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Os', '-s', '-Wl,--no-inser
          f'-ffile-prefix-map={SRC.parents[1]}=.']
 
 
+def link_probe(lib, client):
+    tmp = SRC.parents[1] / 'target' / 'diagnostics'
+    subprocess.run([CC,*FLAGS,'-shared','-static-libgcc','-I',str(tmp),str(SRC/'probe.c'),str(SRC/'runtime.c'),
+                    str(client),str(SRC/'sql-shape.c'),str(tmp/'probe.def'),'-lws2_32','-o',str(lib)],check=True)
+
+
 def build():
     api = [x for line in (SRC/'functions.txt').read_text().splitlines()
            for x in line.split('#')[0].split()]
@@ -52,8 +58,7 @@ def build():
         raise ValueError('Invalid diagnostic variant mapping')
     (tmp/'stubs.inc').write_text(''.join(
         f"STUB_{kinds.get(name, 'STATUS')}({name})\n" for name in api if name not in implemented))
-    subprocess.run([CC,*FLAGS,'-shared','-static-libgcc','-I',str(tmp),str(SRC/'probe.c'),str(SRC/'runtime.c'),
-                    str(SRC/'altora_client.c'),str(SRC/'sql-shape.c'),str(exports),'-lws2_32','-o',str(lib)],check=True)
+    link_probe(lib, SRC/'altora_client.c')
     server = SRC.parents[1] / 'server' / 'altorad'
     target = 'i686-pc-windows-gnu'
     # Keep compiler source locations relative in distributable binaries.

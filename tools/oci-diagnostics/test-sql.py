@@ -9,7 +9,7 @@ import socket
 import subprocess
 import tempfile
 
-from build import SRC, OUT, CC, FLAGS
+from build import SRC, OUT, CC, FLAGS, link_probe
 from session_peer import connect, frame, number, probe_peer, u32, u64
 
 SERVER = SRC.parents[1] / 'server' / 'altorad'
@@ -143,6 +143,7 @@ def run():
         work = Path(tmp)
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
+        link_probe(work / 'barrier.dll', SRC / 'sql-send-barrier.c')
         for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-marker',
                      'sql-blocks', 'sql-diagnostics', 'sql-session', 'sql-trans']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
@@ -163,7 +164,8 @@ def run():
         def invoke(port, *args, test='sql-check', interact=None):
             env = dict(os.environ, ALTORA_OCI_TEST_PORT=port, ALTORA_OCI_LOCAL_ATTACH='1',
                        ALTORA_OCI_LOCAL_SESSION='1', ALTORA_OCI_PROBE_DIR=path)
-            with subprocess.Popen(['wine', work / (test+'.exe'), path+'\\'+dll, *args],
+            library = 'barrier.dll' if test == 'sql-session' and args == ('send_barrier',) else dll
+            with subprocess.Popen(['wine', work / (test+'.exe'), path+'\\'+library, *args],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                   cwd=work, env=env) as child:
                 try:
@@ -225,6 +227,7 @@ def run():
         invoke('', 'local', test='sql-diagnostics')
         check_affected(invoke)
         probe_peer(invoke)
+        print('PASS SQL x86 D/T/K barriers, UPDATE send and lost COMMIT replies')
         print('PASS SQL legacy trace, untrusted server replies and transport failures')
         # Hold a non-listening port to avoid a race with other test processes.
         with socket.socket() as unused:

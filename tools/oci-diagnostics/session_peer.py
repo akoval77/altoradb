@@ -59,11 +59,13 @@ class Peer:
 
 
 @contextmanager
-def connect(listener, wrong_id=False):
+def connect(listener, wrong_id=False, control=None, generation=1):
     with listener.accept()[0] as conn, conn.makefile('rb') as reader:
         conn.settimeout(5)
         assert reader.read(6) == frame(b'H\x06')
-        conn.sendall(frame(b'\0\x06' + u32(31) + u64(1) + b'\x01\0' + bytes(16)))
+        port = control.getsockname()[1] if control else 1
+        conn.sendall(frame(b'\0\x06' + u32(31) + u64(generation) + pack('<H', port)
+                           + bytes([generation if control else 0]) * 16))
         yield Peer(conn, reader)
         try:
             assert reader.read(1) == b'', 'unexpected command after close'
@@ -184,11 +186,12 @@ def broken(listener, child):
         live.finish(A)
 
 
-def parallel(listener, child):
-    def signal():
-        child.stdin.write('!')
-        child.stdin.flush()
+def signal(child):
+    child.stdin.write('!')
+    child.stdin.flush()
 
+
+def parallel(listener, child):
     with connect(listener) as peer:
         peer.rpc(b'P' + SQL, B + META)
         with connect(listener) as live:
@@ -198,7 +201,7 @@ def parallel(listener, child):
                 (b'F' + FIRST + u32(1), row(7)), (b'R' + A, b''),
             ]):
                 peer.read(command)
-                signal()
+                signal(child)
                 live.rpc(b'E' + A + u32(0), cursor(u64(80 + i)))
                 assert not select.select([peer.conn], [], [], 0)[0], 'overlapping RPCs'
                 peer.reply(data)
@@ -209,16 +212,130 @@ def parallel(listener, child):
         with connect(listener) as peer:
             peer.rpc(b'P' + SQL, A + META)
             peer.read(b'R' + A)
-            signal()
+            signal(child)
             assert select.select([child.stdout], [], [], 4)[0]
             assert child.stdout.readline().strip() == 'RELEASED'
             assert not select.select([peer.conn], [], [], 0)[0], 'early disconnect'
             peer.reply()
             peer.rpc(b'C')
 
+    writes(listener, child)
+
+
+UPDATE = b'Pupdate app.t set n=:v where id=:k'
+UPDATE_META = A + b'\x03' + u32(0) + u32(2) + b'\x01V\x01K'
+WRITE = b'E' + A + u32(2) + number(9) + number(7)
+AFFECTED = b'\x02' + u64(1)
+
+
+@contextmanager
+def writer(listener, control, generation):
+    # With two active services OCIStmtPrepare describes on a temporary channel.
+    with connect(listener) as temp:
+        temp.rpc(UPDATE, UPDATE_META)
+        temp.finish(A)
+    with connect(listener, control=control, generation=generation) as peer:
+        peer.rpc(UPDATE, UPDATE_META)
+        peer.read(WRITE)
+        yield peer
+
+
+@contextmanager
+def interrupt(control, peer, generation):
+    with control.accept()[0] as conn, conn.makefile('rb') as reader:
+        conn.settimeout(5)
+        channel = Peer(conn, reader)
+        channel.number = peer.number - 1
+        channel.read(b'K' + u64(generation) + bytes([generation]) * 16)
+        yield channel
+        assert reader.read(1) == b'', 'K replay'
+
+
+def read_live(child, live, *silent):
+    result = u64(80 + live.number)
+    live.rpc(b'E' + B + u32(0), cursor(result))
+    live.rpc(b'F' + result + u32(1), row(7))
+    assert select.select([child.stdout], [], [], 4)[0]
+    assert child.stdout.readline().strip() == 'READ'
+    assert not select.select(silent, [], [], 0)[0], 'overlap, replay or unexpected connection'
+    # Do not let the caller start the next explicit login before this check.
+    signal(child)
+
+
+@contextmanager
+def reader_and_control(listener):
+    with socket.socket() as control, connect(listener) as live:
+        control.bind(('127.0.0.1', 0))
+        control.listen()
+        control.settimeout(5)
+        live.rpc(b'P' + SQL, B + META)
+        yield live, control
+        live.finish(B)
+        assert not select.select([control], [], [], 0)[0], 'unexpected K'
+
+
+def writes(listener, child):
+    ddl = b'Dcreate table app.t2(id number primary key)'
+    cases = [(ddl, None), (b'Tcommit', None), (b'Tcommit', None),
+             (b'Trollback to missing', 'reject'), (b'Tcommit', 'eof'), (b'Tcommit', 'eof'),
+             (b'Tcommit', 'echo'), (b'Tcommit', 'echo'), (ddl, 'eof')]
+    with reader_and_control(listener) as (live, control):
+        for generation, (command, fault) in enumerate(cases, 2):
+            with writer(listener, control, generation) as peer:
+                peer.reply(AFFECTED)
+                peer.read(command)
+                signal(child)
+                read_live(child, live, listener, control, peer.conn)
+                if fault == 'eof':
+                    peer.conn.shutdown(socket.SHUT_WR)
+                elif fault == 'echo':
+                    peer.reply(offset=-1)
+                else:
+                    if fault == 'reject':
+                        peer.reply(b'NO_SAVEPOINT', 1)
+                    else:
+                        peer.reply()
+                    peer.rpc(WRITE, AFFECTED)
+                    peer.rpc(b'Trollback')
+                read_live(child, live, listener, control)
+                if fault not in ('eof', 'echo'):
+                    peer.finish(A)
+
+        for generation, late in ((20, True), (21, False)):
+            with writer(listener, control, generation) as peer:
+                signal(child)
+                with interrupt(control, peer, generation) as k:
+                    signal(child)
+                    read_live(child, live, listener, control, peer.conn)
+                    if late:
+                        peer.reply(AFFECTED)
+                        peer.rpc(b'Trollback')
+                        read_live(child, live, listener, control, peer.conn)
+                    k.reply()
+                if not late:
+                    peer.reply(b'CANCELLED', 1)
+                    peer.rpc(b'Trollback')
+                peer.finish(A)
+            read_live(child, live, listener, control)
+
+
+def send_barrier(listener, child):
+    with reader_and_control(listener) as (live, control):
+        for generation, fail in ((30, False), (31, True)):
+            with writer(listener, control, generation) as peer:
+                # All of E reached the peer. OCIBreak still needs the local
+                # send result before it can use a separate control socket.
+                signal(child)
+                read_live(child, live, listener, control, peer.conn)
+                if not fail:
+                    with interrupt(control, peer, generation) as k:
+                        k.reply()
+                    peer.reply(b'CANCELLED', 1)
+                    peer.finish(A)
+
 
 def probe_peer(invoke):
-    for case in (diagnostics, metadata, broken, parallel, blockwire):
+    for case in (diagnostics, metadata, broken, parallel, send_barrier, blockwire):
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             listener.listen()

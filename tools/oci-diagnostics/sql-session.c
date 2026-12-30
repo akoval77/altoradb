@@ -6,6 +6,8 @@
 static Api a;
 static SessionApi s;
 static Sql q;
+static int (__cdecl *cancel)(P,P);
+static int (__cdecl *commit)(P,P,U),(__cdecl *rollback)(P,P,U);
 static const char single[]="select 7 as n from dual";
 static const char sum[]="select :x + :y as n from dual";
 
@@ -277,15 +279,18 @@ static DWORD WINAPI worker(void *data) {
     switch (c->op) {
     case 'P': return prepare(c->stmt,c->h.error,single);
     case 'E': return execute(c->h,c->stmt,0);
+    case 'W': return q.execute(c->h.svc,c->stmt,c->h.error,1,0,NULL,NULL,0);
+    case 'T': return commit(c->h.svc,c->h.error,0);
+    case 'K': return cancel(c->h.svc,c->h.error);
     case 'F': return q.fetch(c->stmt,c->h.error,1,2,0);
     default: return a.drop(c->stmt,4);
     }
 }
 
-static int join(HANDLE thread) {
+static int join(HANDLE thread,int expected) {
     DWORD rc;
     EXPECT(WaitForSingleObject(thread,8000)==WAIT_OBJECT_0);
-    EXPECT(GetExitCodeThread(thread,&rc) && !rc && CloseHandle(thread));
+    EXPECT(GetExitCodeThread(thread,&rc) && rc==(DWORD)expected && CloseHandle(thread));
     return 0;
 }
 
@@ -295,6 +300,18 @@ static int barrier(void) {
     DWORD n;
     char ch;
     EXPECT(ReadFile(GetStdHandle(STD_INPUT_HANDLE),&ch,1,&n,NULL) && n==1 && ch=='!');
+    return 0;
+}
+
+// Wait for the second caller to pin its own statement and ERROR.
+static int queued(Call waiting,P err) {
+    U count;
+    ULONGLONG deadline=GetTickCount64()+3000;
+    while (!s.read(waiting.stmt,4,&count,NULL,190,err)) {
+        EXPECT(GetTickCount64()<deadline);
+        Sleep(1);
+    }
+    EXPECT(a.drop(waiting.stmt,4)==-1 && a.drop(waiting.h.error,2)==-1);
     return 0;
 }
 
@@ -317,20 +334,17 @@ static int parallel(void) {
             EXPECT(a.drop(first,4)==-1 && a.drop(h.error,2)==-1);
             EXPECT(q.end(h.svc,err,h.session,0)==-1);
             EXPECT(s.detach(h.server,err,0)==-1 && a.drop(h.env,1)==-1);
+        } else {
+            // Free has removed the handle, even while its R is outstanding.
+            value=8359291;
+            EXPECT(q.fetch(first,err,1,2,0)==-2 && value==8359291);
+            EXPECT(a.drop(first,4)==-2);
         }
         HANDLE two=CreateThread(NULL,0,worker,&waiting,0,NULL);
         EXPECT(two);
-        // An already busy statement cannot be read. Wait for the second
-        // caller to pin it before checking that no second frame arrived.
-        U count;
-        ULONGLONG deadline=GetTickCount64()+3000;
-        while (!s.read(second,4,&count,NULL,190,err)) {
-            EXPECT(GetTickCount64()<deadline);
-            Sleep(1);
-        }
-        EXPECT(a.drop(second,4)==-1 && a.drop(h.second,2)==-1);
+        EXPECT(!queued(waiting,err));
         EXPECT(!execute(independent,live,0));
-        EXPECT(!join(one) && !join(two));
+        EXPECT(!join(one,0) && !join(two,0));
         if (*op=='P') EXPECT(!q.define(first,&def,h.error,1,&value,4,3,NULL,NULL,NULL,0));
         if (*op=='F') EXPECT(value==7);
     }
@@ -346,21 +360,169 @@ static int parallel(void) {
         // The last in-flight R still owns the connection. No C until it returns.
         puts("RELEASED");
         fflush(stdout);
-        EXPECT(!join(thread));
+        EXPECT(!join(thread,0));
         if (!free_env) EXPECT(!a.drop(h.env,1));
     }
     return 0;
+}
+
+// A and B share ENV and SERVER. The reader (B) stays connected while
+// A repeatedly logs back in with the very same SVC and statement handles.
+typedef struct {
+    LoginHandles writer,reader;
+    P update,direct,live,control;
+    I key,value,row;
+} Pair;
+
+static int pair(Pair *p) {
+    EXPECT(!start(&p->reader));
+    P env=p->reader.env,def=NULL;
+    EXPECT(!a.alloc(env,&p->live,4,0,NULL) && !prepare(p->live,p->reader.error,single));
+    EXPECT(!q.define(p->live,&def,p->reader.error,1,&p->row,4,3,NULL,NULL,NULL,0));
+    p->writer=p->reader;
+    EXPECT(!a.alloc(env,&p->writer.error,2,0,NULL) && !a.alloc(env,&p->control,2,0,NULL));
+    EXPECT(!a.alloc(env,&p->update,4,0,NULL) && !a.alloc(env,&p->direct,4,0,NULL));
+    return extra(&p->writer);
+}
+
+static int bind_update(Pair *p) {
+    P key=NULL,value=NULL,err=p->writer.error;
+    p->key=7;
+    p->value=9;
+    EXPECT(!prepare(p->update,err,"update app.t set n=:v where id=:k"));
+    EXPECT(!q.bypos(p->update,&value,err,1,&p->value,4,3,NULL,NULL,NULL,0,NULL,0));
+    EXPECT(!q.bypos(p->update,&key,err,2,&p->key,4,3,NULL,NULL,NULL,0,NULL,0));
+    return 0;
+}
+
+static int read_live(Pair *p) {
+    p->row=0;
+    EXPECT(!execute(p->reader,p->live,0));
+    EXPECT(!q.fetch(p->live,p->reader.error,1,2,0) && p->row==7);
+    puts("READ");
+    fflush(stdout);
+    return barrier();
+}
+
+static int pinned(LoginHandles h,P busy,P err) {
+    EXPECT(a.drop(busy,2)==-1 && cancel(h.svc,busy)==-2);
+    EXPECT(q.end(h.svc,err,h.session,0)==-1 && s.detach(h.server,err,0)==-1);
+    EXPECT(a.drop(h.svc,3)==-1 && a.drop(h.env,1)==-1);
+    return 0;
+}
+
+static int writes(void) {
+    Pair p={0};
+    EXPECT(!pair(&p));
+    LoginHandles h=p.writer;
+    Call update={h,p.update,'W'},direct={h,p.direct,'W'},interrupt={h,NULL,'K'};
+    interrupt.h.error=p.control;
+    static const char ddl[]="create table app.t2(id number primary key)";
+    // A NULL sql selects OCITransCommit. Each transaction has an E on
+    // its channel before the barrier. The queued write cannot be replayed.
+    static const struct {const char *sql,*reason;} cases[]={
+        {ddl,NULL},{"commit",NULL},{NULL,NULL},{"rollback to missing","NO_SAVEPOINT"},
+        {"commit","TRANSPORT"},{NULL,"TRANSPORT"},{"commit","PROTOCOL"},{NULL,"PROTOCOL"},
+        {ddl,"TRANSPORT"}
+    };
+    for (U i=0;i<ARRAYSIZE(cases);i++) {
+        if (i) EXPECT(!begin(h));
+        EXPECT(!bind_update(&p) && !worker(&update));
+        direct.op=cases[i].sql ? 'W' : 'T';
+        if (cases[i].sql) EXPECT(!prepare(p.direct,h.error,cases[i].sql));
+        HANDLE first=CreateThread(NULL,0,worker,&direct,0,NULL);
+        EXPECT(first && !barrier() && !pinned(h,h.error,p.reader.error));
+        if (cases[i].sql) EXPECT(a.drop(p.direct,4)==-1);
+        Call waiting=update;
+        waiting.h.error=h.second;
+        HANDLE next=CreateThread(NULL,0,worker,&waiting,0,NULL);
+        EXPECT(next && !queued(waiting,p.reader.error));
+        EXPECT(cancel(h.svc,p.control)==-1 && !failure(p.control,"NO_REQUEST"));
+        EXPECT(!read_live(&p));
+        const char *reason=cases[i].reason;
+        int closed=reason && strcmp(reason,"NO_SAVEPOINT");
+        EXPECT(!join(first,reason ? -1 : 0) && !join(next,closed ? -1 : 0));
+        if (reason) EXPECT(!failure(h.error,reason));
+        if (closed) EXPECT(!failure(h.second,"CLOSED"));
+        EXPECT(rollback(h.svc,h.second,0)==(closed ? -1 : 0));
+        if (closed) EXPECT(!failure(h.second,"CLOSED"));
+        EXPECT(!read_live(&p));
+        EXPECT(!q.end(h.svc,h.error,h.session,0));
+    }
+    // Reuse the E number across two logins. In the first run K remains
+    // in flight even after E and the queued T have both completed.
+    for (int late=1;late>=0;late--) {
+        EXPECT(!begin(h) && worker(&update)==(DWORD)-1);
+        EXPECT(!bind_update(&p) && !prepare(p.direct,h.second,"rollback"));
+        HANDLE first=CreateThread(NULL,0,worker,&update,0,NULL);
+        EXPECT(first && !barrier());
+        direct.op='W';
+        direct.h.error=h.second;
+        HANDLE next=CreateThread(NULL,0,worker,&direct,0,NULL);
+        EXPECT(next && !queued(direct,p.reader.error));
+        HANDLE k=CreateThread(NULL,0,worker,&interrupt,0,NULL);
+        EXPECT(k && !barrier() && !read_live(&p));
+        EXPECT(!join(first,late ? 0 : -1) && !join(next,0));
+        if (late) EXPECT(!pinned(h,p.control,p.reader.error) && !read_live(&p));
+        else EXPECT(!failure(h.error,"CANCELLED"));
+        EXPECT(!join(k,0) && !q.end(h.svc,h.error,h.session,0));
+        EXPECT(cancel(h.svc,p.control)==-1 && !read_live(&p));
+    }
+    return a.drop(h.env,1);
+}
+
+static int send_barrier(HMODULE dll) {
+    void (__cdecl *arm)(HANDLE,HANDLE,BOOL);
+    FARPROC f=GetProcAddress(dll,"arm_barrier");
+    EXPECT(f);
+    memcpy(&arm,&f,sizeof(f));
+    HANDLE waiting=CreateEventW(NULL,FALSE,FALSE,NULL),resume=CreateEventW(NULL,FALSE,FALSE,NULL);
+    Pair p={0};
+    EXPECT(waiting && resume && !pair(&p));
+    LoginHandles h=p.writer;
+    Call update={h,p.update,'W'},interrupt={h,NULL,'K'};
+    interrupt.h.error=p.control;
+    for (int fail=0;fail<=1;fail++) {
+        if (fail) EXPECT(!begin(h));
+        EXPECT(!bind_update(&p));
+        arm(waiting,resume,fail);
+        HANDLE first=CreateThread(NULL,0,worker,&update,0,NULL);
+        EXPECT(first && !barrier());
+        HANDLE k=CreateThread(NULL,0,worker,&interrupt,0,NULL);
+        EXPECT(k && WaitForSingleObject(waiting,4000)==WAIT_OBJECT_0);
+        EXPECT(!pinned(h,p.control,p.reader.error) && !read_live(&p));
+        EXPECT(SetEvent(resume));
+        EXPECT(!join(k,fail ? -1 : 0) && !join(first,-1));
+        EXPECT(!failure(h.error,fail ? "TRANSPORT" : "CANCELLED"));
+        if (fail) {
+            EXPECT(!failure(p.control,"NO_REQUEST"));
+            EXPECT(worker(&update)==(DWORD)-1 && !failure(h.error,"CLOSED"));
+        }
+        EXPECT(!q.end(h.svc,h.error,h.session,0));
+    }
+    EXPECT(CloseHandle(waiting) && CloseHandle(resume));
+    return a.drop(h.env,1);
 }
 
 int wmain(int argc,wchar_t **argv) {
     EXPECT(argc==3);
     HMODULE dll=LoadLibraryExW(argv[1],NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
     EXPECT(dll && !bind_api(dll,&a) && !bind_session(dll,&s) && !bind_sql(dll,&q));
+    FARPROC f=GetProcAddress(dll,"OCIBreak");
+    EXPECT(f);
+    memcpy(&cancel,&f,sizeof(f));
+    f=GetProcAddress(dll,"OCITransCommit");
+    EXPECT(f);
+    memcpy(&commit,&f,sizeof(f));
+    f=GetProcAddress(dll,"OCITransRollback");
+    EXPECT(f);
+    memcpy(&rollback,&f,sizeof(f));
     if (!wcscmp(argv[2],L"server")) EXPECT(!plans() && !lifecycle() && !owners());
     else if (!wcscmp(argv[2],L"metadata")) EXPECT(!metadata());
     else if (!wcscmp(argv[2],L"blockwire")) EXPECT(!blockwire());
     else if (!wcscmp(argv[2],L"broken")) EXPECT(!broken());
-    else EXPECT(!wcscmp(argv[2],L"parallel") && !parallel());
+    else if (!wcscmp(argv[2],L"send_barrier")) EXPECT(!send_barrier(dll));
+    else EXPECT(!wcscmp(argv[2],L"parallel") && !parallel() && !writes());
     EXPECT(FreeLibrary(dll));
     puts("PASS SQL shared login x86");
     return 0;
