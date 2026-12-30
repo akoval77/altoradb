@@ -229,6 +229,16 @@ enum ResultCursor {
     Join(JoinCursor),
 }
 
+impl ResultCursor {
+    fn fetch(&mut self, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
+        match self {
+            ResultCursor::Materialized(cursor) => cursor.fetch(limit),
+            ResultCursor::Table(cursor) => cursor.fetch(limit),
+            ResultCursor::Join(cursor) => cursor.fetch(limit),
+        }
+    }
+}
+
 struct Run {
     id: CursorId,
     cursor: ResultCursor,
@@ -402,7 +412,7 @@ impl Session {
         self.add_plan(|session| parser::statement(session, sql, false))
     }
 
-    /// Добавляет обычный SQL или блок BEGIN с вызовами DBMS_OUTPUT в общий реестр.
+    /// Добавляет обычный SQL или анонимный блок в общий реестр.
     pub fn prepare_with_output(
         &mut self,
         sql: &str,
@@ -661,6 +671,40 @@ impl Session {
         analyze: Option<(AccessPath, JoinOptions)>,
         execution: &Execution<'_>,
     ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
+        let StatementPlan::Select(select) = &self.prepared[index].plan else {
+            return Err(Error("NOT_SELECT"));
+        };
+        let (cursor, bytes, report) = self.select_result(select, values, analyze, execution)?;
+        execution.check(Checkpoint::Publish)?;
+        let id = CursorId(next_id(&LAST_ID)?);
+        self.prepared[index].cursor = Some(Run { id, cursor, bytes });
+        Ok((id, report))
+    }
+
+    // Вложенный SELECT использует тот же снимок сессии и остаток лимита,
+    // но его временный курсор не занимает место в реестре.
+    pub(crate) fn select_into(
+        &self,
+        select: &Plan,
+        values: &[i64],
+        execution: &Execution<'_>,
+    ) -> Result<Vec<Value>, Error> {
+        let (mut cursor, _, _) = self.select_result(select, values, None, execution)?;
+        let mut rows = cursor.fetch(2)?.into_iter();
+        let row = rows.next().ok_or(Error("NO_DATA_FOUND"))?;
+        if rows.next().is_some() {
+            return Err(Error("TOO_MANY_ROWS"));
+        }
+        Ok(row)
+    }
+
+    fn select_result(
+        &self,
+        select: &Plan,
+        values: &[i64],
+        analyze: Option<(AccessPath, JoinOptions)>,
+        execution: &Execution<'_>,
+    ) -> Result<(ResultCursor, usize, Vec<crate::PlanNode>), Error> {
         let used: usize = self
             .prepared
             .iter()
@@ -669,9 +713,6 @@ impl Session {
             .sum();
         let remaining = MAX_RESULTS - used;
         let mut report = Vec::new();
-        let StatementPlan::Select(select) = &self.prepared[index].plan else {
-            return Err(Error("NOT_SELECT"));
-        };
         let (cursor, bytes) = match select {
             Plan::Builtin(statement) => {
                 let mut plan = statement.physical();
@@ -716,10 +757,7 @@ impl Session {
         if bytes > remaining {
             return Err(Error("RESULT_LIMIT"));
         }
-        execution.check(Checkpoint::Publish)?;
-        let id = CursorId(next_id(&LAST_ID)?);
-        self.prepared[index].cursor = Some(Run { id, cursor, bytes });
-        Ok((id, report))
+        Ok((cursor, bytes, report))
     }
 
     pub fn fetch(&mut self, id: CursorId, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
@@ -729,11 +767,7 @@ impl Session {
             .filter_map(|p| p.cursor.as_mut())
             .find(|r| r.id == id)
             .ok_or(NO_CURSOR)?;
-        match &mut run.cursor {
-            ResultCursor::Materialized(cursor) => cursor.fetch(limit),
-            ResultCursor::Table(cursor) => cursor.fetch(limit),
-            ResultCursor::Join(cursor) => cursor.fetch(limit),
-        }
+        run.cursor.fetch(limit)
     }
 
     /// Возвращает true только для текущего курсора. План остаётся доступным.

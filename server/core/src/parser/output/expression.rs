@@ -1,0 +1,345 @@
+//! Слоты 0..PARAM_LIMIT отведены привязкам. Локальные значения имеют
+//! отдельные индексы и создаются заново при каждом исполнении.
+use super::*;
+use crate::{Expression, Op, OVERFLOW};
+
+const LOCAL_LIMIT: usize = 64;
+const NULL_SLOT: usize = PARAM_LIMIT + LOCAL_LIMIT;
+
+#[derive(Default)]
+pub(super) struct Slot {
+    name: String,
+    offset: usize,
+    ty: Option<ColumnType>,
+    input: bool,
+    output: bool,
+}
+
+pub(super) enum Expr {
+    Literal(Value),
+    Slot(usize),
+    Arithmetic(Expression),
+}
+
+impl Expr {
+    pub(super) fn eval(&self, values: &[Value]) -> Result<Value, Error> {
+        let expr = match self {
+            Self::Literal(v) => return Ok(v.clone()),
+            Self::Slot(i) => return Ok(values[*i].clone()),
+            Self::Arithmetic(expr) => expr,
+        };
+        const INVALID_PLAN: Error = Error("INVALID_PLAN");
+        let mut stack: Vec<Option<i64>> = Vec::new();
+        for op in expr {
+            let value = match op {
+                Op::Literal(n) => Some(*n),
+                Op::Param(i) if *i == NULL_SLOT => None,
+                Op::Param(i) => match values[*i] {
+                    Value::Null => None,
+                    Value::Number(n) => Some(n),
+                    _ => return Err(TYPE_MISMATCH),
+                },
+                Op::Negate => stack
+                    .pop()
+                    .ok_or(INVALID_PLAN)?
+                    .map(|n| n.checked_neg().ok_or(OVERFLOW))
+                    .transpose()?,
+                Op::Binary(binary) => {
+                    let right = stack.pop().ok_or(INVALID_PLAN)?;
+                    stack
+                        .pop()
+                        .ok_or(INVALID_PLAN)?
+                        .zip(right)
+                        .map(|(l, r)| binary.apply(l, r))
+                        .transpose()?
+                }
+            };
+            stack.push(value);
+        }
+        Ok(stack
+            .pop()
+            .ok_or(INVALID_PLAN)?
+            .map_or(Value::Null, Value::Number))
+    }
+}
+
+impl<'a> BlockParser<'a> {
+    pub(super) fn declarations(&mut self, steps: &mut Vec<Step>) -> Result<(), Error> {
+        loop {
+            let offset = self.offset();
+            let Word(name) = self.p.current else {
+                return Err(SYNTAX);
+            };
+            if matches!(
+                name.to_ascii_uppercase().as_str(),
+                "DECLARE"
+                    | "BEGIN"
+                    | "END"
+                    | "IF"
+                    | "THEN"
+                    | "ELSE"
+                    | "NULL"
+                    | "SELECT"
+                    | "INTO"
+                    | "FROM"
+                    | "WHERE"
+                    | "EXCEPTION"
+                    | "WHEN"
+                    | "SYS"
+                    | "DBMS_OUTPUT"
+                    | "NUMBER"
+                    | "VARCHAR2"
+            ) {
+                return Err(SYNTAX);
+            }
+            if self.local(name).is_ok() {
+                return Err(Error("DUPLICATE_NAME"));
+            }
+            if self.locals.len() == LOCAL_LIMIT {
+                return Err(Error("LOCAL_LIMIT"));
+            }
+            self.p.advance()?;
+            let ty = if self.p.consume(Word("NUMBER"))? {
+                Number
+            } else if self.p.consume(Word("VARCHAR2"))? {
+                self.p.expect(Symbol(b'('))?;
+                let Token::Number(n) = self.p.current else {
+                    return Err(SYNTAX);
+                };
+                let width = n
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=LINE_LIMIT).contains(n))
+                    .ok_or(Error("STRING_LENGTH"))?;
+                self.p.advance()?;
+                self.p.expect(Symbol(b')'))?;
+                ColumnType::Varchar2(width)
+            } else if self.locals.is_empty() {
+                self.package()?;
+                self.p.expect(Word("CHARARR"))?;
+                self.array = Some(name);
+                return self.p.expect(Symbol(b';'));
+            } else {
+                return Err(SYNTAX);
+            };
+            if self.p.consume(Token::Assign)? {
+                let expr = self.input(ty)?;
+                let target = PARAM_LIMIT + self.locals.len();
+                steps.push(Step {
+                    offset,
+                    action: Action::Assign { target, expr },
+                });
+            }
+            self.p.expect(Symbol(b';'))?;
+            self.locals.push((name, ty));
+            if self.p.at(Word("BEGIN")) {
+                return Ok(());
+            }
+        }
+    }
+
+    pub(super) fn local(&self, name: &str) -> Result<usize, Error> {
+        self.locals
+            .iter()
+            .position(|l| l.0.eq_ignore_ascii_case(name))
+            .map(|i| PARAM_LIMIT + i)
+            .ok_or(Error("UNKNOWN_NAME"))
+    }
+
+    pub(super) fn slot(&mut self, name: &str) -> Result<usize, Error> {
+        if let Some(i) = self
+            .slots
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(name))
+        {
+            return Ok(i);
+        }
+        let i = self.slots.len();
+        if i == PARAM_LIMIT {
+            return Err(Error("PARAM_LIMIT"));
+        }
+        self.slots.push(Slot {
+            name: name.to_ascii_uppercase(),
+            offset: self.offset(),
+            ..Slot::default()
+        });
+        Ok(i)
+    }
+
+    pub(super) fn bind(&mut self) -> Result<usize, Error> {
+        let Token::Bind(name) = self.p.current else {
+            return Err(SYNTAX);
+        };
+        let index = self.slot(name)?;
+        self.p.advance()?;
+        Ok(index)
+    }
+
+    pub(super) fn target(&mut self) -> Result<usize, Error> {
+        if let Word(name) = self.p.current {
+            let index = self.local(name)?;
+            self.p.advance()?;
+            Ok(index)
+        } else {
+            self.bind()
+        }
+    }
+
+    fn ty(&self, index: usize) -> Option<ColumnType> {
+        if index < PARAM_LIMIT {
+            self.slots[index].ty
+        } else {
+            Some(self.locals[index - PARAM_LIMIT].1)
+        }
+    }
+
+    fn constrain(&mut self, index: usize, ty: ColumnType) -> Result<(), Error> {
+        if let Some(old) = self.ty(index) {
+            old.merge(ty)?;
+        } else {
+            self.slots[index].ty = Some(match ty {
+                Number => Number,
+                ColumnType::Varchar2(_) => LINE,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(&mut self, index: usize, ty: ColumnType) -> Result<(), Error> {
+        self.constrain(index, ty)?;
+        self.mark_input(index);
+        Ok(())
+    }
+
+    fn mark_input(&mut self, index: usize) {
+        if index < PARAM_LIMIT && !self.assigned[index] {
+            self.slots[index].input = true;
+        }
+    }
+
+    pub(super) fn write(&mut self, index: usize, ty: ColumnType) -> Result<(), Error> {
+        self.constrain(index, ty)?;
+        self.mark_output(index);
+        Ok(())
+    }
+
+    fn mark_output(&mut self, index: usize) {
+        if index < PARAM_LIMIT {
+            self.slots[index].output = true;
+            self.assigned[index] = true;
+        }
+    }
+
+    pub(super) fn output(&mut self, ty: ColumnType) -> Result<usize, Error> {
+        let index = self.bind()?;
+        self.write(index, ty)?;
+        // Сохраняем соглашение прежних BEGIN с GET_LINE и последующим чтением.
+        if self.array.is_none() && self.locals.is_empty() {
+            self.assigned[index] = false;
+        }
+        Ok(index)
+    }
+
+    pub(super) fn finish_params(&mut self) -> Result<Vec<OutputParam>, Error> {
+        // При :a := :b тип может определиться в другой ветви или обработчике.
+        loop {
+            let mut changed = false;
+            for i in 0..self.links.len() {
+                let (a, b, offset) = self.links[i];
+                if let Some(ty) = self.ty(a).or(self.ty(b)) {
+                    changed |= self.ty(a).is_none() || self.ty(b).is_none();
+                    self.error_offset = Some(offset);
+                    self.constrain(a, ty)?;
+                    self.constrain(b, ty)?;
+                    self.error_offset = None;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut params = Vec::new();
+        for slot in &self.slots {
+            let Some(column_type) = slot.ty else {
+                self.error_offset = Some(slot.offset);
+                return Err(TYPE_MISMATCH);
+            };
+            let direction = match (slot.input, slot.output) {
+                (true, true) => BindDirection::InOut,
+                (_, true) => BindDirection::Out,
+                _ => BindDirection::In,
+            };
+            params.push(OutputParam {
+                name: slot.name.clone(),
+                column_type,
+                direction,
+            });
+        }
+        Ok(params)
+    }
+
+    pub(super) fn assignment(&mut self, target: usize, offset: usize) -> Result<Action, Error> {
+        let (expr, ty) = self.expr()?;
+        self.error_offset = Some(offset);
+        if let Some(ty) = ty {
+            self.constrain(target, ty)?;
+        } else if let Expr::Slot(i) = expr {
+            self.links.push((target, i, offset));
+        }
+        self.mark_output(target);
+        self.error_offset = None;
+        Ok(Action::Assign { target, expr })
+    }
+
+    pub(super) fn input(&mut self, ty: ColumnType) -> Result<Expr, Error> {
+        let offset = self.offset();
+        let (expr, actual) = self.expr()?;
+        self.error_offset = Some(offset);
+        if let Some(actual) = actual {
+            actual.merge(ty)?;
+        } else if let Expr::Slot(i) = expr {
+            self.constrain(i, ty)?;
+        }
+        self.error_offset = None;
+        Ok(expr)
+    }
+
+    fn expr(&mut self) -> Result<(Expr, Option<ColumnType>), Error> {
+        if let Token::Text(raw) = self.p.current {
+            let text = Value::Text(raw.replace("''", "'"));
+            check_type(&text, LINE)?;
+            self.p.advance()?;
+            return Ok((Expr::Literal(text), Some(LINE)));
+        }
+        let offset = self.offset();
+        // Тот же разбор приоритетов и границ i64, что у обычного SQL.
+        self.p.locals = self.locals.iter().map(|l| l.0).chain(["NULL"]).collect();
+        let mut ops = Vec::new();
+        self.p.expression(&mut ops, 0, 0)?;
+        let params = std::mem::take(&mut self.p.params);
+        let single = ops.len() == 1;
+        self.error_offset = Some(offset);
+        for op in &mut ops {
+            if let Op::Param(i) = op {
+                *i = match params[*i].strip_prefix('$') {
+                    Some("NULL") => NULL_SLOT,
+                    Some(name) => self.local(name)?,
+                    None => self.slot(&params[*i])?,
+                };
+                if *i != NULL_SLOT {
+                    self.mark_input(*i);
+                    if !single {
+                        self.constrain(*i, Number)?;
+                    }
+                }
+            }
+        }
+        self.error_offset = None;
+        Ok(match ops.as_slice() {
+            [Op::Param(NULL_SLOT)] => (Expr::Literal(Value::Null), None),
+            [Op::Param(i)] => (Expr::Slot(*i), self.ty(*i)),
+            [Op::Literal(n)] => (Expr::Literal(Value::Number(*n)), Some(Number)),
+            _ => (Expr::Arithmetic(ops), Some(Number)),
+        })
+    }
+}

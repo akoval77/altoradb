@@ -31,7 +31,10 @@ pub(super) fn comparison(input: &str) -> Result<(Token<'_>, &str), Error> {
 }
 
 pub(crate) fn prepare(session: &Session, sql: &str) -> Result<Plan, Error> {
-    let p = parser(sql)?;
+    prepare_parser(session, &mut parser(sql)?)
+}
+
+pub(super) fn prepare_parser(session: &Session, p: &mut Parser<'_>) -> Result<Plan, Error> {
     if p.at(Word("SELECT")) && user_table(p.rest)? {
         p.table_select(session)
     } else {
@@ -88,7 +91,7 @@ impl Parser<'_> {
         Ok((column, op))
     }
 
-    fn table_select(mut self, session: &Session) -> Result<Plan, Error> {
+    fn table_select(&mut self, session: &Session) -> Result<Plan, Error> {
         self.expect(Word("SELECT"))?;
         let mut columns = Vec::new();
         if !self.consume(Symbol(b'*'))? {
@@ -127,7 +130,7 @@ impl Parser<'_> {
     }
 
     fn select_columns<T>(
-        mut self,
+        &mut self,
         table: T,
         fields: &[TableColumn],
         mut columns: Vec<String>,
@@ -191,7 +194,7 @@ impl Parser<'_> {
             columns,
             column_types,
             projection,
-            params: self.params,
+            params: std::mem::take(&mut self.params),
             filter,
             order,
         })

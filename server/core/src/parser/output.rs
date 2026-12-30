@@ -1,5 +1,5 @@
-//! Синтетические блоки BEGIN и DECLARE с вызовами SYS.DBMS_OUTPUT. Все имена,
-//! аргументы и обе ветви IF проверяются до обращения к буферу сессии.
+//! Анонимные блоки. Подготовка разрешает все имена и типы, в том числе
+//! в пропускаемых ветвях IF и обработчиках исключений.
 use super::{insert::Scalar, parser, select::Comparison, Parser, Token, PARAM_LIMIT, SYNTAX};
 use crate::{
     dbms_output::{LINE_LIMIT, SESSION_BYTES, SESSION_LINES},
@@ -7,6 +7,12 @@ use crate::{
 };
 use ColumnType::Number;
 use Token::{Symbol, Word};
+
+mod expression;
+mod into;
+mod run;
+use expression::{Expr, Slot};
+use into::SelectInto;
 
 const LINE: ColumnType = ColumnType::Varchar2(LINE_LIMIT);
 const ARRAY_INDEX: Error = Error("ARRAY_INDEX");
@@ -34,12 +40,55 @@ pub enum OutputBind {
     InOut(Value, usize),
 }
 
-#[derive(Debug)]
+/// Координаты в исходном блоке, начиная с единицы.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockError {
+    pub error: Error,
+    pub line: usize,
+    pub column: usize,
+}
+
+impl BlockError {
+    fn at(sql: &str, offset: usize, error: Error) -> Self {
+        let mut line = 1;
+        let mut column = 1;
+        let mut prev_cr = false;
+        for c in sql[..offset].chars() {
+            if matches!(c, '\r' | '\n') {
+                if c != '\n' || !prev_cr {
+                    line += 1;
+                }
+                column = 1;
+            } else {
+                column += 1;
+            }
+            prev_cr = c == '\r';
+        }
+        Self {
+            error,
+            line,
+            column,
+        }
+    }
+}
+
 pub struct OutputPlan {
     owner: SessionId,
     pub(crate) names: Vec<String>,
     params: Vec<OutputParam>,
-    actions: Vec<Action>,
+    sql: String,
+    local_types: Vec<ColumnType>,
+    actions: Vec<Step>,
+    handlers: Vec<(Error, Vec<Step>)>,
+}
+
+impl std::fmt::Debug for OutputPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputPlan")
+            .field("owner", &self.owner)
+            .field("params", &self.params)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OutputPlan {
@@ -53,11 +102,20 @@ impl OutputPlan {
     }
 }
 
-#[derive(Debug)]
+struct Step {
+    offset: usize,
+    action: Action,
+}
+
 enum Action {
-    Enable(Option<Scalar>),
+    Enable(Option<Expr>),
     Disable,
-    PutLine(Scalar),
+    Assign {
+        target: usize,
+        expr: Expr,
+    },
+    Select(Box<SelectInto>),
+    PutLine(Expr),
     GetLine {
         line: usize,
         status: usize,
@@ -65,119 +123,72 @@ enum Action {
     GetLines {
         count: usize,
     },
-    SetNumber {
-        target: usize,
-        number: i64,
-    },
     CopyLine {
         target: usize,
         index: usize,
     },
     If {
-        lhs: Scalar,
+        lhs: Expr,
         op: Comparison,
-        rhs: Scalar,
-        yes: Vec<Action>,
-        no: Vec<Action>,
+        rhs: Expr,
+        yes: Vec<Step>,
+        no: Vec<Step>,
     },
 }
 
 struct BlockParser<'a> {
+    session: &'a Session,
+    sql: &'a str,
     p: Parser<'a>,
     action_count: usize,
-    params: Vec<OutputParam>,
+    slots: Vec<Slot>,
+    links: Vec<(usize, usize, usize)>,
+    locals: Vec<(&'a str, ColumnType)>,
     array: Option<&'a str>,
     assigned: [bool; PARAM_LIMIT],
+    on_error: Option<[bool; PARAM_LIMIT]>,
+    error_offset: Option<usize>,
 }
 
 impl Session {
     /// Подготовка не меняет буфер, SQL-планы и курсоры. План принадлежит этой сессии.
     pub fn prepare_output(&self, sql: &str) -> Result<OutputPlan, Error> {
+        self.prepare_output_with_diagnostics(sql)
+            .map_err(|e| e.error)
+    }
+
+    /// Как prepare_output, с координатами ошибки в исходном блоке.
+    pub fn prepare_output_with_diagnostics(&self, sql: &str) -> Result<OutputPlan, BlockError> {
+        let p = parser(sql).map_err(|error| {
+            let mut start = sql;
+            let offset = if error == Error("SQL_LENGTH") {
+                0
+            } else {
+                let _ = super::scan(&mut start, false);
+                sql.find('\0').unwrap_or(sql.len() - start.len())
+            };
+            BlockError::at(sql, offset, error)
+        })?;
         let mut block = BlockParser {
-            p: parser(sql)?,
+            session: self,
+            sql,
+            p,
             action_count: 0,
-            params: Vec::new(),
+            slots: Vec::new(),
+            links: Vec::new(),
+            locals: Vec::new(),
             array: None,
             assigned: [false; PARAM_LIMIT],
+            on_error: None,
+            error_offset: None,
         };
-        block.p.comparisons = true;
-        if block.p.consume(Word("DECLARE"))? {
-            block.declaration()?;
-        }
-        block.p.expect(Word("BEGIN"))?;
-        let actions = block.actions(0)?;
-        block.p.expect(Word("END"))?;
-        block.p.expect(Symbol(b';'))?;
-        block.p.expect(Token::End)?;
-        Ok(OutputPlan {
-            owner: self.id(),
-            names: block.p.params,
-            params: block.params,
-            actions,
+        block.parse().map_err(|error| {
+            BlockError::at(
+                sql,
+                block.error_offset.unwrap_or_else(|| block.offset()),
+                error,
+            )
         })
-    }
-
-    /// Принимает все слоты params(), возвращает только OUT и IN OUT в том же порядке.
-    pub fn execute_output(
-        &mut self,
-        plan: &OutputPlan,
-        binds: &[OutputBind],
-    ) -> Result<Vec<Value>, Error> {
-        self.execute_output_with(plan, binds, &Execution::default())
-    }
-
-    pub(crate) fn execute_output_with(
-        &mut self,
-        plan: &OutputPlan,
-        binds: &[OutputBind],
-        execution: &Execution<'_>,
-    ) -> Result<Vec<Value>, Error> {
-        execution.check(Checkpoint::Begin)?;
-        if plan.owner() != self.id() {
-            return Err(Error("NO_STATEMENT"));
-        }
-        if plan.params.len() != binds.len() {
-            return Err(Error("BIND_COUNT"));
-        }
-        let mut values = Vec::with_capacity(binds.len());
-        for (param, bind) in plan.params.iter().zip(binds) {
-            values.push(bind.initial(param)?);
-        }
-        let output = self.dbms_output();
-        let mut local = Locals {
-            lines: Vec::new(),
-            remaining: SESSION_BYTES,
-        };
-        // В составном блоке более поздняя ошибка отменяет предыдущие вызовы.
-        // Для GET_LINES проверяем объём текста после извлечения из копии очереди.
-        match plan.actions.as_slice() {
-            [Action::If { .. } | Action::GetLines { .. }] | [_, _, ..] => {
-                let mut staged = output.clone();
-                run(
-                    &plan.actions,
-                    &mut staged,
-                    &mut values,
-                    binds,
-                    &mut local,
-                    execution,
-                )?;
-                execution.check(Checkpoint::Publish)?;
-                *output = staged;
-            }
-            _ => run(
-                &plan.actions,
-                output,
-                &mut values,
-                binds,
-                &mut local,
-                execution,
-            )?,
-        }
-        Ok(values
-            .into_iter()
-            .zip(binds)
-            .filter_map(|(value, bind)| (!matches!(bind, OutputBind::In(_))).then_some(value))
-            .collect())
     }
 }
 
@@ -195,29 +206,63 @@ fn check_type(value: &Value, ty: ColumnType) -> Result<(), Error> {
 }
 
 impl BlockParser<'_> {
+    fn offset(&self) -> usize {
+        self.sql.len() - self.p.start.len()
+    }
+
+    fn parse(&mut self) -> Result<OutputPlan, Error> {
+        self.p.comparisons = true;
+        let mut actions = Vec::new();
+        if self.p.consume(Word("DECLARE"))? {
+            self.declarations(&mut actions)?;
+        }
+        self.p.expect(Word("BEGIN"))?;
+        actions.extend(self.actions(0)?);
+        let mut handlers = Vec::new();
+        if self.array.is_none() && self.p.consume(Word("EXCEPTION"))? {
+            let handler_input = self.on_error.unwrap_or_default();
+            loop {
+                self.p.expect(Word("WHEN"))?;
+                let code = if self.p.at(Word("NO_DATA_FOUND")) {
+                    Error("NO_DATA_FOUND")
+                } else if self.p.at(Word("TOO_MANY_ROWS")) {
+                    Error("TOO_MANY_ROWS")
+                } else {
+                    return Err(SYNTAX);
+                };
+                if handlers.iter().any(|(e, _)| *e == code) {
+                    return Err(SYNTAX);
+                }
+                self.p.advance()?;
+                self.p.expect(Word("THEN"))?;
+                self.assigned = handler_input;
+                handlers.push((code, self.actions(0)?));
+                if !self.p.at(Word("WHEN")) {
+                    break;
+                }
+            }
+        }
+        self.p.expect(Word("END"))?;
+        self.p.expect(Symbol(b';'))?;
+        self.p.expect(Token::End)?;
+        let params = self.finish_params()?;
+        Ok(OutputPlan {
+            owner: self.session.id(),
+            names: params.iter().map(|p| p.name.clone()).collect(),
+            params,
+            sql: self.sql.to_owned(),
+            local_types: self.locals.iter().map(|l| l.1).collect(),
+            actions,
+            handlers,
+        })
+    }
+
     fn package(&mut self) -> Result<(), Error> {
         if self.p.consume(Word("SYS"))? {
             self.p.expect(Symbol(b'.'))?;
         }
         self.p.expect(Word("DBMS_OUTPUT"))?;
         self.p.expect(Symbol(b'.'))
-    }
-
-    fn declaration(&mut self) -> Result<(), Error> {
-        let Word(name) = self.p.current else {
-            return Err(SYNTAX);
-        };
-        if matches!(
-            name.to_ascii_uppercase().as_str(),
-            "DECLARE" | "BEGIN" | "END" | "IF" | "THEN" | "ELSE" | "NULL"
-        ) {
-            return Err(SYNTAX);
-        }
-        self.array = Some(name);
-        self.p.advance()?;
-        self.package()?;
-        self.p.expect(Word("CHARARR"))?;
-        self.p.expect(Symbol(b';'))
     }
 
     fn array_name(&mut self) -> Result<(), Error> {
@@ -228,58 +273,6 @@ impl BlockParser<'_> {
         Ok(())
     }
 
-    fn register(
-        &mut self,
-        index: usize,
-        column_type: ColumnType,
-        direction: BindDirection,
-    ) -> Result<(), Error> {
-        // В DECLARE чтение после гарантированной записи не требует входного
-        // буфера OCI. Для прежних BEGIN сохраняем соглашение IN OUT.
-        if let Some(slot) = self.params.get_mut(index) {
-            if slot.column_type != column_type {
-                return Err(TYPE_MISMATCH);
-            }
-            if !self.assigned[index] && slot.direction != direction {
-                slot.direction = BindDirection::InOut;
-            }
-        } else {
-            self.params.push(OutputParam {
-                name: self.p.params[index].clone(),
-                column_type,
-                direction,
-            });
-        }
-        if self.array.is_some() && direction != BindDirection::In {
-            self.assigned[index] = true;
-        }
-        Ok(())
-    }
-
-    fn input(&mut self, ty: ColumnType) -> Result<Scalar, Error> {
-        let scalar = self.p.scalar()?;
-        match &scalar {
-            Scalar::Bind(i) => self.register(*i, ty, BindDirection::In)?,
-            Scalar::Literal(value) => check_type(value, ty)?,
-        }
-        Ok(scalar)
-    }
-
-    fn bind(&mut self) -> Result<usize, Error> {
-        let Token::Bind(name) = self.p.current else {
-            return Err(SYNTAX);
-        };
-        let index = self.p.param(name)?;
-        self.p.advance()?;
-        Ok(index)
-    }
-
-    fn output(&mut self, ty: ColumnType) -> Result<usize, Error> {
-        let index = self.bind()?;
-        self.register(index, ty, BindDirection::Out)?;
-        Ok(index)
-    }
-
     fn integer(&mut self) -> Result<i64, Error> {
         let Scalar::Literal(Value::Number(n)) = self.p.scalar()? else {
             return Err(SYNTAX);
@@ -287,7 +280,7 @@ impl BlockParser<'_> {
         Ok(n)
     }
 
-    fn assignment(&mut self) -> Result<Action, Error> {
+    fn array_assignment(&mut self) -> Result<Action, Error> {
         let target = self.bind()?;
         self.p.expect(Token::Assign)?;
         if matches!(self.p.current, Word(_)) {
@@ -298,15 +291,18 @@ impl BlockParser<'_> {
                 .filter(|i| (1..=SESSION_LINES).contains(i))
                 .ok_or(ARRAY_INDEX)?;
             self.p.expect(Symbol(b')'))?;
-            self.register(target, LINE, BindDirection::Out)?;
+            self.write(target, LINE)?;
             Ok(Action::CopyLine {
                 target,
                 index: index - 1,
             })
         } else {
             let number = self.integer()?;
-            self.register(target, Number, BindDirection::Out)?;
-            Ok(Action::SetNumber { target, number })
+            self.write(target, Number)?;
+            Ok(Action::Assign {
+                target,
+                expr: Expr::Literal(Value::Number(number)),
+            })
         }
     }
 
@@ -359,7 +355,8 @@ impl BlockParser<'_> {
             count
         };
         self.p.expect(Symbol(b')'))?;
-        self.register(count, Number, BindDirection::InOut)?;
+        self.read(count, Number)?;
+        self.write(count, Number)?;
         Ok(Action::GetLines { count })
     }
 
@@ -393,12 +390,13 @@ impl BlockParser<'_> {
         }
     }
 
-    fn actions(&mut self, depth: usize) -> Result<Vec<Action>, Error> {
+    fn actions(&mut self, depth: usize) -> Result<Vec<Step>, Error> {
         if depth > 32 {
             return Err(Error("NESTING_LIMIT"));
         }
         let mut actions = Vec::new();
         loop {
+            let offset = self.offset();
             if self.action_count == 1024 {
                 return Err(Error("ACTION_LIMIT"));
             }
@@ -433,14 +431,23 @@ impl BlockParser<'_> {
                     yes,
                     no,
                 }
-            } else if self.array.is_some() && matches!(self.p.current, Token::Bind(_)) {
-                self.assignment()?
-            } else {
+            } else if self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")) {
                 self.call()?
+            } else if self.array.is_some() {
+                self.array_assignment()?
+            } else if self.p.at(Word("SELECT")) {
+                self.select_into()?
+            } else {
+                let target = self.target()?;
+                self.p.expect(Token::Assign)?;
+                self.assignment(target, offset)?
             };
             self.p.expect(Symbol(b';'))?;
-            actions.push(action);
-            if self.p.at(Word("END")) || self.p.at(Word("ELSE")) {
+            actions.push(Step { offset, action });
+            if ["END", "ELSE", "EXCEPTION", "WHEN"]
+                .iter()
+                .any(|word| self.p.at(Word(word)))
+            {
                 return Ok(actions);
             }
         }
@@ -477,113 +484,4 @@ impl OutputBind {
         }
         Ok(value.clone())
     }
-}
-
-fn resolve<'a>(scalar: &'a Scalar, values: &'a [Value]) -> &'a Value {
-    match scalar {
-        Scalar::Literal(value) => value,
-        Scalar::Bind(index) => &values[*index],
-    }
-}
-
-struct Locals {
-    lines: Vec<String>,
-    remaining: usize,
-}
-
-impl Locals {
-    // Учитываем каждую передачу текста, даже при повторе одного и того же слота.
-    fn charge(&mut self, bytes: usize) -> Result<(), Error> {
-        self.remaining = self
-            .remaining
-            .checked_sub(bytes)
-            .ok_or(Error("OUTPUT_LIMIT"))?;
-        Ok(())
-    }
-}
-
-fn run(
-    actions: &[Action],
-    output: &mut DbmsOutput,
-    values: &mut [Value],
-    binds: &[OutputBind],
-    local: &mut Locals,
-    execution: &Execution<'_>,
-) -> Result<(), Error> {
-    for action in actions {
-        execution.check(Checkpoint::Output)?;
-        match action {
-            Action::Enable(None) => output.enable(),
-            Action::Enable(Some(size)) => output.enable_with_size(match resolve(size, values) {
-                Value::Number(n) => Some(*n),
-                Value::Null => None,
-                _ => return Err(TYPE_MISMATCH),
-            }),
-            Action::Disable => output.disable(),
-            Action::PutLine(item) => {
-                let text = match resolve(item, values) {
-                    Value::Text(text) => text,
-                    Value::Null => "",
-                    _ => return Err(TYPE_MISMATCH),
-                };
-                local.charge(text.len())?;
-                output.put_line(text)?;
-            }
-            Action::GetLine { line, status } => {
-                let len = output.next_line_bytes();
-                if len > binds[*line].capacity() {
-                    return Err(Error("OUT_CAPACITY"));
-                }
-                local.charge(len)?;
-                let (text, code) = output.get_line();
-                values[*line] = text.map_or(Value::Null, Value::Text);
-                values[*status] = Value::Number(i64::from(code));
-            }
-            Action::SetNumber { target, number } => {
-                if i32::try_from(*number).is_err() && binds[*target].capacity() < 8 {
-                    return Err(Error("OUT_CAPACITY"));
-                }
-                values[*target] = Value::Number(*number);
-            }
-            Action::GetLines { count } => {
-                let Value::Number(n) = values[*count] else {
-                    return Err(INVALID_NUMLINES);
-                };
-                let requested = usize::try_from(n)
-                    .ok()
-                    .filter(|n| *n <= SESSION_LINES)
-                    .ok_or(INVALID_NUMLINES)?;
-                let lines = output.get_lines(requested);
-                local.charge(lines.iter().map(String::len).sum())?;
-                values[*count] = Value::Number(lines.len() as i64);
-                local.lines = lines;
-            }
-            Action::CopyLine { target, index } => {
-                let len = local.lines.get(*index).ok_or(ARRAY_INDEX)?.len();
-                if len > binds[*target].capacity() {
-                    return Err(Error("OUT_CAPACITY"));
-                }
-                local.charge(len)?;
-                values[*target] = Value::Text(local.lines[*index].clone());
-            }
-            Action::If {
-                lhs,
-                op,
-                rhs,
-                yes,
-                no,
-            } => {
-                let condition = op.matches(resolve(lhs, values), resolve(rhs, values));
-                run(
-                    if condition { yes } else { no },
-                    output,
-                    values,
-                    binds,
-                    local,
-                    execution,
-                )?;
-            }
-        }
-    }
-    Ok(())
 }
