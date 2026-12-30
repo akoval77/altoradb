@@ -12,6 +12,7 @@ mod locks;
 mod privileges;
 mod publication;
 mod recovery;
+pub(crate) mod snapshot;
 mod tx;
 pub use identity::{PrincipalId, SchemaId};
 pub(super) use locks::Resource;
@@ -58,6 +59,8 @@ struct Catalog {
 struct Stored {
     // Выданные RowId нельзя повторять даже после отката транзакции.
     next: usize,
+    // Граница последней опубликованной TABLE_STATE, без активных вставок.
+    committed_next: usize,
     committed: Rows,
 }
 
@@ -101,6 +104,7 @@ impl Catalog {
     fn install_table(&mut self, name: Name, table: Arc<Table>) {
         let stored = Stored {
             next: 0,
+            committed_next: 0,
             committed: Rows::new(&table),
         };
         self.rows.insert(table.id, stored);

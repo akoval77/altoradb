@@ -5,16 +5,17 @@ mod decode;
 mod encode;
 #[cfg(test)]
 pub(crate) use decode::decode_group;
+pub(crate) use decode::{decode_create, decode_values};
 pub(crate) use decode::{scan, scan_checked, Check, Scan};
-pub(crate) use encode::encode_group;
+pub(crate) use encode::{encode_create, encode_group, encode_values};
 #[cfg(test)]
 mod tests;
 
 pub(crate) const HEADER_LEN: usize = 32;
 const MAGIC: &[u8; 8] = b"AltoraWL";
-const VERSION: u16 = 1;
+pub(crate) const VERSION: u16 = 1;
 const PREFIX: usize = 32;
-const MAX_RECORD: usize = 1 << 20;
+pub(crate) const MAX_RECORD: usize = 1 << 20;
 const COMMIT_LEN: usize = PREFIX + 44;
 const MAX_COLUMNS: usize = 32;
 const MAX_NAME: usize = 30;

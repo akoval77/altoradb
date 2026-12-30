@@ -30,6 +30,10 @@ impl Table {
 pub(super) struct Privileges(HashMap<(ObjectId, PrincipalId), u8>);
 
 impl Privileges {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(super) fn install(&mut self, change: SetPrivileges) {
         let key = (change.object, change.principal);
         if change.mask == 0 {

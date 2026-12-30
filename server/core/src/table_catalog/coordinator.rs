@@ -147,15 +147,16 @@ impl Drop for WriteGuard<'_> {
         // Даже если append уже продвинул файловую границу, после ошибки
         // установки или паники не даём следующему писателю продолжить.
         if matches!(self.writer.phase, Phase::Writing) || thread::panicking() {
-            self.writer.phase = Phase::RecoveryRequired;
-            let mut catalog = self
-                .session
-                .tables()
-                .0
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            catalog.active.clear();
-            catalog.locks.abort_all();
+            self.writer.require_recovery(self.session.tables());
         }
+    }
+}
+
+impl Writer {
+    pub(crate) fn require_recovery(&mut self, tables: &super::TableCatalog) {
+        self.phase = Phase::RecoveryRequired;
+        let mut catalog = tables.0.write().unwrap_or_else(|e| e.into_inner());
+        catalog.active.clear();
+        catalog.locks.abort_all();
     }
 }

@@ -328,6 +328,26 @@ impl<'a> Reader<'a> {
     }
 }
 
+pub(crate) fn decode_create(data: &[u8]) -> Result<Change, Error> {
+    Reader {
+        data,
+        left: data.len(),
+    }
+    .change(CREATE, None, |_| Ok(()))
+}
+
+pub(crate) fn decode_values(data: &[u8], columns: &[TableColumn]) -> Result<Vec<Value>, Error> {
+    let mut reader = Reader {
+        data,
+        left: data.len(),
+    };
+    let values = reader.values(Some(columns))?;
+    if reader.left != 0 {
+        return Err(INVALID);
+    }
+    Ok(values)
+}
+
 // Числа little-endian. Выбираем младшие байты из записи и старшие
 // из нижней границы, при необходимости переходим к следующему блоку.
 fn fits(bytes: &[u8], min: u64, max: u64) -> bool {

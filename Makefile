@@ -46,6 +46,7 @@ check-alt6:
 		 cargo test --locked && cargo test --locked --release); \
 	done
 	cargo test --locked --manifest-path server/core/Cargo.toml --features journal-test --test journal
+	cargo test --locked --features journal-test --manifest-path server/core/Cargo.toml --test checkpoint
 	$(MAKE) check
 	$(MAKE) check-oci
 	$(MAKE) check-sql

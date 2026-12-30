@@ -11,6 +11,47 @@ fn number(buf: &mut Vec<u8>, n: usize) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) fn encode_create(
+    buf: &mut Vec<u8>,
+    object_id: u64,
+    schema: &str,
+    table: &str,
+    columns: &[TableColumn],
+) {
+    buf.extend_from_slice(&object_id.to_le_bytes());
+    name(buf, schema);
+    name(buf, table);
+    buf.push(columns.len() as u8);
+    for c in columns {
+        name(buf, &c.name);
+        let (tag, width) = match c.column_type {
+            ColumnType::Number => (1, 0),
+            ColumnType::Varchar2(n) => (2, n as u16),
+        };
+        buf.push(tag);
+        buf.push(u8::from(c.nullable) | (u8::from(c.primary_key) << 1));
+        buf.extend_from_slice(&width.to_le_bytes());
+    }
+}
+
+pub(crate) fn encode_values(buf: &mut Vec<u8>, values: &[Value]) {
+    buf.push(values.len() as u8);
+    for v in values {
+        match v {
+            Value::Null => buf.push(0),
+            Value::Number(n) => {
+                buf.push(1);
+                buf.extend_from_slice(&n.to_le_bytes());
+            }
+            Value::Text(s) => {
+                buf.push(2);
+                buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+}
+
 // После Group::validate длины имён, текста, списков и ширины помещаются
 // в соответствующие поля. Буфер переиспользуется для всех записей.
 fn body(buf: &mut Vec<u8>, edit: &Change) -> Result<u8, Error> {
@@ -23,20 +64,7 @@ fn body(buf: &mut Vec<u8>, edit: &Change) -> Result<u8, Error> {
             table,
             columns,
         } => {
-            buf.extend_from_slice(&object_id.to_le_bytes());
-            name(buf, schema);
-            name(buf, table);
-            buf.push(columns.len() as u8);
-            for c in columns {
-                name(buf, &c.name);
-                let (tag, width) = match c.column_type {
-                    ColumnType::Number => (1, 0),
-                    ColumnType::Varchar2(n) => (2, n as u16),
-                };
-                buf.push(tag);
-                buf.push(u8::from(c.nullable) | (u8::from(c.primary_key) << 1));
-                buf.extend_from_slice(&width.to_le_bytes());
-            }
+            encode_create(buf, *object_id, schema, table, columns);
             CREATE
         }
         Change::Drop { object_id } => {
@@ -66,21 +94,7 @@ fn body(buf: &mut Vec<u8>, edit: &Change) -> Result<u8, Error> {
             number(buf, *row_no)?;
             buf.extend_from_slice(&change.to_le_bytes());
             if let Change::Put { values, .. } = edit {
-                buf.push(values.len() as u8);
-                for v in values {
-                    match v {
-                        Value::Null => buf.push(0),
-                        Value::Number(n) => {
-                            buf.push(1);
-                            buf.extend_from_slice(&n.to_le_bytes());
-                        }
-                        Value::Text(s) => {
-                            buf.push(2);
-                            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                            buf.extend_from_slice(s.as_bytes());
-                        }
-                    }
-                }
+                encode_values(buf, values);
                 PUT
             } else {
                 DELETE

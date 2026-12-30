@@ -3,7 +3,7 @@ use crate::{journal::file::Journal, table_catalog::TableCatalog, Error, OpenErro
 use fs2::FileExt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const HEADER: &str = "altora.db";
@@ -89,6 +89,7 @@ pub(super) struct Storage {
     pub(super) id: [u8; 16],
     // Порядок полей важен. Закрываем журнал до снятия блокировки.
     pub(super) writer: Mutex<Writer>,
+    pub(super) dir: Option<PathBuf>,
     _header: Option<LockedHeader>,
 }
 
@@ -97,17 +98,23 @@ impl Storage {
         Ok(Self {
             id: random_id()?,
             writer: Writer::new(Journal::Temporary),
+            dir: None,
             _header: None,
         })
     }
 
     pub(super) fn create(dir: &Path) -> Result<Self, Error> {
+        // Рабочий каталог общий для всех потоков процесса. Привязываем
+        // относительное имя один раз до первой операции с файлами базы.
+        let target = std::path::absolute(dir).map_err(|_| IO)?;
         let id = random_id()?;
-        fs::create_dir(dir).map_err(|err| match err.kind() {
+        fs::create_dir(&target).map_err(|err| match err.kind() {
             ErrorKind::AlreadyExists => Error("DATABASE_EXISTS"),
             _ => IO,
         })?;
 
+        let absolute = fs::canonicalize(target).map_err(|_| IO)?;
+        let dir = absolute.as_path();
         // До публикации заголовка другой процесс не может его открыть.
         let pending = dir.join("altora.tmp");
         let file = File::create_new(&pending).map_err(|_| IO)?;
@@ -121,25 +128,28 @@ impl Storage {
         fs::rename(pending, dir.join(HEADER)).map_err(|_| IO)?;
         #[cfg(unix)]
         {
-            let parent = dir
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
+            let parent = dir.parent().ok_or(IO)?;
             sync_dir(dir)?;
             sync_dir(parent)?;
         }
         Ok(Self {
             id,
             writer: Writer::new(journal),
+            dir: Some(absolute),
             _header: Some(header),
         })
     }
 
     pub(super) fn open(dir: &Path) -> Result<(Self, TableCatalog), OpenError> {
+        let target = std::path::absolute(dir).map_err(|_| IO)?;
+        let absolute = fs::canonicalize(target).map_err(|err| match err.kind() {
+            ErrorKind::NotFound => Error("DATABASE_NOT_FOUND"),
+            _ => IO,
+        })?;
         let file = File::options()
             .read(true)
             .write(true)
-            .open(dir.join(HEADER))
+            .open(absolute.join(HEADER))
             .map_err(|err| match err.kind() {
                 ErrorKind::NotFound => Error("DATABASE_NOT_FOUND"),
                 _ => IO,
@@ -153,10 +163,12 @@ impl Storage {
         let mut bytes = [0; SIZE];
         file.read_exact(&mut bytes).map_err(|_| IO)?;
         let (id, version) = decode(&bytes)?;
-        let mut journal = Journal::open(dir, id, version == 1)?;
+        let mut journal = Journal::open(&absolute, id, version == 1)?;
+        let snapshot = crate::checkpoint::load(&absolute, id)?;
         let tables = crate::session::initial_catalog(id);
         let tables = match &mut journal {
-            Journal::Disk(file) => file.recover(tables)?,
+            Journal::Disk(file) => file.recover(tables, snapshot)?,
+            Journal::Legacy if snapshot.is_some() => return Err(crate::checkpoint::INVALID.into()),
             Journal::Legacy => tables,
             Journal::Temporary => unreachable!(),
         };
@@ -164,6 +176,7 @@ impl Storage {
             Self {
                 id,
                 writer: Writer::new(journal),
+                dir: Some(absolute),
                 _header: Some(header),
             },
             tables,
@@ -172,7 +185,7 @@ impl Storage {
 }
 
 #[cfg(unix)]
-fn sync_dir(path: &Path) -> Result<(), Error> {
+pub(super) fn sync_dir(path: &Path) -> Result<(), Error> {
     File::open(path).and_then(|d| d.sync_all()).map_err(|_| IO)
 }
 

@@ -128,6 +128,7 @@ impl Replay {
                 if let Pass::Install { .. } = pass {
                     // Даже у пустой секции могут быть выданные номера строк.
                     stored.next = next_row;
+                    stored.committed_next = next_row;
                 }
             }
             Change::Put {
