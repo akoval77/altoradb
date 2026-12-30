@@ -270,7 +270,7 @@ fn validate_whole_block_and_signatures_including_skipped_branches() {
         "begin if 1=0 then sys.dbms_output.get_lines(:v,:s); end if; end;",
         "begin if :v=1 then dbms_output.put_line(:V); end if; end;",
         "begin if 1=0 then dbms_output.enable; else end if; end;",
-        "begin :s := 1; end;",
+        "begin :s := 1 + ; end;",
         "declare begin dbms_output.enable; end;",
         "/* begin dbms_output.enable; end; */",
         "begin sys.fake.dbms_output.enable; end;",

@@ -10,9 +10,9 @@ AltoraDB — академический проект реляционной СУ
 
 Для проверки запусти `cargo test --locked --test client v4_` и `cargo test --locked --test client v5_` из `server/altorad`. Тесты запускают отдельный сервер на локальном порту. [Оценки плана и фактические счётчики SELECT](server/core/select-tables.md) доступны через Rust API ядра. Поддержку таблиц в SQL Window ещё предстоит проверить в нативной IDE.
 
-## DBMS_OUTPUT через TCP
+## Анонимные блоки и DBMS_OUTPUT через TCP
 
-В [протоколе v6](server/altorad/README.md) можно выполнить [ограниченный блок BEGIN … END](server/core/dbms-output.md) с `IF` и вызовами `ENABLE`, `DISABLE`, `PUT_LINE`, `GET_LINE`. Сервер связывает входные и выходные параметры по имени и сохраняет очередь между операторами одной сессии. Для проверки запусти `cargo test --locked --test client v6_` из `server/altorad`. Поддержку служебных блоков PL/SQL Developer ещё предстоит проверить в IDE.
+В [протоколе v6](server/altorad/README.md) можно выполнить [ограниченный блок BEGIN … END](server/core/dbms-output.md) с `IF` и вызовами `ENABLE`, `DISABLE`, `PUT_LINE`, `GET_LINE`. В [SELECT INTO](server/core/dbms-output.md#локальные-переменные-и-select-into) поддерживаются локальные переменные, выходные параметры и обработка NO_DATA_FOUND и TOO_MANY_ROWS. Блок читает данные в текущей транзакции. Вложенные DML, DDL и JOIN пока недоступны. Сервер связывает входные и выходные параметры по имени и сохраняет очередь между операторами одной сессии. Для проверки запусти `cargo test --locked --test client v6_` из `server/altorad`. Поддержку служебных блоков PL/SQL Developer ещё предстоит проверить в IDE.
 
 ## OCI 0.14.1 · привязки в блоках DBMS_OUTPUT
 

@@ -53,9 +53,10 @@ fn quoted(input: &str) -> Result<(Token<'_>, &str), Error> {
     Err(SYNTAX)
 }
 
-fn scan(input: &str, comparisons: bool) -> Result<(Token<'_>, &str), Error> {
-    let mut input = input.trim_ascii_start();
+fn scan<'a>(start: &mut &'a str, comparisons: bool) -> Result<(Token<'a>, &'a str), Error> {
+    let mut input = start.trim_ascii_start();
     loop {
+        *start = input;
         if let Some(comment) = input.strip_prefix("--") {
             input = comment
                 .split_once(['\r', '\n'])
@@ -106,6 +107,9 @@ fn scan(input: &str, comparisons: bool) -> Result<(Token<'_>, &str), Error> {
 
 struct Parser<'a> {
     current: Token<'a>,
+    start: &'a str,
+    // Локальные имена доступны только в числовых операндах вложенного SQL.
+    locals: Vec<&'a str>,
     rest: &'a str,
     comparisons: bool,
     params: Vec<String>,
@@ -158,9 +162,12 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
     if sql.contains('\0') {
         return Err(SYNTAX);
     }
-    let (current, rest) = scan(sql, false)?;
+    let mut start = sql;
+    let (current, rest) = scan(&mut start, false)?;
     Ok(Parser {
         current,
+        start,
+        locals: Vec::new(),
         rest,
         comparisons: false,
         params: Vec::new(),
@@ -169,7 +176,8 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
 
 impl<'a> Parser<'a> {
     fn advance(&mut self) -> Result<(), Error> {
-        (self.current, self.rest) = scan(self.rest, self.comparisons)?;
+        self.start = self.rest;
+        (self.current, self.rest) = scan(&mut self.start, self.comparisons)?;
         Ok(())
     }
 
@@ -196,7 +204,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn query(mut self, user: &str) -> Result<Statement, Error> {
+    fn query(&mut self, user: &str) -> Result<Statement, Error> {
         let mut columns = Vec::new();
         let mut branches = Vec::new();
         let mut column_types: Vec<ColumnType> = Vec::new();
@@ -229,7 +237,7 @@ impl<'a> Parser<'a> {
         Ok(Statement {
             columns,
             column_types,
-            params: self.params,
+            params: std::mem::take(&mut self.params),
             branches,
             order,
         })
@@ -271,8 +279,10 @@ impl<'a> Parser<'a> {
                 .collect();
             return Ok((source, Branch::Project(items)));
         }
+        let first_token = self.start;
         if self.consume(Token::Word("COUNT"))? {
             if !self.consume(Token::Symbol(b'('))? {
+                self.start = first_token;
                 return Err(Error("UNKNOWN_NAME"));
             }
             self.expect(Token::Symbol(b'*'))?;
@@ -282,15 +292,18 @@ impl<'a> Parser<'a> {
         }
 
         let mut expressions = Vec::new();
+        let mut banner_start = None;
         loop {
             if expressions.len() == 32 {
                 return Err(Error("COLUMN_LIMIT"));
             }
             let mut name = None;
+            let start = self.start;
             let projection = if self.consume(Token::Word("USER"))? {
                 name = Some("USER");
                 Projection::Text(user.into())
             } else if self.consume(Token::Word(BANNER.name))? {
+                banner_start.get_or_insert(start);
                 name = Some(BANNER.name);
                 Projection::Column(BANNER)
             } else if let Token::Text(raw) = self.current {
@@ -312,11 +325,10 @@ impl<'a> Parser<'a> {
             }
         }
         let source = self.source()?;
-        for item in &expressions {
-            if let Projection::Column(field) = item {
-                if !source.columns.contains(field) {
-                    return Err(Error("UNKNOWN_NAME"));
-                }
+        if let Some(start) = banner_start {
+            if !source.columns.contains(&BANNER) {
+                self.start = start;
+                return Err(Error("UNKNOWN_NAME"));
             }
         }
         Ok((source, Branch::Project(expressions)))
@@ -393,7 +405,8 @@ impl<'a> Parser<'a> {
             return Ok(index);
         }
         let index = self.params.len();
-        if index == PARAM_LIMIT {
+        // Внутренние ссылки на локальные значения не занимают внешние слоты.
+        if index == PARAM_LIMIT + self.locals.len() {
             return Err(Error("PARAM_LIMIT"));
         }
         self.params.push(name.to_ascii_uppercase());
@@ -425,16 +438,34 @@ impl<'a> Parser<'a> {
         if depth > 32 {
             return Err(Error("NESTING_LIMIT"));
         }
+        // Как в v1–v3, проверяем следующий токен до разрешения имени
+        // и значения. При ошибке операнда диагностика указывает на него.
         let token = self.current;
+        let start = self.start;
         self.advance()?;
         match token {
-            Token::Number(text) => expr.push(Op::Literal(text.parse().map_err(|_| OVERFLOW)?)),
-            Token::Bind(name) => expr.push(Op::Param(self.param(name)?)),
+            Token::Number(text) => {
+                let number = text.parse().map_err(|_| {
+                    self.start = start;
+                    OVERFLOW
+                })?;
+                expr.push(Op::Literal(number));
+            }
+            Token::Bind(name) => {
+                expr.push(Op::Param(self.param(name)?));
+            }
             Token::Symbol(b'(') => {
                 self.expression(expr, 0, depth + 1)?;
                 self.expect(Token::Symbol(b')'))?;
             }
-            Token::Symbol(b'+') => self.operand(expr, depth + 1)?,
+            Token::Symbol(b'+') => {
+                self.operand(expr, depth + 1)?;
+                // Унарный плюс тоже требует числовой операнд в блоке.
+                if !self.locals.is_empty() {
+                    expr.push(Op::Literal(0));
+                    expr.push(Op::Binary(Binary::Add));
+                }
+            }
             Token::Symbol(b'-') => {
                 if let Token::Number(text) = self.current {
                     // Для i64::MIN модуль сам по себе не представим в i64.
@@ -447,8 +478,22 @@ impl<'a> Parser<'a> {
                     expr.push(Op::Negate);
                 }
             }
-            Token::Word(_) => return Err(Error("UNKNOWN_NAME")),
-            _ => return Err(SYNTAX),
+            // В скалярном выражении блока вызовы функций пока не поддержаны.
+            Token::Word(_) if !self.locals.is_empty() && self.at(Token::Symbol(b'(')) => {
+                self.start = start;
+                return Err(SYNTAX);
+            }
+            Token::Word(name) if self.locals.iter().any(|s| s.eq_ignore_ascii_case(name)) => {
+                // Знак $ недопустим во внешнем имени привязки.
+                expr.push(Op::Param(self.param(&format!("${name}"))?));
+            }
+            token => {
+                self.start = start;
+                return Err(match token {
+                    Token::Word(_) => Error("UNKNOWN_NAME"),
+                    _ => SYNTAX,
+                });
+            }
         }
         Ok(())
     }

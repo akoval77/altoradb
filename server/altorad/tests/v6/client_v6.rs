@@ -320,3 +320,41 @@ fn v6_clients_cannot_choose_a_principal_or_use_a_peers_plan() {
     a.close();
     b.close();
 }
+
+#[test]
+fn v6_select_into_uses_the_connection_transaction_and_reuses_failed_plan() {
+    let server = Server::start();
+    let mut a = Multi::open_v6(&server);
+    let mut b = Multi::open_v6(&server);
+    assert_eq!(a.call(b'D', CREATE.as_bytes()), [0]);
+    let insert = a.plan(INSERT, 2, &[], &["ID", "LABEL", "GRP"]);
+    let sql = "declare v number := :key; begin
+        select label into :result from app.t where grp = v;
+        end;";
+    let params = [("KEY", 1, 0), ("RESULT", 2, LINE)];
+    let left = a.block(sql, &params);
+    let right = b.block(sql, &params);
+    let slots = [In(Number(5)), Out(8)];
+    a.affected(insert, &[Number(1), Text("ёж"), Number(5)], 1);
+    a.run_block(left, &slots, &[Text("ёж")]);
+    assert_eq!(b.call(b'E', &packet(right, &slots)), b"\x01NO_DATA_FOUND");
+    assert_eq!(a.call(b'T', b"savepoint keep"), [0]);
+    a.affected(insert, &[Number(2), Text("б"), Number(5)], 1);
+    assert_eq!(a.call(b'E', &packet(left, &slots)), b"\x01TOO_MANY_ROWS");
+    assert_eq!(a.call(b'T', b"rollback to keep"), [0]);
+    a.run_block(left, &slots, &[Text("ёж")]);
+    assert_eq!(a.call(b'T', b"commit"), [0]);
+    b.run_block(right, &slots, &[Text("ёж")]);
+    let handled = b.block(
+        &sql.replace(
+            "end;",
+            "exception when no_data_found then :RESULT := 'нет'; end;",
+        ),
+        &params,
+    );
+    b.run_block(handled, &[In(Number(6)), Out(6)], &[Text("нет")]);
+    assert_eq!(a.call(b'R', &left.to_le_bytes()), [0]);
+    assert_eq!(a.call(b'E', &packet(left, &slots)), b"\x01NO_STATEMENT");
+    a.close();
+    b.close();
+}

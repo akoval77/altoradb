@@ -30,7 +30,7 @@ pub use explain::{AccessPath, Counters, Operation, PlanNode};
 pub use journal::probe as journal_test;
 pub use parser::{
     dml::DmlPlan,
-    output::{BindDirection, OutputBind, OutputParam, OutputPlan},
+    output::{BindDirection, BlockError, OutputBind, OutputParam, OutputPlan},
     prepare,
 };
 pub use rows::{RowId, RowSnapshot};

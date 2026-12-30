@@ -106,8 +106,9 @@ int wmain(int argc,wchar_t **argv) {
             EXPECT(q.prepare(stmt,h.error,sql,65537,1,0)==-1);
             EXPECT(q.prepare(stmt,h.error,sql,sizeof(sql),1,0)==-1);
             EXPECT(!rejected(a,q,stmt,h.error,
+                /* A local declaration is valid now. Omit the final semicolon deliberately. */
                 "declare PRIVATE_FIXTURE_LOCAL number; begin "
-                "dbms_output.get_line(:PRIVATE_FIXTURE_LINE,:PRIVATE_FIXTURE_STATUS); end;",
+                "dbms_output.get_line(:PRIVATE_FIXTURE_LINE,:PRIVATE_FIXTURE_STATUS); end",
                 "SYNTAX [stmt=14]"));
             EXPECT(map->count==2 && map->slots[0].stmt==8 && map->slots[1].stmt==14);
             EXPECT(map->slots[0].length==sizeof(block)-1 && !memcmp(map->slots[0].text,block,sizeof(block)-1));

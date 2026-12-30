@@ -480,7 +480,9 @@ fn v6_cancel_after_staged_get_line_preserves_the_queue() {
         (3, "begin dbms_output.put_line('ok'); end;"),
     ] {
         let plan = a.plan(id, sql);
-        send(&mut a.client, &frame(b'E', id + 1, &plan)).unwrap();
+        // Теперь одиночный вызов тоже публикует копию очереди.
+        a.start(id + 1, &plan);
+        a.resume.send(()).unwrap();
         assert_eq!(read(&mut a.client), frame(0, id + 1, b"\x03\0\0\0\0"));
     }
     let outputs = |mut args: Vec<u8>| {
@@ -500,15 +502,21 @@ fn v6_cancel_after_staged_get_line_preserves_the_queue() {
     a.resume.send(()).unwrap();
     assert_eq!(read(&mut a.client), frame(1, 6, b"CANCELLED"));
     let single = outputs(a.plan(7, "begin dbms_output.get_line(:s,:n); end;"));
-    for (id, text, code) in [(8, Value::Text("ok".into()), 0), (9, Value::Null, 1)] {
-        send(&mut a.client, &frame(b'E', id, &single)).unwrap();
+    // Отмена одиночного GET_LINE на том же барьере не забирает строку.
+    a.start(8, &single);
+    cancel(&listener, &control, a.session, a.secret, 8, true);
+    a.resume.send(()).unwrap();
+    assert_eq!(read(&mut a.client), frame(1, 8, b"CANCELLED"));
+    for (id, text, code) in [(9, Value::Text("ok".into()), 0), (10, Value::Null, 1)] {
+        a.start(id, &single);
+        a.resume.send(()).unwrap();
         let mut expected = frame(0, id, b"\x03\x02\0\0\0");
         encode_cell(&mut expected, text);
         encode_cell(&mut expected, Value::Number(code));
         assert_eq!(read(&mut a.client), expected);
     }
-    send(&mut a.client, &frame(b'C', 10, &[])).unwrap();
-    assert_eq!(read(&mut a.client), frame(0, 10, &[]));
+    send(&mut a.client, &frame(b'C', 11, &[])).unwrap();
+    assert_eq!(read(&mut a.client), frame(0, 11, &[]));
     a.join().unwrap();
 }
 
