@@ -1,10 +1,11 @@
-//! План табличного SELECT хранит описание и позиции столбцов, но не строки.
+//! Логический план табличного SELECT хранит описание и позиции столбцов, но не строки.
 //! Новый снимок нужен только до завершения материализации проекции.
 use crate::parser::select::Comparison;
 use crate::{
     evaluate, ColumnType, Description, Error, Expression, Order, Statement, Table, TypedCursor,
     Value,
 };
+use crate::{explain::Node, Operation, PlanNode};
 use std::sync::Arc;
 
 pub(crate) enum Plan {
@@ -79,33 +80,86 @@ impl Comparison {
     }
 }
 
+/// Сначала полное сканирование и отбор, затем сортировка ссылок
+/// и только после неё копирование нужных столбцов.
+pub(crate) struct PhysicalTable<'a> {
+    params: usize,
+    scan: Node<&'a Table>,
+    filter: Option<Node<&'a Filter>>,
+    sort: Option<Node<&'a Order>>,
+    project: Node<&'a [usize]>,
+}
+
 impl TablePlan {
+    pub(crate) fn physical(&self, count: usize) -> PhysicalTable<'_> {
+        let mut estimate = count;
+        let filter = self.filter.as_ref().map(|filter| {
+            estimate = match filter.op {
+                Comparison::Eq if self.table.columns[filter.column].primary_key => count.min(1),
+                _ => count.div_ceil(2),
+            };
+            Node::new(filter, estimate)
+        });
+        PhysicalTable {
+            params: self.params.len(),
+            scan: Node::new(&self.table, count),
+            filter,
+            sort: self.order.as_ref().map(|order| Node::new(order, estimate)),
+            project: Node::new(&self.projection, estimate),
+        }
+    }
+}
+
+impl PhysicalTable<'_> {
+    pub(crate) fn report(self) -> Vec<PlanNode> {
+        let table = self.scan.op;
+        let access = Operation::TableScan(format!("{}.{}", table.schema, table.name));
+        let mut nodes = vec![self.scan.into_report(access)];
+        if let Some(filter) = self.filter {
+            nodes.push(filter.into_report(Operation::Filter));
+        }
+        if let Some(sort) = self.sort {
+            nodes.push(sort.into_report(Operation::Sort));
+        }
+        nodes.push(self.project.into_report(Operation::Project));
+        nodes
+    }
+
     pub(crate) fn execute<'a>(
-        &self,
+        &mut self,
         rows: impl Iterator<Item = &'a [Value]>,
         values: &[i64],
         mut remaining: usize,
     ) -> Result<TypedCursor, Error> {
-        if values.len() != self.params.len() {
+        if values.len() != self.params {
             return Err(Error("BIND_COUNT"));
         }
-        let predicate = self
+        let mut predicate = self
             .filter
-            .as_ref()
-            .map(|f| f.bind(values).map(|v| (f, v)))
+            .as_mut()
+            .map(|node| {
+                let filter = node.op;
+                filter.bind(values).map(|rhs| (filter, rhs, node.start()))
+            })
             .transpose()?;
+        let scan = self.scan.start();
+        let projection = self.project.op;
         // Не копируем данные, пока не убедимся, что проекция поместится.
         // Длина проекции ограничена 32, каждый элемент занимает ровно size_of::<Value>().
-        let fixed = size_of::<Vec<Value>>() + self.projection.len() * size_of::<Value>();
+        let fixed = size_of::<Vec<Value>>() + projection.len() * size_of::<Value>();
         let mut selected = Vec::new();
         for row in rows {
-            if let Some((filter, rhs)) = &predicate {
+            scan.reads += 1;
+            scan.rows += 1;
+            if let Some((filter, rhs, stats)) = &mut predicate {
+                stats.reads += 1;
                 if !filter.matches(row, rhs) {
                     continue;
                 }
+                stats.rows += 1;
             }
             remaining = remaining.checked_sub(fixed).ok_or(Error("RESULT_LIMIT"))?;
-            for &column in &self.projection {
+            for &column in projection {
                 if let Value::Text(text) = &row[column] {
                     remaining = remaining
                         .checked_sub(text.len())
@@ -114,13 +168,16 @@ impl TablePlan {
             }
             selected.push(row);
         }
-        if let Some(order) = &self.order {
-            selected.sort_by(|a, b| order.compare(a, b));
+        if let Some(sort) = &mut self.sort {
+            sort.sort(&mut selected);
         }
         // Ёмкость массива результата равна числу отобранных строк.
         let mut result = Vec::with_capacity(selected.len());
+        let project = self.project.start();
         for row in selected {
-            result.push(self.projection.iter().map(|&i| row[i].clone()).collect());
+            project.reads += 1;
+            result.push(projection.iter().map(|&i| row[i].clone()).collect());
+            project.rows += 1;
         }
         Ok(TypedCursor {
             rows: result.into_iter(),

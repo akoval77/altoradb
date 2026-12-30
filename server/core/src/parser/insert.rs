@@ -6,26 +6,52 @@ use Token::{Symbol, Word};
 const BIND_COUNT: Error = Error("BIND_COUNT");
 
 pub(crate) fn parse(sql: &str, binds: &[Value]) -> Result<(Name, Vec<Value>), Error> {
+    let insert = parse_values(sql)?;
+    let values = insert.bind(binds)?;
+    Ok((insert.name, values))
+}
+
+pub(crate) struct Insert {
+    pub name: Name,
+    pub params: Vec<String>,
+    row: Vec<Scalar>,
+}
+
+impl Insert {
+    pub fn width(&self) -> usize {
+        self.row.len()
+    }
+
+    pub fn bind(&self, binds: &[Value]) -> Result<Vec<Value>, Error> {
+        if self.params.len() != binds.len() {
+            return Err(BIND_COUNT);
+        }
+        self.row.iter().map(|item| item.bind(binds)).collect()
+    }
+}
+
+pub(crate) fn parse_values(sql: &str) -> Result<Insert, Error> {
     let mut p = parser(sql)?;
     p.expect(Word("INSERT"))?;
     p.expect(Word("INTO"))?;
     let name = p.table_name()?;
     p.expect(Word("VALUES"))?;
     p.expect(Symbol(b'('))?;
-    let mut row = vec![p.scalar()?.bind(binds)?];
+    let mut row = vec![p.scalar()?];
     while p.consume(Symbol(b','))? {
         if row.len() == 32 {
             return Err(Error("COLUMN_LIMIT"));
         }
-        row.push(p.scalar()?.bind(binds)?);
+        row.push(p.scalar()?);
     }
     p.expect(Symbol(b')'))?;
     p.consume(Symbol(b';'))?;
     p.expect(Token::End)?;
-    if p.params.len() != binds.len() {
-        return Err(BIND_COUNT);
-    }
-    Ok((name, row))
+    Ok(Insert {
+        name,
+        params: p.params,
+        row,
+    })
 }
 
 #[derive(Debug)]

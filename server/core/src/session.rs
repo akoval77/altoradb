@@ -261,6 +261,24 @@ impl Session {
 
     /// Ошибка привязки или вычисления оставляет план для повтора, но закрывает курсор.
     pub fn execute(&mut self, id: StatementId, values: &[i64]) -> Result<CursorId, Error> {
+        self.run(id, values, false).map(|(cursor, _)| cursor)
+    }
+
+    /// Выполняет подготовленный SELECT и возвращает его курсор и план со счётчиками.
+    pub fn analyze(
+        &mut self,
+        id: StatementId,
+        values: &[i64],
+    ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
+        self.run(id, values, true)
+    }
+
+    fn run(
+        &mut self,
+        id: StatementId,
+        values: &[i64],
+        analyze: bool,
+    ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
         let index = self
             .prepared
             .iter()
@@ -274,11 +292,24 @@ impl Session {
             .map(|r| r.bytes)
             .sum();
         let remaining = MAX_RESULTS - used;
+        let mut report = Vec::new();
         let cursor = match &self.prepared[index].plan {
-            Plan::Builtin(plan) => plan.execute_typed(values)?,
-            Plan::Table(plan) => {
-                let snapshot = self.row_snapshot(&plan.table)?;
-                plan.execute(snapshot.scan(), values, remaining)?
+            Plan::Builtin(statement) => {
+                let mut plan = statement.physical();
+                let cursor = plan.execute(values)?;
+                if analyze {
+                    report = plan.report();
+                }
+                cursor
+            }
+            Plan::Table(query) => {
+                let snapshot = self.row_snapshot(&query.table)?;
+                let mut plan = query.physical(snapshot.scan().len());
+                let cursor = plan.execute(snapshot.scan(), values, remaining)?;
+                if analyze {
+                    report = plan.report();
+                }
+                cursor
             }
         };
         let bytes = result_bytes(&cursor);
@@ -287,7 +318,7 @@ impl Session {
         }
         let id = CursorId(next_id(&LAST_ID)?);
         self.prepared[index].cursor = Some(Run { id, cursor, bytes });
-        Ok(id)
+        Ok((id, report))
     }
 
     pub fn fetch(&mut self, id: CursorId, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
@@ -460,13 +491,20 @@ mod tests {
             panic!()
         };
         let snapshot = instance.database.snapshot("CHECK_ROWS").unwrap();
-        let empty = plan.execute(snapshot.scan(), &[-1], 0).unwrap();
+        let empty = plan
+            .physical(5000)
+            .execute(snapshot.scan(), &[-1], 0)
+            .unwrap();
         assert_eq!(result_bytes(&empty), 0);
         let bytes = size_of::<Vec<Value>>() + size_of::<Value>();
-        let one = plan.execute(snapshot.scan(), &[4999], bytes).unwrap();
+        let one = plan
+            .physical(5000)
+            .execute(snapshot.scan(), &[4999], bytes)
+            .unwrap();
         assert_eq!(result_bytes(&one), bytes);
         assert_eq!(
-            plan.execute(snapshot.scan(), &[4999], bytes - 1)
+            plan.physical(5000)
+                .execute(snapshot.scan(), &[4999], bytes - 1)
                 .err()
                 .unwrap()
                 .code(),

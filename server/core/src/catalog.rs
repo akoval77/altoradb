@@ -14,16 +14,19 @@ pub(super) const BANNER: Column = Column {
 };
 
 pub(super) struct Relation {
+    pub name: &'static str,
     pub columns: &'static [Column],
     pub row_count: usize,
 }
 
 pub(super) const DUAL: Relation = Relation {
+    name: "SYS.DUAL",
     columns: &[],
     row_count: 1,
 };
 
 pub(super) const VERSION: Relation = Relation {
+    name: "SYS.V$VERSION",
     columns: &[BANNER],
     row_count: BANNER.values.len(),
 };
