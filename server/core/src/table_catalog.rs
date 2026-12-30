@@ -1,7 +1,8 @@
 //! У каждой базы свой каталог. Читатели получают неизменяемое описание
 //! и не держат блокировку во время работы с результатом.
 use crate::parser::ddl::{self, Ddl, Name};
-use crate::{ColumnType, Error, Session};
+use crate::rows::Rows;
+use crate::{ColumnType, Error, RowId, Session, Value};
 use std::collections::HashMap;
 use std::sync::{atomic::AtomicU64, Arc, RwLock};
 
@@ -33,6 +34,7 @@ pub struct Table {
 struct Catalog {
     version: u64,
     tables: HashMap<Name, Arc<Table>>,
+    rows: HashMap<TableId, Rows>,
 }
 
 #[derive(Default)]
@@ -40,6 +42,34 @@ pub(super) struct TableCatalog(RwLock<Catalog>);
 
 const UNAVAILABLE: Error = Error("CATALOG_UNAVAILABLE");
 const NO_TABLE: Error = Error("NO_TABLE");
+
+impl TableCatalog {
+    pub(super) fn insert(&self, name: &Name, values: Vec<Value>) -> Result<RowId, Error> {
+        let mut catalog = self.0.write().map_err(|_| UNAVAILABLE)?;
+        // Разрешаем имя уже под блокировкой, поэтому DROP не может
+        // подменить определение между проверкой и публикацией.
+        let Catalog { tables, rows, .. } = &mut *catalog;
+        let table = tables.get(name).ok_or(NO_TABLE)?;
+        rows.get_mut(&table.id)
+            .ok_or(UNAVAILABLE)?
+            .insert(table, values)
+    }
+
+    pub(super) fn read_rows<T>(
+        &self,
+        table: &Table,
+        read: impl FnOnce(&Table, &Rows) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let name = (table.schema.clone(), table.name.clone());
+        let current = catalog
+            .tables
+            .get(&name)
+            .filter(|t| t.id == table.id && t.version == table.version)
+            .ok_or(Error("STALE_TABLE"))?;
+        read(current, catalog.rows.get(&current.id).ok_or(UNAVAILABLE)?)
+    }
+}
 
 impl Session {
     /// Разбирает один CREATE TABLE или DROP TABLE без изменения открытого курсора.
@@ -66,10 +96,12 @@ impl Session {
                     name: name.1.clone(),
                     columns,
                 };
+                catalog.rows.insert(table.id, Rows::default());
                 catalog.tables.insert(name, Arc::new(table));
             }
             Ddl::Drop(name) => {
-                catalog.tables.remove(&name).ok_or(NO_TABLE)?;
+                let table = catalog.tables.remove(&name).ok_or(NO_TABLE)?;
+                catalog.rows.remove(&table.id);
             }
         }
         catalog.version = version;
