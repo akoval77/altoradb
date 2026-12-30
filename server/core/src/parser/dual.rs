@@ -9,11 +9,11 @@ pub(crate) fn prepare(session: &Session, sql: &str) -> Result<StatementPlan, Err
     let mut p = parser(sql)?;
     if !p.at(Word("SELECT")) {
         // За именем CAST может стоять вызов обычной пакетной процедуры.
-        return statement(session, sql, true).or_else(|error| {
-            if extended(&mut p)? {
-                Err(TYPE_MISMATCH)
+        return statement(session, sql, true).map_err(|error| {
+            if forbidden_constant(&mut p) {
+                TYPE_MISMATCH
             } else {
-                Err(error)
+                error
             }
         });
     }
@@ -58,6 +58,27 @@ pub(crate) fn prepare(session: &Session, sql: &str) -> Result<StatementPlan, Err
         p.params,
         p.bind_types.unwrap(),
     ))))
+}
+
+// В блоке или DML меняем исходную диагностику только при полном
+// совпадении формы константы. CAST(i) может быть элементом коллекции.
+fn forbidden_constant(p: &mut Parser<'_>) -> bool {
+    p.comparisons = true;
+    let mut qualified = false;
+    while !p.at(Token::End) {
+        if !qualified {
+            let cursor = (p.current, p.start, p.rest);
+            if let Ok(Some(_)) = p.constant() {
+                return true;
+            }
+            (p.current, p.start, p.rest) = cursor;
+        }
+        qualified = p.at(Symbol(b'.'));
+        if p.advance().is_err() {
+            break;
+        }
+    }
+    false
 }
 
 // Первый проход отличает функцию от одноимённых идентификаторов и проверяет

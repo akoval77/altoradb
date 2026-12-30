@@ -242,3 +242,18 @@ fn exact_budget_with_an_existing_cursor() {
     assert!(s.release_stmt(id));
     assert_eq!(s.fetch_result(neighbor, 1024).unwrap().len(), 512);
 }
+
+#[test]
+fn cast_identifiers_leave_block_diagnostics_unchanged() {
+    let mut s = session();
+    for (sql, expected) in [
+        (
+            "declare cast dbms_output.chararr; begin :v := cast(0); end;",
+            "ARRAY_INDEX",
+        ),
+        ("begin dbms_output.cast(1); end;", "UNKNOWN_NAME"),
+    ] {
+        assert_eq!(s.prepare_with_output(sql).unwrap_err().code(), expected);
+        error(&mut s, sql, expected);
+    }
+}
