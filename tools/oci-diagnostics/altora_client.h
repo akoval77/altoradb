@@ -47,7 +47,19 @@ typedef enum {
     AR_BUILTIN_TABLE=75, AR_NO_SCHEMA=76, AR_ACCESS_DENIED=77
 } AltoraReason;
 const char *altora_reason(AltoraReason reason);
-// Serialize all calls on one connection, including calls on its statements.
+// Serialize all calls on one connection and its statements except break_snapshot.
+// Pin the connection from snapshot through send. Never log or retain a snapshot.
+// Only v6 E is cancellable. Send once on a separate socket and wipe the snapshot.
+typedef struct {
+    uint64_t request,session;
+    uint16_t port;
+    unsigned char secret[16];
+} AltoraBreak;
+AltoraReason altora_break_snapshot(AltoraConnection *connection,AltoraBreak *copy);
+// Outside registry, confirm completion of the snapshotted send before K.
+AltoraReason altora_break_send(AltoraConnection *source,AltoraBreak *copy);
+// Explicit DLL unload: discard control data without calling Winsock under loader lock.
+void altora_forget_control(AltoraConnection *connection);
 // Explicit v3 session. Disconnect consumes the connection, even on error.
 // Close each statement exactly once, before or after disconnect.
 AltoraReason altora_connect(AltoraConnection **out,uint16_t port);

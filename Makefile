@@ -36,6 +36,7 @@ check-sql:
 	cargo build --locked --release --manifest-path server/altorad/Cargo.toml
 	python3 -B tools/oci-diagnostics/build.py
 	xvfb-run -a python3 -B tools/oci-diagnostics/test-sql.py
+	xvfb-run -a python3 -B tools/oci-diagnostics/test-break.py
 	xvfb-run -a python3 -B tools/oci-diagnostics/test-client.py
 
 .PHONY: check-alt6

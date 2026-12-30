@@ -32,7 +32,7 @@ def build():
     exports = tmp / 'probe.def'
     exports.write_text('EXPORTS\n'+'\n'.join(api)+'\n')
     lib = OUT / 'altora_oci_probe.dll'
-    implemented = {'OCIEnvCreate','OCIEnvInit','OCIEnvNlsCreate','OCIHandleAlloc',
+    implemented = {'OCIEnvCreate','OCIBreak','OCIEnvInit','OCIEnvNlsCreate','OCIHandleAlloc',
                    'OCIHandleFree','OCIServerAttach','OCIServerDetach','OCIAttrSet',
                    'OCIAttrGet','OCISessionBegin','OCISessionEnd','OCIErrorGet','OCIClientVersion',
                    'OCIServerVersion','OCIServerRelease','OCIDescriptorAlloc','OCIDescriptorFree',
