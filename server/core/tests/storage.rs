@@ -303,19 +303,37 @@ fn legacy_header_is_read_only_and_never_adds_a_journal() {
 }
 
 #[test]
-fn disk_has_no_volatile_writes_before_journal_integration() {
+fn disk_writes_reference_groups_and_refuses_to_reopen_nonempty_wal() {
     let sandbox = Sandbox::new();
     let db = sandbox.db();
-    let disk = Database::create(&db).unwrap();
+    drop(Database::create(&db).unwrap());
     let path = db.join("altora.wal");
     let header = fs::read(&path).unwrap();
-    let memory = Instance::new(Database::new().unwrap()).unwrap();
-    memory
-        .open_session()
-        .unwrap()
-        .execute_ddl("create table t (n number)")
+    let instance = Instance::new(Database::open(&db).unwrap()).unwrap();
+    let mut session = instance.open_session().unwrap();
+    session
+        .execute_ddl("create table t (n number primary key)")
         .unwrap();
-    assert_read_only(disk, "JOURNAL_NOT_CONNECTED");
-    assert_read_only(Database::open(&db).unwrap(), "JOURNAL_NOT_CONNECTED");
-    assert_eq!(fs::read(path).unwrap(), header);
+    session
+        .execute_insert("insert into t values (42)", &[])
+        .unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(&bytes[..32], header);
+    assert_eq!(bytes.len(), 354);
+    for (lsn, crc) in [
+        (32, 0xf169093du32),
+        (88, 0x027a0a68),
+        (164, 0x51438200),
+        (212, 0xdc3e6102),
+        (278, 0xe708c85a),
+    ] {
+        assert_eq!(bytes[lsn + 28..lsn + 32], crc.to_le_bytes());
+    }
+    drop(session);
+    drop(instance);
+    assert_eq!(
+        Database::open(&db).err().unwrap().code(),
+        "RECOVERY_REQUIRED"
+    );
+    assert_eq!(fs::read(path).unwrap(), bytes);
 }

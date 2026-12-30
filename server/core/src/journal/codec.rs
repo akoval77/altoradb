@@ -1,10 +1,12 @@
 //! Журнал v1. Отдельный файл и блокировка для работы с байтами не нужны.
 use crate::{ColumnType, Error, TableColumn, Value};
 
+#[cfg(test)]
 mod decode;
 mod encode;
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use {decode::decode_group, encode::encode_group};
+#[cfg(test)]
+pub(crate) use decode::decode_group;
+pub(crate) use encode::encode_group;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +28,7 @@ const DELETE: u8 = 5;
 const COMMIT: u8 = 6;
 
 const INVALID: Error = Error("INVALID_JOURNAL");
+#[cfg(test)]
 const TRUNCATED: Error = Error("INCOMPLETE_JOURNAL_GROUP");
 const OVERFLOW: Error = Error("JOURNAL_OVERFLOW");
 

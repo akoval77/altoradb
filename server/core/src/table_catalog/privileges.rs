@@ -126,7 +126,7 @@ impl Session {
         actions: &[Privilege],
         change: Change,
     ) -> Result<(), Error> {
-        self.require_writable()?;
+        let _writer = crate::storage::Writer::metadata(self.writer_lock())?;
         let recipient = ddl::identifier(recipient)?;
         let bits = actions.iter().fold(0, |mask, &action| mask | action as u8);
         if bits == 0 {

@@ -45,6 +45,7 @@ check-alt6:
 		(cd $$dir && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && \
 		 cargo test --locked && cargo test --locked --release); \
 	done
+	cargo test --locked --manifest-path server/core/Cargo.toml --features journal-test --test journal
 	$(MAKE) check
 	$(MAKE) check-oci
 	$(MAKE) check-sql

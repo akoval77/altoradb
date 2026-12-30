@@ -401,3 +401,38 @@ fn auto_insert_does_not_clone_existing_rows_during_preparation() {
         assert_eq!(s.row_snapshot(&table).unwrap().scan().len(), 33);
     }
 }
+
+#[test]
+fn mismatched_position_before_or_after_append_disables_the_writer() {
+    use crate::journal::file::RECOVERY;
+    use crate::table_catalog::coordinator::{Access, Boundary};
+
+    for after_append in [false, true] {
+        crate::storage::with_test_disk(|disk| {
+            let probe = disk.journal_probe().unwrap();
+            let db = Instance::new(disk).unwrap();
+            let mut s = db.open_session().unwrap();
+            {
+                let mut writer = s.writer(Access::Write).unwrap();
+                let mut catalog = writer.catalog().unwrap();
+                let mut p = catalog
+                    .prepare_ddl(&s, ddl::parse(CREATE).unwrap())
+                    .unwrap();
+                if after_append {
+                    p.end.lsn += 1;
+                } else {
+                    p.start.lsn += 1;
+                }
+                assert_eq!(writer.install(catalog, p, Boundary::Final), Err(RECOVERY));
+            }
+            assert_eq!(probe.events().len(), if after_append { 2 } else { 0 });
+            assert_eq!(position(&s), Position::START);
+            assert_eq!(s.table("t"), Err(NO_TABLE));
+            assert_eq!(s.execute_ddl(CREATE), Err(RECOVERY));
+            assert_eq!(
+                db.open_session().unwrap().execute_ddl(CREATE),
+                Err(RECOVERY)
+            );
+        });
+    }
+}

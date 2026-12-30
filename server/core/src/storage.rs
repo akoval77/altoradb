@@ -4,6 +4,7 @@ use fs2::FileExt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 const HEADER: &str = "altora.db";
 const MAGIC: &[u8; 8] = b"AltoraDB";
@@ -43,12 +44,51 @@ fn decode(bytes: &[u8; SIZE]) -> Result<([u8; 16], u16), Error> {
     Ok((bytes[12..28].try_into().unwrap(), version))
 }
 
+pub(super) enum Phase {
+    Ready,
+    Writing,
+    RecoveryRequired,
+}
+
+pub(super) struct Writer {
+    pub(super) journal: Journal,
+    pub(super) phase: Phase,
+}
+
+impl Writer {
+    fn new(journal: Journal) -> Mutex<Self> {
+        Mutex::new(Self {
+            journal,
+            phase: Phase::Ready,
+        })
+    }
+
+    pub(super) fn require_writable(&self) -> Result<(), Error> {
+        if !matches!(self.phase, Phase::Ready) {
+            return Err(crate::journal::file::RECOVERY);
+        }
+        if matches!(self.journal, Journal::Legacy) {
+            return Err(Error("DATABASE_UPGRADE_REQUIRED"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn metadata(lock: &Mutex<Self>) -> Result<std::sync::MutexGuard<'_, Self>, Error> {
+        let writer = lock.lock().map_err(|_| crate::journal::file::RECOVERY)?;
+        writer.require_writable()?;
+        if !matches!(writer.journal, Journal::Temporary) {
+            return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
+        }
+        Ok(writer)
+    }
+}
+
 // Файл заголовка служит общей точкой блокировки для всех путей к каталогу.
 // Дескриптор закрывает сама ОС, в том числе при аварийном выходе процесса.
 pub(super) struct Storage {
     pub(super) id: [u8; 16],
     // Порядок полей важен. Закрываем журнал до снятия блокировки.
-    pub(super) journal: Journal,
+    pub(super) writer: Mutex<Writer>,
     _header: Option<LockedHeader>,
 }
 
@@ -56,7 +96,7 @@ impl Storage {
     pub(super) fn temporary() -> Result<Self, Error> {
         Ok(Self {
             id: random_id()?,
-            journal: Journal::Temporary,
+            writer: Writer::new(Journal::Temporary),
             _header: None,
         })
     }
@@ -90,7 +130,7 @@ impl Storage {
         }
         Ok(Self {
             id,
-            journal,
+            writer: Writer::new(journal),
             _header: Some(header),
         })
     }
@@ -116,7 +156,7 @@ impl Storage {
         let journal = Journal::open(dir, id, version == 1)?;
         Ok(Self {
             id,
-            journal,
+            writer: Writer::new(journal),
             _header: Some(header),
         })
     }
@@ -146,6 +186,19 @@ fn lock(file: File) -> Result<LockedHeader, Error> {
         }
     })?;
     Ok(LockedHeader(file))
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_disk(check: impl FnOnce(crate::Database)) {
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir =
+        Dir(std::env::temp_dir().join(format!("altora-core-{:016x}", getrandom::u64().unwrap())));
+    check(crate::Database::create(&dir.0).unwrap());
 }
 
 #[cfg(all(test, unix))]

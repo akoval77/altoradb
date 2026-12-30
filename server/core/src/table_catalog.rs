@@ -6,6 +6,7 @@ use crate::{ColumnType, Error, Session, SessionId};
 use std::collections::HashMap;
 use std::sync::{atomic::AtomicU64, Arc, RwLock};
 
+mod coordinator;
 mod identity;
 mod locks;
 mod privileges;
@@ -127,12 +128,11 @@ impl Session {
     /// Разбирает один CREATE TABLE или DROP TABLE без изменения открытого курсора.
     pub fn execute_ddl(&mut self, sql: &str) -> Result<(), Error> {
         let operation = ddl::parse(sql)?;
-        self.require_writable()?;
-        let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
-        catalog.commit(self.id())?;
+        let mut writer = self.writer(coordinator::Access::Write)?;
+        writer.commit(coordinator::Boundary::BeforeDdl)?;
+        let mut catalog = writer.catalog()?;
         let publication = catalog.prepare_ddl(self, operation)?;
-        catalog.publish(publication);
-        Ok(())
+        writer.install(catalog, publication, coordinator::Boundary::Final)
     }
 
     /// Возвращает описание на момент чтения. После DROP оно может устареть.

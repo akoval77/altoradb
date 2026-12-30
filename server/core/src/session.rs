@@ -32,6 +32,8 @@ pub struct CursorId(u64);
 
 /// База передаётся одному экземпляру по значению.
 pub struct Database {
+    #[cfg(any(test, feature = "journal-test"))]
+    probe: Option<crate::journal_test::JournalProbe>,
     storage: storage::Storage,
     tables: crate::table_catalog::TableCatalog,
     #[cfg(test)]
@@ -55,7 +57,14 @@ impl Database {
     }
 
     fn from_storage(storage: storage::Storage) -> Self {
+        #[cfg(any(test, feature = "journal-test"))]
+        let probe = match &storage.writer.lock().unwrap().journal {
+            crate::journal::file::Journal::Disk(file) => Some(file.probe.clone()),
+            _ => None,
+        };
         Self {
+            #[cfg(any(test, feature = "journal-test"))]
+            probe,
             tables: crate::table_catalog::TableCatalog::new(DatabaseId(storage.id)),
             storage,
             #[cfg(test)]
@@ -65,10 +74,7 @@ impl Database {
 
     #[cfg(any(test, feature = "journal-test"))]
     pub fn journal_probe(&self) -> Option<crate::journal_test::JournalProbe> {
-        match &self.storage.journal {
-            crate::journal::file::Journal::Disk(file) => Some(file.probe.clone()),
-            _ => None,
-        }
+        self.probe.clone()
     }
 
     pub fn id(&self) -> DatabaseId {
@@ -100,7 +106,7 @@ impl Instance {
 
     /// Доверенный инициализатор создаёт пользователя вместе с одноимённой схемой.
     pub fn create_principal(&self, name: &str) -> Result<PrincipalId, Error> {
-        self.database.storage.journal.require_writable()?;
+        let _writer = storage::Writer::metadata(&self.database.storage.writer)?;
         self.database
             .tables
             .create_principal(self.database_id(), parser::ddl::identifier(name)?)
@@ -108,7 +114,7 @@ impl Instance {
 
     /// Создаёт дополнительную схему существующего пользователя.
     pub fn create_schema(&self, name: &str, owner: &str) -> Result<SchemaId, Error> {
-        self.database.storage.journal.require_writable()?;
+        let _writer = storage::Writer::metadata(&self.database.storage.writer)?;
         self.database.tables.create_schema(
             parser::ddl::identifier(name)?,
             &parser::ddl::identifier(owner)?,
@@ -132,6 +138,10 @@ impl Instance {
             schema: user.clone(),
             user,
             manual: false,
+            #[cfg(any(test, feature = "journal-test"))]
+            request: None,
+            #[cfg(any(test, feature = "journal-test"))]
+            published: Default::default(),
             prepared: Vec::new(),
             dbms_output: DbmsOutput::default(),
         })
@@ -232,6 +242,10 @@ pub struct Session {
     schema: String,
     instance: Arc<Instance>,
     pub(super) manual: bool,
+    #[cfg(any(test, feature = "journal-test"))]
+    pub(super) request: Option<(u64, u64)>,
+    #[cfg(any(test, feature = "journal-test"))]
+    pub(super) published: std::sync::Mutex<Option<(u64, u64)>>,
     prepared: Vec<Prepared>,
     dbms_output: DbmsOutput,
 }
@@ -263,8 +277,22 @@ impl Session {
         &mut self.dbms_output
     }
 
-    pub(super) fn require_writable(&self) -> Result<(), Error> {
-        self.instance.database.storage.journal.require_writable()
+    pub(super) fn writer_lock(&self) -> &std::sync::Mutex<storage::Writer> {
+        &self.instance.database.storage.writer
+    }
+
+    #[cfg(any(test, feature = "journal-test"))]
+    pub fn begin_journal_request(&mut self, request: u64) {
+        self.request = Some((self.id.number(), request));
+        *self.published.get_mut().unwrap() = None;
+    }
+
+    /// Только последняя публикация этого запроса в данной сессии.
+    #[cfg(any(test, feature = "journal-test"))]
+    pub fn journal_attempt(&self) -> Option<crate::journal_test::Attempt<'_>> {
+        let probe = self.instance.database.probe.as_ref()?;
+        let (tx, seq) = (*self.published.lock().unwrap())?;
+        Some(probe.attempt(tx, seq).for_request(self.request))
     }
 
     pub(super) fn tables(&self) -> &crate::table_catalog::TableCatalog {

@@ -34,7 +34,7 @@ impl Drop for Sandbox {
 }
 
 fn file(storage: &mut Storage) -> &mut JournalFile {
-    let Journal::Disk(file) = &mut storage.journal else {
+    let Journal::Disk(file) = &mut storage.writer.get_mut().unwrap().journal else {
         panic!()
     };
     file
@@ -77,12 +77,12 @@ fn reopened_file_allows_short_writes_after_validation_failure() {
     let mut storage = Storage::open(&dir.0).unwrap();
     let log = file(&mut storage);
     let header = dir.bytes();
-    assert_eq!(log.append(&create(0)), Err(Error("INVALID_JOURNAL")));
+    assert_eq!(log.append(&create(0), None), Err(Error("INVALID_JOURNAL")));
     assert_eq!(dir.bytes(), header);
     assert!(log.probe.events().is_empty());
     log.probe.set_fault(Some((1, Fault::ShortWrite(3))));
-    let first = log.append(&create(4)).unwrap();
-    let second = log.append(&drop_table()).unwrap();
+    let first = log.append(&create(4), None).unwrap();
+    let second = log.append(&drop_table(), None).unwrap();
     let bytes = dir.bytes();
     assert_eq!(bytes.len() as u64, second.lsn);
     assert_eq!(&bytes[..HEADER_LEN], header);
@@ -113,12 +113,12 @@ fn write_and_sync_failures_preserve_prefix_and_stop_append() {
     ] {
         let (dir, mut storage) = Sandbox::create();
         let log = file(&mut storage);
-        let first = log.append(&create(4)).unwrap();
+        let first = log.append(&create(4), None).unwrap();
         let mut expected = dir.bytes();
         codec::encode_group(first, &drop_table(), &mut expected).unwrap();
         expected.truncate(first.lsn as usize + count);
         log.probe.set_fault(Some((2, fault)));
-        let error = log.append(&drop_table()).unwrap_err();
+        let error = log.append(&drop_table(), None).unwrap_err();
         if count == 116 {
             assert_eq!(error, SYNC);
             assert_eq!(
@@ -131,7 +131,7 @@ fn write_and_sync_failures_preserve_prefix_and_stop_append() {
         }
         let events = log.probe.events();
         log.probe.set_fault(None);
-        assert_eq!(log.append(&drop_table()), Err(RECOVERY));
+        assert_eq!(log.append(&drop_table(), None), Err(RECOVERY));
         assert_eq!(log.probe.events(), events);
         assert_eq!(dir.bytes(), expected);
         drop(storage);
@@ -149,8 +149,8 @@ fn pause_around_sync_and_lose_one_response() {
     let worker = std::thread::spawn(move || {
         let log = file(&mut storage);
         let group = create(4);
-        let end = log.append(&group).unwrap();
-        // Только имитация публикации и отправки. Реальные вызовы подключит ALT-78.
+        let end = log.append(&group, None).unwrap();
+        // Независимая проверка стенда на уровне файла.
         let attempt = log.probe.attempt(group.tx, end.seq);
         attempt.record(Published);
         let error = attempt
@@ -183,7 +183,7 @@ fn probe_is_local_to_one_disk_database() {
     assert!(Database::new().unwrap().journal_probe().is_none());
     let (_other, mut storage) = Sandbox::create();
     let log = file(&mut storage);
-    log.append(&create(4)).unwrap();
+    log.append(&create(4), None).unwrap();
     let attempt = log.probe.attempt(4, 1);
     attempt.record(Published);
     attempt.reply(|| Ok(())).unwrap();

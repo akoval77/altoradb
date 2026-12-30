@@ -150,6 +150,13 @@ impl Locks {
         }
     }
 
+    pub(super) fn abort_all(&mut self) {
+        self.owners.clear();
+        for (_, edge) in self.waiters.drain() {
+            edge.signal.notify(Err(crate::journal::file::RECOVERY));
+        }
+    }
+
     fn wake_released(&mut self) {
         self.waiters.retain(|_, edge| {
             if self.owners.get(&edge.resource) == Some(&edge.owner) {

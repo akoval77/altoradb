@@ -12,7 +12,7 @@ const INVALID: Error = Error("INVALID_JOURNAL_HEADER");
 const IO: Error = Error("STORAGE_IO");
 const WRITE: Error = Error("JOURNAL_WRITE_FAILED");
 const SYNC: Error = Error("JOURNAL_SYNC_FAILED");
-const RECOVERY: Error = Error("RECOVERY_REQUIRED");
+pub(crate) const RECOVERY: Error = Error("RECOVERY_REQUIRED");
 
 pub(crate) enum Journal {
     Temporary,
@@ -86,25 +86,25 @@ impl Journal {
             probe: JournalProbe::default(),
         })
     }
-
-    pub(crate) fn require_writable(&self) -> Result<(), Error> {
-        match self {
-            Self::Temporary => Ok(()),
-            Self::Legacy => Err(Error("DATABASE_UPGRADE_REQUIRED")),
-            // До ALT-78 сессия не должна подтвердить изменение только в памяти.
-            Self::Disk(journal) if journal.end.is_none() => Err(RECOVERY),
-            Self::Disk(_) => Err(Error("JOURNAL_NOT_CONNECTED")),
-        }
-    }
 }
 
 impl JournalFile {
+    pub(crate) fn position(&self) -> Option<Position> {
+        self.end
+    }
+
     /// Возвращает позицию для последующей публикации. Не меняет каталог.
-    #[cfg_attr(not(test), allow(dead_code))] // Координатор подключается в ALT-78.
-    pub(crate) fn append(&mut self, group: &Group) -> Result<Position, Error> {
+    pub(crate) fn append(
+        &mut self,
+        group: &Group,
+        #[cfg(any(test, feature = "journal-test"))] request: Option<(u64, u64)>,
+    ) -> Result<Position, Error> {
         let start = self.end.take().ok_or(RECOVERY)?;
         #[cfg(any(test, feature = "journal-test"))]
-        let attempt = self.probe.attempt(group.tx, start.seq.saturating_add(1));
+        let attempt = self
+            .probe
+            .attempt(group.tx, start.seq.saturating_add(1))
+            .for_request(request);
         #[cfg(any(test, feature = "journal-test"))]
         let encoded = codec::encode_group(start, group, &mut attempt.writer(&mut self.file));
         #[cfg(not(any(test, feature = "journal-test")))]
