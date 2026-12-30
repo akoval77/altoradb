@@ -109,6 +109,10 @@ pub fn prepare(sql: &str) -> Result<Statement, Error> {
     parser(sql)?.query()
 }
 
+pub(crate) fn is_insert(sql: &str) -> Result<bool, Error> {
+    Ok(parser(sql)?.at(Token::Word("INSERT")))
+}
+
 fn parser(sql: &str) -> Result<Parser<'_>, Error> {
     if sql.len() > 65_536 {
         return Err(Error("SQL_LENGTH"));

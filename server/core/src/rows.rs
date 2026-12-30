@@ -15,7 +15,7 @@ pub struct RowSnapshot(Vec<Arc<[Value]>>);
 
 impl RowSnapshot {
     /// Каждое сканирование начинает обход снимка заново.
-    pub fn scan(&self) -> impl Iterator<Item = &[Value]> + '_ {
+    pub fn scan(&self) -> impl ExactSizeIterator<Item = &[Value]> + '_ {
         self.0.iter().map(AsRef::as_ref)
     }
 }
@@ -67,6 +67,10 @@ pub(super) struct Rows {
 }
 
 impl Rows {
+    pub(super) fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
     pub(super) fn insert(&mut self, table: &Table, values: Vec<Value>) -> Result<RowId, Error> {
         if table.columns.len() != values.len() {
             return Err(Error("COLUMN_COUNT"));

@@ -4,8 +4,10 @@
 #![doc = include_str!("../dbms-output.md")]
 #![forbid(unsafe_code)]
 
+mod builtin;
 mod catalog;
 mod dbms_output;
+mod explain;
 mod parser;
 mod rows;
 mod select;
@@ -15,6 +17,7 @@ mod table_catalog;
 #[cfg(test)]
 mod transaction;
 pub use dbms_output::DbmsOutput;
+pub use explain::{Counters, Operation, PlanNode};
 pub use parser::{dml::DmlPlan, prepare};
 pub use rows::{RowId, RowSnapshot};
 pub use session::{
@@ -210,40 +213,7 @@ impl Statement {
 
     /// Значения соответствуют params(). Каждый запуск возвращает новый курсор.
     pub fn execute_typed(&self, values: &[i64]) -> Result<TypedCursor, Error> {
-        if values.len() != self.params.len() {
-            return Err(Error("BIND_COUNT"));
-        }
-        let mut stack = Vec::new();
-        let mut rows = Vec::with_capacity(self.branches.len());
-        for (source, branch) in &self.branches {
-            match branch {
-                Branch::Project(items) => {
-                    for index in 0..source.row_count {
-                        let mut row = Vec::with_capacity(items.len());
-                        for item in items {
-                            row.push(match item {
-                                Projection::Number(expr) => {
-                                    Value::Number(evaluate(expr, values, &mut stack)?)
-                                }
-                                Projection::Text(text) if text.is_empty() => Value::Null,
-                                Projection::Text(text) => Value::Text(text.clone()),
-                                Projection::Column(column) => {
-                                    Value::Text(column.values[index].into())
-                                }
-                            });
-                        }
-                        rows.push(row);
-                    }
-                }
-                Branch::CountStar => rows.push(vec![Value::Number(source.row_count as i64)]),
-            }
-        }
-        if let Some(order) = &self.order {
-            rows.sort_by(|a, b| order.compare(a, b));
-        }
-        Ok(TypedCursor {
-            rows: rows.into_iter(),
-        })
+        self.physical().execute(values)
     }
 }
 
