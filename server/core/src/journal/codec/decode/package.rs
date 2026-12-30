@@ -164,6 +164,9 @@ impl PackageImage {
             return Err(INVALID);
         }
         let name = reader.name((MIN_IMAGE - 10, MAX_IMAGE - 9 - MAX_NAME))?;
+        if !crate::parser::output::package::valid_package_name(&name) {
+            return Err(INVALID);
+        }
         Ok(Self {
             schema_id,
             name,
@@ -244,7 +247,8 @@ impl Reader<'_> {
         tail: usize,
     ) -> Result<(PackagePart, String), Error> {
         self.expect(&seq.to_le_bytes())?;
-        let (min, max) = match (self.byte()?, part) {
+        let status = self.byte()?;
+        let (min, max) = match (status, part) {
             (1, PackagePart::Specification) => (4 + 5 + tail, 4 + SOURCE + tail),
             (2, PackagePart::Specification) => (10 + 4 + tail, DIAGNOSTIC + 4 + tail),
             (1, PackagePart::Body) => (10, DEPS),
@@ -252,9 +256,19 @@ impl Reader<'_> {
             _ => return Err(INVALID),
         };
         let left = self.left.checked_sub(4).ok_or(INVALID)?;
-        let lo = left.saturating_sub(max).max(1);
-        let hi = left.saturating_sub(min).min(SOURCE);
-        if lo > hi || !fits(&self.data[..self.data.len().min(4)], lo as u64, hi as u64) {
+        let possible = |min: usize, max: usize| {
+            let lo = left.saturating_sub(max).max(1);
+            let hi = left.saturating_sub(min).min(SOURCE);
+            lo <= hi && fits(&self.data[..self.data.len().min(4)], lo as u64, hi as u64)
+        };
+        // Поколение и число ссылок занимают 10 байт. Каждая ссылка
+        // добавляет две строки с длинами и номер версии, минимум 12 байт.
+        let valid = if status == 1 && part == PackagePart::Body {
+            possible(min, min) || possible(min + 12, max)
+        } else {
+            possible(min, max)
+        };
+        if !valid {
             return Err(INVALID);
         }
         let n = self.u32()? as usize;

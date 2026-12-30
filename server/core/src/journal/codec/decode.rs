@@ -683,6 +683,25 @@ pub(crate) fn scan_checked(
         {
             return Err(INVALID);
         }
+        // У PACKAGE после записи определения все поля COMMIT уже известны.
+        // Проверяем даже первые 1–3 байта CRC до возможного TRUNCATED в prefix.
+        if torn && matches!(order, Order::Package) && header.len() > 28 {
+            let mut expected = crc32fast::Hasher::new();
+            expected.update(&header[..28]);
+            for n in [
+                seq,
+                start.lsn,
+                count,
+                tx.ok_or(INVALID)?,
+                start.schema_version,
+            ] {
+                expected.update(&n.to_le_bytes());
+            }
+            expected.update(&crc.clone().finalize().to_le_bytes());
+            if !expected.finalize().to_le_bytes().starts_with(&header[28..]) {
+                return Err(INVALID);
+            }
+        }
         let rec = match prefix(header, lsn, tx, &order, start.schema_version, torn_table) {
             Err(TRUNCATED) => {
                 // Если код уже прочитан, даже пустой префикс номера должен
@@ -735,17 +754,10 @@ pub(crate) fn scan_checked(
                 Err(TRUNCATED) => {
                     // После last_tx весь недостающий суффикс однозначен.
                     // Даже при обрыве уже можно проверить CRC самого COMMIT.
-                    if size >= 64 || matches!(order, Order::Package) {
+                    if size >= 64 && !matches!(order, Order::Package) {
                         let mut crc = crc32fast::Hasher::new();
                         crc.update(&bytes[..28]);
-                        if size >= 64 {
-                            crc.update(&bytes[PREFIX..64]);
-                        } else {
-                            // У PACKAGE известен и последний выданный tx.
-                            for n in [seq, start.lsn, count, rec.tx] {
-                                crc.update(&n.to_le_bytes());
-                            }
-                        }
+                        crc.update(&bytes[PREFIX..64]);
                         crc.update(&schema_version.to_le_bytes());
                         crc.update(&group_crc.to_le_bytes());
                         if rec.crc != crc.finalize() {

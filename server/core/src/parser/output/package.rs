@@ -9,6 +9,12 @@ mod signature;
 mod tests;
 pub(super) use signature::check_literal;
 
+// Имя объекта в журнале уже приведено к верхнему регистру.
+// Для него действуют оба ограничения из BlockParser::member_name.
+pub(crate) fn valid_package_name(name: &str) -> bool {
+    crate::parser::ddl::identifier(name).is_ok() && !signature::reserved(name)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackagePart {
     Specification,

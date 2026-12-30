@@ -662,3 +662,64 @@ mod crash {
         }
     }
 }
+
+#[test]
+fn torn_package_commit_checks_each_available_checksum_byte() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut s = db.open_session().unwrap();
+    let start = dir.read(WAL).len();
+    s.execute_package_ddl(SPEC).unwrap();
+    drop((s, db));
+    let wal = dir.read(WAL);
+    let commit = wal.len() - 76;
+    for count in 1..=3 {
+        for index in 0..count {
+            let mut bad = wal[..commit + 28 + count].to_vec();
+            bad[commit + 28 + index] ^= 1;
+            dir.reject(WAL, &bad, "INVALID_JOURNAL", Some(start));
+        }
+    }
+}
+
+#[test]
+fn torn_package_requires_a_possible_dependency_list() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl(TABLE).unwrap();
+    s.execute_package_ddl(SPEC).unwrap();
+    let start = dir.read(WAL).len();
+    s.execute_package_ddl(BODY).unwrap();
+    drop((s, db));
+    let wal = dir.read(WAL);
+    let sql = offset(&wal, BODY);
+    assert_eq!(wal.len() - 76 - sql - BODY.len(), 24);
+    for len in 11..=21 {
+        let mut bad = wal[..sql].to_vec();
+        let claimed = (BODY.len() + 24 - len) as u32;
+        bad[sql - 4..].copy_from_slice(&claimed.to_le_bytes());
+        for cut in 0..4 {
+            dir.reject(WAL, &bad[..sql - cut], "INVALID_JOURNAL", Some(start));
+        }
+    }
+}
+
+#[test]
+fn torn_package_rejects_reserved_names_before_source() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut s = db.open_session().unwrap();
+    let start = dir.read(WAL).len();
+    s.execute_package_ddl(&SPEC.replace("package p ", "package px "))
+        .unwrap();
+    drop((s, db));
+    let wal = dir.read(WAL);
+    let end = start + 32 + 8 + 1 + 2;
+    assert_eq!(&wal[end - 2..end], b"PX");
+    for name in [b"AS", b"IF", b"IN"] {
+        let mut bad = wal[..end].to_vec();
+        bad[end - 2..].copy_from_slice(name);
+        dir.reject(WAL, &bad, "INVALID_JOURNAL", Some(start));
+    }
+}
