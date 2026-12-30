@@ -22,15 +22,14 @@ int wmain(int argc,wchar_t **argv) {
     if (!wcscmp(state,L"baseline")) {
         FILE *in=fopen("oracle11g.txt","r");
         char status[16], name[128];
-        unsigned count=0;
-        if (!in) return 30;
+        LookupJournal journal={fopen("fixture.log","w"),0};
+        if (!in || !journal.stream) return 30;
         while (fscanf(in,"%15s %127s",status,name)==2) {
-            if (!!GetProcAddress(lib,name) != !strcmp(status,"FOUND")) return 31;
-            ++count;
+            if (!!resolve_entry(lib,name,&journal) != !strcmp(status,"FOUND")) return 31;
         }
-        fclose(in);
-        if (count!=173) return 32;
-        if (login(lib)) return 33;
+        if (ferror(in) || fclose(in) || journal.count!=173) return 32;
+        if (login_logged(lib,&journal)) return 33;
+        if (ferror(journal.stream) || fclose(journal.stream) || journal.count!=178) return 34;
         FreeLibrary(lib);
         return 0;
     }

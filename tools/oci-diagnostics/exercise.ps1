@@ -1,6 +1,10 @@
 # Linux test harness for the host script. Native programs run under Wine.
-param([string]$Release)
+param([string]$Release,[switch]$BaselineOnly)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/test-baseline.ps1"
+$baselineRequests=Get-BaselineRequests "$PSScriptRoot/oracle11g.txt"
+Test-BaselineTrace $baselineRequests
+Write-Host 'PASS synthetic lookup checks | omission, duplicate, order, AUX, case, result, counters, exit'
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('p0 test '+[guid]::NewGuid())
 $env:TEMP=$tmp
 $env:ALTORA_OCI_PROBE_DIR='old'
@@ -16,7 +20,7 @@ $env:WINEDEBUG='-all'
 Copy-Item -Recurse -LiteralPath $Release -Destination $scriptFolder
 $ini=Join-Path $profileDir 'default.ini'
 $exe=Join-Path $ideDir 'plsqldev.exe'
-& i686-w64-mingw32-gcc -std=c11 -municode -O2 -Wall -Wextra -Werror "$PSScriptRoot/fixture.c" -o $exe
+& i686-w64-mingw32-gcc -std=c11 -municode -O2 '-Wl,--no-insert-timestamp' -Wall -Wextra -Werror "$PSScriptRoot/fixture.c" -o $exe
 if ($LASTEXITCODE) {throw 'compile failed'}
 function Get-Item {param($LiteralPath)
  [pscustomobject]@{VersionInfo=@{FileVersion='15.0.3.2059'}}}
@@ -46,7 +50,12 @@ function Invoke-WineObserver([string]$app,[string]$tag,[string]$client) {
     $env:TEST_IMAGE=(Convert-TestPath (Join-Path $dir $img))
     $cloned=Join-Path $tmp "$tag/Preferences/sample/default.ini"
     if ((Get-Content $cloned -Raw) -notlike "*$dir/$img*") {throw 'test profile not changed'}
-    try { & wine $app $tag (Convert-TestPath $client) } finally { $env:ALTORA_OCI_PROBE_DIR=$saved }
+    try {
+        if ($env:TEST_CASE -eq 'baseline') {
+            & wine $app $tag (Convert-TestPath $client) | Tee-Object -FilePath (Join-Path $tmp "$tag/observer.log")
+            Move-Item -LiteralPath (Join-Path $ideDir 'fixture.log') -Destination (Join-Path $tmp "$tag/fixture.log")
+        } else { & wine $app $tag (Convert-TestPath $client) }
+    } finally { $env:ALTORA_OCI_PROBE_DIR=$saved }
 }
 $script=Join-Path $scriptFolder 'Diagnose.ps1'
 $src=Get-Content $script -Raw
@@ -60,7 +69,9 @@ $guarded=$false
 try { & $script -ProbeOnly } catch { $guarded=$_.Exception.Message.Contains('-IsolatedTest') }
 if (!$guarded -or (Test-Path -LiteralPath $reports)) {throw 'Expected refusal before startup'}
 $settings=@{IsolatedTest=$true;ProfileId='AltoraP0000000000001';TemplateLibrary=$old}
-foreach($case in 'session','baseline','compare','call','unknown','empty','stop') {
+$cases='session','baseline','compare','call','unknown','empty','stop'
+if ($BaselineOnly) { $cases=@('baseline') }
+foreach ($case in $cases) {
     $env:TEST_CASE=$case
     $enc=if ($case -eq 'call') {'Unicode'} else {'UTF8'}
     Set-Content $ini "SECRET_FIXTURE OCI=$old" -Encoding $enc
@@ -83,6 +94,19 @@ foreach($case in 'session','baseline','compare','call','unknown','empty','stop')
             $text -cmatch '(?m)^(?:PARTIAL|INCOMPLETE) ') {throw 'Local attach failed'}
     }
     if ($case -eq 'baseline') {
+        $run=$last.BaseName.Substring('P0-Diagnostic-'.Length)
+        foreach ($stage in 'fixture','observer') {
+            Assert-BaselineTrace $stage $baselineRequests (Get-Content -LiteralPath (Join-Path $tmp "$run/$stage.log"))
+        }
+        $reportLines=Get-Content -LiteralPath $last.FullName
+        Assert-BaselineTrace report $baselineRequests $reportLines
+        $calls=@($reportLines -cmatch '^CALL ')
+        $pidLines=@($reportLines -cmatch '^IDE PID: ')
+        if ($pidLines.Count -ne 1 -or $pidLines[0] -cnotmatch '^IDE PID: (\d+)$') {throw 'INCOMPLETE baseline PID'}
+        $dllLog=Get-Content -LiteralPath (Join-Path $tmp "$run/events/p0-$($Matches[1]).log")
+        if ($calls.Count -ne 45 -or (($dllLog -cmatch '^CALL ') -join "`n") -cne ($calls -join "`n")) {
+            throw 'INCOMPLETE baseline calls'
+        }
         foreach ($line in @('Lookup control attempt 1 failed','IDE total | resolutions=172 calls=45','FIRST CALL | CALL OCIEnvCreate',
             'IDE offline | envOK=3 attachRefused=3 ALT-00001 returned=3','IDE vs recorded | seen=173/173 different=0 extra=0',
             'ABSENT_BOTH OCIStmtGetNextResult | A=0/1 O=0/1 replay=NULL code=127',
@@ -90,6 +114,7 @@ foreach($case in 'session','baseline','compare','call','unknown','empty','stop')
             if (!$text.Contains($line)) {throw "Missing $line"}
         }
         if ($text -cmatch '(?m)^(?:PARTIAL|INCOMPLETE) ') {throw 'incomplete baseline'}
+        Write-Host "PASS synthetic baseline $run | fixture=178 observer=178 report=178 calls=45"
     }
     if ($case -eq 'stop' -and $text -notlike '*exit: 0x0000004A*FIRST CALL | CALL_STOP OCIPStreamFromXMLType*INCOMPLETE ALTORA*') {throw 'no stop marker'}
     if($case -eq 'compare') {
