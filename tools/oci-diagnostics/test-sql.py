@@ -62,8 +62,8 @@ def probe_peer(invoke):
         for body in (b'\x01PRIVATE_FIXTURE', b'\x01SYNTAX\x00PRIVATE_FIXTURE', b'\x02', None):
             with listener.accept()[0] as conn, conn.makefile('rb') as reader:
                 conn.settimeout(5)
-                assert reader.read(6) == b'\x02\0\0\0H\x01'
-                conn.sendall(b'\x02\0\0\0\0\x01')
+                assert reader.read(6) == b'\x02\0\0\0H\x02'
+                conn.sendall(b'\x02\0\0\0\0\x02')
                 n = int.from_bytes(reader.read(4), 'little')
                 assert 1 < n < 100 and reader.read(n).startswith(b'P')
                 if body:
