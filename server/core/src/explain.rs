@@ -39,7 +39,7 @@ pub struct PlanNode {
 impl Session {
     /// EXPLAIN одного SELECT или INSERT без привязки параметров и выполнения.
     pub fn explain(&self, sql: &str) -> Result<Vec<PlanNode>, Error> {
-        Ok(match parser::statement(self, sql)? {
+        Ok(match parser::statement(self, sql, false)? {
             StatementPlan::Insert(table, _) => {
                 let target = format!("{}.{}", table.schema, table.name);
                 let node = |operation| PlanNode {
@@ -49,7 +49,7 @@ impl Session {
                 };
                 vec![node(Operation::Values), node(Operation::Insert(target))]
             }
-            StatementPlan::Change(_) => return Err(Error("SYNTAX")),
+            StatementPlan::Change(_) | StatementPlan::Output(_) => return Err(Error("SYNTAX")),
             StatementPlan::Select(Plan::Builtin(statement)) => statement.physical().report(),
             StatementPlan::Select(Plan::Table(query)) => {
                 let count = self

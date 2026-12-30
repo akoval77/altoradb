@@ -37,7 +37,7 @@ output.disable();
 
 ### Синтетические блоки BEGIN
 
-`Session::prepare_output` разбирает блок целиком, включая пропускаемые ветви. План хранит владелец вызова и освобождает через `drop`. `OutputPlan::owner()` возвращает идентификатор сессии. Попытка выполнения в другой сессии даёт `NO_STATEMENT`. Подготовка не меняет буфер. Блоки не занимают мест в реестре SQL, не закрывают курсоры и работают с тем же состоянием пакета, что и `Session::dbms_output()`. Изменения буфера не входят в транзакции таблиц.
+`Session::prepare_output` разбирает блок целиком, включая пропускаемые ветви. План хранит владелец вызова и освобождает через `drop`. `OutputPlan::owner()` возвращает идентификатор сессии. Попытка выполнения в другой сессии даёт `NO_STATEMENT`. Подготовка не меняет буфер. Планы, полученные через `prepare_output`, не занимают мест в реестре SQL, не закрывают курсоры и работают с тем же состоянием пакета, что и `Session::dbms_output()`. Изменения буфера не входят в транзакции таблиц.
 
 ```rust
 use altora_core::{Database, Instance, OutputBind::{In, Out}, Value::{Number, Text, Null}};
@@ -75,3 +75,30 @@ assert_eq!(s.execute_output(&read, &[Out(4), Out(4)])?, [Number(1), Null]);
 Вместимость проверяется до извлечения строки. При `OUT_CAPACITY` и других ошибках исполнения нет частичного результата, состояние буфера сохраняется. Для составного блока ядро выполняет действия на временной копии ограниченного буфера и заменяет его только после последнего успешного действия.
 
 Действуют ограничения в 65 536 байт текста блока без NUL, 32 разных привязки, 32 уровня IF и 1 024 действия вместе с IF и обеими ветвями (`ACTION_LIMIT`). Длина строки ограничена 32 767 байтами UTF-8. Суммарный объём текста в PUT_LINE и GET_LINE за один запуск ограничен 2 МиБ (`OUTPUT_LIMIT`). Повторные обращения к одной привязке учитываются каждый раз. Формы DECLARE, присваивания, GET_LINES и другие процедуры в этом интерфейсе не поддержаны. Примеры служат для проверки ядра и не описывают фактические запросы IDE.
+
+### Блоки в общем реестре сессии
+
+`Session::prepare_with_output` выбирает разбор блока по первому токену BEGIN после комментариев. Для остальных операторов действуют правила `prepare_statement`. План блока получает `StatementKind::Output` и занимает одно из 16 общих мест вместе с SELECT и DML. Ошибка подготовки сохраняет ранее созданные планы и курсоры.
+
+```rust
+use altora_core::{Database, Instance, OutputBind::Out, StatementKind, Value::{Number, Text}};
+
+let instance = Instance::new(Database::new()?)?;
+let mut s = instance.open_session()?;
+let (write, _) = s.prepare_with_output("begin dbms_output.enable;
+    dbms_output.put_line('ёж'); end;")?;
+s.execute_output_prepared(write, &[])?;
+assert!(s.release_stmt(write));
+
+let (read, kind) = s.prepare_with_output("begin dbms_output.get_line(:line, :rc); end;")?;
+assert_eq!(kind, StatementKind::Output);
+assert_eq!(s.describe(read)?.params, ["LINE", "RC"]);
+assert_eq!(s.output_params(read)?.unwrap().len(), 2);
+assert_eq!(s.execute_output_prepared(read, &[Out(4), Out(4)])?, [Text("ёж".into()), Number(0)]);
+assert_eq!(s.current_cursor(read), None);
+# Ok::<(), altora_core::Error>(())
+```
+
+У блока `describe` возвращает ноль колонок и имена слотов. Метод `output_params` возвращает типы и направления в том же порядке. Блоку без параметров соответствует `Some(&[])`, обычному SQL соответствует `None`. Чужой или освобождённый идентификатор даёт `NO_STATEMENT`.
+
+Для блока нужен `execute_output_prepared`. Он принимает привязки и возвращает значения по правилам `execute_output`. Попытка передать ему SQL даёт `NOT_OUTPUT` и сохраняет открытый курсор. Для блока `execute_prepared` возвращает `NOT_SQL`, а `execute` и `analyze` возвращают `NOT_SELECT`. Вызов `release_stmt` освобождает план, сохраняя сообщения. COMMIT и ROLLBACK также сохраняют состояние DBMS_OUTPUT.

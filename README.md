@@ -10,6 +10,10 @@ AltoraDB — академический проект реляционной СУ
 
 Для проверки запусти `cargo test --locked --test client v4_` и `cargo test --locked --test client v5_` из `server/altorad`. Тесты запускают отдельный сервер на локальном порту. [Оценки плана и фактические счётчики SELECT](server/core/select-tables.md) доступны через Rust API ядра. Поддержку таблиц в SQL Window ещё предстоит проверить после подключения OCI к v4.
 
+## DBMS_OUTPUT через TCP
+
+В [протоколе v6](server/altorad/README.md) можно выполнить [ограниченный блок BEGIN … END](server/core/dbms-output.md) с `IF` и вызовами `ENABLE`, `DISABLE`, `PUT_LINE`, `GET_LINE`. Сервер связывает входные и выходные параметры по имени и сохраняет очередь между операторами одной сессии. Для проверки запусти `cargo test --locked --test client v6_` из `server/altorad`. Поддержку служебных блоков PL/SQL Developer ещё предстоит проверить в IDE.
+
 ## OCI 0.13.1 · получение метаданных SELECT без исполнения
 
 [Клиент OCI x86](tools/oci-diagnostics/SQL.md) передаёт запрос процессу [altorad](server/altorad/README.md) через TCP на 127.0.0.1. [Ядро Rust](server/core/README.md) вычисляет числа и строковые проекции, читает встроенное представление версии и возвращает строки порциями. Профиль ALTORA локальный, без аутентификации и шифрования. Используй только синтетические данные. В этом профиле OCI пока недоступны управление транзакциями и исполнение PL/SQL.

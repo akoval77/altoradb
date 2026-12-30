@@ -10,7 +10,7 @@ const WAIT: Duration = Duration::from_secs(5);
 #[test]
 fn overflow_includes_status_and_request_id_and_closes_only_that_cursor() {
     let instance = Instance::new(Database::new().unwrap()).unwrap();
-    for version in [V1, V2, V3, V4, V5] {
+    for version in [V1, V2, V3, V4, V5, V6] {
         let mut connection = Connection::new(instance.open_session().unwrap());
         connection.version = version;
         let plan = connection.session.prepare("select 1 from dual").unwrap();
@@ -75,7 +75,7 @@ fn cancel(
 
 #[test]
 fn busy_handler_sees_matching_cancel_and_disconnect() {
-    for version in [V3, V4, V5] {
+    for version in [V3, V4, V5, V6] {
         check_cancel(version);
     }
 }
@@ -124,7 +124,9 @@ fn check_cancel(version: u8) {
     local
         .execute_ddl("create table cancelled (n number)")
         .unwrap();
-    let sql = if version >= V4 {
+    let sql = if version == V6 {
+        "begin dbms_output.enable; end;"
+    } else if version >= V4 {
         "insert into cancelled values (1)"
     } else {
         "select 1 from dual"
@@ -437,4 +439,79 @@ fn v5_lost_commit_reply_does_not_undo_publication() {
     assert!(worker.join().unwrap().is_err());
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
     assert_eq!(peer.row_snapshot(&table).unwrap().scan().count(), 2);
+}
+
+#[test]
+fn v6_response_budget_includes_header_tags_and_text_lengths() {
+    use altora_core::{BindDirection, OutputParam};
+    let params: Vec<_> = (0..32)
+        .map(|i| OutputParam {
+            name: format!("P{i}"),
+            direction: BindDirection::Out,
+            column_type: ColumnType::Varchar2(32_767),
+        })
+        .collect();
+    let mut args = 32u32.to_le_bytes().to_vec();
+    for _ in &params {
+        args.push(2);
+        args.extend_from_slice(&u32::MAX.to_le_bytes());
+    }
+    // 32 текста по 32767 байт помещаются без заголовков, с заголовками уже нет.
+    assert_eq!(output::decode(&params, &args, 9).unwrap_err(), "FRAME_SIZE");
+    let last = args.len() - 4;
+    let exact = MAX_FRAME - (9 + 1 + 4 + 32 * 5 + 31 * 32_767);
+    args[last..].copy_from_slice(&(exact as u32).to_le_bytes());
+    assert_eq!(output::decode(&params, &args, 9).unwrap().len(), 32);
+    assert_eq!(
+        output::decode(&params, &args, 10).unwrap_err(),
+        "FRAME_SIZE"
+    );
+    assert_eq!(
+        output::decode(&params, &args, usize::MAX).unwrap_err(),
+        "FRAME_SIZE"
+    );
+}
+
+#[test]
+fn v6_get_line_validates_before_read_and_obeys_cancel() {
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut conn = Connection::new(instance.open_session().unwrap());
+    conn.handle(b'H', &[V6], &mut vec![0], 1, || Ok(()))
+        .unwrap();
+    let (id, _) = conn
+        .session
+        .prepare_with_output("begin dbms_output.get_line(:s,:n); end;")
+        .unwrap();
+    conn.session.dbms_output().enable();
+    conn.session.dbms_output().put_line("ok").unwrap();
+
+    let mut args = id.number().to_le_bytes().to_vec();
+    args.extend_from_slice(&2u32.to_le_bytes());
+    for size in [2u32, 4] {
+        args.push(2);
+        args.extend_from_slice(&size.to_le_bytes());
+    }
+    for end in 8..args.len() {
+        assert_eq!(
+            conn.handle(b'E', &args[..end], &mut vec![0; 9], 1, || panic!()),
+            Err("BAD_REQUEST")
+        );
+    }
+    let total = 1 + 4 + (1 + 4 + 2) + (1 + 8);
+    let mut reply = vec![0; MAX_FRAME - total + 1];
+    assert_eq!(
+        conn.handle(b'E', &args, &mut reply, 1, || panic!()),
+        Err("FRAME_SIZE")
+    );
+    reply.pop();
+    assert_eq!(
+        conn.handle(b'E', &args, &mut reply, 1, || Err("CANCELLED")),
+        Err("CANCELLED")
+    );
+    conn.handle(b'E', &args, &mut reply, 1, || Ok(())).unwrap();
+    assert_eq!(reply.len(), MAX_FRAME);
+    assert_eq!(
+        &reply[MAX_FRAME - total..],
+        b"\x03\x02\0\0\0\x02\x02\0\0\0ok\x01\0\0\0\0\0\0\0\0"
+    );
 }

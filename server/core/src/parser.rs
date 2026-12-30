@@ -117,11 +117,20 @@ pub(crate) enum StatementPlan {
     Select(crate::select::Plan),
     Insert(std::sync::Arc<crate::Table>, insert::Insert),
     Change(dml::DmlPlan),
+    Output(std::sync::Arc<output::OutputPlan>),
 }
 
-pub(crate) fn statement(session: &crate::Session, sql: &str) -> Result<StatementPlan, Error> {
+pub(crate) fn statement(
+    session: &crate::Session,
+    sql: &str,
+    allow_output: bool,
+) -> Result<StatementPlan, Error> {
     let p = parser(sql)?;
-    if p.at(Token::Word("SELECT")) {
+    if allow_output && p.at(Token::Word("BEGIN")) {
+        Ok(StatementPlan::Output(std::sync::Arc::new(
+            session.prepare_output(sql)?,
+        )))
+    } else if p.at(Token::Word("SELECT")) {
         select::prepare(session, sql).map(StatementPlan::Select)
     } else if p.at(Token::Word("INSERT")) {
         let insert = insert::parse_values(sql)?;

@@ -35,6 +35,7 @@ pub enum OutputBind {
 #[derive(Debug)]
 pub struct OutputPlan {
     owner: SessionId,
+    pub(crate) names: Vec<String>,
     params: Vec<OutputParam>,
     actions: Vec<Action>,
 }
@@ -90,6 +91,7 @@ impl Session {
         block.p.expect(Token::End)?;
         Ok(OutputPlan {
             owner: self.id(),
+            names: block.p.params,
             params: block.params,
             actions,
         })
