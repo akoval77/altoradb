@@ -1,9 +1,13 @@
-use altora_core::{Cursor, Statement};
+use altora_core::{ColumnType, Statement, TypedCursor, Value};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-const VERSION: u8 = 1;
+const V1: u8 = 1;
+const V2: u8 = 2;
+const CELL_NULL: u8 = 0;
+const CELL_NUMBER: u8 = 1;
+const CELL_TEXT: u8 = 2;
 const MAX_FRAME: usize = 1 << 20;
 const MAX_BINDS: usize = 32;
 
@@ -43,9 +47,9 @@ pub fn serve(mut stream: TcpStream) -> io::Result<()> {
 
 #[derive(Default)]
 struct Session {
-    ready: bool,
+    version: u8,
     statement: Option<Statement>,
-    cursor: Option<Cursor>,
+    cursor: Option<TypedCursor>,
 }
 
 impl Session {
@@ -53,13 +57,13 @@ impl Session {
         let (&op, payload) = request.split_first().ok_or("BAD_REQUEST")?;
         let mut reply = vec![0];
         match op {
-            b'H' if self.ready => return Err("ALREADY_OPEN"),
-            b'H' if payload == [VERSION] => {
-                self.ready = true;
-                reply.push(VERSION);
+            b'H' if self.version != 0 => return Err("ALREADY_OPEN"),
+            b'H' if matches!(payload, [V1 | V2]) => {
+                self.version = payload[0];
+                reply.push(self.version);
             }
             b'H' => return Err("BAD_VERSION"),
-            _ if !self.ready => return Err("HANDSHAKE_REQUIRED"),
+            _ if self.version == 0 => return Err("HANDSHAKE_REQUIRED"),
             b'P' => {
                 self.cursor = None;
                 self.statement = None;
@@ -67,13 +71,25 @@ impl Session {
                 let statement = altora_core::prepare(sql).map_err(|e| e.code())?;
                 names(&mut reply, statement.columns());
                 names(&mut reply, statement.params());
+                for ty in statement.column_types() {
+                    let width = match ty {
+                        ColumnType::Number => 0,
+                        ColumnType::Varchar2(_) if self.version == V1 => {
+                            return Err("TYPE_MISMATCH")
+                        }
+                        ColumnType::Varchar2(n) => *n as u32,
+                    };
+                    if self.version == V2 {
+                        reply.extend_from_slice(&width.to_le_bytes());
+                    }
+                }
                 self.statement = Some(statement);
             }
             b'E' => {
                 self.cursor = None;
                 let statement = self.statement.as_ref().ok_or("NO_STATEMENT")?;
                 let values = binds(payload)?;
-                self.cursor = Some(statement.execute(&values).map_err(|e| e.code())?);
+                self.cursor = Some(statement.execute_typed(&values).map_err(|e| e.code())?);
             }
             b'F' => {
                 let cursor = self.cursor.as_mut().ok_or("NO_CURSOR")?;
@@ -81,7 +97,26 @@ impl Session {
                 let rows = cursor.fetch(limit as usize).map_err(|e| e.code())?;
                 reply.extend_from_slice(&(rows.len() as u32).to_le_bytes());
                 for value in rows.into_iter().flatten() {
-                    reply.extend_from_slice(&value.to_le_bytes());
+                    match value {
+                        Value::Number(n) => {
+                            if self.version == V2 {
+                                reply.push(CELL_NUMBER);
+                            }
+                            reply.extend_from_slice(&n.to_le_bytes());
+                        }
+                        Value::Text(text) => {
+                            reply.push(CELL_TEXT);
+                            reply.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                            reply.extend_from_slice(text.as_bytes());
+                        }
+                        Value::Null => reply.push(CELL_NULL),
+                    }
+                    // A future data source might exceed the current SQL literal limits.
+                    // Never publish a partial frame or continue after discarded rows.
+                    if reply.len() > MAX_FRAME {
+                        self.cursor = None;
+                        return Err("FRAME_SIZE");
+                    }
                 }
             }
             b'C' if payload.is_empty() => {}

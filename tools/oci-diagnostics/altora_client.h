@@ -5,7 +5,14 @@ typedef struct AltoraClient AltoraClient;
 typedef struct {
     uint32_t ncols, nparams;
     char columns[32][31], params[32][31];
+    uint32_t column_bytes[32]; // 0 for NUMBER, otherwise max VARCHAR2 bytes in UTF-8
 } AltoraMeta;
+typedef struct {
+    int64_t number;
+    const unsigned char *text; // UTF-8 without terminator, valid until next fetch or close
+    uint32_t bytes;
+    int is_null;
+} AltoraCell;
 // Nonzero port only for an explicit valid decimal ALTORA_OCI_TEST_PORT.
 uint16_t altora_port(void);
 // Stable numeric identifiers shared by the DLL trace and its reader.
@@ -21,12 +28,17 @@ typedef enum {
     AR_DIVISION_BY_ZERO=33, AR_FRACTIONAL_RESULT=34, AR_INVALID_PLAN=35, AR_BIND_COUNT=36,
     AR_FETCH_LIMIT=37, AR_FRAME_SIZE=38, AR_BAD_REQUEST=39, AR_ALREADY_OPEN=40,
     AR_BAD_VERSION=41, AR_HANDSHAKE_REQUIRED=42, AR_BAD_ENCODING=43, AR_NO_STATEMENT=44,
-    AR_NO_CURSOR=45, AR_UNKNOWN_OPCODE=46
+    AR_NO_CURSOR=45, AR_UNKNOWN_OPCODE=46, AR_TYPE_MISMATCH=47, AR_STRING_LENGTH=48
 } AltoraReason;
 const char *altora_reason(AltoraReason reason);
 // Return AR_OK on success. Only prepare creates a client.
+// The legacy prepare function accepts only numeric results.
+AltoraReason altora_prepare_typed(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_prepare(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_execute(AltoraClient *client,const int64_t *values,uint32_t count);
+// Caller supplies space for limit * ncols cells, in row-major order.
+AltoraReason altora_fetch_cells(AltoraClient *client,uint32_t limit,AltoraCell *rows,uint32_t *received);
+// Numeric statements only.
 AltoraReason altora_fetch(AltoraClient *client,uint32_t limit,int64_t *rows,uint32_t *received);
 void altora_close(AltoraClient *client);
 #endif

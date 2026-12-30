@@ -1,4 +1,4 @@
-//! Клиент протокола v1. Все проверки идут через TCP и отдельный процесс altorad.
+//! Клиент протокола v1 и v2. Все проверки идут через TCP и отдельный процесс altorad.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -204,7 +204,7 @@ fn protocol_errors_are_recoverable_inside_valid_frames() {
     let server = Server::start();
     let mut c = server.connect();
     assert_eq!(c.prepare(SQL), b"\x01HANDSHAKE_REQUIRED");
-    assert_eq!(c.call(b"H\x02"), b"\x01BAD_VERSION");
+    assert_eq!(c.call(b"H\x03"), b"\x01BAD_VERSION");
     assert_eq!(c.call(b"H\x01\0"), b"\x01BAD_VERSION");
     assert_eq!(c.call(b"H\x01"), [0, 1]);
     assert_eq!(c.call(b"H\x01"), b"\x01ALREADY_OPEN");
@@ -329,5 +329,78 @@ fn dual_service_queries_and_prepare_recovery() {
         assert_eq!(c.call(fetch), one);
         assert_eq!(c.call(fetch), b"\0\0\0\0\0");
     }
+    c.close();
+}
+
+#[test]
+fn v1_rejects_text_at_prepare_and_can_recover() {
+    let server = Server::start();
+    let mut c = server.session();
+    assert_eq!(c.prepare(SQL)[0], 0);
+    assert_eq!(c.execute(&[1]), [0]);
+    assert_eq!(c.prepare("select 1, '' from dual"), b"\x01TYPE_MISMATCH");
+    assert_eq!(c.call(b"F\x01\0\0\0"), b"\x01NO_CURSOR");
+    assert_eq!(c.execute(&[1]), b"\x01NO_STATEMENT");
+    assert_eq!(c.prepare(SQL)[0], 0);
+    assert_eq!(c.execute(&[7]), [0]);
+    c.fetch(1, &[[1, 17]]);
+    c.close();
+}
+
+#[test]
+fn v2_mixed_rows_utf8_null_and_reexecute() {
+    let server = Server::start();
+    let mut c = server.connect();
+    assert_eq!(c.call(b"H\x02"), [0, 2]);
+    assert_eq!(c.call(b"H\x01"), b"\x01ALREADY_OPEN");
+    let sql = "select :v as n, '' as s from dual union all select 2, 'Я''🌍' from dual";
+    assert_eq!(
+        c.prepare(sql),
+        b"\0\x02\0\0\0\x01N\x01S\x01\0\0\0\x01V\0\0\0\0\x07\0\0\0"
+    );
+    assert_eq!(c.execute(&[]), b"\x01BIND_COUNT");
+    for n in [i64::MIN, i64::MAX] {
+        assert_eq!(c.execute(&[n]), [0]);
+        assert_eq!(c.call(b"F\0\0\0\0"), b"\x01FETCH_LIMIT");
+        assert_eq!(c.call(b"F\x01"), b"\x01BAD_REQUEST");
+        let mut first = b"\0\x01\0\0\0\x01".to_vec();
+        first.extend_from_slice(&n.to_le_bytes());
+        first.push(0);
+        assert_eq!(c.call(b"F\x01\0\0\0"), first);
+        let mut second = b"\0\x01\0\0\0\x01\x02\0\0\0\0\0\0\0\x02\x07\0\0\0".to_vec();
+        second.extend_from_slice("Я'🌍".as_bytes());
+        assert_eq!(c.call(b"F\x02\0\0\0"), second);
+        assert_eq!(c.call(b"F\x01\0\0\0"), b"\0\0\0\0\0");
+    }
+    assert_eq!(
+        c.prepare("select 'a' from dual union all select 3 from dual"),
+        b"\x01TYPE_MISMATCH"
+    );
+    assert_eq!(c.execute(&[1]), b"\x01NO_STATEMENT");
+    c.close();
+}
+
+#[test]
+fn v2_text_boundaries() {
+    let server = Server::start();
+    let mut c = server.connect();
+    assert_eq!(c.call(b"H\x02"), [0, 2]);
+    let text = "ю".repeat(2000);
+    assert_eq!(
+        c.prepare(&format!("select '{text}!' from dual")),
+        b"\x01STRING_LENGTH"
+    );
+    assert_eq!(
+        c.call(b"Pselect '\xed\xa0\x80' from dual"),
+        b"\x01BAD_ENCODING"
+    );
+    assert_eq!(
+        c.prepare(&format!("select '{text}' as s from dual")),
+        b"\0\x01\0\0\0\x01S\0\0\0\0\xa0\x0f\0\0"
+    );
+    assert_eq!(c.execute(&[]), [0]);
+    let mut expected = b"\0\x01\0\0\0\x02\xa0\x0f\0\0".to_vec();
+    expected.extend_from_slice(text.as_bytes());
+    assert_eq!(c.call(b"F\0\x04\0\0"), expected);
     c.close();
 }
