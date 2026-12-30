@@ -62,6 +62,10 @@ fn empty(lower: Bound<&Value>, upper: Bound<&Value>) -> bool {
 }
 
 impl Rows {
+    pub(crate) fn secondary_column(&self) -> Option<usize> {
+        self.secondary.as_ref().map(|index| index.column)
+    }
+
     // Вызывается под блокировкой каталога. Закрепляем только совпадения.
     pub(crate) fn pin_range(
         &self,

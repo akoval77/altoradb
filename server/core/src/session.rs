@@ -2,8 +2,8 @@
 use crate::{
     parser::{self, StatementPlan},
     select::{Plan, TableCursor},
-    storage, Checkpoint, ColumnType, DbmsOutput, Error, Execution, OutputBind, OutputParam,
-    PrincipalId, Privilege, SchemaId, TypedCursor, Value, TYPE_MISMATCH,
+    storage, AccessPath, Checkpoint, ColumnType, DbmsOutput, Error, Execution, OutputBind,
+    OutputParam, PrincipalId, Privilege, SchemaId, TypedCursor, Value, TYPE_MISMATCH,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -555,7 +555,7 @@ impl Session {
                         _ => Err(TYPE_MISMATCH),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                self.run_select(index, &numbers, false, execution)
+                self.run_select(index, &numbers, None, execution)
                     .map(|(cursor, _)| Outcome::Cursor(cursor))
             }
             StatementPlan::Insert(table, insert) => {
@@ -588,7 +588,7 @@ impl Session {
     ) -> Result<CursorId, Error> {
         let index = self.begin_execute(id)?;
         execution.check(Checkpoint::Begin)?;
-        self.run_select(index, values, false, execution)
+        self.run_select(index, values, None, execution)
             .map(|(cursor, _)| cursor)
     }
 
@@ -598,8 +598,19 @@ impl Session {
         id: StatementId,
         values: &[i64],
     ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
+        self.analyze_with_access(id, values, AccessPath::Auto)
+    }
+
+    /// Задаёт способ чтения для одного запуска без изменения подготовленного плана.
+    pub fn analyze_with_access(
+        &mut self,
+        id: StatementId,
+        values: &[i64],
+        access: AccessPath,
+    ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
         let index = self.begin_execute(id)?;
-        self.run_select(index, values, true, &Execution::default())
+        access.check(&self.prepared[index].plan)?;
+        self.run_select(index, values, Some(access), &Execution::default())
     }
 
     fn begin_execute(&mut self, id: StatementId) -> Result<usize, Error> {
@@ -616,7 +627,7 @@ impl Session {
         &mut self,
         index: usize,
         values: &[i64],
-        analyze: bool,
+        analyze: Option<AccessPath>,
         execution: &Execution<'_>,
     ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
         let used: usize = self
@@ -634,18 +645,17 @@ impl Session {
             Plan::Builtin(statement) => {
                 let mut plan = statement.physical();
                 let cursor = plan.execute(values, execution)?;
-                if analyze {
+                if analyze.is_some() {
                     report = plan.report();
                 }
                 let bytes = result_bytes(&cursor);
                 (ResultCursor::Builtin(cursor), bytes)
             }
             Plan::Table(query) => {
-                let snapshot = self.row_snapshot_with(&query.table, execution)?;
-                let rhs = query.bind(values)?;
-                let mut plan = query.physical(snapshot.scan().len());
+                let (mut plan, snapshot, rhs) =
+                    query.read(self, values, analyze.unwrap_or(AccessPath::Auto), execution)?;
                 let (cursor, bytes) = plan.execute(snapshot, rhs, remaining, execution)?;
-                if analyze {
+                if analyze.is_some() {
                     report = plan.report();
                 }
                 (ResultCursor::Table(cursor), bytes)
@@ -836,26 +846,24 @@ mod tests {
             s.execute_insert("insert into t values (:n)", &[Number(i)])
                 .unwrap();
         }
-        let execute = |n, budget| {
-            let snapshot = s.row_snapshot(&plan.table).unwrap();
-            plan.physical(5000).execute(
-                snapshot,
-                plan.bind(&[n]).unwrap(),
-                budget,
-                &Execution::default(),
-            )
-        };
-        let (mut empty, reserved) = execute(-1, 0).unwrap();
-        assert_eq!(reserved, 0);
-        assert!(empty.fetch(1).unwrap().is_empty());
-        let bytes = size_of::<Vec<Value>>() + size_of::<Value>();
-        let (mut one, reserved) = execute(4999, bytes).unwrap();
-        assert_eq!(reserved, bytes);
-        assert_eq!(one.fetch(1).unwrap(), [[Number(4999)]]);
-        assert_eq!(
-            execute(4999, bytes - 1).err().unwrap().code(),
-            "RESULT_LIMIT"
-        );
+        for access in [AccessPath::TableScan, AccessPath::IndexRange] {
+            let execute = |n, budget| {
+                let execution = Execution::default();
+                let (mut physical, snapshot, rhs) = plan.read(&s, &[n], access, &execution)?;
+                physical.execute(snapshot, rhs, budget, &execution)
+            };
+            let (mut empty, reserved) = execute(-1, 0).unwrap();
+            assert_eq!(reserved, 0);
+            assert!(empty.fetch(1).unwrap().is_empty());
+            let bytes = size_of::<Vec<Value>>() + size_of::<Value>();
+            let (mut one, reserved) = execute(4999, bytes).unwrap();
+            assert_eq!(reserved, bytes);
+            assert_eq!(one.fetch(1).unwrap(), [[Number(4999)]]);
+            assert_eq!(
+                execute(4999, bytes - 1).err().unwrap().code(),
+                "RESULT_LIMIT"
+            );
+        }
     }
 
     #[test]

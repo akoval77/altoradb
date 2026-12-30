@@ -6,10 +6,28 @@ use crate::{
     Checkpoint, Error, Execution, Session,
 };
 
+/// Способ чтения таблицы на один вызов EXPLAIN или анализа SELECT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessPath {
+    Auto,
+    TableScan,
+    IndexRange,
+}
+
+impl AccessPath {
+    pub(crate) fn check(self, plan: &StatementPlan) -> Result<(), Error> {
+        if self != Self::Auto && !matches!(plan, StatementPlan::Select(Plan::Table(_))) {
+            return Err(Error("NO_TABLE_ACCESS"));
+        }
+        Ok(())
+    }
+}
+
 /// Операция физического плана. Имя таблицы включает схему.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Operation {
     TableScan(String),
+    IndexRange { table: String, column: String },
     BuiltinScan(&'static str),
     MetadataCount(&'static str),
     Filter,
@@ -40,7 +58,18 @@ pub struct PlanNode {
 impl Session {
     /// EXPLAIN одного SELECT или INSERT без привязки параметров и выполнения.
     pub fn explain(&self, sql: &str) -> Result<Vec<PlanNode>, Error> {
-        Ok(match parser::statement(self, sql, false)? {
+        self.explain_with_access(sql, AccessPath::Auto)
+    }
+
+    /// Выбор способа чтения для сравнения планов одного табличного SELECT.
+    pub fn explain_with_access(
+        &self,
+        sql: &str,
+        access: AccessPath,
+    ) -> Result<Vec<PlanNode>, Error> {
+        let plan = parser::statement(self, sql, false)?;
+        access.check(&plan)?;
+        Ok(match plan {
             StatementPlan::Insert(table, _) => {
                 let target = format!("{}.{}", table.schema, table.name);
                 let node = |operation| PlanNode {
@@ -52,12 +81,12 @@ impl Session {
             }
             StatementPlan::Change(_) | StatementPlan::Output(_) => return Err(Error("SYNTAX")),
             StatementPlan::Select(Plan::Builtin(statement)) => statement.physical().report(),
-            StatementPlan::Select(Plan::Table(query)) => {
-                let count = self
-                    .tables()
-                    .read_rows(self, &query.table, |_, rows, _| Ok(rows.len()))?;
-                query.physical(count).report()
-            }
+            StatementPlan::Select(Plan::Table(query)) => self
+                .tables()
+                .read_rows(self, &query.table, |_, rows, _| {
+                    query.physical(rows, access)
+                })?
+                .report(),
         })
     }
 }
@@ -103,44 +132,55 @@ impl Node<&crate::Order> {
         let order = self.op;
         let counters = self.start();
         counters.reads += rows.len();
-        for chunk in rows.chunks_mut(BATCH) {
-            execution.check(Checkpoint::Sort)?;
-            chunk.sort_by(|a, b| order.compare(a.as_ref(), b.as_ref()));
-        }
-
-        // Слияние перемещает строки без копирования значений. При равенстве
-        // выбираем левую часть, сохраняя порядок сканирования или UNION ALL.
-        let mut width = BATCH;
-        let mut merged = Vec::new();
-        let mut left = Vec::new();
-        while width < rows.len() {
-            merged.reserve(rows.len());
-            {
-                let mut input = rows.drain(..);
-                while !input.as_slice().is_empty() {
-                    left.extend(input.by_ref().take(width));
-                    let mut a = left.drain(..).peekable();
-                    let mut b = input.by_ref().take(width).peekable();
-                    loop {
-                        let next = match (a.peek(), b.peek()) {
-                            (Some(x), Some(y)) if order.compare(x.as_ref(), y.as_ref()).is_gt() => {
-                                b.next()
-                            }
-                            (Some(_), _) => a.next(),
-                            _ => b.next(),
-                        };
-                        let Some(row) = next else { break };
-                        merged.push(row);
-                        if merged.len() % BATCH == 0 {
-                            execution.check(Checkpoint::Merge)?;
-                        }
-                    }
-                }
-            }
-            std::mem::swap(rows, &mut merged);
-            width *= 2;
-        }
+        sort_by(rows, execution, |a, b| {
+            order.compare(a.as_ref(), b.as_ref())
+        })?;
         counters.rows += rows.len();
         Ok(())
     }
+}
+
+// Ограничиваем интервалы между проверками отмены и при восстановлении
+// порядка номеров строк после чтения диапазона, и при ORDER BY.
+pub(crate) fn sort_by<T>(
+    rows: &mut Vec<T>,
+    execution: &Execution<'_>,
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Result<(), Error> {
+    for chunk in rows.chunks_mut(BATCH) {
+        execution.check(Checkpoint::Sort)?;
+        chunk.sort_by(&compare);
+    }
+
+    // Слияние перемещает строки без копирования значений. При равенстве
+    // выбираем левую часть, сохраняя порядок сканирования или UNION ALL.
+    let mut width = BATCH;
+    let mut merged = Vec::new();
+    let mut left = Vec::new();
+    while width < rows.len() {
+        merged.reserve(rows.len());
+        {
+            let mut input = rows.drain(..);
+            while !input.as_slice().is_empty() {
+                left.extend(input.by_ref().take(width));
+                let mut a = left.drain(..).peekable();
+                let mut b = input.by_ref().take(width).peekable();
+                loop {
+                    let next = match (a.peek(), b.peek()) {
+                        (Some(x), Some(y)) if compare(x, y).is_gt() => b.next(),
+                        (Some(_), _) => a.next(),
+                        _ => b.next(),
+                    };
+                    let Some(row) = next else { break };
+                    merged.push(row);
+                    if merged.len() % BATCH == 0 {
+                        execution.check(Checkpoint::Merge)?;
+                    }
+                }
+            }
+        }
+        std::mem::swap(rows, &mut merged);
+        width *= 2;
+    }
+    Ok(())
 }

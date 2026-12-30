@@ -77,6 +77,10 @@ impl RowSnapshot {
         Ok(Self { view, rows })
     }
 
+    pub(crate) fn restore_order(&mut self, execution: &Execution<'_>) -> Result<(), Error> {
+        crate::explain::sort_by(&mut self.rows, execution, |a, b| a.id.1.cmp(&b.id.1))
+    }
+
     /// Каждое сканирование начинает обход снимка заново.
     pub fn scan(&self) -> impl ExactSizeIterator<Item = &[Value]> + '_ {
         self.rows.iter().map(AsRef::as_ref)
@@ -123,17 +127,20 @@ impl Session {
 
     /// Получает все строки на момент чтения, включая свои незафиксированные изменения.
     pub fn row_snapshot(&self, table: &Table) -> Result<RowSnapshot, Error> {
-        self.row_snapshot_with(table, &Execution::default())
+        self.tables().read_rows(self, table, |current, rows, view| {
+            rows.pin_all(current.id, view, &Execution::default())
+        })
     }
+}
 
-    pub(crate) fn row_snapshot_with(
+impl Rows {
+    pub(crate) fn pin_all(
         &self,
-        table: &Table,
+        table: TableId,
+        view: ReadView,
         execution: &Execution<'_>,
     ) -> Result<RowSnapshot, Error> {
-        self.tables().read_rows(self, table, |current, rows, view| {
-            RowSnapshot::pin(current.id, view, rows.by_id.iter().map(Ok), execution)
-        })
+        RowSnapshot::pin(table, view, self.by_id.iter().map(Ok), execution)
     }
 }
 
@@ -790,7 +797,7 @@ mod tests {
         use crate::{parser, select::Plan};
         use std::sync::Barrier;
 
-        let (mut a, mut b, t, _) = sessions();
+        let (mut a, mut b, _, _) = sessions();
         a.execute_insert("insert into t values (2,20)", &[])
             .unwrap();
         a.commit().unwrap();
@@ -801,23 +808,25 @@ mod tests {
             panic!()
         };
         let prepared = b.prepare(sql).unwrap();
-        let rhs = query.bind(&[10]).unwrap();
         let gate = Barrier::new(2);
-        let snapshot = std::thread::scope(|scope| {
+        let snapshots = std::thread::scope(|scope| {
             scope.spawn(|| {
                 gate.wait();
                 a.commit().unwrap();
             });
-            let snapshot = b.row_snapshot(&t).unwrap();
+            let snapshots = [crate::AccessPath::TableScan, crate::AccessPath::IndexRange]
+                .map(|access| query.read(&b, &[10], access, &Execution::default()));
             gate.wait();
-            snapshot
+            snapshots
         });
-        // Фиксация завершена до отбора и сортировки прежнего снимка.
-        let mut plan = query.physical(snapshot.scan().len());
-        let (mut old, _) = plan
-            .execute(snapshot, rhs, 1024, &Execution::default())
-            .unwrap();
-        assert_eq!(old.fetch(2).unwrap(), [[Number(20)], [Number(10)]]);
+        // Фиксация завершена до отбора и сортировки прежних снимков.
+        for read in snapshots {
+            let (mut plan, snapshot, rhs) = read.unwrap();
+            let (mut old, _) = plan
+                .execute(snapshot, rhs, 1024, &Execution::default())
+                .unwrap();
+            assert_eq!(old.fetch(2).unwrap(), [[Number(20)], [Number(10)]]);
+        }
         let fresh = b.execute(prepared, &[10]).unwrap();
         assert_eq!(b.fetch(fresh, 2).unwrap(), [[Number(99)], [Number(99)]]);
     }
