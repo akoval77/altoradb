@@ -1,6 +1,6 @@
 //! Выдачи в каталоге конкретной базы. Владелец определяется схемой,
 //! его полномочия не зависят от выданных разрешений.
-use super::{ddl, Catalog, PrincipalId, Table, UNAVAILABLE};
+use super::{ddl, publication::Metadata, Catalog, PrincipalId, Table, UNAVAILABLE};
 use crate::{Error, Session};
 use std::collections::HashMap;
 
@@ -30,6 +30,15 @@ impl Table {
 pub(super) struct Privileges(HashMap<(ObjectId, PrincipalId), u8>);
 
 impl Privileges {
+    pub(super) fn install(&mut self, change: SetPrivileges) {
+        let key = (change.object, change.principal);
+        if change.mask == 0 {
+            self.0.remove(&key);
+        } else {
+            self.0.insert(key, change.mask);
+        }
+    }
+
     pub(super) fn remove_table(&mut self, table: &Table) {
         self.0.retain(|&(object, _), _| object != table.object_id());
     }
@@ -43,7 +52,7 @@ impl Privileges {
 }
 
 // Для журнала нужен итоговый набор, включая ноль при полном отзыве.
-struct SetPrivileges {
+pub(super) struct SetPrivileges {
     object: ObjectId,
     principal: PrincipalId,
     mask: u8,
@@ -69,13 +78,10 @@ impl Catalog {
     }
 
     fn set_privileges(&mut self, change: SetPrivileges) -> Result<(), Error> {
-        let publication = self.prepare_publication(None)?;
-        let key = (change.object, change.principal);
-        if change.mask == 0 {
-            self.privileges.0.remove(&key);
-        } else {
-            self.privileges.0.insert(key, change.mask);
+        if change.mask != 0 {
+            self.privileges.0.reserve(1);
         }
+        let publication = self.prepare_metadata(Metadata::Privileges(change))?;
         self.publish(publication);
         Ok(())
     }
@@ -165,8 +171,8 @@ mod tests {
             let catalog = c.tables().0.read().unwrap();
             (
                 catalog.last_tx,
-                catalog.published,
-                catalog.version,
+                catalog.position.seq,
+                catalog.position.schema_version,
                 catalog.privileges.0.len(),
             )
         };
@@ -205,7 +211,7 @@ mod tests {
         owner.execute_ddl("create table t (n number)").unwrap();
         let t = owner.table("t").unwrap();
         owner.grant(&t, "a", &[Select]).unwrap();
-        owner.tables().0.write().unwrap().published = u64::MAX;
+        owner.tables().0.write().unwrap().position.seq = u64::MAX;
         let failure = Err(Error("ID_EXHAUSTED"));
         assert_eq!(owner.grant(&t, "a", &[Update, Metadata]), failure);
         assert_eq!(owner.revoke(&t, "a", &[Select]), failure);

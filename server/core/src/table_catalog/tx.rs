@@ -1,6 +1,7 @@
 //! Состояние одной базы под блокировкой каталога. Владение записью
 //! переживает запрос, сама блокировка — только исполнение оператора.
 use super::locks::{Decision, Resource, Wait};
+use super::publication::Publication;
 use super::{Catalog, Name, Rows, Table, TableId, NO_TABLE, UNAVAILABLE};
 use crate::parser::tx::{self, Command};
 use crate::rows::{Changes, Delta, Stamp, Undo};
@@ -56,12 +57,7 @@ struct Entry {
     resources: Vec<Resource>,
 }
 
-pub(super) struct Publication {
-    tx: u64,
-    seq: u64,
-}
-
-fn next(n: u64) -> Result<u64, Error> {
+pub(super) fn next(n: u64) -> Result<u64, Error> {
     n.checked_add(1).ok_or(Error("ID_EXHAUSTED"))
 }
 
@@ -73,7 +69,7 @@ impl Catalog {
     ) -> Result<(Cow<'_, Rows>, ReadView), Error> {
         let active = self.active.get(&session);
         let view = ReadView {
-            published: self.published,
+            published: self.position.seq,
             own: active.map(|tx| (tx.id, tx.change)),
         };
         let committed = &self.rows.get(&table).ok_or(UNAVAILABLE)?.committed;
@@ -98,25 +94,23 @@ impl Catalog {
         })
     }
 
-    // Для DDL и Auto нужна отдельная транзакция на каждый оператор.
-    pub(super) fn prepare_publication(
+    pub(super) fn prepare_auto(
         &self,
-        active: Option<&Transaction>,
+        table: &Table,
+        changes: Changes,
+        next_row: usize,
     ) -> Result<Publication, Error> {
-        let tx = match active {
-            Some(tx) => tx.id,
-            None => next(self.last_tx)?,
-        };
-        Ok(Publication {
-            tx,
-            seq: next(self.published)?,
-        })
-    }
-
-    pub(super) fn publish(&mut self, publication: Publication) {
-        // Транзакции могут завершаться в любом порядке.
-        self.last_tx = self.last_tx.max(publication.tx);
-        self.published = publication.seq;
+        let author = next(self.last_tx)?;
+        let mut delta = Delta::new(table);
+        delta.apply(
+            changes,
+            Stamp {
+                author,
+                change: 1,
+                commit: None,
+            },
+        );
+        self.prepare_rows(author, None, vec![(table.id, &delta, next_row)])
     }
 
     // Пока каталог закрыт для записи, либо применяем оператор целиком,
@@ -146,16 +140,8 @@ impl Catalog {
 
         if !session.manual {
             drop(grant);
-            let publication = self.prepare_publication(None)?;
-            let stamp = Stamp {
-                author: publication.tx,
-                change: 1,
-                commit: Some(publication.seq),
-            };
-            let stored = self.rows.get_mut(&table.id).ok_or(UNAVAILABLE)?;
+            let publication = self.prepare_auto(table, changes, next_row)?;
             execution.check_flag(Checkpoint::Apply)?;
-            stored.next = next_row;
-            stored.committed.apply(table, changes, stamp);
             self.publish(publication);
             return Ok(None);
         }
@@ -192,32 +178,29 @@ impl Catalog {
         Ok(None)
     }
 
-    fn finish(&mut self, session: SessionId) {
+    pub(super) fn finish(&mut self, session: SessionId) {
         let tx = self.active.remove(&session);
         self.locks.finish(session, tx.map(|tx| tx.id));
     }
 
-    pub(super) fn commit(&mut self, session: SessionId) -> Result<(), Error> {
+    pub(super) fn prepare_commit(&self, session: SessionId) -> Result<Option<Publication>, Error> {
         let Some(tx) = self.active.get(&session).filter(|tx| !tx.deltas.is_empty()) else {
-            self.finish(session);
-            return Ok(());
+            return Ok(None);
         };
-        let publication = self.prepare_publication(Some(tx))?;
-        let mut prepared = Vec::with_capacity(tx.deltas.len());
-        for (&table, delta) in &tx.deltas {
-            let stored = self.rows.get(&table).ok_or(UNAVAILABLE)?;
-            let rows = stored
-                .committed
-                .merge(table, delta, Some(publication.seq))?;
-            prepared.push((table, rows));
+        let mut tables = Vec::with_capacity(tx.deltas.len());
+        for (&id, delta) in &tx.deltas {
+            let next = self.rows.get(&id).ok_or(UNAVAILABLE)?.next;
+            tables.push((id, delta, next));
         }
-        // Все таблицы проверены под одной блокировкой. До этого места
-        // любая ошибка оставляет транзакцию и опубликованные строки целыми.
-        for (table, rows) in prepared {
-            self.rows.get_mut(&table).unwrap().committed = rows;
+        self.prepare_rows(tx.id, Some(session), tables).map(Some)
+    }
+
+    pub(super) fn commit(&mut self, session: SessionId) -> Result<(), Error> {
+        if let Some(publication) = self.prepare_commit(session)? {
+            self.publish(publication);
+        } else {
+            self.finish(session);
         }
-        self.publish(publication);
-        self.finish(session);
         Ok(())
     }
 
@@ -370,7 +353,7 @@ mod tests {
 
     fn counters(s: &Session) -> (u64, u64) {
         let catalog = s.tables().0.read().unwrap();
-        (catalog.published, catalog.version)
+        (catalog.position.seq, catalog.position.schema_version)
     }
 
     fn stage_update(s: &mut Session, key: i64, value: i64) {
@@ -568,7 +551,7 @@ mod tests {
         assert!(s.fetch(cursor, 1).unwrap().is_empty());
         assert!(s.close_cursor(cursor));
         let catalog = s.tables().0.read().unwrap();
-        assert_eq!((catalog.last_tx, catalog.published), (1, 1));
+        assert_eq!((catalog.last_tx, catalog.position.seq), (1, 1));
         assert!(catalog.active.is_empty());
     }
 
@@ -595,7 +578,7 @@ mod tests {
         assert_eq!(counters(&a), (6, 3));
         a.execute_insert(insert, &[]).unwrap();
         a.savepoint("pt").unwrap();
-        a.tables().0.write().unwrap().published = u64::MAX;
+        a.tables().0.write().unwrap().position.seq = u64::MAX;
         assert_eq!(a.execute_ddl("drop table t"), Err(Error("ID_EXHAUSTED")));
         assert_eq!(a.commit(), Err(Error("ID_EXHAUSTED")));
         assert_eq!(counters(&a), (u64::MAX, 3));

@@ -2,6 +2,7 @@
 //! Снимок удерживает версии строк без блокировки и ссылки на каталог.
 use crate::{
     execution::BATCH,
+    journal::codec::Change,
     parser::insert,
     table_catalog::{ReadView, Resource},
     Checkpoint, ColumnType, Error, Execution, Session, Table, TableColumn, TableId, Value,
@@ -153,6 +154,7 @@ pub(super) struct Changes {
 // Только последние собственные изменения. Отсутствие записи означает,
 // что строку нужно брать из текущего опубликованного состояния.
 pub(super) struct Delta {
+    pub object_id: u64,
     key: Option<usize>,
     by_id: BTreeMap<usize, Version>,
 }
@@ -162,6 +164,7 @@ pub(super) struct Undo(Vec<(usize, Option<Version>)>);
 impl Delta {
     pub(super) fn new(table: &Table) -> Self {
         Self {
+            object_id: table.version,
             key: table.columns.iter().position(|c| c.primary_key),
             by_id: BTreeMap::new(),
         }
@@ -286,15 +289,40 @@ impl Rows {
         ))
     }
 
-    // В Auto набор изменений уже проверен на этой же версии таблицы.
-    pub(super) fn apply(&mut self, table: &Table, changes: Changes, stamp: Stamp) {
-        let key = table.columns.iter().position(|c| c.primary_key);
-        for (id, _) in &changes.edits {
-            self.remove(key, id.1);
+    // Порядок BTreeMap совпадает с порядком row_no в журнале. Удаление
+    // собственной вставки оставляет только увеличенный next_row.
+    pub(super) fn prepare(
+        &self,
+        table: TableId,
+        delta: &Delta,
+        next_row: usize,
+        commit: u64,
+        changes: &mut Vec<Change>,
+    ) -> Result<Self, Error> {
+        let rows = self.merge(table, delta, Some(commit))?;
+        let object_id = delta.object_id;
+        changes.push(Change::TableState {
+            object_id,
+            next_row,
+        });
+        for (&row_no, version) in &delta.by_id {
+            let change = version.stamp.change;
+            match &version.value {
+                Some(row) => changes.push(Change::Put {
+                    object_id,
+                    row_no,
+                    change,
+                    values: row.to_vec(),
+                }),
+                None if self.by_id.contains_key(&row_no) => changes.push(Change::Delete {
+                    object_id,
+                    row_no,
+                    change,
+                }),
+                None => {}
+            }
         }
-        for (id, value) in changes.edits {
-            self.put(key, id, Version { stamp, value });
-        }
+        Ok(rows)
     }
 
     // Чтение и подготовка COMMIT используют одну и ту же основу. Снимаем
