@@ -39,9 +39,15 @@ int wmain(int argc,wchar_t **argv) {
         EXPECT(!s.set(h.session,9,name,6,22,h.error));
         EXPECT(!s.begin(h.svc,h.error,h.session,1,0));
         if (!wcscmp(argv[2],L"peer")) {
-            const char *cases[]={"REJECTED","REJECTED","PROTOCOL","TRANSPORT"};
-            for (unsigned i=0;i<ARRAYSIZE(cases);i++)
+            const char *cases[]={"REJECTED","PROTOCOL","PROTOCOL","TRANSPORT"};
+            for (unsigned i=0;i<ARRAYSIZE(cases);i++) {
+                // The first rejection is recoverable. A malformed frame poisons this login.
+                if (i>=2) {
+                    EXPECT(!q.end(h.svc,h.error,h.session,0));
+                    EXPECT(!s.begin(h.svc,h.error,h.session,1,0));
+                }
                 EXPECT(!rejected(a,q,stmt,h.error,(const char *)sql,cases[i]));
+            }
         } else {
             const WCHAR *name=L"Local\\AltoraBlock0123456789abcdefabcdef0123456789";
             HANDLE section=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,sizeof(LocalBlocks),name);

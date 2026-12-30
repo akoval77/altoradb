@@ -1,5 +1,4 @@
 """End-to-end ALT-6 over real TCP. Synthetic fixtures only. Linux + Wine x86."""
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 import os
@@ -11,6 +10,7 @@ import subprocess
 import tempfile
 
 from build import SRC, OUT, CC, FLAGS
+from session_peer import probe_peer
 
 SERVER = SRC.parents[1] / 'server' / 'altorad'
 
@@ -52,25 +52,6 @@ def validate(lines, count, variant=False):
     assert lines == expected + ['PASS SQL x86'], 'metadata, values, batches or re-execute'
 
 
-def probe_peer(invoke):
-    # Read complete requests so a clean close during the response is observable.
-    with socket.socket() as listener, ThreadPoolExecutor(1) as worker:
-        listener.bind(('127.0.0.1', 0))
-        listener.listen()
-        listener.settimeout(20)
-        call = worker.submit(invoke, str(listener.getsockname()[1]), 'peer', test='sql-diagnostics')
-        for body in (b'\x01PRIVATE_FIXTURE', b'\x01SYNTAX\x00PRIVATE_FIXTURE', b'\x02', None):
-            with listener.accept()[0] as conn, conn.makefile('rb') as reader:
-                conn.settimeout(5)
-                assert reader.read(6) == b'\x02\0\0\0H\x02'
-                conn.sendall(b'\x02\0\0\0\0\x02')
-                n = int.from_bytes(reader.read(4), 'little')
-                assert 1 < n < 100 and reader.read(n).startswith(b'P')
-                if body:
-                    conn.sendall(len(body).to_bytes(4, 'little') + body)
-        call.result()
-
-
 def check_diagnostics(trace, case):
     calls = re.findall(r'^CALL (?:OCIStmtPrepare|OCIDefineByPos|OCIStmtExecute) .*$', trace, re.M)
     if case == 'local':
@@ -78,12 +59,13 @@ def check_diagnostics(trace, case):
                          for fn in ('OCIStmtPrepare', 'OCIDefineByPos', 'OCIStmtExecute')]
         return
 
-    def prepare(i, kind, obj, func, reason, shape=''):
-        return (f'CALL OCIStmtPrepare session=1 stmt={i} exec=0 rows=0 kind={kind} obj={obj} '
+    def prepare(i, kind, obj, func, reason, shape='', session=1):
+        return (f'CALL OCIStmtPrepare session={session} stmt={i} exec=0 rows=0 kind={kind} obj={obj} '
                 f'func={func} {shape}reason={reason} rc={-int(bool(reason))}')
 
     if case == 'peer':
-        expected = [prepare(i, 1, 1, 0, reason) for i, reason in enumerate([20, 20, 17, 16], 1)]
+        expected = [prepare(i, 1, 1, 0, reason, session=session)
+                    for i, (session, reason) in enumerate([(1, 20), (1, 17), (2, 17), (3, 16)], 1)]
     else:
         expected = [prepare(1, 1, 0, 0, 21), prepare(2, 1, 2, 0, 22), prepare(3, 1, 1, 0, 23),
                     prepare(4, 0, 0, 0, 3), prepare(5, 1, 1, 0, 0)]
@@ -119,7 +101,8 @@ def run():
         work = Path(tmp)
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
-        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-marker', 'sql-diagnostics']:
+        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-marker',
+                     'sql-diagnostics', 'sql-session']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
         assert (work / 'sql-text.exe').read_bytes() == (OUT / 'sql-text.exe').read_bytes()
@@ -135,12 +118,20 @@ def run():
                         '-lws2_32', '-o', client], check=True)
         path = subprocess.check_output(['winepath', '-w', tmp], text=True).strip()
 
-        def invoke(port, *args, test='sql-check'):
+        def invoke(port, *args, test='sql-check', interact=None):
             env = dict(os.environ, ALTORA_OCI_TEST_PORT=port, ALTORA_OCI_LOCAL_ATTACH='1',
                        ALTORA_OCI_LOCAL_SESSION='1', ALTORA_OCI_PROBE_DIR=path)
-            result = subprocess.run(['wine', work / (test+'.exe'), path+'\\'+dll, *args],
-                                    stdout=subprocess.PIPE, text=True, cwd=work,
-                                    env=env, timeout=90, check=True)
+            with subprocess.Popen(['wine', work / (test+'.exe'), path+'\\'+dll, *args],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                  cwd=work, env=env) as child:
+                try:
+                    if interact:
+                        interact(child)
+                    output, _ = child.communicate(timeout=90)
+                    assert child.returncode == 0, (test, args, child.returncode)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
             log, = work.glob('p0-*.log')
             trace = log.read_text(encoding='ascii')
             log.unlink()
@@ -150,6 +141,9 @@ def run():
             ])
             if test == 'sql-diagnostics':
                 check_diagnostics(trace, args[0])
+            if test == 'sql-session' and args[0] == 'metadata':
+                assert re.findall(r'^CALL OCIStmtPrepare session=(\d+) ', trace, re.M) == ['0'] * 5
+                assert 'CALL OCIStmtExecute session=2 ' in trace
             if test == 'sql-marker':
                 # Server execution failures retain their reason in both narrow and wide sessions.
                 assert re.findall(r'^CALL OCIStmtExecute .* rc=-1$', trace, re.M) == [
@@ -173,7 +167,7 @@ def run():
                                       trace, re.M) == ['1', '2']
                     assert 'kind=1 obj=1 func=17 reason=0 rc=0' in trace
                 assert 'rows=1 rc=100' in trace or 'rows=0 rc=100' in trace
-            return result.stdout.splitlines()
+            return output.splitlines()
 
         invoke('', 'local', test='sql-diagnostics')
         probe_peer(invoke)
@@ -215,6 +209,8 @@ def run():
                 subprocess.run(['wine', client], env=dict(os.environ, ALTORA_OCI_TEST_PORT=port),
                                cwd=work, timeout=30, check=True)
                 invoke(port, 'server', test='sql-diagnostics')
+                assert invoke(port, 'server', test='sql-session') == ['PASS SQL shared login x86']
+                print('PASS SQL shared login x86 ->', command[-1].name, 'plan limit, ownership, cleanup')
                 assert invoke(port, test='sql-marker') == ['PASS SQL marker x86']
                 print('PASS SQL marker x86 ->', command[-1].name, 'Prepare error and statement correlation')
                 validate(invoke(port), 5)
