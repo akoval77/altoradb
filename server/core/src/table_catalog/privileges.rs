@@ -176,6 +176,7 @@ impl Session {
         if principal == self.principal_id() || mask == before {
             return Ok(());
         }
+        let invalidations = catalog.privilege_invalidations(table, principal, mask)?;
         let event = SetPrivileges {
             object: table.object_id(),
             principal,
@@ -184,7 +185,7 @@ impl Session {
         if mask != 0 {
             catalog.privileges.0.reserve(1);
         }
-        let publication = catalog.prepare_metadata(Metadata::Privileges(event))?;
+        let publication = catalog.prepare_metadata(Metadata::Privileges(event, invalidations))?;
         writer.install(catalog, publication, Boundary::Final)
     }
 }

@@ -83,11 +83,60 @@ assert_eq!(body.dependencies()[0].version, s.table("app.t").unwrap().version);
 
 `Session::parse_alter_package` разбирает `ALTER PACKAGE [схема.]имя COMPILE SPECIFICATION`
 или `... COMPILE BODY` с необязательной точкой с запятой. Метод возвращает
-схему, имя и часть пакета. Поиск сохранённого исходника и сама повторная
-компиляция по команде ALTER относятся к работе каталога. При разборе сохранённых
-неполных имён каталог должен передать контекст исходной схемы и её владельца.
-Текущий API не проверяет владение пакетом, не публикует определения и не вызывает
-процедуры. Команды пакетов не добавлены в `execute_ddl` и сетевой протокол.
+схему, имя и часть пакета. Для изменения каталога используйте отдельный
+метод `execute_package_ddl`. Вызов процедур и сетевые команды пока недоступны.
+
+### Каталог пакетов в памяти
+
+```rust
+use altora_core::{Database, Instance, PackageInvalidation, PackageStatus};
+
+let db = Instance::new(Database::new().unwrap()).unwrap();
+let mut owner = db.open_session().unwrap();
+let peer = db.open_session().unwrap();
+owner.execute_package_ddl(
+    "create package app.p as procedure copy_n(n in number, v out number); end;"
+).unwrap();
+let before = owner.execute_package_ddl(
+    "create package body app.p as
+       procedure copy_n(n in number, v out number) as begin v := n; end;
+     end;"
+).unwrap();
+assert_eq!(*peer.package_info("app.p").unwrap(), *before);
+let after = owner.execute_package_ddl("alter package app.p compile specification").unwrap();
+assert_eq!(before.body.as_ref().unwrap().status, PackageStatus::Valid);
+assert_eq!(after.body.as_ref().unwrap().invalidation,
+           Some(PackageInvalidation::SpecificationChanged));
+let repaired = owner.execute_package_ddl("alter package app.p compile body").unwrap();
+assert_eq!(repaired.body.as_ref().unwrap().specification_generation,
+           Some(repaired.specification.generation));
+```
+
+Владелец схемы получает единый снимок обеих частей через `package_info`.
+Смена текущей схемы меняет разрешение имён, но не полномочия. Для чужого
+и отсутствующего пакета чтение даёт `NO_PACKAGE`. В снимке доступен точный
+текст принятого CREATE. Вывод Debug опускает исходники. Сохранённый снимок
+остаётся прежним после последующих изменений.
+
+При работе с каталогом проверяйте и результат метода, и статус нужной части.
+
+1. До предварительной фиксации проверяются синтаксис всего оператора и
+   поддержка пакетов в базе. Текущие дисковые форматы пакеты не хранят.
+   При отказе транзакция и точки сохранения остаются доступны.
+2. После фиксации проверяются занятость базы, владелец и существующие
+   определения. Повторный CREATE без OR REPLACE даёт `PACKAGE_EXISTS`.
+   Для тела нужна действительная спецификация. При отказе пакет не меняется,
+   предыдущая транзакция уже зафиксирована.
+3. Принятый текст с семантической ошибкой получает статус `Invalid` и
+   диагностику с координатами. Метод возвращает `Ok` со снимком публикации.
+   Поколение части меняется при каждой публикации, включая повторный COMPILE.
+   Для исправления текста используйте CREATE OR REPLACE. Команда ALTER
+   компилирует сохранённый текст в исходной схеме.
+4. Замена или повторная компиляция спецификации, удаление таблицы либо
+   отзыв Select у владельца делают связанное с ними тело недействительным.
+   Снимок сохраняет первую причину, прежнее поколение тела и прежние
+   зависимости. После возврата прав или создания одноимённой таблицы
+   требуется явная перекомпиляция тела.
 
 ### Диагностика и пределы
 

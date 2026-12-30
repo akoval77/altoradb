@@ -1,8 +1,12 @@
 //! Владеет всем необходимым для установки. Пакет можно отбросить до
 //! публикации, сохранив активную транзакцию, её точки и блокировки.
 use super::{
-    check_columns, identity::NewSchema, privileges::SetPrivileges, tx::next, Catalog, Ddl, Name,
-    Stored, Table, TableId, NO_TABLE, UNAVAILABLE,
+    check_columns,
+    identity::NewSchema,
+    packages::{Definition, Invalidations, Key},
+    privileges::SetPrivileges,
+    tx::next,
+    Catalog, Ddl, Name, Stored, Table, TableId, NO_TABLE, UNAVAILABLE,
 };
 use crate::{
     journal::codec::{Change, Group, Position, WalVersion},
@@ -29,14 +33,15 @@ impl Publication {
 
 enum Body {
     Logged(Group, Install),
-    // В v1 нет записей для этих изменений. Дисковый путь обязан
+    // Нет записей для этих изменений. Дисковый путь обязан
     // отклонить такой пакет до записи и установки.
     Metadata(Metadata),
 }
 
 pub(super) enum Metadata {
     Schema(NewSchema),
-    Privileges(SetPrivileges),
+    Privileges(SetPrivileges, Invalidations),
+    Package(Key, Arc<Definition>),
 }
 
 enum Install {
@@ -51,7 +56,7 @@ enum Install {
         finish: Option<SessionId>,
     },
     Create(Name, Arc<Table>),
-    Drop(Name, Arc<Table>),
+    Drop(Name, Arc<Table>, Invalidations),
 }
 
 impl Catalog {
@@ -80,7 +85,8 @@ impl Catalog {
             }
             let changes = match &change {
                 Metadata::Schema(schema) => schema.changes(),
-                Metadata::Privileges(event) => vec![event.change()],
+                Metadata::Privileges(event, _) => vec![event.change()],
+                Metadata::Package(..) => return Err(Error("UNSUPPORTED_JOURNAL_METADATA")),
             };
             next(self.position.seq)?;
             return self.prepare_group(next(self.last_tx)?, changes, Install::Metadata(change));
@@ -217,7 +223,8 @@ impl Catalog {
                 let change = Change::Drop {
                     object_id: table.version,
                 };
-                (change, Install::Drop(name, table))
+                let invalidations = self.invalidations(table.version, None)?;
+                (change, Install::Drop(name, table, invalidations))
             }
         };
         let mut changes = vec![change];
@@ -235,7 +242,13 @@ impl Catalog {
     fn install_metadata(&mut self, change: Metadata) {
         match change {
             Metadata::Schema(schema) => self.identities.install(schema),
-            Metadata::Privileges(change) => self.privileges.install(change),
+            Metadata::Privileges(change, invalidations) => {
+                self.privileges.install(change);
+                self.install_invalidations(invalidations);
+            }
+            Metadata::Package(key, definition) => {
+                self.packages.insert(key, definition);
+            }
         }
     }
 
@@ -264,7 +277,10 @@ impl Catalog {
                         finished = finish;
                     }
                     Install::Create(name, table) => self.install_table(name, table),
-                    Install::Drop(name, table) => self.remove_table(&name, &table),
+                    Install::Drop(name, table, invalidations) => {
+                        self.remove_table(&name, &table);
+                        self.install_invalidations(invalidations);
+                    }
                 }
             }
             Body::Metadata(change) => self.install_metadata(change),

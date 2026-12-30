@@ -3,6 +3,7 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
+mod ddl;
 mod signature;
 #[cfg(test)]
 mod tests;
@@ -46,7 +47,7 @@ pub struct PackageProcedure {
     pub params: Vec<OutputParam>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageDependency {
     pub schema: String,
     pub name: String,
@@ -160,7 +161,17 @@ impl Session {
         &self,
         sql: &str,
     ) -> Result<PackageSpecification, PackageError> {
-        self.package_unit(sql, PackagePart::Specification, |b, _| b.specification())
+        self.compile_package_specification_in(sql, self.current_schema())
+    }
+
+    pub(crate) fn compile_package_specification_in(
+        &self,
+        sql: &str,
+        schema: &str,
+    ) -> Result<PackageSpecification, PackageError> {
+        self.package_unit(sql, PackagePart::Specification, |b, _| {
+            b.specification(schema)
+        })
     }
 
     /// Связать одно тело с уже проверенным интерфейсом. Запросы не исполняются.
@@ -169,7 +180,16 @@ impl Session {
         sql: &str,
         spec: &PackageSpecification,
     ) -> Result<PackageBody, PackageError> {
-        self.package_unit(sql, PackagePart::Body, |b, _| b.body(spec))
+        self.compile_package_body_in(sql, self.current_schema(), spec)
+    }
+
+    pub(crate) fn compile_package_body_in(
+        &self,
+        sql: &str,
+        schema: &str,
+        spec: &PackageSpecification,
+    ) -> Result<PackageBody, PackageError> {
+        self.package_unit(sql, PackagePart::Body, |b, _| b.body(schema, spec))
     }
 
     /// Разобрать команду повторной компиляции без поиска и изменения пакета.
@@ -177,7 +197,7 @@ impl Session {
         self.package_unit(sql, PackagePart::Specification, |b, part| {
             b.p.expect(Word("ALTER"))?;
             b.p.expect(Word("PACKAGE"))?;
-            let (schema, name) = b.package_name()?;
+            let (schema, name) = b.package_name(self.current_schema())?;
             b.p.expect(Word("COMPILE"))?;
             if b.p.at(Word("BODY")) {
                 *part = PackagePart::Body;
@@ -219,8 +239,8 @@ impl Session {
 }
 
 impl BlockParser<'_> {
-    fn specification(&mut self) -> Result<PackageSpecification, Error> {
-        let mut spec = self.header(None)?;
+    fn specification(&mut self, schema: &str) -> Result<PackageSpecification, Error> {
+        let mut spec = self.header(schema, None)?;
         let mut names = HashSet::new();
         loop {
             self.p.expect(Word("PROCEDURE"))?;
@@ -243,8 +263,8 @@ impl BlockParser<'_> {
         Ok(spec)
     }
 
-    fn body(&mut self, spec: &PackageSpecification) -> Result<PackageBody, Error> {
-        let mut interface = self.header(Some(spec))?;
+    fn body(&mut self, schema: &str, spec: &PackageSpecification) -> Result<PackageBody, Error> {
+        let mut interface = self.header(schema, Some(spec))?;
         let names: HashMap<_, _> = spec
             .procedures
             .iter()

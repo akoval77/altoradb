@@ -1,0 +1,211 @@
+//! Проверка всего оператора до предварительной фиксации DDL. Здесь нет
+//! чтения каталога, поиска переменных и сравнения сигнатур. Иначе ранняя
+//! ошибка связывания скрыла бы, например, второй оператор после END.
+use super::*;
+
+// Операнд может ссылаться на ещё не связанную переменную, но не на
+// ключевое слово. NULL — отдельная константа.
+fn operand_name(name: &str) -> Result<(), Error> {
+    if !name.eq_ignore_ascii_case("NULL")
+        && super::signature::reserved(&crate::parser::ddl::identifier(name)?)
+    {
+        return Err(SYNTAX);
+    }
+    Ok(())
+}
+
+impl Session {
+    pub(crate) fn parse_package_name(&self, name: &str) -> Result<(String, String), Error> {
+        let mut b = BlockParser::new(self, name).map_err(|e| e.error)?;
+        let key = b.package_name(self.current_schema())?;
+        b.p.expect(Token::End)?;
+        Ok(key)
+    }
+
+    /// None означает ALTER, Some(replace) — CREATE.
+    pub(crate) fn parse_package_ddl(
+        &self,
+        sql: &str,
+    ) -> Result<(AlterPackage, Option<bool>), Error> {
+        let mut b = BlockParser::new(self, sql).map_err(|e| e.error)?;
+        if b.p.at(Word("ALTER")) {
+            return self
+                .parse_alter_package(sql)
+                .map(|key| (key, None))
+                .map_err(|e| e.error);
+        }
+        b.p.comparisons = true;
+        b.p.allow_binds = false;
+        b.p.unbound_name = Some(operand_name);
+        let replace = b.create_prefix()?;
+        // BODY.p — имя в схеме BODY. Смотрим следующий токен,
+        // чтобы пропустить пробелы и комментарии перед точкой.
+        let mut tail = b.p.rest;
+        let body = b.p.at(Word("BODY"))
+            && !matches!(crate::parser::scan(&mut tail, true)?.0, Symbol(b'.'));
+        if body {
+            b.p.advance()?;
+        }
+        let (schema, name) = b.package_name(self.current_schema())?;
+        b.p.expect(Word("AS"))?;
+        let part = if body {
+            while !b.p.at(Word("PROCEDURE")) && !b.p.at(Word("END")) {
+                b.declaration_syntax(true)?;
+            }
+            while b.p.at(Word("PROCEDURE")) {
+                b.procedure_syntax(true)?;
+            }
+            PackagePart::Body
+        } else {
+            b.procedure_syntax(false)?;
+            while b.p.at(Word("PROCEDURE")) {
+                b.procedure_syntax(false)?;
+            }
+            PackagePart::Specification
+        };
+        b.end_named(&name)?;
+        b.p.expect(Token::End)?;
+        Ok((AlterPackage { schema, name, part }, Some(replace)))
+    }
+}
+
+impl BlockParser<'_> {
+    fn declaration_syntax(&mut self, private: bool) -> Result<(), Error> {
+        self.member_name()?;
+        self.scalar_type()?;
+        if self.p.consume(Token::Assign)? {
+            if private {
+                self.p.scalar()?;
+            } else {
+                self.value_syntax()?;
+            }
+        }
+        self.p.expect(Symbol(b';'))
+    }
+
+    fn procedure_syntax(&mut self, body: bool) -> Result<(), Error> {
+        self.p.expect(Word("PROCEDURE"))?;
+        let name = self.member_name()?;
+        if self.p.consume(Symbol(b'('))? && !self.p.consume(Symbol(b')'))? {
+            loop {
+                self.member_name()?;
+                if !self.p.consume(Word("IN"))? {
+                    self.p.expect(Word("OUT"))?;
+                }
+                self.scalar_type()?;
+                if !self.p.consume(Symbol(b','))? {
+                    break;
+                }
+            }
+            self.p.expect(Symbol(b')'))?;
+        }
+        if !body {
+            return self.p.expect(Symbol(b';'));
+        }
+        self.p.expect(Word("AS"))?;
+        while !self.p.consume(Word("BEGIN"))? {
+            self.declaration_syntax(false)?;
+        }
+        self.actions_syntax(0)?;
+        self.end_named(&name)
+    }
+
+    fn value_syntax(&mut self) -> Result<(), Error> {
+        if matches!(self.p.current, Token::Text(_)) {
+            self.p.advance()
+        } else {
+            self.p.expression(&mut Vec::new(), 0, 0)
+        }
+    }
+
+    fn comparison_syntax(&mut self) -> Result<(), Error> {
+        if !matches!(self.p.current, Token::Comparison(_)) {
+            return Err(SYNTAX);
+        }
+        self.p.advance()?;
+        self.value_syntax()
+    }
+
+    fn actions_syntax(&mut self, depth: usize) -> Result<(), Error> {
+        if depth > 32 {
+            return Err(Error("NESTING_LIMIT"));
+        }
+        loop {
+            if self.p.consume(Word("IF"))? {
+                self.value_syntax()?;
+                self.comparison_syntax()?;
+                self.p.expect(Word("THEN"))?;
+                self.actions_syntax(depth + 1)?;
+                if self.p.consume(Word("ELSE"))? {
+                    self.actions_syntax(depth + 1)?;
+                }
+                self.p.expect(Word("END"))?;
+                self.p.expect(Word("IF"))?;
+            } else if self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")) {
+                self.package()?;
+                self.p.expect(Word("PUT_LINE"))?;
+                self.p.expect(Symbol(b'('))?;
+                self.named("ITEM")?;
+                self.value_syntax()?;
+                self.p.expect(Symbol(b')'))?;
+            } else if self.p.consume(Word("SELECT"))? {
+                self.select_syntax()?;
+            } else {
+                self.member_name()?;
+                self.p.expect(Token::Assign)?;
+                self.value_syntax()?;
+            }
+            self.p.expect(Symbol(b';'))?;
+            if self.p.at(Word("END")) || self.p.at(Word("ELSE")) {
+                return Ok(());
+            }
+        }
+    }
+
+    fn select_syntax(&mut self) -> Result<(), Error> {
+        if !self.p.consume(Symbol(b'*'))? {
+            loop {
+                // В select_into первый INTO завершает список проекции,
+                // даже если в самой таблице есть одноимённый столбец.
+                if self.p.at(Word("INTO")) {
+                    return Err(SYNTAX);
+                }
+                self.p.ddl_name()?;
+                if !self.p.consume(Symbol(b','))? {
+                    break;
+                }
+            }
+        }
+        self.p.expect(Word("INTO"))?;
+        self.member_name()?;
+        while self.p.consume(Symbol(b','))? {
+            self.member_name()?;
+        }
+        self.p.expect(Word("FROM"))?;
+        let schema = self.p.ddl_name()?;
+        if !self.p.consume(Symbol(b'.'))? {
+            return Err(Error("TABLE_SCHEMA_REQUIRED"));
+        }
+        let table = self.p.ddl_name()?;
+        // Допустим только план одной пользовательской таблицы.
+        if matches!(table.as_str(), "DUAL" | "V$VERSION")
+            || (schema == "SYS" && crate::select::View::lookup(&table).is_some())
+        {
+            return Err(SYNTAX);
+        }
+        if self.p.consume(Word("WHERE"))? {
+            self.p.ddl_name()?;
+            self.comparison_syntax()?;
+        }
+        if self.p.consume(Word("ORDER"))? {
+            self.p.expect(Word("BY"))?;
+            if matches!(self.p.current, Token::Number(_)) {
+                self.p.advance()?;
+            } else {
+                self.p.ddl_name()?;
+            }
+            self.p.direction(0)?;
+        }
+        Ok(())
+    }
+}

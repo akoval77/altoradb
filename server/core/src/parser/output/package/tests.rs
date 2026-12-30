@@ -90,3 +90,59 @@ fn procedure_code_owns_typed_slots_and_bound_selects_in_declaration_order() {
         matches!(compiled.code[1].actions[0].action, Action::Assign { target, .. } if target == base)
     );
 }
+
+#[test]
+fn syntax_pass_consumes_nested_actions_without_resolving_names_or_columns() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let s = db.open_session().unwrap();
+    let sql = "create or replace package body app.example as
+        calls number := -1;
+        procedure run(k in number, v out varchar2(8)) as
+            n number := -(missing + 2) * 3;
+        begin
+            if n < k then
+                select id, label into n, v from app.absent
+                    where id = k + 1 order by 1 desc;
+            else
+                if 1 = 0 then sys.dbms_output.put_line(item => 'a;end;');
+                else v := null; end if;
+            end if;
+        end run; end example;";
+    let (unit, replace) = s.parse_package_ddl(sql).unwrap();
+    assert_eq!(unit.part, PackagePart::Body);
+    assert_eq!(
+        (unit.schema.as_str(), unit.name.as_str()),
+        ("APP", "EXAMPLE")
+    );
+    assert_eq!(replace, Some(true));
+    for broken in [
+        sql.replace("id, label", "id,"),
+        sql.replace("app.absent", "sys.dual"),
+        sql.replace("app.absent", "sys.user_tables"),
+        sql.replace("v from", "v, from"),
+        sql.replace("id = k + 1", "id = k +"),
+        sql.replace("1 desc", "1 desc asc"),
+        sql.replace("v := null", "v := end"),
+        sql.replace("v := null", "v := f(1)"),
+        sql.replace("then sys", "sys"),
+        sql.replace("end if;", "end;"),
+        sql.replace("end run;", "end run"),
+        format!("{sql} /* ; */ rollback;"),
+    ] {
+        assert_eq!(s.parse_package_ddl(&broken), Err(SYNTAX), "{broken}");
+    }
+    let spec = "create package p as procedure q(); procedure q; end;";
+    assert_eq!(s.parse_package_ddl(spec).unwrap().1, Some(false));
+    assert_eq!(
+        s.parse_package_ddl(&format!("{spec} drop table app.t")),
+        Err(SYNTAX)
+    );
+    assert_eq!(
+        s.parse_package_ddl("alter package p compile body")
+            .unwrap()
+            .1,
+        None
+    );
+    assert_eq!(s.parse_package_name("app.p.x"), Err(SYNTAX));
+    assert_eq!(s.parse_package_name("app.p;"), Err(SYNTAX));
+}
