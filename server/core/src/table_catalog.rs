@@ -65,19 +65,16 @@ impl TableCatalog {
         read(current, catalog.rows.get(&current.id).ok_or(UNAVAILABLE)?)
     }
 
-    pub(super) fn change_rows(
+    // Проверяем определение и публикуем изменения под одной блокировкой.
+    pub(super) fn write_rows<T>(
         &self,
         table: &Table,
-        assignment: Option<(usize, Value)>,
-        matches: impl Fn(&[Value]) -> bool,
-    ) -> Result<u64, Error> {
+        write: impl FnOnce(&Table, &mut Rows) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let mut catalog = self.0.write().map_err(|_| UNAVAILABLE)?;
         let current = Arc::clone(catalog.current(table)?);
-        catalog
-            .rows
-            .get_mut(&current.id)
-            .ok_or(UNAVAILABLE)?
-            .change(&current, assignment, matches)
+        let rows = catalog.rows.get_mut(&current.id).ok_or(UNAVAILABLE)?;
+        write(&current, rows)
     }
 }
 

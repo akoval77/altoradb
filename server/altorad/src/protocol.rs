@@ -1,5 +1,5 @@
 use crate::control::{Control, Secret};
-use altora_core::{ColumnType, CursorId, Session, StatementId, Value};
+use altora_core::{ColumnType, Outcome, Session, StatementId, StatementKind, Value};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -7,8 +7,10 @@ use std::time::Duration;
 const V1: u8 = 1;
 const V2: u8 = 2;
 const V3: u8 = 3;
+const V4: u8 = 4;
 const MULTI_STATEMENT: u32 = 1;
 const CANCEL_SIGNAL: u32 = 2;
+const USER_TABLES: u32 = 4;
 const CELL_NULL: u8 = 0;
 const CELL_NUMBER: u8 = 1;
 const CELL_TEXT: u8 = 2;
@@ -35,24 +37,19 @@ fn request_error(id: u64, code: &'static str) -> Vec<u8> {
 }
 
 pub fn serve(stream: &mut TcpStream, session: Session, control: &Control) -> io::Result<()> {
-    serve_with(
-        stream,
-        session,
-        control,
-        |session, id, values, cancelled| {
-            if cancelled() {
-                return Err("CANCELLED");
-            }
-            session.execute(id, values).map_err(|e| e.code())
-        },
-    )
+    serve_with(stream, session, control, |cancelled| {
+        if cancelled() {
+            return Err("CANCELLED");
+        }
+        Ok(())
+    })
 }
 
 fn serve_with(
     stream: &mut TcpStream,
     session: Session,
     control: &Control,
-    mut execute: impl FnMut(&mut Session, StatementId, &[i64], &dyn Fn() -> bool) -> Reply<CursorId>,
+    mut before_execute: impl FnMut(&dyn Fn() -> bool) -> Reply<()>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -70,7 +67,7 @@ fn serve_with(
         let op = request[0];
         let mut payload = &request[1..];
         let mut reply = vec![0];
-        let multi = connection.version == V3;
+        let multi = connection.version >= V3;
         if multi {
             let Ok((id, rest)) = read_id(payload) else {
                 send(stream, &request_error(0, "BAD_REQUEST"))?;
@@ -107,13 +104,9 @@ fn serve_with(
                     }
             })
         };
-        let result = connection.handle(
-            op,
-            payload,
-            &mut reply,
-            control.port,
-            |session, id, values| execute(session, id, values, &cancelled),
-        );
+        let result = connection.handle(op, payload, &mut reply, control.port, || {
+            before_execute(&cancelled)
+        });
         if registration.is_some() {
             drop(registration);
             stream.set_nonblocking(false)?;
@@ -158,15 +151,19 @@ impl Connection {
         payload: &[u8],
         reply: &mut Vec<u8>,
         port: u16,
-        execute: impl FnOnce(&mut Session, StatementId, &[i64]) -> Reply<CursorId>,
+        before_execute: impl FnOnce() -> Reply<()>,
     ) -> Reply<()> {
         match op {
             b'H' if self.version != 0 => return Err("ALREADY_OPEN"),
-            b'H' if matches!(payload, [V1 | V2 | V3]) => {
+            b'H' if matches!(payload, [V1 | V2 | V3 | V4]) => {
                 reply.push(payload[0]);
-                if payload == [V3] {
+                if payload[0] >= V3 {
                     getrandom::fill(&mut self.secret).map_err(|_| "NO_ENTROPY")?;
-                    reply.extend_from_slice(&(MULTI_STATEMENT | CANCEL_SIGNAL).to_le_bytes());
+                    let mut capabilities = MULTI_STATEMENT | CANCEL_SIGNAL;
+                    if payload[0] == V4 {
+                        capabilities |= USER_TABLES;
+                    }
+                    reply.extend_from_slice(&capabilities.to_le_bytes());
                     reply.extend_from_slice(&self.session.id().number().to_le_bytes());
                     reply.extend_from_slice(&port.to_le_bytes());
                     reply.extend_from_slice(&self.secret);
@@ -175,9 +172,13 @@ impl Connection {
             }
             b'H' => return Err("BAD_VERSION"),
             _ if self.version == 0 => return Err("HANDSHAKE_REQUIRED"),
+            b'D' if self.version == V4 => {
+                let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
+                self.session.execute_ddl(sql).map_err(|e| e.code())?;
+            }
             b'P' => self.prepare(payload, reply)?,
             b'E' => {
-                let (id, args) = if self.version == V3 {
+                let (id, args) = if self.version >= V3 {
                     let (number, rest) = read_id(payload)?;
                     (
                         self.session.statement_id(number).map_err(|e| e.code())?,
@@ -189,18 +190,35 @@ impl Connection {
                 if let Some(cursor) = self.session.current_cursor(id) {
                     self.session.close_cursor(cursor);
                 }
-                let cursor = execute(&mut self.session, id, &binds(args)?)?;
-                if self.version == V3 {
-                    reply.extend_from_slice(&cursor.number().to_le_bytes());
+                if self.version == V4 {
+                    let values = typed_binds(args)?;
+                    before_execute()?;
+                    let outcome = self
+                        .session
+                        .execute_prepared(id, &values)
+                        .map_err(|e| e.code())?;
+                    let (tag, value) = match outcome {
+                        Outcome::Cursor(cursor) => (1, cursor.number()),
+                        Outcome::Affected(rows) => (2, rows),
+                    };
+                    reply.push(tag);
+                    reply.extend_from_slice(&value.to_le_bytes());
+                } else {
+                    let values = binds(args)?;
+                    before_execute()?;
+                    let cursor = self.session.execute(id, &values).map_err(|e| e.code())?;
+                    if self.version == V3 {
+                        reply.extend_from_slice(&cursor.number().to_le_bytes());
+                    }
                 }
             }
             b'F' => self.fetch(payload, reply, MAX_FRAME)?,
-            b'R' if self.version == V3 => {
+            b'R' if self.version >= V3 => {
                 if let Ok(id) = self.session.statement_id(exact_id(payload)?) {
                     self.session.release_stmt(id);
                 }
             }
-            b'X' if self.version == V3 => {
+            b'X' if self.version >= V3 => {
                 if let Ok(id) = self.session.cursor_id(exact_id(payload)?) {
                     self.session.close_cursor(id);
                 }
@@ -217,7 +235,17 @@ impl Connection {
             self.session.release_stmt(id);
         }
         let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
-        let id = if self.version == V3 {
+        let id = if self.version == V4 {
+            let (id, kind) = self.session.prepare_statement(sql).map_err(|e| e.code())?;
+            reply.extend_from_slice(&id.number().to_le_bytes());
+            reply.push(match kind {
+                StatementKind::Select => 1,
+                StatementKind::Insert => 2,
+                StatementKind::Update => 3,
+                StatementKind::Delete => 4,
+            });
+            id
+        } else if self.version == V3 {
             let id = self
                 .session
                 .prepare_additional_builtin(sql)
@@ -243,14 +271,14 @@ impl Connection {
                 reply.extend_from_slice(&width.to_le_bytes());
             }
         }
-        if self.version != V3 {
+        if self.version < V3 {
             self.legacy = Some(id);
         }
         Ok(())
     }
 
     fn fetch(&mut self, payload: &[u8], reply: &mut Vec<u8>, max: usize) -> Reply<()> {
-        let (id, args) = if self.version == V3 {
+        let (id, args) = if self.version >= V3 {
             let (number, rest) = read_id(payload)?;
             (self.session.cursor_id(number).map_err(|e| e.code())?, rest)
         } else {
@@ -317,6 +345,48 @@ fn binds(payload: &[u8]) -> Result<Vec<i64>, &'static str> {
         return Err("BAD_REQUEST");
     }
     Ok(values.iter().copied().map(i64::from_le_bytes).collect())
+}
+
+// Весь пакет проверяем до входа в ядро, включая хвост за последней привязкой.
+fn typed_binds(payload: &[u8]) -> Reply<Vec<Value>> {
+    let (count, mut bytes) = payload.split_first_chunk::<4>().ok_or("BAD_REQUEST")?;
+    let count = u32::from_le_bytes(*count) as usize;
+    if count > MAX_BINDS {
+        return Err("BAD_REQUEST");
+    }
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (&tag, rest) = bytes.split_first().ok_or("BAD_REQUEST")?;
+        bytes = rest;
+        let value = match tag {
+            CELL_NULL => Value::Null,
+            CELL_NUMBER => {
+                let (number, rest) = bytes.split_first_chunk::<8>().ok_or("BAD_REQUEST")?;
+                bytes = rest;
+                Value::Number(i64::from_le_bytes(*number))
+            }
+            CELL_TEXT => {
+                let (len, body) = bytes.split_first_chunk::<4>().ok_or("BAD_REQUEST")?;
+                let len = u32::from_le_bytes(*len) as usize;
+                if !(1..=4000).contains(&len) {
+                    return Err("BAD_REQUEST");
+                }
+                let (text, rest) = body.split_at_checked(len).ok_or("BAD_REQUEST")?;
+                bytes = rest;
+                let text = std::str::from_utf8(text).map_err(|_| "BAD_ENCODING")?;
+                if text.contains('\0') {
+                    return Err("BAD_REQUEST");
+                }
+                Value::Text(text.to_owned())
+            }
+            _ => return Err("BAD_REQUEST"),
+        };
+        values.push(value);
+    }
+    if !bytes.is_empty() {
+        return Err("BAD_REQUEST");
+    }
+    Ok(values)
 }
 
 #[cfg(test)]

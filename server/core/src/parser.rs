@@ -109,8 +109,27 @@ pub fn prepare(sql: &str) -> Result<Statement, Error> {
     parser(sql)?.query()
 }
 
-pub(crate) fn is_insert(sql: &str) -> Result<bool, Error> {
-    Ok(parser(sql)?.at(Token::Word("INSERT")))
+pub(crate) enum StatementPlan {
+    Select(crate::select::Plan),
+    Insert(std::sync::Arc<crate::Table>, insert::Insert),
+    Change(dml::DmlPlan),
+}
+
+pub(crate) fn statement(session: &crate::Session, sql: &str) -> Result<StatementPlan, Error> {
+    let p = parser(sql)?;
+    if p.at(Token::Word("SELECT")) {
+        select::prepare(session, sql).map(StatementPlan::Select)
+    } else if p.at(Token::Word("INSERT")) {
+        let insert = insert::parse_values(sql)?;
+        let (schema, name) = &insert.name;
+        let table = session.table(&format!("{schema}.{name}"))?;
+        if table.columns.len() != insert.width() {
+            return Err(Error("COLUMN_COUNT"));
+        }
+        Ok(StatementPlan::Insert(table, insert))
+    } else {
+        session.prepare_dml(sql).map(StatementPlan::Change)
+    }
 }
 
 fn parser(sql: &str) -> Result<Parser<'_>, Error> {

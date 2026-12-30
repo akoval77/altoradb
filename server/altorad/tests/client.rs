@@ -1,8 +1,11 @@
-//! Клиент протокола v1–v3. Все проверки идут через TCP и отдельный процесс altorad.
+//! Клиент протокола v1–v4. Все проверки идут через TCP и отдельный процесс altorad.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
+
+#[path = "v4/client_v4.rs"]
+mod client_v4;
 
 const BIN: &str = env!("CARGO_BIN_EXE_altorad");
 const SQL: &str = "select 1 as k, :delta + 10 as amount from dual
@@ -108,7 +111,11 @@ impl Client {
     }
 
     fn eof(&mut self) {
-        assert_eq!(self.0.read(&mut [0]).unwrap(), 0);
+        // read_exact повторяет чтение после Interrupted. Даже один байт нарушает EOF.
+        assert_eq!(
+            self.0.read_exact(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
     }
 
     fn close(mut self) {
@@ -217,7 +224,7 @@ fn protocol_errors_are_recoverable_inside_valid_frames() {
     let server = Server::start();
     let mut c = server.connect();
     assert_eq!(c.prepare(SQL), b"\x01HANDSHAKE_REQUIRED");
-    assert_eq!(c.call(b"H\x04"), b"\x01BAD_VERSION");
+    assert_eq!(c.call(b"H\xff"), b"\x01BAD_VERSION");
     assert_eq!(c.call(b"H\x01\0"), b"\x01BAD_VERSION");
     assert_eq!(c.call(b"H\x01"), [0, 1]);
     assert_eq!(c.call(b"H\x01"), b"\x01ALREADY_OPEN");
@@ -428,10 +435,15 @@ struct Multi {
 
 impl Multi {
     fn open(server: &Server) -> Self {
+        Self::handshake(server, 3, 3)
+    }
+
+    fn handshake(server: &Server, version: u8, capabilities: u32) -> Self {
         let mut client = server.connect();
-        let hello = client.call(b"H\x03");
+        let hello = client.call(&[b'H', version]);
         assert_eq!(hello.len(), 32);
-        assert_eq!(&hello[..6], b"\0\x03\x03\0\0\0");
+        assert_eq!(&hello[..2], &[0, version]);
+        assert_eq!(&hello[2..6], &capabilities.to_le_bytes());
         let session = u64::from_le_bytes(hello[6..14].try_into().unwrap());
         let control = u16::from_le_bytes(hello[14..16].try_into().unwrap());
         assert_ne!(session, 0);

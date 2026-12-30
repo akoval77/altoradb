@@ -10,15 +10,15 @@ const WAIT: Duration = Duration::from_secs(5);
 #[test]
 fn overflow_includes_status_and_request_id_and_closes_only_that_cursor() {
     let instance = Instance::new(Database::new().unwrap()).unwrap();
-    for version in [V1, V2, V3] {
+    for version in [V1, V2, V3, V4] {
         let mut connection = Connection::new(instance.open_session().unwrap());
         connection.version = version;
         let plan = connection.session.prepare("select 1 from dual").unwrap();
-        connection.legacy = (version != V3).then_some(plan);
+        connection.legacy = (version < V3).then_some(plan);
         let cursor = connection.session.execute(plan, &[]).unwrap();
         let mut args = vec![];
         let mut reply = vec![0];
-        if version == V3 {
+        if version >= V3 {
             args.extend_from_slice(&cursor.number().to_le_bytes());
             reply.extend_from_slice(&1u64.to_le_bytes());
         }
@@ -75,6 +75,12 @@ fn cancel(
 
 #[test]
 fn busy_handler_sees_matching_cancel_and_disconnect() {
+    for version in [V3, V4] {
+        check_cancel(version);
+    }
+}
+
+fn check_cancel(version: u8) {
     let main = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let control = Control::new(listener.local_addr().unwrap().port());
@@ -87,7 +93,7 @@ fn busy_handler_sees_matching_cancel_and_disconnect() {
     let (entered, ready) = mpsc::channel();
     let (resume, barrier) = mpsc::channel();
     let thread = thread::spawn(move || {
-        let _ = serve_with(&mut stream, session, &worker, |_, _, _, cancelled| {
+        let _ = serve_with(&mut stream, session, &worker, |cancelled| {
             entered.send(false).unwrap();
             barrier.recv_timeout(WAIT).unwrap();
             assert!(!cancelled());
@@ -103,13 +109,22 @@ fn busy_handler_sees_matching_cancel_and_disconnect() {
         });
     });
 
-    send(&mut client, b"H\x03").unwrap();
+    send(&mut client, &[b'H', version]).unwrap();
     let hello = read(&mut client);
     let session = u64::from_le_bytes(hello[6..14].try_into().unwrap());
     let secret: Secret = hello[16..].try_into().unwrap();
     let mut wrong = secret;
     wrong[0] ^= 1;
-    send(&mut client, &frame(b'P', 1, b"select 1 from dual")).unwrap();
+    let mut local = instance.open_session().unwrap();
+    local
+        .execute_ddl("create table cancelled (n number)")
+        .unwrap();
+    let sql = if version == V4 {
+        "insert into cancelled values (1)"
+    } else {
+        "select 1 from dual"
+    };
+    send(&mut client, &frame(b'P', 1, sql.as_bytes())).unwrap();
     let mut args = read(&mut client)[9..17].to_vec();
     args.extend_from_slice(&0u32.to_le_bytes());
 
@@ -137,6 +152,9 @@ fn busy_handler_sees_matching_cancel_and_disconnect() {
     }
     thread.join().unwrap();
     assert_eq!(control.active_count(), 0);
+    let table = local.table("cancelled").unwrap();
+    assert_eq!(local.row_snapshot(&table).unwrap().scan().count(), 0);
+    drop(local);
     assert_eq!(Arc::strong_count(&instance), 1);
     cancel(&listener, &control, session, secret, 3, false);
 }
@@ -171,4 +189,99 @@ fn existing_protocols_keep_builtin_sources_and_errors() {
             .prepare(b"select 1 from dual", &mut vec![])
             .unwrap();
     }
+}
+
+fn open_v4(instance: &Arc<Instance>, control: Control) -> (TcpStream, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(WAIT)).unwrap();
+    let mut stream = listener.accept().unwrap().0;
+    let session = instance.open_session().unwrap();
+    let worker = thread::spawn(move || serve(&mut stream, session, &control).unwrap());
+    send(&mut client, &[b'H', V4]).unwrap();
+    assert_eq!(&read(&mut client)[..6], &[0, V4, 7, 0, 0, 0]);
+    (client, worker)
+}
+
+fn check_description(stream: &mut TcpStream, request: u64, table: &altora_core::Table) {
+    let sql = b"select * from app.t where id = :key";
+    send(stream, &frame(b'P', request, sql)).unwrap();
+    let reply = read(stream);
+    assert_eq!(&reply[..9], frame(0, request, &[]));
+    assert_ne!(&reply[9..17], &[0; 8]);
+    assert_eq!(reply[17], 1);
+    let mut expected = (table.columns.len() as u32).to_le_bytes().to_vec();
+    for col in &table.columns {
+        expected.push(col.name.len() as u8);
+        expected.extend_from_slice(col.name.as_bytes());
+    }
+    expected.extend_from_slice(b"\x01\0\0\0\x03KEY");
+    for col in &table.columns {
+        let width = match col.column_type {
+            ColumnType::Number => 0,
+            ColumnType::Varchar2(n) => n as u32,
+        };
+        expected.extend_from_slice(&width.to_le_bytes());
+    }
+    assert_eq!(&reply[18..], expected);
+}
+
+#[test]
+fn v4_prepare_matches_shared_catalog_across_recreation() {
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let local = instance.open_session().unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let control = Control::new(listener.local_addr().unwrap().port());
+    let (mut a, writer) = open_v4(&instance, control.clone());
+    let (mut b, reader) = open_v4(&instance, control);
+    let ddl = |stream: &mut TcpStream, request, sql: &str| {
+        send(stream, &frame(b'D', request, sql.as_bytes())).unwrap();
+        assert_eq!(read(stream), frame(0, request, &[]));
+    };
+    let sql = "create table app.t (id number primary key, label varchar2(8), grp number not null)";
+    ddl(&mut a, 1, sql);
+    let old = local.table("app.t").unwrap();
+    assert_eq!(old.columns[1].column_type, ColumnType::Varchar2(8));
+    check_description(&mut b, 1, &old);
+    ddl(&mut a, 2, "drop table app.t");
+    assert_eq!(local.table("app.t").unwrap_err().code(), "NO_TABLE");
+    send(&mut b, &frame(b'P', 2, b"select * from app.t")).unwrap();
+    assert_eq!(read(&mut b), frame(1, 2, b"NO_TABLE"));
+    ddl(&mut a, 3, &sql.replace("(8)", "(16)"));
+    let new = local.table("app.t").unwrap();
+    assert_ne!(new.id, old.id);
+    assert!(new.version > old.version);
+    assert_eq!(new.columns[1].column_type, ColumnType::Varchar2(16));
+    check_description(&mut b, 3, &new);
+    for mut client in [a, b] {
+        send(&mut client, &frame(b'C', 4, &[])).unwrap();
+        assert_eq!(read(&mut client), frame(0, 4, &[]));
+    }
+    writer.join().unwrap();
+    reader.join().unwrap();
+}
+
+#[test]
+fn v4_bind_limits_and_truncated_cells() {
+    let mut packet = 3u32.to_le_bytes().to_vec();
+    packet.push(CELL_NULL);
+    packet.push(CELL_NUMBER);
+    packet.extend_from_slice(&i64::MAX.to_le_bytes());
+    packet.push(CELL_TEXT);
+    packet.extend_from_slice(&4000u32.to_le_bytes());
+    let text = "я".repeat(2000);
+    packet.extend_from_slice(text.as_bytes());
+    for end in 0..packet.len() {
+        assert_eq!(typed_binds(&packet[..end]), Err("BAD_REQUEST"));
+    }
+    assert_eq!(
+        typed_binds(&packet).unwrap(),
+        [Value::Null, Value::Number(i64::MAX), Value::Text(text)]
+    );
+    packet.push(CELL_NULL);
+    assert_eq!(typed_binds(&packet), Err("BAD_REQUEST"));
+    let mut max = 32u32.to_le_bytes().to_vec();
+    max.extend_from_slice(&[CELL_NULL; 32]);
+    assert_eq!(typed_binds(&max).unwrap(), vec![Value::Null; 32]);
+    assert_eq!(typed_binds(&u32::MAX.to_le_bytes()), Err("BAD_REQUEST"));
 }
