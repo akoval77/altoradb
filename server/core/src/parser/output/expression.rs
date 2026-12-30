@@ -4,7 +4,8 @@ use super::*;
 use crate::{Expression, Op, OVERFLOW};
 
 const LOCAL_LIMIT: usize = 64;
-const NULL_SLOT: usize = PARAM_LIMIT + LOCAL_LIMIT;
+// Число переменных кадра процедуры включает также закрытые и формальные.
+const NULL_SLOT: usize = usize::MAX;
 
 #[derive(Default)]
 pub(super) struct Slot {
@@ -64,6 +65,28 @@ impl Expr {
 }
 
 impl<'a> BlockParser<'a> {
+    pub(super) fn scalar_type(&mut self) -> Result<ColumnType, Error> {
+        let ty = if self.p.consume(Word("NUMBER"))? {
+            Number
+        } else if self.p.consume(Word("VARCHAR2"))? {
+            self.p.expect(Symbol(b'('))?;
+            let Token::Number(n) = self.p.current else {
+                return Err(SYNTAX);
+            };
+            let width = n
+                .parse()
+                .ok()
+                .filter(|n| (1..=LINE_LIMIT).contains(n))
+                .ok_or(Error("STRING_LENGTH"))?;
+            self.p.advance()?;
+            self.p.expect(Symbol(b')'))?;
+            ColumnType::Varchar2(width)
+        } else {
+            return Err(SYNTAX);
+        };
+        Ok(ty)
+    }
+
     pub(super) fn declarations(&mut self, steps: &mut Vec<Step>) -> Result<(), Error> {
         loop {
             let offset = self.offset();
@@ -80,12 +103,19 @@ impl<'a> BlockParser<'a> {
             if self.local(name).is_ok() {
                 return Err(Error("DUPLICATE_NAME"));
             }
-            if self.locals.len() == LOCAL_LIMIT {
+            let first_local = self.procedure.as_ref().map_or(0, |s| s.first_local);
+            if self.locals.len() - first_local == LOCAL_LIMIT {
                 return Err(Error("LOCAL_LIMIT"));
             }
-            self.p.advance()?;
+            if self.procedure.is_some() {
+                self.member_name()?;
+            } else {
+                self.p.advance()?;
+            }
             // Для CHARARR сохраняем прежний список запрещённых имён.
-            if self.locals.is_empty() && (self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")))
+            if self.procedure.is_none()
+                && self.locals.is_empty()
+                && (self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")))
             {
                 self.package()?;
                 self.p.expect(Word("CHARARR"))?;
@@ -108,24 +138,7 @@ impl<'a> BlockParser<'a> {
                 self.error_offset = Some(offset);
                 return Err(SYNTAX);
             }
-            let ty = if self.p.consume(Word("NUMBER"))? {
-                Number
-            } else if self.p.consume(Word("VARCHAR2"))? {
-                self.p.expect(Symbol(b'('))?;
-                let Token::Number(n) = self.p.current else {
-                    return Err(SYNTAX);
-                };
-                let width = n
-                    .parse()
-                    .ok()
-                    .filter(|n| (1..=LINE_LIMIT).contains(n))
-                    .ok_or(Error("STRING_LENGTH"))?;
-                self.p.advance()?;
-                self.p.expect(Symbol(b')'))?;
-                ColumnType::Varchar2(width)
-            } else {
-                return Err(SYNTAX);
-            };
+            let ty = self.scalar_type()?;
             if self.p.consume(Token::Assign)? {
                 let expr = self.input(ty)?;
                 let target = PARAM_LIMIT + self.locals.len();
@@ -182,6 +195,13 @@ impl<'a> BlockParser<'a> {
     pub(super) fn target(&mut self) -> Result<usize, Error> {
         if let Word(name) = self.p.current {
             let index = self.local(name)?;
+            if self
+                .procedure
+                .as_ref()
+                .is_some_and(|s| s.read_only.contains(&index))
+            {
+                return Err(Error("WRITE_TO_IN"));
+            }
             self.p.advance()?;
             Ok(index)
         } else {
@@ -283,6 +303,12 @@ impl<'a> BlockParser<'a> {
     }
 
     pub(super) fn assignment(&mut self, target: usize, offset: usize) -> Result<Action, Error> {
+        if self.procedure.is_some() {
+            // В процедуре тип цели уже объявлен, вывод типов привязок не нужен.
+            let ty = self.ty(target).ok_or(TYPE_MISMATCH)?;
+            let expr = self.input(ty)?;
+            return Ok(Action::Assign { target, expr });
+        }
         let (expr, ty) = self.expr()?;
         self.error_offset = Some(offset);
         if let Some(ty) = ty {
@@ -299,6 +325,11 @@ impl<'a> BlockParser<'a> {
         let offset = self.offset();
         let (expr, actual) = self.expr()?;
         self.error_offset = Some(offset);
+        if self.procedure.is_some() {
+            if let Expr::Literal(value) = &expr {
+                package::check_literal(value, ty)?;
+            }
+        }
         if let Some(actual) = actual {
             actual.merge(ty)?;
         } else if let Expr::Slot(i) = expr {
@@ -311,7 +342,10 @@ impl<'a> BlockParser<'a> {
     fn expr(&mut self) -> Result<(Expr, Option<ColumnType>), Error> {
         if let Token::Text(raw) = self.p.current {
             let text = Value::Text(raw.replace("''", "'"));
-            check_type(&text, LINE)?;
+            // Для процедуры input проверит литерал по ширине объявленной цели.
+            if self.procedure.is_none() {
+                check_type(&text, LINE)?;
+            }
             self.p.advance()?;
             return Ok((Expr::Literal(text), Some(LINE)));
         }

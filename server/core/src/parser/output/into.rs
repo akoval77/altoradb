@@ -9,7 +9,7 @@ pub(super) struct SelectInto {
     pub targets: Vec<(usize, usize)>,
 }
 
-impl BlockParser<'_> {
+impl<'a> BlockParser<'a> {
     fn query_token(&mut self) -> Result<(), Error> {
         match self.p.current {
             Token::Bind(name) => {
@@ -39,13 +39,31 @@ impl BlockParser<'_> {
             if targets.len() == 32 {
                 return Err(Error("COLUMN_LIMIT"));
             }
-            targets.push((self.target()?, offset));
+            let target = self.target()?;
+            if self.procedure.is_some() && targets.iter().any(|&(t, _)| target == t) {
+                self.error_offset = Some(offset);
+                return Err(Error("DUPLICATE_NAME"));
+            }
+            targets.push((target, offset));
             if !self.p.consume(Symbol(b','))? {
                 break;
             }
         }
         let from = self.offset();
         self.p.expect(Word("FROM"))?;
+        let source = self.offset();
+        if self.procedure.is_some() {
+            // Имена схемы и таблицы не относятся к области переменных.
+            self.p.ddl_name()?;
+            if !self.p.consume(Symbol(b'.'))? {
+                self.error_offset = Some(source);
+                return Err(Error("TABLE_SCHEMA_REQUIRED"));
+            }
+            self.p.ddl_name()?;
+            if self.p.at(Word("JOIN")) || self.p.at(Word("INNER")) {
+                return Err(SYNTAX);
+            }
+        }
         while !self.p.at(Symbol(b';')) {
             self.query_token()?;
         }
@@ -57,8 +75,32 @@ impl BlockParser<'_> {
         sql.push_str(&self.sql[from..self.offset()]);
         let mut query = parser(&sql)?;
         query.locals = self.locals.iter().map(|l| l.0).collect();
+        // Регистрируем только ссылки, распознанные грамматикой SELECT.
+        // Например, DESC в ORDER BY id DESC не является именем.
+        query.local_refs = self.procedure.as_ref().map(|_| Vec::new());
         let plan = super::super::select::prepare_parser(self.session, &mut query)
             .inspect_err(|_| self.error_offset = Some(start + sql.len() - query.start.len()))?;
+        let refs = query.local_refs.unwrap_or_default();
+        let offset_of = |remaining| start + sql.len() - remaining;
+        if let Some(scope) = &mut self.procedure {
+            self.error_offset = Some(source);
+            let Plan::Table(table) = &plan else {
+                return Err(SYNTAX);
+            };
+            for &(name, remaining) in &refs {
+                if table
+                    .table
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    self.error_offset = Some(offset_of(remaining));
+                    return Err(Error("AMBIGUOUS_NAME"));
+                }
+            }
+            scope.depend_on(&table.table)?;
+            self.error_offset = None;
+        }
         if matches!(plan, Plan::Join(_)) {
             return Err(SYNTAX);
         }
@@ -70,11 +112,16 @@ impl BlockParser<'_> {
         let mut inputs = Vec::new();
         for name in desc.params {
             let index = if let Some(local) = name.strip_prefix('$') {
+                self.error_offset = refs
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(local))
+                    .map(|r| offset_of(r.1));
                 self.local(local)?
             } else {
                 self.slot(name)?
             };
             self.read(index, Number)?;
+            self.error_offset = None;
             inputs.push(index);
         }
         // Переход в обработчик возможен до записи любой цели этого SELECT.

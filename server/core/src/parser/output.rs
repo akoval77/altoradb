@@ -10,6 +10,7 @@ use Token::{Symbol, Word};
 
 mod expression;
 mod into;
+pub(crate) mod package;
 mod run;
 use expression::{Expr, Slot};
 use into::SelectInto;
@@ -77,9 +78,14 @@ pub struct OutputPlan {
     pub(crate) names: Vec<String>,
     params: Vec<OutputParam>,
     sql: String,
+    code: BlockCode,
+    handlers: Vec<(Error, Vec<Step>)>,
+}
+
+// У проверенного кода процедуры нет владельца-сессии и значений переменных.
+struct BlockCode {
     local_types: Vec<ColumnType>,
     actions: Vec<Step>,
-    handlers: Vec<(Error, Vec<Step>)>,
 }
 
 impl std::fmt::Debug for OutputPlan {
@@ -141,6 +147,7 @@ struct BlockParser<'a> {
     sql: &'a str,
     p: Parser<'a>,
     action_count: usize,
+    procedure: Option<package::Scope>,
     slots: Vec<Slot>,
     links: Vec<(usize, usize, usize)>,
     locals: Vec<(&'a str, ColumnType)>,
@@ -159,6 +166,13 @@ impl Session {
 
     /// Как prepare_output, с координатами ошибки в исходном блоке.
     pub fn prepare_output_with_diagnostics(&self, sql: &str) -> Result<OutputPlan, BlockError> {
+        let mut block = BlockParser::new(self, sql)?;
+        block.parse().map_err(|error| block.diagnostic(error))
+    }
+}
+
+impl<'a> BlockParser<'a> {
+    fn new(session: &'a Session, sql: &'a str) -> Result<Self, BlockError> {
         let p = parser(sql).map_err(|error| {
             let mut start = sql;
             let offset = if error == Error("SQL_LENGTH") {
@@ -169,8 +183,9 @@ impl Session {
             };
             BlockError::at(sql, offset, error)
         })?;
-        let mut block = BlockParser {
-            session: self,
+        Ok(Self {
+            session,
+            procedure: None,
             sql,
             p,
             action_count: 0,
@@ -181,14 +196,22 @@ impl Session {
             assigned: [false; PARAM_LIMIT],
             on_error: None,
             error_offset: None,
-        };
-        block.parse().map_err(|error| {
-            BlockError::at(
-                sql,
-                block.error_offset.unwrap_or_else(|| block.offset()),
-                error,
-            )
         })
+    }
+
+    fn diagnostic(&self, error: Error) -> BlockError {
+        BlockError::at(
+            self.sql,
+            self.error_offset.unwrap_or_else(|| self.offset()),
+            error,
+        )
+    }
+
+    fn code(&self, actions: Vec<Step>) -> BlockCode {
+        BlockCode {
+            local_types: self.locals.iter().map(|l| l.1).collect(),
+            actions,
+        }
     }
 }
 
@@ -251,8 +274,7 @@ impl BlockParser<'_> {
             names: params.iter().map(|p| p.name.clone()).collect(),
             params,
             sql: self.sql.to_owned(),
-            local_types: self.locals.iter().map(|l| l.1).collect(),
-            actions,
+            code: self.code(actions),
             handlers,
         })
     }
@@ -367,6 +389,9 @@ impl BlockParser<'_> {
 
     fn call(&mut self) -> Result<Action, Error> {
         self.package()?;
+        if self.procedure.is_some() && !self.p.at(Word("PUT_LINE")) {
+            return Err(Error("UNKNOWN_NAME"));
+        }
         if self.p.consume(Word("ENABLE"))? {
             if !self.p.consume(Symbol(b'('))? || self.p.consume(Symbol(b')'))? {
                 return Ok(Action::Enable(None));

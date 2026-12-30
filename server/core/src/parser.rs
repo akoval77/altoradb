@@ -13,6 +13,7 @@ pub(super) mod tx;
 const SYNTAX: Error = Error("SYNTAX");
 const POSITION: Error = Error("ORDER_POSITION");
 const PARAM_LIMIT: usize = 32;
+const SQL_LIMIT: usize = 65_536;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Token<'a> {
@@ -110,8 +111,13 @@ struct Parser<'a> {
     start: &'a str,
     // Локальные имена доступны только в числовых операндах вложенного SQL.
     locals: Vec<&'a str>,
+    // Только вложенный SELECT процедуры собирает имя и длину хвоста
+    // от позиции ссылки для диагностики совпадений со столбцами.
+    local_refs: Option<Vec<(&'a str, usize)>>,
     rest: &'a str,
     comparisons: bool,
+    // Хранимые процедуры получают только формальные параметры.
+    allow_binds: bool,
     params: Vec<String>,
     // Только верхнеуровневый SELECT в v6 может принять строку при Execute.
     bind_types: Option<Vec<ColumnType>>,
@@ -161,7 +167,7 @@ pub(crate) fn statement(
 }
 
 fn parser(sql: &str) -> Result<Parser<'_>, Error> {
-    if sql.len() > 65_536 {
+    if sql.len() > SQL_LIMIT {
         return Err(Error("SQL_LENGTH"));
     }
     if sql.contains('\0') {
@@ -173,17 +179,30 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
         current,
         start,
         locals: Vec::new(),
+        local_refs: None,
         rest,
         comparisons: false,
+        allow_binds: true,
         params: Vec::new(),
         bind_types: None,
     })
 }
 
 impl<'a> Parser<'a> {
+    fn record_reference(&mut self) {
+        if let (Some(refs), Token::Word(name)) = (&mut self.local_refs, self.current) {
+            if self.locals.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                refs.push((name, self.start.len()));
+            }
+        }
+    }
+
     fn advance(&mut self) -> Result<(), Error> {
         self.start = self.rest;
         (self.current, self.rest) = scan(&mut self.start, self.comparisons)?;
+        if !self.allow_binds && matches!(self.current, Token::Bind(_)) {
+            return Err(Error("BIND_IN_PACKAGE"));
+        }
         Ok(())
     }
 
@@ -497,6 +516,7 @@ impl<'a> Parser<'a> {
         }
         // Как в v1–v3, проверяем следующий токен до разрешения имени
         // и значения. При ошибке операнда диагностика указывает на него.
+        self.record_reference();
         let token = self.current;
         let start = self.start;
         self.advance()?;

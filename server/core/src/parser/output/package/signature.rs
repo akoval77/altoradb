@@ -1,0 +1,200 @@
+//! Имена и типы объявлений проверяются на исходных токенах. Так место
+//! расхождения в реализации не зависит от длины текста спецификации.
+use super::*;
+
+const PRIVATE_LIMIT: usize = 64;
+
+impl<'a> BlockParser<'a> {
+    pub(in crate::parser::output) fn member_name(&mut self) -> Result<String, Error> {
+        let offset = self.offset();
+        let name = self.p.ddl_name()?;
+        self.check_member_name(&name, offset)?;
+        Ok(name)
+    }
+
+    fn check_member_name(&mut self, name: &str, offset: usize) -> Result<(), Error> {
+        if matches!(
+            name,
+            "PACKAGE"
+                | "BODY"
+                | "PROCEDURE"
+                | "FUNCTION"
+                | "DECLARE"
+                | "BEGIN"
+                | "END"
+                | "IF"
+                | "THEN"
+                | "ELSE"
+                | "EXCEPTION"
+                | "WHEN"
+                | "INTO"
+                | "IN"
+                | "OUT"
+                | "SYS"
+                | "DBMS_OUTPUT"
+        ) {
+            self.error_offset = Some(offset);
+            return Err(SYNTAX);
+        }
+        Ok(())
+    }
+
+    pub(super) fn package_name(&mut self) -> Result<(String, String), Error> {
+        let offset = self.offset();
+        let first = self.p.ddl_name()?;
+        if self.p.consume(Symbol(b'.'))? {
+            return Ok((first, self.member_name()?));
+        }
+        self.check_member_name(&first, offset)?;
+        Ok((self.session.current_schema().to_owned(), first))
+    }
+
+    pub(super) fn header(
+        &mut self,
+        spec: Option<&PackageSpecification>,
+    ) -> Result<PackageSpecification, Error> {
+        self.p.expect(Word("CREATE"))?;
+        let replace = self.p.consume(Word("OR"))?;
+        if replace {
+            self.p.expect(Word("REPLACE"))?;
+        }
+        self.p.expect(Word("PACKAGE"))?;
+        if spec.is_some() {
+            self.p.expect(Word("BODY"))?;
+        }
+        let offset = self.offset();
+        let (schema, name) = self.package_name()?;
+        if spec.is_some_and(|s| s.schema != schema || s.name != name) {
+            self.error_offset = Some(offset);
+            return Err(Error("PACKAGE_MISMATCH"));
+        }
+        self.p.expect(Word("AS"))?;
+        Ok(PackageSpecification {
+            schema,
+            name,
+            replace,
+            procedures: Vec::new(),
+        })
+    }
+
+    pub(super) fn end_named(&mut self, name: &str) -> Result<(), Error> {
+        self.p.expect(Word("END"))?;
+        if let Word(_) = self.p.current {
+            if !self.p.at(Word(name)) {
+                return Err(Error("END_NAME_MISMATCH"));
+            }
+            self.p.advance()?;
+        }
+        self.p.expect(Symbol(b';'))
+    }
+
+    fn variable_name(&mut self) -> Result<&'a str, Error> {
+        let Word(name) = self.p.current else {
+            return Err(SYNTAX);
+        };
+        if self.local(name).is_ok() {
+            return Err(Error("DUPLICATE_NAME"));
+        }
+        self.member_name()?;
+        Ok(name)
+    }
+
+    pub(super) fn private_variable(
+        &mut self,
+        names: &HashMap<&str, usize>,
+    ) -> Result<Value, Error> {
+        if self.locals.len() == PRIVATE_LIMIT {
+            return Err(Error("PRIVATE_LIMIT"));
+        }
+        let offset = self.offset();
+        let name = self.variable_name()?;
+        if names.contains_key(name.to_ascii_uppercase().as_str()) {
+            self.error_offset = Some(offset);
+            return Err(Error("DUPLICATE_NAME"));
+        }
+        let ty = self.scalar_type()?;
+        let value = if self.p.consume(Token::Assign)? {
+            let start = self.offset();
+            let Scalar::Literal(value) = self.p.scalar()? else {
+                return Err(SYNTAX);
+            };
+            self.error_offset = Some(start);
+            check_literal(&value, ty)?;
+            self.error_offset = None;
+            value
+        } else {
+            Value::Null
+        };
+        self.p.expect(Symbol(b';'))?;
+        self.locals.push((name, ty));
+        Ok(value)
+    }
+
+    pub(super) fn parameters(
+        &mut self,
+        expected: Option<&[OutputParam]>,
+    ) -> Result<Vec<OutputParam>, Error> {
+        let mut params = Vec::new();
+        let parens = self.p.consume(Symbol(b'('))?;
+        if parens && !self.p.at(Symbol(b')')) {
+            loop {
+                if params.len() == PARAM_LIMIT {
+                    return Err(Error("PARAM_LIMIT"));
+                }
+                let want = match expected {
+                    Some(list) => Some(list.get(params.len()).ok_or(Error("PARAM_COUNT"))?),
+                    None => None,
+                };
+                let offset = self.offset();
+                let name = self.variable_name()?;
+                if want.is_some_and(|p| !p.name.eq_ignore_ascii_case(name)) {
+                    self.error_offset = Some(offset);
+                    return Err(Error("PARAM_NAME_MISMATCH"));
+                }
+                let direction = if self.p.at(Word("IN")) {
+                    BindDirection::In
+                } else if self.p.at(Word("OUT")) {
+                    BindDirection::Out
+                } else {
+                    return Err(SYNTAX);
+                };
+                if want.is_some_and(|p| p.direction != direction) {
+                    return Err(Error("DIRECTION_MISMATCH"));
+                }
+                self.p.advance()?;
+                let offset = self.offset();
+                let column_type = self.scalar_type()?;
+                if want.is_some_and(|p| p.column_type != column_type) {
+                    self.error_offset = Some(offset);
+                    return Err(TYPE_MISMATCH);
+                }
+                self.locals.push((name, column_type));
+                params.push(OutputParam {
+                    name: name.to_ascii_uppercase(),
+                    direction,
+                    column_type,
+                });
+                if !self.p.consume(Symbol(b','))? {
+                    break;
+                }
+            }
+        }
+        if expected.is_some_and(|list| list.len() != params.len()) {
+            return Err(Error("PARAM_COUNT"));
+        }
+        if parens {
+            self.p.expect(Symbol(b')'))?;
+        }
+        Ok(params)
+    }
+}
+
+pub(in crate::parser::output) fn check_literal(value: &Value, ty: ColumnType) -> Result<(), Error> {
+    check_type(value, ty).map_err(|e| {
+        if e == Error("ORU-10028") {
+            Error("STRING_LENGTH")
+        } else {
+            e
+        }
+    })
+}

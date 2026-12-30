@@ -35,11 +35,11 @@ impl Session {
         if plan.params.len() != binds.len() {
             return Err(initial(Error("BIND_COUNT")));
         }
-        let mut values = Vec::with_capacity(PARAM_LIMIT + plan.local_types.len());
+        let mut values = Vec::with_capacity(PARAM_LIMIT + plan.code.local_types.len());
         for (param, bind) in plan.params.iter().zip(binds) {
             values.push(bind.initial(param).map_err(initial)?);
         }
-        values.resize(PARAM_LIMIT + plan.local_types.len(), Value::Null);
+        values.resize(PARAM_LIMIT + plan.code.local_types.len(), Value::Null);
         let output = self.dbms_output().clone();
         let mut frame = Frame {
             session: self,
@@ -52,7 +52,7 @@ impl Session {
             remaining: SESSION_BYTES,
             offset: 0,
         };
-        let result = frame.run(&plan.actions).or_else(|error| {
+        let result = frame.run(&plan.code.actions).or_else(|error| {
             let Some((_, steps)) = plan.handlers.iter().find(|h| h.0 == error) else {
                 return Err(error);
             };
@@ -103,7 +103,8 @@ impl Frame<'_> {
             if bytes > self.binds[target].capacity() {
                 return Err(Error("OUT_CAPACITY"));
             }
-        } else if let ColumnType::Varchar2(limit) = self.plan.local_types[target - PARAM_LIMIT] {
+        } else if let ColumnType::Varchar2(limit) = self.plan.code.local_types[target - PARAM_LIMIT]
+        {
             if bytes > limit {
                 return Err(Error("STRING_LENGTH"));
             }
