@@ -1,5 +1,7 @@
 use crate::control::{Control, Secret};
-use altora_core::{ColumnType, Outcome, Session, StatementId, StatementKind, Value};
+use altora_core::{
+    Checkpoint, ColumnType, Execution, Outcome, Session, StatementId, StatementKind, Value,
+};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -43,12 +45,13 @@ fn request_error(id: u64, code: &'static str) -> Vec<u8> {
 }
 
 pub fn serve(stream: &mut TcpStream, session: Session, control: &Control) -> io::Result<()> {
-    serve_with(stream, session, control, send, |cancelled| {
-        if cancelled() {
-            return Err("CANCELLED");
-        }
-        Ok(())
-    })
+    serve_with(stream, session, control, send, |_| {})
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Check(Checkpoint),
+    Completed,
 }
 
 fn serve_with(
@@ -56,7 +59,7 @@ fn serve_with(
     session: Session,
     control: &Control,
     mut send: impl FnMut(&mut TcpStream, &[u8]) -> io::Result<()>,
-    mut before_execute: impl FnMut(&dyn Fn() -> bool) -> Reply<()>,
+    observe: impl Fn(Progress),
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -100,22 +103,30 @@ fn serve_with(
         } else {
             None
         };
-        let cancelled = || {
-            registration.as_ref().is_some_and(|running| {
-                running.cancelled()
-                    || match stream.peek(&mut [0]) {
-                        Ok(n) => n == 0,
-                        Err(e) => {
-                            !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
-                        }
-                    }
-            })
+        let disconnected = std::cell::Cell::new(false);
+        let cancelled = |point| {
+            observe(Progress::Check(point));
+            registration
+                .as_ref()
+                .is_some_and(|running| running.cancelled())
         };
-        let result = connection.handle(op, payload, &mut reply, control.port, || {
-            before_execute(&cancelled)
-        });
+        let probe = || {
+            let closed = registration.is_some()
+                && match stream.peek(&mut [0]) {
+                    Ok(n) => n == 0,
+                    Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+                };
+            disconnected.set(closed);
+            closed
+        };
+        let execution = Execution::new(&cancelled, &probe);
+        let result = connection.handle(op, payload, &mut reply, control.port, &execution);
         if registration.is_some() {
+            observe(Progress::Completed);
             drop(registration);
+            if disconnected.get() {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
             stream.set_nonblocking(false)?;
         }
         let close = op == b'C' && result.is_ok();
@@ -158,7 +169,7 @@ impl Connection {
         payload: &[u8],
         reply: &mut Vec<u8>,
         port: u16,
-        before_execute: impl FnOnce() -> Reply<()>,
+        execution: &Execution<'_>,
     ) -> Reply<()> {
         match op {
             b'H' if self.version != 0 => return Err("ALREADY_OPEN"),
@@ -208,10 +219,9 @@ impl Connection {
                 if self.version >= V6 {
                     if let Some(params) = self.session.output_params(id).map_err(|e| e.code())? {
                         let binds = output::decode(params, args, reply.len())?;
-                        before_execute()?;
                         let values = self
                             .session
-                            .execute_output_prepared(id, &binds)
+                            .execute_output_prepared_with(id, &binds, execution)
                             .map_err(|e| e.code())?;
                         reply.push(3);
                         reply.extend_from_slice(&(values.len() as u32).to_le_bytes());
@@ -226,10 +236,9 @@ impl Connection {
                 }
                 if self.version >= V4 {
                     let values = typed_binds(args)?;
-                    before_execute()?;
                     let outcome = self
                         .session
-                        .execute_prepared(id, &values)
+                        .execute_prepared_with(id, &values, execution)
                         .map_err(|e| e.code())?;
                     let (tag, value) = match outcome {
                         Outcome::Cursor(cursor) => (1, cursor.number()),
@@ -239,8 +248,10 @@ impl Connection {
                     reply.extend_from_slice(&value.to_le_bytes());
                 } else {
                     let values = binds(args)?;
-                    before_execute()?;
-                    let cursor = self.session.execute(id, &values).map_err(|e| e.code())?;
+                    let cursor = self
+                        .session
+                        .execute_with(id, &values, execution)
+                        .map_err(|e| e.code())?;
                     if self.version == V3 {
                         reply.extend_from_slice(&cursor.number().to_le_bytes());
                     }

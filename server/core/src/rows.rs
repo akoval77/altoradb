@@ -1,8 +1,8 @@
 //! Строки и индекс первичного ключа живут в каталоге до DROP.
 //! Снимок удерживает версии строк без блокировки и ссылки на каталог.
 use crate::{
-    parser::insert, table_catalog::ReadView, ColumnType, Error, Session, Table, TableColumn,
-    TableId, Value, TYPE_MISMATCH,
+    execution::BATCH, parser::insert, table_catalog::ReadView, Checkpoint, ColumnType, Error,
+    Execution, Session, Table, TableColumn, TableId, Value, TYPE_MISMATCH,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -54,6 +54,7 @@ impl Session {
         let (name, values) = insert::parse(sql, binds)?;
         self.write_rows(
             crate::table_catalog::Target::Name(&name),
+            &Execution::default(),
             |table, rows, _, next| rows.insert(table, values, next),
         )
     }
@@ -86,10 +87,21 @@ impl Session {
 
     /// Получает все строки на момент чтения, включая свои незафиксированные изменения.
     pub fn row_snapshot(&self, table: &Table) -> Result<RowSnapshot, Error> {
+        self.row_snapshot_with(table, &Execution::default())
+    }
+
+    pub(crate) fn row_snapshot_with(
+        &self,
+        table: &Table,
+        execution: &Execution<'_>,
+    ) -> Result<RowSnapshot, Error> {
         self.tables()
             .read_rows(self.id(), table, |current, rows, view| {
                 let mut pinned = Vec::with_capacity(rows.len());
-                for (&id, version) in &rows.by_id {
+                for (offset, (&id, version)) in rows.by_id.iter().enumerate() {
+                    if offset > 0 && offset % BATCH == 0 {
+                        execution.check_flag(Checkpoint::Pin)?;
+                    }
                     view.check(version.stamp)?;
                     if let Some(values) = &version.value {
                         pinned.push(PinnedRow {
@@ -213,13 +225,17 @@ impl Rows {
         view: ReadView,
         next: usize,
         assignment: Option<(usize, Value)>,
+        execution: &Execution<'_>,
         matches: impl Fn(&[Value]) -> bool,
     ) -> Result<(u64, Changes), Error> {
         if let Some((column, value)) = &assignment {
             validate(&table.columns[*column], value)?;
         }
         let mut edits = Vec::new();
-        for (&id, version) in &self.by_id {
+        for (offset, (&id, version)) in self.by_id.iter().enumerate() {
+            if offset > 0 && offset % BATCH == 0 {
+                execution.check_flag(Checkpoint::Change)?;
+            }
             view.check(version.stamp)?;
             let Some(row) = &version.value else { continue };
             if !matches(row) {
@@ -597,7 +613,9 @@ mod tests {
         });
         // Фиксация завершена до отбора и сортировки прежнего снимка.
         let mut plan = query.physical(snapshot.scan().len());
-        let (mut old, _) = plan.execute(snapshot, rhs, 1024).unwrap();
+        let (mut old, _) = plan
+            .execute(snapshot, rhs, 1024, &Execution::default())
+            .unwrap();
         assert_eq!(old.fetch(2).unwrap(), [[Number(20)], [Number(10)]]);
         let fresh = b.execute(prepared, &[10]).unwrap();
         assert_eq!(b.fetch(fresh, 2).unwrap(), [[Number(99)], [Number(99)]]);

@@ -2,8 +2,8 @@
 use crate::{
     parser::{self, StatementPlan},
     select::{Plan, TableCursor},
-    storage, ColumnType, DbmsOutput, Error, OutputBind, OutputParam, TypedCursor, Value,
-    TYPE_MISMATCH,
+    storage, Checkpoint, ColumnType, DbmsOutput, Error, Execution, OutputBind, OutputParam,
+    TypedCursor, Value, TYPE_MISMATCH,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -350,11 +350,21 @@ impl Session {
         id: StatementId,
         binds: &[OutputBind],
     ) -> Result<Vec<Value>, Error> {
+        self.execute_output_prepared_with(id, binds, &Execution::default())
+    }
+
+    /// Как execute_output_prepared, с проверкой отмены только в этом запуске.
+    pub fn execute_output_prepared_with(
+        &mut self,
+        id: StatementId,
+        binds: &[OutputBind],
+        execution: &Execution<'_>,
+    ) -> Result<Vec<Value>, Error> {
         let StatementPlan::Output(plan) = self.registered_plan(id)? else {
             return Err(Error("NOT_OUTPUT"));
         };
         let plan = Arc::clone(plan);
-        self.execute_output(&plan, binds)
+        self.execute_output_with(&plan, binds, execution)
     }
 
     /// Выполняет оператор из реестра. SELECT принимает только Value::Number.
@@ -363,7 +373,18 @@ impl Session {
         id: StatementId,
         values: &[Value],
     ) -> Result<Outcome, Error> {
+        self.execute_prepared_with(id, values, &Execution::default())
+    }
+
+    /// Как execute_prepared, с проверкой отмены только в этом запуске.
+    pub fn execute_prepared_with(
+        &mut self,
+        id: StatementId,
+        values: &[Value],
+        execution: &Execution<'_>,
+    ) -> Result<Outcome, Error> {
         let index = self.begin_execute(id)?;
+        execution.check(Checkpoint::Begin)?;
         match &self.prepared[index].plan {
             StatementPlan::Select(select) => {
                 if select.describe().params.len() != values.len() {
@@ -376,26 +397,40 @@ impl Session {
                         _ => Err(TYPE_MISMATCH),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                self.run_select(index, &numbers, false)
+                self.run_select(index, &numbers, false, execution)
                     .map(|(cursor, _)| Outcome::Cursor(cursor))
             }
             StatementPlan::Insert(table, insert) => {
                 let row = insert.bind(values)?;
                 self.write_rows(
                     crate::table_catalog::Target::Plan(table),
+                    execution,
                     |table, rows, _, next| rows.insert(table, row, next),
                 )?;
                 Ok(Outcome::Affected(1))
             }
-            StatementPlan::Change(plan) => self.apply_dml(plan, values).map(Outcome::Affected),
+            StatementPlan::Change(plan) => self
+                .apply_dml(plan, values, execution)
+                .map(Outcome::Affected),
             StatementPlan::Output(_) => Err(Error("NOT_SQL")),
         }
     }
 
     /// Ошибка привязки или вычисления оставляет план для повтора, но закрывает курсор.
     pub fn execute(&mut self, id: StatementId, values: &[i64]) -> Result<CursorId, Error> {
+        self.execute_with(id, values, &Execution::default())
+    }
+
+    /// Как execute, с проверкой отмены только в этом запуске.
+    pub fn execute_with(
+        &mut self,
+        id: StatementId,
+        values: &[i64],
+        execution: &Execution<'_>,
+    ) -> Result<CursorId, Error> {
         let index = self.begin_execute(id)?;
-        self.run_select(index, values, false)
+        execution.check(Checkpoint::Begin)?;
+        self.run_select(index, values, false, execution)
             .map(|(cursor, _)| cursor)
     }
 
@@ -406,7 +441,7 @@ impl Session {
         values: &[i64],
     ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
         let index = self.begin_execute(id)?;
-        self.run_select(index, values, true)
+        self.run_select(index, values, true, &Execution::default())
     }
 
     fn begin_execute(&mut self, id: StatementId) -> Result<usize, Error> {
@@ -424,6 +459,7 @@ impl Session {
         index: usize,
         values: &[i64],
         analyze: bool,
+        execution: &Execution<'_>,
     ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
         let used: usize = self
             .prepared
@@ -439,7 +475,7 @@ impl Session {
         let (cursor, bytes) = match select {
             Plan::Builtin(statement) => {
                 let mut plan = statement.physical();
-                let cursor = plan.execute(values)?;
+                let cursor = plan.execute(values, execution)?;
                 if analyze {
                     report = plan.report();
                 }
@@ -447,10 +483,10 @@ impl Session {
                 (ResultCursor::Builtin(cursor), bytes)
             }
             Plan::Table(query) => {
-                let snapshot = self.row_snapshot(&query.table)?;
+                let snapshot = self.row_snapshot_with(&query.table, execution)?;
                 let rhs = query.bind(values)?;
                 let mut plan = query.physical(snapshot.scan().len());
-                let (cursor, bytes) = plan.execute(snapshot, rhs, remaining)?;
+                let (cursor, bytes) = plan.execute(snapshot, rhs, remaining, execution)?;
                 if analyze {
                     report = plan.report();
                 }
@@ -460,6 +496,7 @@ impl Session {
         if bytes > remaining {
             return Err(Error("RESULT_LIMIT"));
         }
+        execution.check(Checkpoint::Publish)?;
         let id = CursorId(next_id(&LAST_ID)?);
         self.prepared[index].cursor = Some(Run { id, cursor, bytes });
         Ok((id, report))
@@ -643,8 +680,12 @@ mod tests {
         }
         let execute = |n, budget| {
             let snapshot = s.row_snapshot(&plan.table).unwrap();
-            plan.physical(5000)
-                .execute(snapshot, plan.bind(&[n]).unwrap(), budget)
+            plan.physical(5000).execute(
+                snapshot,
+                plan.bind(&[n]).unwrap(),
+                budget,
+                &Execution::default(),
+            )
         };
         let (mut empty, reserved) = execute(-1, 0).unwrap();
         assert_eq!(reserved, 0);

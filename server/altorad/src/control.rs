@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, Thread};
 use std::time::Duration;
 
 pub type Secret = [u8; 16];
@@ -17,10 +18,15 @@ struct Key {
     secret: Secret,
 }
 
+struct Signal {
+    cancelled: AtomicBool,
+    worker: Thread,
+}
+
 #[derive(Clone)]
 pub struct Control {
     pub port: u16,
-    active: Arc<Mutex<HashMap<Key, Arc<AtomicBool>>>>,
+    active: Arc<Mutex<HashMap<Key, Arc<Signal>>>>,
 }
 
 impl Control {
@@ -32,17 +38,20 @@ impl Control {
     }
 
     pub fn register(&self, session: u64, request: u64, secret: Secret) -> Registration<'_> {
-        let flag = Arc::new(AtomicBool::new(false));
+        let signal = Arc::new(Signal {
+            cancelled: AtomicBool::new(false),
+            worker: thread::current(),
+        });
         let key = Key {
             session,
             request,
             secret,
         };
-        self.active.lock().unwrap().insert(key, Arc::clone(&flag));
+        self.active.lock().unwrap().insert(key, Arc::clone(&signal));
         Registration {
             control: self,
             key,
-            flag,
+            signal,
         }
     }
 
@@ -64,8 +73,9 @@ impl Control {
         };
         let mut reply = if frame[0] != b'K' {
             error("UNKNOWN_OPCODE")
-        } else if let Some(flag) = self.active.lock().unwrap().get(&key) {
-            flag.store(true, Ordering::Relaxed);
+        } else if let Some(signal) = self.active.lock().unwrap().get(&key) {
+            signal.cancelled.store(true, Ordering::Relaxed);
+            signal.worker.unpark();
             vec![0]
         } else {
             error("NO_REQUEST")
@@ -83,12 +93,12 @@ impl Control {
 pub struct Registration<'a> {
     control: &'a Control,
     key: Key,
-    flag: Arc<AtomicBool>,
+    signal: Arc<Signal>,
 }
 
 impl Registration<'_> {
     pub fn cancelled(&self) -> bool {
-        self.flag.load(Ordering::Relaxed)
+        self.signal.cancelled.load(Ordering::Relaxed)
     }
 }
 

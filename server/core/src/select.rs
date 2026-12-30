@@ -2,8 +2,8 @@
 //! EXECUTE закрепляет версии результата, FETCH копирует только запрошенную порцию.
 use crate::parser::select::Comparison;
 use crate::{
-    evaluate, rows::PinnedRow, table_catalog::ReadView, ColumnType, Description, Error, Expression,
-    Order, RowSnapshot, Statement, Table, Value,
+    evaluate, execution::BATCH, rows::PinnedRow, table_catalog::ReadView, Checkpoint, ColumnType,
+    Description, Error, Execution, Expression, Order, RowSnapshot, Statement, Table, Value,
 };
 use crate::{explain::Node, Operation, PlanNode};
 use std::sync::Arc;
@@ -160,6 +160,7 @@ impl PhysicalTable<'_> {
         snapshot: RowSnapshot,
         rhs: Option<Value>,
         budget: usize,
+        execution: &Execution<'_>,
     ) -> Result<(TableCursor, usize), Error> {
         let mut remaining = budget;
         let mut predicate = match (&mut self.filter, rhs) {
@@ -175,6 +176,9 @@ impl PhysicalTable<'_> {
         let fixed = size_of::<Vec<Value>>() + projection.len() * size_of::<Value>();
         let mut selected = Vec::new();
         for row in snapshot.rows {
+            if scan.reads > 0 && scan.reads % BATCH == 0 {
+                execution.check(Checkpoint::Scan)?;
+            }
             debug_assert_eq!(row.table_id(), table);
             let values = row.as_ref();
             scan.reads += 1;
@@ -197,7 +201,7 @@ impl PhysicalTable<'_> {
             selected.push(row);
         }
         if let Some(sort) = &mut self.sort {
-            sort.sort(&mut selected);
+            sort.sort(&mut selected, execution)?;
         }
         let project = self.project.start();
         project.reads += selected.len();

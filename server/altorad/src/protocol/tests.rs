@@ -3,7 +3,6 @@ use altora_core::{Database, Instance};
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Instant;
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -73,108 +72,245 @@ fn cancel(
     assert_eq!(read(&mut stream), reply);
 }
 
-#[test]
-fn busy_handler_sees_matching_cancel_and_disconnect() {
-    for version in [V3, V4, V5, V6] {
-        check_cancel(version);
+struct Active {
+    client: TcpStream,
+    session: u64,
+    secret: Secret,
+    entered: mpsc::Receiver<()>,
+    resume: mpsc::Sender<()>,
+    worker: thread::JoinHandle<io::Result<()>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Active {
+    fn open(instance: &Arc<Instance>, control: &Control, version: u8, step: Progress) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        client.set_write_timeout(Some(WAIT)).unwrap();
+        client.set_nodelay(true).unwrap();
+        let mut stream = listener.accept().unwrap().0;
+        let session = instance.open_session().unwrap();
+        let control = control.clone();
+        let (ready, entered) = mpsc::channel();
+        let (resume, barrier) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = serve_with(&mut stream, session, &control, send, |point| {
+                if point == step {
+                    ready.send(()).unwrap();
+                    barrier.recv_timeout(WAIT).unwrap();
+                }
+            });
+            finished.send(()).unwrap();
+            result
+        });
+        send(&mut client, &[b'H', version]).unwrap();
+        let hello = read(&mut client);
+        let session = u64::from_le_bytes(hello[6..14].try_into().unwrap());
+        let secret = hello[16..].try_into().unwrap();
+        Self {
+            client,
+            session,
+            secret,
+            entered,
+            resume,
+            worker,
+            done,
+        }
+    }
+
+    fn plan(&mut self, id: u64, sql: &str) -> Vec<u8> {
+        send(&mut self.client, &frame(b'P', id, sql.as_bytes())).unwrap();
+        let reply = read(&mut self.client);
+        assert_eq!(&reply[..9], frame(0, id, &[]));
+        let mut args = reply[9..17].to_vec();
+        args.extend_from_slice(&0u32.to_le_bytes());
+        args
+    }
+
+    fn start(&mut self, id: u64, args: &[u8]) {
+        send(&mut self.client, &frame(b'E', id, args)).unwrap();
+        self.entered.recv_timeout(WAIT).unwrap();
+    }
+
+    fn join(self) -> io::Result<()> {
+        self.done.recv_timeout(WAIT).unwrap();
+        self.worker.join().unwrap()
     }
 }
 
-fn check_cancel(version: u8) {
-    let main = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+#[test]
+fn cancel_only_the_active_scan_then_execute_and_fetch_again() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let control = Control::new(listener.local_addr().unwrap().port());
     let instance = Instance::new(Database::new().unwrap()).unwrap();
-    let mut client = TcpStream::connect(main.local_addr().unwrap()).unwrap();
-    client.set_read_timeout(Some(WAIT)).unwrap();
-    let mut stream = main.accept().unwrap().0;
-    let session = instance.open_session().unwrap();
-    let worker = control.clone();
-    let (entered, ready) = mpsc::channel();
-    let (resume, barrier) = mpsc::channel();
-    let thread = thread::spawn(move || {
-        let mut first_write = version == V5;
-        let _ = serve_with(&mut stream, session, &worker, send, |cancelled| {
-            if first_write {
-                first_write = false;
-                return Ok(());
-            }
-            entered.send(false).unwrap();
-            barrier.recv_timeout(WAIT).unwrap();
-            assert!(!cancelled());
-            entered.send(false).unwrap();
-            let until = Instant::now() + WAIT;
-            while !cancelled() {
-                assert!(Instant::now() < until);
-                thread::sleep(Duration::from_millis(1));
-            }
-            entered.send(true).unwrap();
-            barrier.recv_timeout(WAIT).unwrap();
-            Err("CANCELLED")
-        });
-    });
-
-    send(&mut client, &[b'H', version]).unwrap();
-    let hello = read(&mut client);
-    let session = u64::from_le_bytes(hello[6..14].try_into().unwrap());
-    let secret: Secret = hello[16..].try_into().unwrap();
-    let mut wrong = secret;
-    wrong[0] ^= 1;
     let mut local = instance.open_session().unwrap();
-    local
-        .execute_ddl("create table cancelled (n number)")
-        .unwrap();
-    let sql = if version == V6 {
-        "begin dbms_output.enable; end;"
-    } else if version >= V4 {
-        "insert into cancelled values (1)"
-    } else {
-        "select 1 from dual"
-    };
-    send(&mut client, &frame(b'P', 1, sql.as_bytes())).unwrap();
-    let mut args = read(&mut client)[9..17].to_vec();
-    args.extend_from_slice(&0u32.to_le_bytes());
-
-    if version == V5 {
-        send(&mut client, &frame(b'E', 2, &args)).unwrap();
-        assert_eq!(read(&mut client), frame(0, 2, b"\x02\x01\0\0\0\0\0\0\0"));
+    local.execute_ddl("create table t (n number)").unwrap();
+    // Одна полная порция и ещё одна строка после барьера.
+    for i in 0..257 {
+        local
+            .execute_insert("insert into t values (:n)", &[Value::Number(i)])
+            .unwrap();
     }
-    for id in [3, 5] {
-        send(&mut client, &frame(b'E', id, &args)).unwrap();
-        assert!(!ready.recv_timeout(WAIT).unwrap());
-        assert_eq!(control.active_count(), 1);
-        cancel(&listener, &control, session + 1, secret, id, false);
-        cancel(&listener, &control, session, wrong, id, false);
-        cancel(&listener, &control, session, secret, id - 1, false);
-        resume.send(()).unwrap();
-        assert!(!ready.recv_timeout(WAIT).unwrap());
-        if id == 3 {
-            cancel(&listener, &control, session, secret, id, true);
+    let builtin = vec!["select 1 from dual"; 257].join(" union all ");
+    for version in [V3, V4, V5, V6] {
+        let mut a = Active::open(
+            &instance,
+            &control,
+            version,
+            Progress::Check(Checkpoint::Scan),
+        );
+        let mut b = Active::open(
+            &instance,
+            &control,
+            version,
+            Progress::Check(Checkpoint::Scan),
+        );
+        let sql = if version == V3 {
+            &builtin
         } else {
-            client.shutdown(std::net::Shutdown::Both).unwrap();
-        }
-        assert!(ready.recv_timeout(WAIT).unwrap());
-        resume.send(()).unwrap();
-        if id == 3 {
-            assert_eq!(read(&mut client), frame(1, id, b"CANCELLED"));
-            assert_eq!(control.active_count(), 0);
-            cancel(&listener, &control, session, secret, id, false);
-            if version == V5 {
-                send(&mut client, &frame(b'T', 4, b"commit")).unwrap();
-                assert_eq!(read(&mut client), frame(0, 4, &[]));
-            }
-        }
+            "select n from t where n >= 0"
+        };
+        let first = a.plan(1, sql);
+        let second = b.plan(1, sql);
+        a.start(2, &first);
+        b.start(2, &second);
+        assert_eq!(control.active_count(), 2);
+        cancel(&listener, &control, a.session, b.secret, 2, false);
+        cancel(&listener, &control, b.session, a.secret, 2, false);
+        cancel(&listener, &control, a.session, a.secret, 1, false);
+        cancel(&listener, &control, a.session, a.secret, 3, false);
+        cancel(&listener, &control, a.session, a.secret, 2, true);
+        a.resume.send(()).unwrap();
+        assert_eq!(read(&mut a.client), frame(1, 2, b"CANCELLED"));
+        assert_eq!(control.active_count(), 1);
+        cancel(&listener, &control, a.session, a.secret, 2, false);
+        b.resume.send(()).unwrap();
+        assert_eq!(&read(&mut b.client)[..9], frame(0, 2, &[]));
+        send(&mut b.client, &frame(b'C', 3, &[])).unwrap();
+        assert_eq!(read(&mut b.client), frame(0, 3, &[]));
+        b.join().unwrap();
+
+        let short = a.plan(3, "select 7 from dual");
+        send(&mut a.client, &frame(b'E', 4, &short)).unwrap();
+        let result = read(&mut a.client);
+        assert_eq!(&result[..9], frame(0, 4, &[]));
+        let mut fetch = result[result.len() - 8..].to_vec();
+        fetch.extend_from_slice(&1u32.to_le_bytes());
+        send(&mut a.client, &frame(b'F', 5, &fetch)).unwrap();
+        assert_eq!(
+            read(&mut a.client),
+            frame(0, 5, b"\x01\0\0\0\x01\x07\0\0\0\0\0\0\0")
+        );
+
+        a.start(6, &first);
+        cancel(&listener, &control, a.session, a.secret, 2, false);
+        a.resume.send(()).unwrap();
+        assert_eq!(&read(&mut a.client)[..9], frame(0, 6, &[]));
+        a.start(7, &first);
+        a.client.shutdown(std::net::Shutdown::Both).unwrap();
+        a.resume.send(()).unwrap();
+        assert_eq!(a.join().unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(control.active_count(), 0);
     }
-    thread.join().unwrap();
-    assert_eq!(control.active_count(), 0);
-    let table = local.table("cancelled").unwrap();
-    assert_eq!(
-        local.row_snapshot(&table).unwrap().scan().count(),
-        usize::from(version == V5)
-    );
     drop(local);
     assert_eq!(Arc::strong_count(&instance), 1);
-    cancel(&listener, &control, session, secret, 5, false);
+}
+
+#[test]
+fn cancelling_a_second_insert_keeps_the_first_for_commit() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let control = Control::new(listener.local_addr().unwrap().port());
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut local = instance.open_session().unwrap();
+    local.execute_ddl("create table t (n number)").unwrap();
+    let table = local.table("t").unwrap();
+    let mut a = Active::open(&instance, &control, V5, Progress::Check(Checkpoint::Begin));
+    let insert = a.plan(1, "insert into t values (1)");
+    a.start(2, &insert);
+    a.resume.send(()).unwrap();
+    assert_eq!(read(&mut a.client), frame(0, 2, b"\x02\x01\0\0\0\0\0\0\0"));
+    a.start(3, &insert);
+    cancel(&listener, &control, a.session, a.secret, 3, true);
+    a.resume.send(()).unwrap();
+    assert_eq!(read(&mut a.client), frame(1, 3, b"CANCELLED"));
+    assert_eq!(local.row_snapshot(&table).unwrap().scan().count(), 0);
+    send(&mut a.client, &frame(b'T', 4, b"commit")).unwrap();
+    assert_eq!(read(&mut a.client), frame(0, 4, &[]));
+    assert_eq!(local.row_snapshot(&table).unwrap().scan().count(), 1);
+    send(&mut a.client, &frame(b'C', 5, &[])).unwrap();
+    assert_eq!(read(&mut a.client), frame(0, 5, &[]));
+    a.join().unwrap();
+}
+
+#[test]
+fn confirmed_cancel_after_auto_publication_keeps_the_actual_reply() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let control = Control::new(listener.local_addr().unwrap().port());
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut local = instance.open_session().unwrap();
+    local.execute_ddl("create table t (n number)").unwrap();
+    let table = local.table("t").unwrap();
+    let mut a = Active::open(&instance, &control, V4, Progress::Completed);
+    let insert = a.plan(1, "insert into t values (1)");
+    a.start(2, &insert);
+    assert_eq!(local.row_snapshot(&table).unwrap().scan().count(), 1);
+    cancel(&listener, &control, a.session, a.secret, 2, true);
+    a.resume.send(()).unwrap();
+    assert_eq!(read(&mut a.client), frame(0, 2, b"\x02\x01\0\0\0\0\0\0\0"));
+    cancel(&listener, &control, a.session, a.secret, 2, false);
+    send(&mut a.client, &frame(b'C', 3, &[])).unwrap();
+    assert_eq!(read(&mut a.client), frame(0, 3, &[]));
+    a.join().unwrap();
+}
+
+#[test]
+fn v6_cancel_after_staged_get_line_preserves_the_queue() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let control = Control::new(listener.local_addr().unwrap().port());
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut a = Active::open(
+        &instance,
+        &control,
+        V6,
+        Progress::Check(Checkpoint::Publish),
+    );
+    for (id, sql) in [
+        (1, "begin dbms_output.enable; end;"),
+        (3, "begin dbms_output.put_line('ok'); end;"),
+    ] {
+        let plan = a.plan(id, sql);
+        send(&mut a.client, &frame(b'E', id + 1, &plan)).unwrap();
+        assert_eq!(read(&mut a.client), frame(0, id + 1, b"\x03\0\0\0\0"));
+    }
+    let outputs = |mut args: Vec<u8>| {
+        args[8..].copy_from_slice(&2u32.to_le_bytes());
+        for n in [2u32, 4] {
+            args.push(2);
+            args.extend_from_slice(&n.to_le_bytes());
+        }
+        args
+    };
+    let compound = outputs(a.plan(
+        5,
+        "begin dbms_output.get_line(:s,:n); dbms_output.disable; end;",
+    ));
+    a.start(6, &compound);
+    cancel(&listener, &control, a.session, a.secret, 6, true);
+    a.resume.send(()).unwrap();
+    assert_eq!(read(&mut a.client), frame(1, 6, b"CANCELLED"));
+    let single = outputs(a.plan(7, "begin dbms_output.get_line(:s,:n); end;"));
+    for (id, text, code) in [(8, Value::Text("ok".into()), 0), (9, Value::Null, 1)] {
+        send(&mut a.client, &frame(b'E', id, &single)).unwrap();
+        let mut expected = frame(0, id, b"\x03\x02\0\0\0");
+        encode_cell(&mut expected, text);
+        encode_cell(&mut expected, Value::Number(code));
+        assert_eq!(read(&mut a.client), expected);
+    }
+    send(&mut a.client, &frame(b'C', 10, &[])).unwrap();
+    assert_eq!(read(&mut a.client), frame(0, 10, &[]));
+    a.join().unwrap();
 }
 
 #[test]
@@ -315,7 +451,7 @@ fn open_writer(
     let session = instance.open_session().unwrap();
     let worker = thread::spawn(move || {
         let control = Control::new(listener.local_addr().unwrap().port());
-        serve_with(&mut stream, session, &control, send_reply, |_| Ok(()))
+        serve_with(&mut stream, session, &control, send_reply, |_| {})
     });
     send(&mut client, &[b'H', V5]).unwrap();
     assert_eq!(&read(&mut client)[..6], &[0, V5, 15, 0, 0, 0]);
@@ -476,7 +612,7 @@ fn v6_response_budget_includes_header_tags_and_text_lengths() {
 fn v6_get_line_validates_before_read_and_obeys_cancel() {
     let instance = Instance::new(Database::new().unwrap()).unwrap();
     let mut conn = Connection::new(instance.open_session().unwrap());
-    conn.handle(b'H', &[V6], &mut vec![0], 1, || Ok(()))
+    conn.handle(b'H', &[V6], &mut vec![0], 1, &Execution::default())
         .unwrap();
     let (id, _) = conn
         .session
@@ -493,22 +629,41 @@ fn v6_get_line_validates_before_read_and_obeys_cancel() {
     }
     for end in 8..args.len() {
         assert_eq!(
-            conn.handle(b'E', &args[..end], &mut vec![0; 9], 1, || panic!()),
+            conn.handle(
+                b'E',
+                &args[..end],
+                &mut vec![0; 9],
+                1,
+                &Execution::new(&|_| panic!(), &|| false)
+            ),
             Err("BAD_REQUEST")
         );
     }
     let total = 1 + 4 + (1 + 4 + 2) + (1 + 8);
     let mut reply = vec![0; MAX_FRAME - total + 1];
     assert_eq!(
-        conn.handle(b'E', &args, &mut reply, 1, || panic!()),
+        conn.handle(
+            b'E',
+            &args,
+            &mut reply,
+            1,
+            &Execution::new(&|_| panic!(), &|| false)
+        ),
         Err("FRAME_SIZE")
     );
     reply.pop();
     assert_eq!(
-        conn.handle(b'E', &args, &mut reply, 1, || Err("CANCELLED")),
+        conn.handle(
+            b'E',
+            &args,
+            &mut reply,
+            1,
+            &Execution::new(&|_| true, &|| false)
+        ),
         Err("CANCELLED")
     );
-    conn.handle(b'E', &args, &mut reply, 1, || Ok(())).unwrap();
+    conn.handle(b'E', &args, &mut reply, 1, &Execution::default())
+        .unwrap();
     assert_eq!(reply.len(), MAX_FRAME);
     assert_eq!(
         &reply[MAX_FRAME - total..],
@@ -533,7 +688,13 @@ fn cancelled_table_execute_closes_only_its_previous_cursor() {
     let mut args = plan.number().to_le_bytes().to_vec();
     args.extend_from_slice(&0u32.to_le_bytes());
     assert_eq!(
-        conn.handle(b'E', &args, &mut vec![], 1, || Err("CANCELLED")),
+        conn.handle(
+            b'E',
+            &args,
+            &mut vec![],
+            1,
+            &Execution::new(&|_| true, &|| false)
+        ),
         Err("CANCELLED")
     );
     assert_eq!(conn.session.current_cursor(plan), None);

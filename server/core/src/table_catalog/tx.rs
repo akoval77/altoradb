@@ -3,7 +3,7 @@
 use super::{Catalog, Name, Rows, Table, TableId, NO_TABLE, UNAVAILABLE};
 use crate::parser::tx::{self, Command};
 use crate::rows::{Changes, Delta, Stamp, Undo};
-use crate::{Error, Session, SessionId};
+use crate::{Checkpoint, Error, Execution, Session, SessionId};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -272,6 +272,7 @@ impl Session {
     pub(crate) fn write_rows<T>(
         &self,
         target: Target<'_>,
+        execution: &Execution<'_>,
         prepare: impl FnOnce(&Table, &Rows, ReadView, usize) -> Result<(T, Changes), Error>,
     ) -> Result<T, Error> {
         let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
@@ -284,6 +285,7 @@ impl Session {
         let (rows, view) = catalog.visible(self.id(), table.id)?;
         let next = catalog.rows.get(&table.id).ok_or(UNAVAILABLE)?.next;
         let (result, changes) = prepare(&table, &rows, view, next)?;
+        execution.check_flag(Checkpoint::Apply)?;
         catalog.apply(self, &table, changes)?;
         Ok(result)
     }
@@ -315,9 +317,14 @@ mod tests {
         let (rows, view) = catalog.visible(s.id(), t.id).unwrap();
         let next = catalog.rows[&t.id].next;
         let (count, changes) = rows
-            .change(t, view, next, Some((1, Number(value))), |r| {
-                r[0] == Number(key)
-            })
+            .change(
+                t,
+                view,
+                next,
+                Some((1, Number(value))),
+                &Execution::default(),
+                |r| r[0] == Number(key),
+            )
             .unwrap();
         assert_eq!(count, 1);
         catalog.apply(s, t, changes).unwrap();

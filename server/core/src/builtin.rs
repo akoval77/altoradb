@@ -1,8 +1,8 @@
 //! Физические операции над встроенными источниками. COUNT(*) имеет
 //! прямой доступ к числу строк, UNION ALL дописывает ветви в общий буфер.
 use crate::{
-    catalog::Relation, evaluate, explain::Node, Branch, Error, Operation, Order, PlanNode,
-    Projection, Statement, TypedCursor, Value,
+    catalog::Relation, evaluate, execution::BATCH, explain::Node, Branch, Checkpoint, Error,
+    Execution, Operation, Order, PlanNode, Projection, Statement, TypedCursor, Value,
 };
 
 enum PhysicalBranch<'a> {
@@ -50,7 +50,11 @@ impl Statement {
 }
 
 impl BuiltinPlan<'_> {
-    pub(crate) fn execute(&mut self, values: &[i64]) -> Result<TypedCursor, Error> {
+    pub(crate) fn execute(
+        &mut self,
+        values: &[i64],
+        execution: &Execution<'_>,
+    ) -> Result<TypedCursor, Error> {
         if values.len() != self.params {
             return Err(Error("BIND_COUNT"));
         }
@@ -59,6 +63,9 @@ impl BuiltinPlan<'_> {
         let mut union = self.union.as_mut().map(Node::start);
         for branch in &mut self.branches {
             let before = rows.len();
+            if before > 0 && before % BATCH == 0 {
+                execution.check(Checkpoint::Scan)?;
+            }
             match branch {
                 PhysicalBranch::Project { scan, project } => {
                     let count = scan.op.row_count;
@@ -99,7 +106,7 @@ impl BuiltinPlan<'_> {
             }
         }
         if let Some(sort) = &mut self.sort {
-            sort.sort(&mut rows);
+            sort.sort(&mut rows, execution)?;
         }
         Ok(TypedCursor {
             rows: rows.into_iter(),
