@@ -9,6 +9,7 @@ mod catalog;
 mod dbms_output;
 mod execution;
 mod explain;
+mod journal;
 mod parser;
 mod rows;
 mod select;

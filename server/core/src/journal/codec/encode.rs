@@ -1,0 +1,148 @@
+use super::*;
+use std::io::Write;
+
+fn name(buf: &mut Vec<u8>, s: &str) {
+    buf.push(s.len() as u8);
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn number(buf: &mut Vec<u8>, n: usize) -> Result<(), Error> {
+    buf.extend_from_slice(&u64::try_from(n).map_err(|_| OVERFLOW)?.to_le_bytes());
+    Ok(())
+}
+
+// После Group::validate длины имён, текста, списков и ширины помещаются
+// в соответствующие поля. Буфер переиспользуется для всех записей.
+fn body(buf: &mut Vec<u8>, edit: &Change) -> Result<u8, Error> {
+    buf.clear();
+    buf.resize(PREFIX, 0);
+    let kind = match edit {
+        Change::Create {
+            object_id,
+            schema,
+            table,
+            columns,
+        } => {
+            buf.extend_from_slice(&object_id.to_le_bytes());
+            name(buf, schema);
+            name(buf, table);
+            buf.push(columns.len() as u8);
+            for c in columns {
+                name(buf, &c.name);
+                let (tag, width) = match c.column_type {
+                    ColumnType::Number => (1, 0),
+                    ColumnType::Varchar2(n) => (2, n as u16),
+                };
+                buf.push(tag);
+                buf.push(u8::from(c.nullable) | (u8::from(c.primary_key) << 1));
+                buf.extend_from_slice(&width.to_le_bytes());
+            }
+            CREATE
+        }
+        Change::Drop { object_id } => {
+            buf.extend_from_slice(&object_id.to_le_bytes());
+            DROP
+        }
+        Change::TableState {
+            object_id,
+            next_row,
+        } => {
+            buf.extend_from_slice(&object_id.to_le_bytes());
+            number(buf, *next_row)?;
+            TABLE_STATE
+        }
+        Change::Put {
+            object_id,
+            row_no,
+            change,
+            ..
+        }
+        | Change::Delete {
+            object_id,
+            row_no,
+            change,
+        } => {
+            buf.extend_from_slice(&object_id.to_le_bytes());
+            number(buf, *row_no)?;
+            buf.extend_from_slice(&change.to_le_bytes());
+            if let Change::Put { values, .. } = edit {
+                buf.push(values.len() as u8);
+                for v in values {
+                    match v {
+                        Value::Null => buf.push(0),
+                        Value::Number(n) => {
+                            buf.push(1);
+                            buf.extend_from_slice(&n.to_le_bytes());
+                        }
+                        Value::Text(s) => {
+                            buf.push(2);
+                            buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                            buf.extend_from_slice(s.as_bytes());
+                        }
+                    }
+                }
+                PUT
+            } else {
+                DELETE
+            }
+        }
+    };
+    Ok(kind)
+}
+
+fn emit(out: &mut impl Write, buf: &mut [u8], lsn: u64, tx: u64, kind: u8) -> Result<(), Error> {
+    let len = buf.len() as u32;
+    buf[..4].copy_from_slice(&len.to_le_bytes());
+    buf[4..8].copy_from_slice(&(!len).to_le_bytes());
+    buf[8..16].copy_from_slice(&lsn.to_le_bytes());
+    buf[16..24].copy_from_slice(&tx.to_le_bytes());
+    buf[24] = kind;
+    let crc = record_crc(buf);
+    buf[28..32].copy_from_slice(&crc.to_le_bytes());
+    out.write_all(buf)
+        .map_err(|_| Error("JOURNAL_WRITE_FAILED"))
+}
+
+/// До первого write_all проверяем всю группу, включая место под COMMIT.
+/// Синхронизация и публикация принадлежат вызывающему коду.
+pub(crate) fn encode_group(
+    start: Position,
+    group: &Group,
+    out: &mut impl Write,
+) -> Result<Position, Error> {
+    let schema_version = group.validate(start)?;
+    let seq = start.seq.checked_add(1).ok_or(OVERFLOW)?;
+    let count = u64::try_from(group.changes.len()).map_err(|_| OVERFLOW)?;
+    let mut buf = Vec::with_capacity(COMMIT_LEN);
+    let mut end = start.lsn;
+    for edit in &group.changes {
+        body(&mut buf, edit)?;
+        if buf.len() > MAX_RECORD {
+            return Err(OVERFLOW);
+        }
+        end = end.checked_add(buf.len() as u64).ok_or(OVERFLOW)?;
+    }
+    end = end.checked_add(COMMIT_LEN as u64).ok_or(OVERFLOW)?;
+
+    let mut lsn = start.lsn;
+    let mut crc = crc32fast::Hasher::new();
+    for edit in &group.changes {
+        let kind = body(&mut buf, edit)?;
+        emit(out, &mut buf, lsn, group.tx, kind)?;
+        crc.update(&buf);
+        lsn += buf.len() as u64;
+    }
+    buf.clear();
+    buf.resize(PREFIX, 0);
+    for n in [seq, start.lsn, count, group.last_tx, schema_version] {
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+    buf.extend_from_slice(&crc.finalize().to_le_bytes());
+    emit(out, &mut buf, lsn, group.tx, COMMIT)?;
+    Ok(Position {
+        lsn: end,
+        seq,
+        last_tx: group.last_tx,
+        schema_version,
+    })
+}
