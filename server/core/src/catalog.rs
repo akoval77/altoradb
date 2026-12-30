@@ -10,7 +10,7 @@ pub(super) struct Column {
 
 pub(super) const BANNER: Column = Column {
     name: "BANNER",
-    values: &["AltoraDB Database 0.13.0"],
+    values: &["AltoraDB Database 0.13.1"],
 };
 
 pub(super) struct Relation {

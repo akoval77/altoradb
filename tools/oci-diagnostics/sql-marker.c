@@ -94,6 +94,8 @@ static int run(Api a,SessionApi s,Sql q,U unit) {
     // Execution errors retain their original message even after a marked
     // prepare failure on the same error handle.
     EXPECT(!prepare(q,first,h.second,unit,"select 10 / 0 from dual",0));
+    EXPECT(!q.execute(h.svc,first,h.second,0,0,NULL,NULL,16));
+    EXPECT(a.get(h.second,1,NULL,NULL,NULL,0,2)==100);
     EXPECT(q.execute(h.svc,first,h.second,0,0,NULL,NULL,0)==-1);
     EXPECT(!message(a,h.second,unit,7,"ALT-00007: Query failed. DIVISION_BY_ZERO"));
 
