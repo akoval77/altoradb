@@ -88,10 +88,12 @@ final class JdbcStatement extends JdbcHandle<Statement> {
         if (index < 1 || index > values.length) throw new SQLException("Нет такого параметра", "07009");
         boolean isNull = method.equals("setNull");
         Object value = isNull ? null : args[1];
+        int target = Types.NUMERIC;
         if (isNull || args.length > 2) {
             if (args.length != (isNull ? 2 : 3) || !(args[args.length - 1] instanceof Integer type)) {
                 throw unsupported(method);
             }
+            target = type;
             switch (type) {
                 case Types.NUMERIC, Types.DECIMAL, Types.INTEGER, Types.BIGINT, Types.SMALLINT, Types.TINYINT:
                     if (value != null && !(value instanceof Number)) throw unsupported(method);
@@ -113,8 +115,18 @@ final class JdbcStatement extends JdbcHandle<Statement> {
             } else if (value != null && !(value instanceof Long || value instanceof String)) {
                 throw unsupported(method);
             }
+            if (value instanceof Long n) {
+                // На проводе для всех целых один i64. Ограничение целевого
+                // JDBC-типа нужно проверить до сохранения привязки.
+                switch (target) {
+                    case Types.INTEGER -> Math.toIntExact(n);
+                    case Types.SMALLINT -> BigDecimal.valueOf(n).shortValueExact();
+                    case Types.TINYINT -> BigDecimal.valueOf(n).byteValueExact();
+                    default -> { }
+                }
+            }
         } catch (ArithmeticException e) {
-            throw new SQLDataException("Ожидалось целое NUMBER в диапазоне i64", "22003", e);
+            throw new SQLDataException("Значение не представимо в целевом целом типе", "22003", e);
         }
         values[index - 1] = value;
     }

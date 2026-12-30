@@ -71,7 +71,24 @@ final class JdbcConnection extends JdbcHandle<Connection> {
     }
 
     void afterDml() throws SQLException {
-        if (autoCommit) finish("COMMIT");
+        if (!autoCommit) return;
+        try {
+            finish("COMMIT");
+        } catch (V6Session.ServerError rejected) {
+            // При штатном отказе COMMIT сервер может сохранить запись.
+            // Потерянный ответ обрабатывает V6Session, закрывая канал без повтора.
+            try {
+                finish("ROLLBACK");
+            } catch (SQLException rollback) {
+                rejected.addSuppressed(rollback);
+                try {
+                    session.close();
+                } catch (SQLException closing) {
+                    rejected.addSuppressed(closing);
+                }
+            }
+            throw rejected;
+        }
     }
 
     private void finish(String sql) throws SQLException {
@@ -125,22 +142,26 @@ final class JdbcConnection extends JdbcHandle<Connection> {
         if (!(arg instanceof Point point) || points.stream().noneMatch(p -> p == point)) {
             throw new SQLException("Недействительная точка сохранения", "3B001");
         }
-        session.transaction("ROLLBACK TO " + point.key);
-        points.subList(find(point.key) + 1, points.size()).clear();
+        rollbackTo("ROLLBACK TO " + point.key, point.key);
+    }
+
+    private void rollbackTo(String sql, String key) throws SQLException {
+        int index = find(key);
+        try {
+            session.transaction(sql);
+        } catch (V6Session.ServerError e) {
+            // После отказа D в новой транзакции уже могли появиться другие точки.
+            if (index >= 0 && e.code().equals("NO_SAVEPOINT")) points.remove(index);
+            throw e;
+        }
+        points.subList(index + 1, points.size()).clear();
     }
 
     void command(JdbcSql sql) throws SQLException {
         if (sql.ddl()) {
-            try {
-                session.ddl(sql.text());
-            } catch (V6Session.ServerError e) {
-                // Только ошибка разбора предшествует неявной фиксации.
-                switch (e.code()) {
-                    case "SYNTAX", "STRING_LENGTH", "NAME_LENGTH", "COLUMN_LIMIT" -> { }
-                    default -> points.clear();
-                }
-                throw e;
-            }
+            // Один и тот же отказ D возможен до и после неявного COMMIT.
+            // В случае ошибки оставляем проверку точек серверу при ROLLBACK TO.
+            session.ddl(sql.text());
             points.clear();
             return;
         }
@@ -149,10 +170,13 @@ final class JdbcConnection extends JdbcHandle<Connection> {
             finish(sql.text());
         } else {
             manual();
-            session.transaction(sql.text());
             String key = words.get(words.size() - 1);
-            if (words.get(0).equals("SAVEPOINT")) remember(new Point(key, key, 0));
-            else points.subList(find(key) + 1, points.size()).clear();
+            if (words.get(0).equals("SAVEPOINT")) {
+                session.transaction(sql.text());
+                remember(new Point(key, key, 0));
+            } else {
+                rollbackTo(sql.text(), key);
+            }
         }
     }
 

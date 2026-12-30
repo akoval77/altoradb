@@ -6,6 +6,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
@@ -252,6 +253,40 @@ final class JdbcTest {
         }
     }
 
+    private static void overflow(PreparedStatement stmt, Object value, int type) throws SQLException {
+        try {
+            stmt.setObject(1, value, type);
+            throw new AssertionError("Принято значение вне диапазона целевого типа");
+        } catch (SQLDataException e) {
+            check("22003".equals(e.getSQLState()));
+        }
+    }
+
+    private static void numericTargets(Connection c) throws SQLException {
+        try (var query = c.prepareStatement("select ? as n from sys.dual")) {
+            overflow(query, Long.MAX_VALUE, Types.INTEGER);
+            for (int type : List.of(Types.INTEGER, Types.SMALLINT, Types.TINYINT, Types.BIGINT)) {
+                long max = switch (type) {
+                    case Types.INTEGER -> Integer.MAX_VALUE;
+                    case Types.SMALLINT -> Short.MAX_VALUE;
+                    case Types.TINYINT -> Byte.MAX_VALUE;
+                    default -> Long.MAX_VALUE;
+                };
+                long min = -max - 1;
+                overflow(query, BigDecimal.valueOf(max).add(BigDecimal.ONE), type);
+                overflow(query, BigDecimal.valueOf(min).subtract(BigDecimal.ONE).toBigIntegerExact(), type);
+                overflow(query, new BigDecimal("0.5"), type);
+                for (long boundary : new long[]{min, max}) {
+                    query.setObject(1, boundary, type);
+                    try (var rs = query.executeQuery()) {
+                        check(rs.next() && rs.getLong(1) == boundary);
+                        end(rs);
+                    }
+                }
+            }
+        }
+    }
+
     private static void additional(Connection a, Connection b) throws Exception {
         try (var s = a.createStatement(); var r = b.createStatement()) {
             s.execute(CREATE);
@@ -298,8 +333,11 @@ final class JdbcTest {
                 check(rs.isClosed() && after.next() && after.getInt(2) == 0 && after.wasNull());
                 check(after.getObject(2, Long.class) == null && after.wasNull());
             }
+            var named = a.setSavepoint("jdbc$1");
             var point = a.setSavepoint();
-            check(point.getSavepointId() > 0);
+            check(point.getSavepointId() != 1);
+            s.execute("savepoint JDBC$1");
+            error(null, () -> a.rollback(named));
             error(null, () -> b.rollback(point));
             error(null, () -> a.setSavepoint("a; commit"));
             var previous = a.setSavepoint("x");
@@ -350,6 +388,7 @@ final class JdbcTest {
             check(a.getAutoCommit() && b.getAutoCommit());
             a.setAutoCommit(false);
             b.setAutoCommit(false);
+            numericTargets(a);
             lifecycle(a, b);
             snapshots(a, b);
             additional(a, b);
