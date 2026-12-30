@@ -1,14 +1,17 @@
 #![doc = include_str!("../README.md")]
+#![doc = include_str!("../tables.md")]
 #![forbid(unsafe_code)]
 
 mod catalog;
 mod parser;
 mod session;
+mod table_catalog;
 pub use parser::prepare;
 pub use session::{
     CursorId, Database, DatabaseId, Description, Instance, InstanceId, Session, SessionId,
     StatementId,
 };
+pub use table_catalog::{Table, TableColumn, TableId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(&'static str);
