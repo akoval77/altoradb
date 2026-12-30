@@ -581,3 +581,63 @@ fn legacy_refuses_without_modifying_the_header_or_creating_a_journal() {
         assert_eq!(dir.files(), before);
     }
 }
+
+#[test]
+fn body_can_be_a_schema_qualifier_or_a_package_part() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    db.create_schema("body", "altora").unwrap();
+    let mut s = db.open_session().unwrap();
+    let sql = "create package BoDy /* schema */ .p as procedure q; end;";
+    assert_eq!(
+        s.compile_package_specification(sql).unwrap().schema(),
+        "BODY"
+    );
+    let info = s.execute_package_ddl(sql).unwrap();
+    assert_eq!(info.schema, "BODY");
+    assert_eq!(info.specification.source.as_ref(), sql);
+    assert!(info.body.is_none());
+    let body =
+        "create package body body.p as procedure q as begin dbms_output.put_line('x'); end; end;";
+    let published = s.execute_package_ddl(body).unwrap();
+    assert_eq!(published.body.as_ref().unwrap().status, Valid);
+    assert_eq!(s.package_info("body.p").unwrap(), published);
+    let replaced = s
+        .execute_package_ddl(&sql.replacen("create", "create or replace", 1))
+        .unwrap();
+    assert_eq!(
+        replaced.body.as_ref().unwrap().invalidation,
+        Some(SpecificationChanged)
+    );
+    s.execute_package_ddl("alter package body.p compile body")
+        .unwrap();
+    s.set_current_schema("body").unwrap();
+    assert_eq!(
+        s.package_info("p").unwrap().body.as_ref().unwrap().status,
+        Valid
+    );
+}
+
+#[test]
+fn into_delimiter_inside_projection_cannot_publish_or_commit() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let mut s = db.open_session().unwrap();
+    let peer = db.open_session().unwrap();
+    s.execute_ddl("create table app.t(n number, into number)")
+        .unwrap();
+    s.execute_ddl("create table app.u(n number)").unwrap();
+    s.execute_package_ddl("create package p as procedure q(v out number,w out number); end;")
+        .unwrap();
+    let body = "create or replace package body p as procedure q(v out number,w out number) as
+        begin select n,n into v,w from app.t; end; end;";
+    let valid = s.execute_package_ddl(body).unwrap();
+    assert_eq!(valid.body.as_ref().unwrap().status, Valid);
+    for projection in ["into,n", "n,INTO", "n, /*c*/ Into"] {
+        pending(&mut s, "app.u");
+        rejected(
+            s.execute_package_ddl(&body.replace("n,n", projection)),
+            "SYNTAX",
+        );
+        assert_eq!(peer.package_info("p").unwrap(), valid);
+        still_pending(&mut s, &peer, "app.u");
+    }
+}

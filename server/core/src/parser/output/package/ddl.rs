@@ -38,7 +38,14 @@ impl Session {
         b.p.allow_binds = false;
         b.p.unbound_name = Some(operand_name);
         let replace = b.create_prefix()?;
-        let body = b.p.consume(Word("BODY"))?;
+        // BODY.p — имя в схеме BODY. Смотрим следующий токен,
+        // чтобы пропустить пробелы и комментарии перед точкой.
+        let mut tail = b.p.rest;
+        let body = b.p.at(Word("BODY"))
+            && !matches!(crate::parser::scan(&mut tail, true)?.0, Symbol(b'.'));
+        if body {
+            b.p.advance()?;
+        }
         let (schema, name) = b.package_name(self.current_schema())?;
         b.p.expect(Word("AS"))?;
         let part = if body {
@@ -157,9 +164,16 @@ impl BlockParser<'_> {
 
     fn select_syntax(&mut self) -> Result<(), Error> {
         if !self.p.consume(Symbol(b'*'))? {
-            self.p.ddl_name()?;
-            while self.p.consume(Symbol(b','))? {
+            loop {
+                // В select_into первый INTO завершает список проекции,
+                // даже если в самой таблице есть одноимённый столбец.
+                if self.p.at(Word("INTO")) {
+                    return Err(SYNTAX);
+                }
                 self.p.ddl_name()?;
+                if !self.p.consume(Symbol(b','))? {
+                    break;
+                }
             }
         }
         self.p.expect(Word("INTO"))?;
