@@ -4,6 +4,7 @@ use super::{
 };
 
 pub(super) mod ddl;
+pub(super) mod insert;
 
 const SYNTAX: Error = Error("SYNTAX");
 const POSITION: Error = Error("ORDER_POSITION");

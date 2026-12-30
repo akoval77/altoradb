@@ -53,7 +53,7 @@ pub(crate) fn name(input: &str) -> Result<Name, Error> {
 }
 
 impl Parser<'_> {
-    fn ddl_name(&mut self) -> Result<String, Error> {
+    pub(super) fn ddl_name(&mut self) -> Result<String, Error> {
         let Word(word) = self.current else {
             return Err(SYNTAX);
         };
@@ -86,7 +86,7 @@ impl Parser<'_> {
         Ok(name)
     }
 
-    fn table_name(&mut self) -> Result<Name, Error> {
+    pub(super) fn table_name(&mut self) -> Result<Name, Error> {
         let first = self.ddl_name()?;
         if self.consume(Symbol(b'.'))? {
             Ok((first, self.ddl_name()?))

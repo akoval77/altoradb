@@ -4,12 +4,14 @@
 
 mod catalog;
 mod parser;
+mod rows;
 mod session;
 mod storage;
 mod table_catalog;
 #[cfg(test)]
 mod transaction;
 pub use parser::prepare;
+pub use rows::{RowId, RowSnapshot};
 pub use session::{
     CursorId, Database, DatabaseId, Description, Instance, InstanceId, Session, SessionId,
     StatementId,
