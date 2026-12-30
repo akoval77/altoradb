@@ -76,7 +76,8 @@ impl Writer {
     pub(super) fn metadata(lock: &Mutex<Self>) -> Result<std::sync::MutexGuard<'_, Self>, Error> {
         let writer = lock.lock().map_err(|_| crate::journal::file::RECOVERY)?;
         writer.require_writable()?;
-        if !matches!(writer.journal, Journal::Temporary) {
+        if matches!(&writer.journal, Journal::Disk(file) if file.version == crate::journal::codec::WalVersion::V1)
+        {
             return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
         }
         Ok(writer)

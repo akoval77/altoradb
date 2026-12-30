@@ -1,6 +1,6 @@
 //! Порядок захвата для всех изменений — писатель базы, затем каталог.
 //! На время записи и sync_all удерживается только писатель.
-use super::{publication::Publication, Catalog, Session, UNAVAILABLE};
+use super::{publication::Publication, Catalog, Session, TableCatalog, UNAVAILABLE};
 use crate::{
     journal::file::{Journal, RECOVERY},
     storage::{Phase, Writer},
@@ -24,7 +24,8 @@ pub(super) enum Boundary {
 }
 
 pub(super) struct WriteGuard<'a> {
-    session: &'a Session,
+    tables: &'a TableCatalog,
+    session: Option<&'a Session>,
     writer: MutexGuard<'a, Writer>,
     // Поля уничтожаются по порядку, поэтому пауза не мешает следующим писателям.
     #[cfg(any(test, feature = "journal-test"))]
@@ -68,7 +69,8 @@ impl Session {
             writer.require_writable()?;
         }
         Ok(WriteGuard {
-            session: self,
+            tables: self.tables(),
+            session: Some(self),
             writer,
             #[cfg(any(test, feature = "journal-test"))]
             pauses: Pauses::default(),
@@ -83,13 +85,27 @@ impl Session {
 }
 
 impl<'a> WriteGuard<'a> {
+    pub(super) fn metadata(
+        tables: &'a TableCatalog,
+        writer: MutexGuard<'a, Writer>,
+        session: Option<&'a Session>,
+    ) -> Self {
+        Self {
+            tables,
+            writer,
+            session,
+            #[cfg(any(test, feature = "journal-test"))]
+            pauses: Pauses::default(),
+        }
+    }
+
     pub(super) fn catalog(&self) -> Result<RwLockWriteGuard<'a, Catalog>, Error> {
-        self.session.tables().0.write().map_err(|_| UNAVAILABLE)
+        self.tables.0.write().map_err(|_| UNAVAILABLE)
     }
 
     pub(super) fn commit(&mut self, boundary: Boundary) -> Result<(), Error> {
         let mut catalog = self.catalog()?;
-        let id = self.session.id();
+        let id = self.session.ok_or(UNAVAILABLE)?.id();
         if let Some(publication) = catalog.prepare_commit(id)? {
             self.install(catalog, publication, boundary)
         } else {
@@ -118,7 +134,7 @@ impl<'a> WriteGuard<'a> {
         let end = file.append(
             group,
             #[cfg(any(test, feature = "journal-test"))]
-            self.session.request,
+            self.session.and_then(|s| s.request),
         )?;
         if end != publication.end {
             return Err(RECOVERY);
@@ -130,12 +146,16 @@ impl<'a> WriteGuard<'a> {
         self.writer.phase = Phase::Ready;
         #[cfg(any(test, feature = "journal-test"))]
         {
-            let attempt = probe.attempt(tx, end.seq).for_request(self.session.request);
+            let attempt = probe
+                .attempt(tx, end.seq)
+                .for_request(self.session.and_then(|s| s.request));
             if let Some(stop) = attempt.mark(crate::journal_test::Step::Published) {
                 self.pauses.0.push(stop);
             }
             if matches!(_boundary, Boundary::Final) {
-                *self.session.published.lock().unwrap() = Some((tx, end.seq));
+                if let Some(session) = self.session {
+                    *session.published.lock().unwrap() = Some((tx, end.seq));
+                }
             }
         }
         Ok(())
@@ -147,7 +167,7 @@ impl Drop for WriteGuard<'_> {
         // Даже если append уже продвинул файловую границу, после ошибки
         // установки или паники не даём следующему писателю продолжить.
         if matches!(self.writer.phase, Phase::Writing) || thread::panicking() {
-            self.writer.require_recovery(self.session.tables());
+            self.writer.require_recovery(self.tables);
         }
     }
 }

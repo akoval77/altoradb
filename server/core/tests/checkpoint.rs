@@ -1,5 +1,7 @@
 //! Все каталоги одноразовые. Проверяем через публичный API и независимую разметку v1.
 mod common;
+#[path = "common/wal_v1.rs"]
+mod wal_v1;
 use altora_core::{Database, Instance};
 use std::{env, fs, path::PathBuf, sync::Arc};
 
@@ -73,7 +75,7 @@ fn v1_reference_bytes() {
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect();
     let dir = Dir::new();
-    drop(Database::create(&dir.0).unwrap());
+    drop(wal_v1::create(&dir.0));
     for name in [DB, WAL] {
         let mut header = dir.read(name);
         header[12..28].copy_from_slice(&std::array::from_fn::<_, 16, _>(|i| i as u8));
@@ -119,7 +121,7 @@ mod publication {
     impl Dir {
         fn fresh() -> (Self, Arc<Instance>) {
             let dir = Self::new();
-            let db = Instance::new(Database::create(&dir.0).unwrap()).unwrap();
+            let db = Instance::new(wal_v1::create(&dir.0)).unwrap();
             (dir, db)
         }
 
@@ -395,7 +397,7 @@ mod publication {
     #[test]
     fn publication_failures_keep_complete_generation_and_wal() {
         let dir = Dir::new();
-        let database = Database::create(&dir.0).unwrap();
+        let database = wal_v1::create(&dir.0);
         let probe = database.journal_probe().unwrap();
         let db = Instance::new(database).unwrap();
         let mut s = db.open_session().unwrap();

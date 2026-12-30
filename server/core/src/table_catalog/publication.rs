@@ -5,7 +5,7 @@ use super::{
     Stored, Table, TableId, NO_TABLE, UNAVAILABLE,
 };
 use crate::{
-    journal::codec::{Change, Group, Position},
+    journal::codec::{Change, Group, Position, WalVersion},
     rows::{Changes, Delta, PreparedInsert, Stamp},
     Error, Session, SessionId,
 };
@@ -21,14 +21,14 @@ pub(super) struct Publication {
 impl Publication {
     pub(super) fn disk_group(&self) -> Result<&Group, Error> {
         match &self.body {
-            Body::V1(group, _) => Ok(group),
+            Body::Logged(group, _) => Ok(group),
             Body::Metadata(_) => Err(Error("UNSUPPORTED_JOURNAL_METADATA")),
         }
     }
 }
 
 enum Body {
-    V1(Group, Install),
+    Logged(Group, Install),
     // В v1 нет записей для этих изменений. Дисковый путь обязан
     // отклонить такой пакет до записи и установки.
     Metadata(Metadata),
@@ -40,6 +40,7 @@ pub(super) enum Metadata {
 }
 
 enum Install {
+    Metadata(Metadata),
     Insert {
         table: TableId,
         row: PreparedInsert,
@@ -67,12 +68,23 @@ impl Catalog {
         };
         Ok(Publication {
             start: self.position,
-            end: group.end(self.position)?,
-            body: Body::V1(group, install),
+            end: group.end(self.wal.unwrap_or(WalVersion::V1), self.position)?,
+            body: Body::Logged(group, install),
         })
     }
 
     pub(super) fn prepare_metadata(&self, change: Metadata) -> Result<Publication, Error> {
+        if let Some(wal) = self.wal {
+            if wal != WalVersion::V2 {
+                return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
+            }
+            let changes = match &change {
+                Metadata::Schema(schema) => schema.changes(),
+                Metadata::Privileges(event) => vec![event.change()],
+            };
+            next(self.position.seq)?;
+            return self.prepare_group(next(self.last_tx)?, changes, Install::Metadata(change));
+        }
         Ok(Publication {
             start: self.position,
             end: Position {
@@ -208,7 +220,23 @@ impl Catalog {
                 (change, Install::Drop(name, table))
             }
         };
-        self.prepare_group(tx, vec![change], install)
+        let mut changes = vec![change];
+        if self.wal == Some(WalVersion::V2) {
+            if let Install::Create(_, table) = &install {
+                changes.push(Change::BindSchema {
+                    object_id: table.version,
+                    schema_id: self.identities.schema(&table.schema)?.number(),
+                });
+            }
+        }
+        self.prepare_group(tx, changes, install)
+    }
+
+    fn install_metadata(&mut self, change: Metadata) {
+        match change {
+            Metadata::Schema(schema) => self.identities.install(schema),
+            Metadata::Privileges(change) => self.privileges.install(change),
+        }
     }
 
     // Установка целиком под записью каталога. Проверки завершены до sync_all.
@@ -216,9 +244,10 @@ impl Catalog {
         debug_assert_eq!(self.position, publication.start);
         let mut finished = None;
         match publication.body {
-            Body::V1(group, install) => {
+            Body::Logged(group, install) => {
                 debug_assert_eq!(group.last_tx, publication.end.last_tx);
                 match install {
+                    Install::Metadata(change) => self.install_metadata(change),
                     Install::Insert { table, row, next } => {
                         let stored = self.rows.get_mut(&table).unwrap();
                         stored.committed.install_insert(row);
@@ -238,8 +267,7 @@ impl Catalog {
                     Install::Drop(name, table) => self.remove_table(&name, &table),
                 }
             }
-            Body::Metadata(Metadata::Schema(schema)) => self.identities.install(schema),
-            Body::Metadata(Metadata::Privileges(change)) => self.privileges.install(change),
+            Body::Metadata(change) => self.install_metadata(change),
         }
         self.last_tx = publication.end.last_tx;
         self.position = publication.end;

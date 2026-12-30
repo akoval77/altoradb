@@ -4,7 +4,7 @@ use super::{Loaded, INVALID, IO};
 use crate::{
     journal::{
         checksum::Checked,
-        codec::{self, Change, Position, MAX_RECORD},
+        codec::{self, Change, Position, WalVersion, MAX_RECORD},
     },
     rows::Stamp,
     table_catalog::snapshot::{Row, Snapshot, TableImage},
@@ -16,7 +16,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"AltoraCP";
-const VERSION: u16 = 1;
+mod rights;
 const HEADER: usize = 80;
 const OVERHEAD: u64 = HEADER as u64 + 4;
 
@@ -64,6 +64,12 @@ pub(super) fn encode(
     wal_crc: u32,
 ) -> Result<u64, Error> {
     let mut size = 0u64;
+    if let Some(rights) = &snapshot.rights {
+        rights::encode(rights, |bytes| {
+            size = size.checked_add(bytes.len() as u64).ok_or(INVALID)?;
+            Ok(())
+        })?;
+    }
     records(snapshot, |bytes| {
         if bytes.len() > MAX_RECORD {
             return Err(INVALID);
@@ -78,8 +84,9 @@ pub(super) fn encode(
     };
     let mut write = |bytes: &[u8]| checked.write_all(bytes).map_err(|_| IO);
     write(MAGIC)?;
-    write(&VERSION.to_le_bytes())?;
-    write(&codec::VERSION.to_le_bytes())?;
+    let version = (snapshot.version() as u16).to_le_bytes();
+    write(&version)?;
+    write(&version)?;
     write(&id)?;
     let p = snapshot.position;
     for n in [p.lsn, p.seq, p.last_tx, p.schema_version] {
@@ -88,6 +95,9 @@ pub(super) fn encode(
     write(&wal_crc.to_le_bytes())?;
     write(&size.to_le_bytes())?;
     write(&(snapshot.tables.len() as u64).to_le_bytes())?;
+    if let Some(rights) = &snapshot.rights {
+        rights::encode(rights, &mut write)?;
+    }
     records(snapshot, |bytes| {
         write(&(bytes.len() as u32).to_le_bytes())?;
         write(bytes)
@@ -134,11 +144,15 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
         inner: input,
         crc: crc32fast::Hasher::new(),
     };
-    if &read(&mut checked)? != MAGIC
-        || read(&mut checked)? != VERSION.to_le_bytes()
-        || read(&mut checked)? != codec::VERSION.to_le_bytes()
-        || read(&mut checked)? != id
-    {
+    if &read(&mut checked)? != MAGIC {
+        return Err(INVALID);
+    }
+    let version = match u16::from_le_bytes(read(&mut checked)?) {
+        1 => WalVersion::V1,
+        2 => WalVersion::V2,
+        _ => return Err(INVALID),
+    };
+    if read(&mut checked)? != (version as u16).to_le_bytes() || read(&mut checked)? != id {
         return Err(INVALID);
     }
     let position = Position {
@@ -157,6 +171,10 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
         return Err(INVALID);
     }
     let mut input = checked.by_ref().take(size);
+    let rights = match version {
+        WalVersion::V1 => None,
+        WalVersion::V2 => Some(rights::decode(&mut input, count)?),
+    };
     let mut buf = Vec::new();
     let mut tables = Vec::new();
     let mut previous_id = 0;
@@ -218,7 +236,11 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
         return Err(INVALID);
     }
     Ok(Loaded {
-        snapshot: Snapshot { position, tables },
+        snapshot: Snapshot {
+            position,
+            tables,
+            rights,
+        },
         wal_crc,
     })
 }

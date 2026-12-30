@@ -22,6 +22,13 @@ pub(crate) struct Replay {
     tables: TableCatalog,
     // Только живые определения. В журнале нет процессного TableId.
     objects: HashMap<u64, Arc<Table>>,
+    // Парные записи идут подряд. Проверяем обе до изменения идентичностей.
+    principal: Option<(u64, String)>,
+    binding: Option<(u64, u64)>,
+}
+
+fn verify(ok: bool) -> Result<(), Error> {
+    ok.then_some(()).ok_or(INVALID)
 }
 
 impl Replay {
@@ -29,6 +36,8 @@ impl Replay {
         Self {
             tables,
             objects: HashMap::new(),
+            principal: None,
+            binding: None,
         }
     }
 
@@ -38,6 +47,52 @@ impl Replay {
         let catalog = self.tables.0.get_mut().map_err(|_| UNAVAILABLE)?;
         let change = match check {
             Check::Complete(change) => change,
+            Check::PrincipalId(bytes) => {
+                verify(
+                    catalog
+                        .identities
+                        .next_principal()?
+                        .to_le_bytes()
+                        .starts_with(bytes),
+                )?;
+                return Ok(None);
+            }
+            Check::SchemaId(bytes) => {
+                verify(
+                    catalog
+                        .identities
+                        .next_schema()?
+                        .to_le_bytes()
+                        .starts_with(bytes),
+                )?;
+                return Ok(None);
+            }
+            Check::SchemaOwner(name, bytes) => {
+                verify(catalog.identities.available(name) && ddl::identifier(name).is_ok())?;
+                if self.principal.is_none() {
+                    verify(catalog.identities.possible_principal(bytes, None))?;
+                }
+                return Ok(None);
+            }
+            Check::Binding(bytes) => {
+                verify(
+                    self.binding
+                        .ok_or(INVALID)?
+                        .1
+                        .to_le_bytes()
+                        .starts_with(bytes),
+                )?;
+                return Ok(None);
+            }
+            Check::Recipient(id, bytes) => {
+                let table = self.objects.get(&id).ok_or(INVALID)?;
+                let owner = catalog
+                    .identities
+                    .owner(&table.schema)
+                    .map_err(|_| INVALID)?;
+                verify(catalog.identities.possible_principal(bytes, Some(owner)))?;
+                return Ok(None);
+            }
             Check::Schema(schema) => {
                 catalog.identities.schema(schema).map_err(|_| INVALID)?;
                 return Ok(None);
@@ -55,6 +110,19 @@ impl Replay {
             }
             Check::Column(name) => {
                 ddl::identifier(name).map_err(|_| INVALID)?;
+                return Ok(None);
+            }
+            Check::ObjectPrefix { bytes, ids, grant } => {
+                // Удалённые номера попадают в диапазон версий. Проверяем
+                // все возможные старшие байты, не дополняя префикс нулями.
+                verify(
+                    self.objects
+                        .keys()
+                        .any(|id| ids.contains(id) && id.to_le_bytes().starts_with(bytes)),
+                )?;
+                if grant {
+                    verify(catalog.identities.has_grantee())?;
+                }
                 return Ok(None);
             }
             Check::Object(id) => {
@@ -86,6 +154,64 @@ impl Replay {
     pub(crate) fn visit(&mut self, pass: Pass, change: Change) -> Result<(), Error> {
         let catalog = self.tables.0.get_mut().map_err(|_| UNAVAILABLE)?;
         match change {
+            Change::Principal { id, name } => {
+                verify(
+                    id == catalog.identities.next_principal()?
+                        && catalog.identities.available(&name)
+                        && ddl::identifier(&name).is_ok(),
+                )?;
+                self.principal = Some((id, name));
+            }
+            Change::Schema { id, name, owner_id } => {
+                verify(
+                    id == catalog.identities.next_schema()?
+                        && catalog.identities.available(&name)
+                        && ddl::identifier(&name).is_ok(),
+                )?;
+                let principal = self.principal.take();
+                if let Some((user, expected)) = &principal {
+                    verify(*user == owner_id && *expected == name)?;
+                } else {
+                    catalog
+                        .identities
+                        .by_number(owner_id)
+                        .map_err(|_| INVALID)?;
+                }
+                if matches!(pass, Pass::Install { .. }) {
+                    catalog
+                        .identities
+                        .restore_schema(name, id, owner_id, principal.is_some())?;
+                }
+            }
+            Change::BindSchema {
+                object_id,
+                schema_id,
+            } => {
+                verify(self.binding.take() == Some((object_id, schema_id)))?;
+            }
+            Change::SetPrivileges {
+                object_id,
+                principal_id,
+                mask,
+            } => {
+                let table = self.objects.get(&object_id).ok_or(INVALID)?;
+                let principal = catalog
+                    .identities
+                    .by_number(principal_id)
+                    .map_err(|_| INVALID)?;
+                verify(
+                    catalog
+                        .identities
+                        .owner(&table.schema)
+                        .map_err(|_| INVALID)?
+                        != principal
+                        && mask & !crate::journal::codec::PRIVILEGE_MASK == 0
+                        && catalog.privileges.mask(table, principal) != mask,
+                )?;
+                if matches!(pass, Pass::Install { .. }) {
+                    catalog.privileges.restore(table, principal, mask);
+                }
+            }
             Change::Create {
                 object_id,
                 schema,
@@ -93,8 +219,9 @@ impl Replay {
                 columns,
             } => {
                 let name = (schema, table);
-                if catalog.identities.schema(&name.0).is_err()
-                    || catalog.tables.contains_key(&name)
+                let schema = catalog.identities.schema(&name.0).map_err(|_| INVALID)?;
+                self.binding = Some((object_id, schema.number()));
+                if catalog.tables.contains_key(&name)
                     || matches!(name.1.as_str(), "DUAL" | "V$VERSION")
                     || ddl::identifier(&name.1).is_err()
                     || columns
@@ -173,6 +300,7 @@ impl Replay {
     // Граница уже сверена с COMMIT на всех проходах.
     pub(crate) fn commit(&mut self, end: Position) -> Result<(), Error> {
         let catalog = self.tables.0.get_mut().map_err(|_| UNAVAILABLE)?;
+        self.binding = None;
         catalog.position = end;
         catalog.last_tx = end.last_tx;
         Ok(())

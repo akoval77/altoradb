@@ -16,10 +16,20 @@ pub(crate) enum Scan {
 // что и полные записи. Частичное изменение никогда не передаётся в visit.
 pub(crate) enum Check<'a> {
     Complete(Change),
+    PrincipalId(&'a [u8]),
+    SchemaId(&'a [u8]),
+    SchemaOwner(&'a str, &'a [u8]),
+    Binding(&'a [u8]),
+    Recipient(u64, &'a [u8]),
     Schema(&'a str),
     Table(&'a str, &'a str),
     Column(&'a str),
     Object(u64),
+    ObjectPrefix {
+        bytes: &'a [u8],
+        ids: std::ops::RangeInclusive<u64>,
+        grant: bool,
+    },
     Delete(u64, usize),
 }
 
@@ -277,6 +287,37 @@ impl<'a> Reader<'a> {
     ) -> Result<Change, Error> {
         let object_id = self.u64()?;
         let edit = match kind {
+            PRINCIPAL => Change::Principal {
+                id: object_id,
+                name: self.name((0, 0))?,
+            },
+            SCHEMA => {
+                let name = self.name((8, 8))?;
+                check(Check::SchemaOwner(&name, self.data))?;
+                Change::Schema {
+                    id: object_id,
+                    name,
+                    owner_id: self.u64()?,
+                }
+            }
+            BIND_SCHEMA => {
+                check(Check::Binding(self.data))?;
+                Change::BindSchema {
+                    object_id,
+                    schema_id: self.u64()?,
+                }
+            }
+            SET_PRIVILEGES => {
+                check(Check::Recipient(
+                    object_id,
+                    &self.data[..self.data.len().min(8)],
+                ))?;
+                Change::SetPrivileges {
+                    object_id,
+                    principal_id: self.u64()?,
+                    mask: self.byte()?,
+                }
+            }
             CREATE => {
                 let schema =
                     self.name((2 + 1 + 6, 1 + MAX_NAME + 1 + MAX_COLUMNS * (5 + MAX_NAME)))?;
@@ -364,10 +405,43 @@ fn fits(bytes: &[u8], min: u64, max: u64) -> bool {
 }
 
 // Проверяет доступные номера до разбора оставшейся части оборванного тела.
-fn check_partial_ids(bytes: &[u8], order: &Order, kind: u8, version: u64) -> Result<(), Error> {
+fn check_partial_ids(
+    bytes: &[u8],
+    order: &Order,
+    kind: u8,
+    version: u64,
+    visit: &mut impl FnMut(Check<'_>) -> Result<Option<Arc<crate::Table>>, Error>,
+) -> Result<(), Error> {
     let (min, max) = order.objects(kind, version)?;
-    if !fits(&bytes[..bytes.len().min(8)], min, max) {
+    let id = &bytes[..bytes.len().min(8)];
+    if !fits(id, min, max) {
         return Err(INVALID);
+    }
+    match kind {
+        PRINCIPAL => {
+            visit(Check::PrincipalId(id))?;
+        }
+        SCHEMA => {
+            visit(Check::SchemaId(id))?;
+        }
+        DROP | TABLE_STATE | SET_PRIVILEGES if id.len() < 8 => {
+            visit(Check::ObjectPrefix {
+                bytes: id,
+                ids: min..=max,
+                grant: kind == SET_PRIVILEGES,
+            })?;
+        }
+        _ => {}
+    }
+    if let Order::NeedSchema { id, name } = order {
+        if bytes.len() > 8 {
+            let mut suffix = vec![name.len() as u8];
+            suffix.extend_from_slice(name.as_bytes());
+            suffix.extend_from_slice(&id.to_le_bytes());
+            if !suffix.starts_with(&bytes[8..]) {
+                return Err(INVALID);
+            }
+        }
     }
     if matches!(kind, PUT | DELETE) && bytes.len() > 8 {
         let (first, last) = order.rows()?;
@@ -390,6 +464,10 @@ fn possible_len(kind: u8, bytes: &[u8], torn_table: Option<&crate::Table>) -> bo
             51,
             PREFIX + 11 + 2 * MAX_NAME + MAX_COLUMNS * (5 + MAX_NAME),
         ),
+        PRINCIPAL => (PREFIX + 10, PREFIX + 9 + MAX_NAME),
+        SCHEMA => (PREFIX + 18, PREFIX + 17 + MAX_NAME),
+        BIND_SCHEMA => (PREFIX + 16, PREFIX + 16),
+        SET_PRIVILEGES => (PREFIX + 17, PREFIX + 17),
         DROP => (PREFIX + 8, PREFIX + 8),
         TABLE_STATE => (PREFIX + 16, PREFIX + 16),
         PUT => (58, PREFIX + 25 + MAX_COLUMNS * (5 + MAX_TEXT)),
@@ -486,9 +564,13 @@ fn prefix(
     torn_table: Option<&crate::Table>,
 ) -> Result<Prefix, Error> {
     let allowed = |kind| {
-        let valid = match kind {
-            COMMIT => !matches!(order, Order::First),
-            PUT | DELETE => order.rows().is_ok(),
+        let valid = match (kind, order) {
+            (COMMIT, _) => order.schema_version(version) != Err(INVALID),
+            (SCHEMA, Order::NeedSchema { name, .. }) => {
+                let n = (PREFIX + 17 + name.len()) as u64;
+                fits(&bytes[..bytes.len().min(4)], n, n)
+            }
+            (PUT | DELETE, _) => order.rows().is_ok(),
             _ => order.objects(kind, version) != Err(INVALID),
         };
         valid && possible_len(kind, bytes, torn_table)
@@ -496,7 +578,7 @@ fn prefix(
     if !bytes
         .get(24)
         .copied()
-        .map_or_else(|| (CREATE..=COMMIT).any(allowed), allowed)
+        .map_or_else(|| (CREATE..=SET_PRIVILEGES).any(allowed), allowed)
     {
         return Err(INVALID);
     }
@@ -536,12 +618,13 @@ fn prefix(
 /// visit получает проверенные изменения до проверки COMMIT, в том числе
 /// при обрыве. Публиковать их можно только после Complete.
 pub(crate) fn scan(
+    wal: WalVersion,
     reader: &mut impl Read,
     start: Position,
     limit: u64,
     mut visit: impl FnMut(Change) -> Result<(), Error>,
 ) -> Result<Scan, Error> {
-    scan_checked(reader, start, limit, |check| {
+    scan_checked(wal, reader, start, limit, |check| {
         if let Check::Complete(edit) = check {
             visit(edit)?;
         }
@@ -552,6 +635,7 @@ pub(crate) fn scan(
 // При восстановлении TABLE_STATE задаёт схему для проверки даже
 // неполного PUT. У автономной проверки кодека нет каталога.
 pub(crate) fn scan_checked(
+    wal: WalVersion,
     reader: &mut impl Read,
     start: Position,
     limit: u64,
@@ -567,7 +651,7 @@ pub(crate) fn scan_checked(
     let seq = start.seq.checked_add(1).ok_or(OVERFLOW)?;
     let mut lsn = start.lsn;
     let mut tx = None;
-    let mut order = Order::First;
+    let mut order = Order::First(wal);
     let mut count = 0u64;
     let mut crc = crc32fast::Hasher::new();
     let mut bytes = Vec::new();
@@ -582,7 +666,14 @@ pub(crate) fn scan_checked(
             )) > available;
         let torn_table = if torn { table.as_deref() } else { None };
         let rec = match prefix(header, lsn, tx, &order, start.schema_version, torn_table) {
-            Err(TRUNCATED) => return Ok(Scan::Tail),
+            Err(TRUNCATED) => {
+                // Если код уже прочитан, даже пустой префикс номера должен
+                // допускать хотя бы одну живую таблицу.
+                if let Some(&kind @ (DROP | TABLE_STATE | SET_PRIVILEGES)) = header.get(24) {
+                    check_partial_ids(&[], &order, kind, start.schema_version, &mut visit)?;
+                }
+                return Ok(Scan::Tail);
+            }
             result => result?,
         };
         tx = Some(rec.tx);
@@ -637,7 +728,13 @@ pub(crate) fn scan_checked(
         }
 
         if size < rec.len {
-            check_partial_ids(body.data, &order, rec.kind, start.schema_version)?;
+            check_partial_ids(
+                body.data,
+                &order,
+                rec.kind,
+                start.schema_version,
+                &mut visit,
+            )?;
         }
         let edit = match body.change(
             rec.kind,
@@ -665,10 +762,14 @@ pub(crate) fn scan_checked(
 }
 
 #[cfg(test)]
-pub(crate) fn decode_group(start: Position, mut input: &[u8]) -> Result<(Group, Position), Error> {
+pub(crate) fn decode_group(
+    wal: WalVersion,
+    start: Position,
+    mut input: &[u8],
+) -> Result<(Group, Position), Error> {
     let limit = start.lsn.checked_add(input.len() as u64).ok_or(OVERFLOW)?;
     let mut changes = Vec::new();
-    match scan(&mut input, start, limit, |change| {
+    match scan(wal, &mut input, start, limit, |change| {
         changes.push(change);
         Ok(())
     })? {

@@ -89,7 +89,15 @@ impl Database {
         Self::with_tables(storage, tables)
     }
 
-    fn with_tables(storage: storage::Storage, tables: crate::table_catalog::TableCatalog) -> Self {
+    fn with_tables(
+        mut storage: storage::Storage,
+        mut tables: crate::table_catalog::TableCatalog,
+    ) -> Self {
+        if let crate::journal::file::Journal::Disk(file) =
+            &storage.writer.get_mut().unwrap().journal
+        {
+            tables.set_wal(file.version);
+        }
         #[cfg(any(test, feature = "journal-test"))]
         let probe = match &storage.writer.lock().unwrap().journal {
             crate::journal::file::Journal::Disk(file) => Some(file.probe.clone()),
@@ -144,16 +152,19 @@ impl Instance {
 
     /// Доверенный инициализатор создаёт пользователя вместе с одноимённой схемой.
     pub fn create_principal(&self, name: &str) -> Result<PrincipalId, Error> {
-        let _writer = storage::Writer::metadata(&self.database.storage.writer)?;
-        self.database
-            .tables
-            .create_principal(self.database_id(), parser::ddl::identifier(name)?)
+        let writer = storage::Writer::metadata(&self.database.storage.writer)?;
+        self.database.tables.create_principal(
+            writer,
+            self.database_id(),
+            parser::ddl::identifier(name)?,
+        )
     }
 
     /// Создаёт дополнительную схему существующего пользователя.
     pub fn create_schema(&self, name: &str, owner: &str) -> Result<SchemaId, Error> {
-        let _writer = storage::Writer::metadata(&self.database.storage.writer)?;
+        let writer = storage::Writer::metadata(&self.database.storage.writer)?;
         self.database.tables.create_schema(
+            writer,
             parser::ddl::identifier(name)?,
             &parser::ddl::identifier(owner)?,
         )

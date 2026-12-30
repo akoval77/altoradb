@@ -1,6 +1,11 @@
 //! Выдачи в каталоге конкретной базы. Владелец определяется схемой,
 //! его полномочия не зависят от выданных разрешений.
-use super::{ddl, publication::Metadata, Catalog, PrincipalId, Table, UNAVAILABLE};
+use super::{
+    coordinator::{Boundary, WriteGuard},
+    ddl,
+    publication::Metadata,
+    Catalog, PrincipalId, Table, UNAVAILABLE,
+};
 use crate::{Error, Session};
 use std::collections::HashMap;
 
@@ -30,6 +35,24 @@ impl Table {
 pub(super) struct Privileges(HashMap<(ObjectId, PrincipalId), u8>);
 
 impl Privileges {
+    pub(super) fn restore(&mut self, table: &Table, principal: PrincipalId, mask: u8) {
+        self.install(SetPrivileges {
+            object: table.object_id(),
+            principal,
+            mask,
+        });
+    }
+
+    pub(super) fn snapshot(&self) -> Vec<(u64, u64, u8)> {
+        let mut grants: Vec<_> = self
+            .0
+            .iter()
+            .map(|(&(object, principal), &mask)| (object.0, principal.number(), mask))
+            .collect();
+        grants.sort_unstable();
+        grants
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -47,7 +70,7 @@ impl Privileges {
         self.0.retain(|&(object, _), _| object != table.object_id());
     }
 
-    fn mask(&self, table: &Table, principal: PrincipalId) -> u8 {
+    pub(super) fn mask(&self, table: &Table, principal: PrincipalId) -> u8 {
         self.0
             .get(&(table.object_id(), principal))
             .copied()
@@ -60,6 +83,16 @@ pub(super) struct SetPrivileges {
     object: ObjectId,
     principal: PrincipalId,
     mask: u8,
+}
+
+impl SetPrivileges {
+    pub(super) fn change(&self) -> crate::journal::codec::Change {
+        crate::journal::codec::Change::SetPrivileges {
+            object_id: self.object.0,
+            principal_id: self.principal.number(),
+            mask: self.mask,
+        }
+    }
 }
 
 impl Catalog {
@@ -79,15 +112,6 @@ impl Catalog {
     ) -> Result<bool, Error> {
         Ok(self.identities.owner(&table.schema)? == actor
             || self.privileges.mask(table, actor) & action as u8 != 0)
-    }
-
-    fn set_privileges(&mut self, change: SetPrivileges) -> Result<(), Error> {
-        if change.mask != 0 {
-            self.privileges.0.reserve(1);
-        }
-        let publication = self.prepare_metadata(Metadata::Privileges(change))?;
-        self.publish(publication);
-        Ok(())
     }
 }
 
@@ -130,13 +154,14 @@ impl Session {
         actions: &[Privilege],
         change: Change,
     ) -> Result<(), Error> {
-        let _writer = crate::storage::Writer::metadata(self.writer_lock())?;
+        let lock = crate::storage::Writer::metadata(self.writer_lock())?;
+        let mut writer = WriteGuard::metadata(self.tables(), lock, Some(self));
         let recipient = ddl::identifier(recipient)?;
         let bits = actions.iter().fold(0, |mask, &action| mask | action as u8);
         if bits == 0 {
             return Err(Error("EMPTY_PRIVILEGES"));
         }
-        let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
+        let mut catalog = writer.catalog()?;
         if catalog.active.contains_key(&self.id()) {
             return Err(Error("TX_ACTIVE"));
         }
@@ -156,7 +181,11 @@ impl Session {
             principal,
             mask,
         };
-        catalog.set_privileges(event)
+        if mask != 0 {
+            catalog.privileges.0.reserve(1);
+        }
+        let publication = catalog.prepare_metadata(Metadata::Privileges(event))?;
+        writer.install(catalog, publication, Boundary::Final)
     }
 }
 

@@ -58,6 +58,39 @@ fn body(buf: &mut Vec<u8>, edit: &Change) -> Result<u8, Error> {
     buf.clear();
     buf.resize(PREFIX, 0);
     let kind = match edit {
+        Change::Principal { id, name: user } => {
+            buf.extend_from_slice(&id.to_le_bytes());
+            name(buf, user);
+            PRINCIPAL
+        }
+        Change::Schema {
+            id,
+            name: schema,
+            owner_id,
+        } => {
+            buf.extend_from_slice(&id.to_le_bytes());
+            name(buf, schema);
+            buf.extend_from_slice(&owner_id.to_le_bytes());
+            SCHEMA
+        }
+        Change::BindSchema {
+            object_id,
+            schema_id,
+        } => {
+            buf.extend_from_slice(&object_id.to_le_bytes());
+            buf.extend_from_slice(&schema_id.to_le_bytes());
+            BIND_SCHEMA
+        }
+        Change::SetPrivileges {
+            object_id,
+            principal_id,
+            mask,
+        } => {
+            buf.extend_from_slice(&object_id.to_le_bytes());
+            buf.extend_from_slice(&principal_id.to_le_bytes());
+            buf.push(*mask);
+            SET_PRIVILEGES
+        }
         Change::Create {
             object_id,
             schema,
@@ -119,12 +152,17 @@ fn emit(out: &mut impl Write, buf: &mut [u8], lsn: u64, tx: u64, kind: u8) -> Re
 
 impl Group {
     /// Проверяет размеры и счётчики без записи и вычисления CRC.
-    pub(crate) fn end(&self, start: Position) -> Result<Position, Error> {
-        self.measure(start, &mut Vec::with_capacity(COMMIT_LEN))
+    pub(crate) fn end(&self, wal: WalVersion, start: Position) -> Result<Position, Error> {
+        self.measure(wal, start, &mut Vec::with_capacity(COMMIT_LEN))
     }
 
-    fn measure(&self, start: Position, buf: &mut Vec<u8>) -> Result<Position, Error> {
-        let schema_version = self.validate(start)?;
+    fn measure(
+        &self,
+        wal: WalVersion,
+        start: Position,
+        buf: &mut Vec<u8>,
+    ) -> Result<Position, Error> {
+        let schema_version = self.validate(wal, start)?;
         let seq = start.seq.checked_add(1).ok_or(OVERFLOW)?;
         u64::try_from(self.changes.len()).map_err(|_| OVERFLOW)?;
         let mut end = start.lsn;
@@ -149,12 +187,13 @@ impl Group {
 /// До первого write_all проверяем всю группу, включая место под COMMIT.
 /// Синхронизация и публикация принадлежат вызывающему коду.
 pub(crate) fn encode_group(
+    wal: WalVersion,
     start: Position,
     group: &Group,
     out: &mut impl Write,
 ) -> Result<Position, Error> {
     let mut buf = Vec::with_capacity(COMMIT_LEN);
-    let end = group.measure(start, &mut buf)?;
+    let end = group.measure(wal, start, &mut buf)?;
     let count = group.changes.len() as u64;
     let mut lsn = start.lsn;
     let mut crc = crc32fast::Hasher::new();
