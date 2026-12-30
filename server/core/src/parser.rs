@@ -279,8 +279,10 @@ impl<'a> Parser<'a> {
                 .collect();
             return Ok((source, Branch::Project(items)));
         }
+        let first_token = self.start;
         if self.consume(Token::Word("COUNT"))? {
             if !self.consume(Token::Symbol(b'('))? {
+                self.start = first_token;
                 return Err(Error("UNKNOWN_NAME"));
             }
             self.expect(Token::Symbol(b'*'))?;
@@ -290,15 +292,18 @@ impl<'a> Parser<'a> {
         }
 
         let mut expressions = Vec::new();
+        let mut banner_start = None;
         loop {
             if expressions.len() == 32 {
                 return Err(Error("COLUMN_LIMIT"));
             }
             let mut name = None;
+            let start = self.start;
             let projection = if self.consume(Token::Word("USER"))? {
                 name = Some("USER");
                 Projection::Text(user.into())
             } else if self.consume(Token::Word(BANNER.name))? {
+                banner_start.get_or_insert(start);
                 name = Some(BANNER.name);
                 Projection::Column(BANNER)
             } else if let Token::Text(raw) = self.current {
@@ -320,11 +325,10 @@ impl<'a> Parser<'a> {
             }
         }
         let source = self.source()?;
-        for item in &expressions {
-            if let Projection::Column(field) = item {
-                if !source.columns.contains(field) {
-                    return Err(Error("UNKNOWN_NAME"));
-                }
+        if let Some(start) = banner_start {
+            if !source.columns.contains(&BANNER) {
+                self.start = start;
+                return Err(Error("UNKNOWN_NAME"));
             }
         }
         Ok((source, Branch::Project(expressions)))
@@ -441,7 +445,11 @@ impl<'a> Parser<'a> {
         self.advance()?;
         match token {
             Token::Number(text) => {
-                expr.push(Op::Literal(text.parse().map_err(|_| OVERFLOW)?));
+                let number = text.parse().map_err(|_| {
+                    self.start = start;
+                    OVERFLOW
+                })?;
+                expr.push(Op::Literal(number));
             }
             Token::Bind(name) => {
                 expr.push(Op::Param(self.param(name)?));

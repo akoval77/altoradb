@@ -307,11 +307,16 @@ impl BlockParser<'_> {
     }
 
     fn named(&mut self, name: &str) -> Result<bool, Error> {
+        let position = (self.p.current, self.p.start, self.p.rest);
         if !self.p.consume(Word(name))? {
             return Ok(false);
         }
-        self.p.expect(Token::Named)?;
-        Ok(true)
+        if self.p.consume(Token::Named)? {
+            return Ok(true);
+        }
+        // Без => это может быть локальная переменная в позиционном аргументе.
+        (self.p.current, self.p.start, self.p.rest) = position;
+        Ok(false)
     }
 
     fn get_line(&mut self) -> Result<Action, Error> {

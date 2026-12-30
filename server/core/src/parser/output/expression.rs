@@ -70,25 +70,10 @@ impl<'a> BlockParser<'a> {
             let Word(name) = self.p.current else {
                 return Err(SYNTAX);
             };
+            let upper = name.to_ascii_uppercase();
             if matches!(
-                name.to_ascii_uppercase().as_str(),
-                "DECLARE"
-                    | "BEGIN"
-                    | "END"
-                    | "IF"
-                    | "THEN"
-                    | "ELSE"
-                    | "NULL"
-                    | "SELECT"
-                    | "INTO"
-                    | "FROM"
-                    | "WHERE"
-                    | "EXCEPTION"
-                    | "WHEN"
-                    | "SYS"
-                    | "DBMS_OUTPUT"
-                    | "NUMBER"
-                    | "VARCHAR2"
+                upper.as_str(),
+                "DECLARE" | "BEGIN" | "END" | "IF" | "THEN" | "ELSE" | "NULL"
             ) {
                 return Err(SYNTAX);
             }
@@ -99,6 +84,30 @@ impl<'a> BlockParser<'a> {
                 return Err(Error("LOCAL_LIMIT"));
             }
             self.p.advance()?;
+            // Для CHARARR сохраняем прежний список запрещённых имён.
+            if self.locals.is_empty() && (self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")))
+            {
+                self.package()?;
+                self.p.expect(Word("CHARARR"))?;
+                self.array = Some(name);
+                return self.p.expect(Symbol(b';'));
+            }
+            if matches!(
+                upper.as_str(),
+                "SELECT"
+                    | "INTO"
+                    | "FROM"
+                    | "WHERE"
+                    | "EXCEPTION"
+                    | "WHEN"
+                    | "SYS"
+                    | "DBMS_OUTPUT"
+                    | "NUMBER"
+                    | "VARCHAR2"
+            ) {
+                self.error_offset = Some(offset);
+                return Err(SYNTAX);
+            }
             let ty = if self.p.consume(Word("NUMBER"))? {
                 Number
             } else if self.p.consume(Word("VARCHAR2"))? {
@@ -114,11 +123,6 @@ impl<'a> BlockParser<'a> {
                 self.p.advance()?;
                 self.p.expect(Symbol(b')'))?;
                 ColumnType::Varchar2(width)
-            } else if self.locals.is_empty() {
-                self.package()?;
-                self.p.expect(Word("CHARARR"))?;
-                self.array = Some(name);
-                return self.p.expect(Symbol(b';'));
             } else {
                 return Err(SYNTAX);
             };

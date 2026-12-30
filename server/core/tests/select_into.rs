@@ -525,3 +525,23 @@ fn block_diagnostics_distinguish_calls_from_unknown_names() {
     let malformed = sql.strip_suffix(';').unwrap();
     assert_eq!(s.prepare_output(malformed).unwrap_err().code(), "SYNTAX");
 }
+
+#[test]
+fn prepare_diagnostics_point_at_builtin_names_and_oversized_numbers() {
+    let (_, s) = setup();
+    for (fragment, code, column) in [
+        (":x := 9223372036854775808", "NUMERIC_OVERFLOW", 9),
+        (":x := 2 + 9223372036854775808", "NUMERIC_OVERFLOW", 13),
+        (":x := -9223372036854775809", "NUMERIC_OVERFLOW", 10),
+        ("select count into :x from dual", "UNKNOWN_NAME", 10),
+        ("select 1, banner into :x, :y from dual", "UNKNOWN_NAME", 13),
+    ] {
+        let sql = format!("begin\r\n  {fragment}; end;");
+        let e = s.prepare_output_with_diagnostics(&sql).unwrap_err();
+        assert_eq!(
+            (e.error.code(), e.line, e.column),
+            (code, 2, column),
+            "{fragment}"
+        );
+    }
+}
