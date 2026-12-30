@@ -10,11 +10,13 @@ use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::Arc;
 
 mod dictionary;
+pub(crate) mod join;
 pub(crate) use dictionary::View;
 
 pub(crate) enum Plan {
     Builtin(Statement),
     Table(TablePlan),
+    Join(join::JoinPlan),
     Dictionary(TablePlan<View>),
 }
 
@@ -27,6 +29,11 @@ impl Plan {
                 params: p.params(),
             },
             Self::Table(p) => p.describe(),
+            Self::Join(p) => Description {
+                columns: &p.columns,
+                column_types: &p.column_types,
+                params: &[],
+            },
             Self::Dictionary(p) => p.describe(),
         }
     }
@@ -306,7 +313,7 @@ impl PhysicalTable<'_> {
                 }
                 stats.rows += 1;
             }
-            reserve_projection(&mut remaining, projection, values)?;
+            reserve_projection(&mut remaining, projection.iter().map(|&i| &values[i]))?;
             selected.push(row);
         }
         if let Some(sort) = &mut self.sort {
@@ -327,15 +334,14 @@ impl PhysicalTable<'_> {
 
 // Резервируем логический объём проекции, включая повторы столбцов.
 // Длина проекции ограничена 32, каждый элемент занимает ровно size_of::<Value>().
-fn reserve_projection(
+fn reserve_projection<'a>(
     remaining: &mut usize,
-    projection: &[usize],
-    values: &[Value],
+    projection: impl ExactSizeIterator<Item = &'a Value>,
 ) -> Result<(), Error> {
     let fixed = size_of::<Vec<Value>>() + projection.len() * size_of::<Value>();
     *remaining = remaining.checked_sub(fixed).ok_or(Error("RESULT_LIMIT"))?;
-    for &column in projection {
-        if let Value::Text(text) = &values[column] {
+    for value in projection {
+        if let Value::Text(text) = value {
             *remaining = remaining
                 .checked_sub(text.len())
                 .ok_or(Error("RESULT_LIMIT"))?;

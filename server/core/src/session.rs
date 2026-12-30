@@ -1,9 +1,9 @@
 //! Владение базой, экземпляром и ресурсами сессий. Номера сессий, операторов и курсоров уникальны в процессе.
 use crate::{
     parser::{self, StatementPlan},
-    select::{Plan, TableCursor},
-    storage, AccessPath, Checkpoint, ColumnType, DbmsOutput, Error, Execution, OutputBind,
-    OutputParam, PrincipalId, Privilege, SchemaId, TypedCursor, Value, TYPE_MISMATCH,
+    select::{join::JoinCursor, Plan, TableCursor},
+    storage, AccessPath, Checkpoint, ColumnType, DbmsOutput, Error, Execution, JoinOptions,
+    OutputBind, OutputParam, PrincipalId, Privilege, SchemaId, TypedCursor, Value, TYPE_MISMATCH,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -226,6 +226,7 @@ impl CursorId {
 enum ResultCursor {
     Materialized(TypedCursor),
     Table(TableCursor),
+    Join(JoinCursor),
 }
 
 struct Run {
@@ -481,6 +482,10 @@ impl Session {
     pub fn describe(&self, id: StatementId) -> Result<Description<'_>, Error> {
         let plan = self.registered_plan(id)?;
         let (table, action) = match plan {
+            StatementPlan::Select(Plan::Join(query)) => {
+                self.tables().check_pair(self, &query.tables)?;
+                return Ok(plan.describe());
+            }
             StatementPlan::Select(Plan::Table(query)) => (query.table.as_ref(), Privilege::Select),
             StatementPlan::Insert(table, _) => (table.as_ref(), Privilege::Insert),
             StatementPlan::Change(change) => change.target(),
@@ -609,7 +614,34 @@ impl Session {
     ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
         let index = self.begin_execute(id)?;
         access.check(&self.prepared[index].plan)?;
-        self.run_select(index, values, Some(access), &Execution::default())
+        self.run_select(
+            index,
+            values,
+            Some((access, JoinOptions::default())),
+            &Execution::default(),
+        )
+    }
+
+    /// Выбирает порядок и метод соединения только на время этого запуска.
+    pub fn analyze_with_join(
+        &mut self,
+        id: StatementId,
+        values: &[i64],
+        options: JoinOptions,
+    ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
+        let index = self.begin_execute(id)?;
+        if !matches!(
+            self.prepared[index].plan,
+            StatementPlan::Select(Plan::Join(_))
+        ) {
+            return Err(Error("NO_JOIN"));
+        }
+        self.run_select(
+            index,
+            values,
+            Some((AccessPath::Auto, options)),
+            &Execution::default(),
+        )
     }
 
     fn begin_execute(&mut self, id: StatementId) -> Result<usize, Error> {
@@ -626,7 +658,7 @@ impl Session {
         &mut self,
         index: usize,
         values: &[i64],
-        analyze: Option<AccessPath>,
+        analyze: Option<(AccessPath, JoinOptions)>,
         execution: &Execution<'_>,
     ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
         let used: usize = self
@@ -658,9 +690,22 @@ impl Session {
                 }
                 (ResultCursor::Materialized(cursor), bytes)
             }
+            Plan::Join(query) => {
+                let options = analyze.map(|(_, join)| join).unwrap_or_default();
+                let (mut plan, snapshots) = query.read(self, values, options, execution)?;
+                let (cursor, bytes) = plan.execute(snapshots, remaining, execution)?;
+                if analyze.is_some() {
+                    report = plan.report();
+                }
+                (ResultCursor::Join(cursor), bytes)
+            }
             Plan::Table(query) => {
-                let (mut plan, snapshot, rhs) =
-                    query.read(self, values, analyze.unwrap_or(AccessPath::Auto), execution)?;
+                let (mut plan, snapshot, rhs) = query.read(
+                    self,
+                    values,
+                    analyze.map_or(AccessPath::Auto, |(access, _)| access),
+                    execution,
+                )?;
                 let (cursor, bytes) = plan.execute(snapshot, rhs, remaining, execution)?;
                 if analyze.is_some() {
                     report = plan.report();
@@ -687,6 +732,7 @@ impl Session {
         match &mut run.cursor {
             ResultCursor::Materialized(cursor) => cursor.fetch(limit),
             ResultCursor::Table(cursor) => cursor.fetch(limit),
+            ResultCursor::Join(cursor) => cursor.fetch(limit),
         }
     }
 

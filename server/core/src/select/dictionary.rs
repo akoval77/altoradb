@@ -191,7 +191,7 @@ impl DictionaryPlan<'_> {
                     }
                     stats.rows += 1;
                 }
-                super::reserve_projection(&mut remaining, projection, &row)?;
+                super::reserve_projection(&mut remaining, projection.iter().map(|&i| &row[i]))?;
                 rows.push(row);
             }
         }
