@@ -75,8 +75,7 @@ impl Session {
             p.expect(Word("DELETE"))?;
             p.expect(Word("FROM"))?;
         }
-        let (schema, name) = p.table_name()?;
-        let table = self.table(&format!("{schema}.{name}"))?;
+        let table = self.lookup_table(p.table_name()?)?;
         let assignment = if update {
             p.expect(Word("SET"))?;
             let (column, op) = p.comparison_target(&table)?;

@@ -1,18 +1,17 @@
 //! INSERT INTO [схема.]таблица VALUES (...) для одной полной строки.
-use super::{ddl::Name, parser, Parser, Token, SYNTAX};
+use super::{ddl::TableName, parser, Parser, Token, SYNTAX};
 use crate::{Error, Value, OVERFLOW};
 use Token::{Symbol, Word};
 
 const BIND_COUNT: Error = Error("BIND_COUNT");
 
-pub(crate) fn parse(sql: &str, binds: &[Value]) -> Result<(Name, Vec<Value>), Error> {
-    let insert = parse_values(sql)?;
+pub(crate) fn parse(sql: &str, binds: &[Value]) -> Result<(TableName, Vec<Value>), Error> {
+    let (name, insert) = parse_values(sql)?;
     let values = insert.bind(binds)?;
-    Ok((insert.name, values))
+    Ok((name, values))
 }
 
 pub(crate) struct Insert {
-    pub name: Name,
     pub params: Vec<String>,
     row: Vec<Scalar>,
 }
@@ -30,7 +29,7 @@ impl Insert {
     }
 }
 
-pub(crate) fn parse_values(sql: &str) -> Result<Insert, Error> {
+pub(crate) fn parse_values(sql: &str) -> Result<(TableName, Insert), Error> {
     let mut p = parser(sql)?;
     p.expect(Word("INSERT"))?;
     p.expect(Word("INTO"))?;
@@ -47,11 +46,13 @@ pub(crate) fn parse_values(sql: &str) -> Result<Insert, Error> {
     p.expect(Symbol(b')'))?;
     p.consume(Symbol(b';'))?;
     p.expect(Token::End)?;
-    Ok(Insert {
+    Ok((
         name,
-        params: p.params,
-        row,
-    })
+        Insert {
+            params: p.params,
+            row,
+        },
+    ))
 }
 
 #[derive(Debug)]

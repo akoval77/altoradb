@@ -55,6 +55,7 @@ impl Session {
     /// Вставляет одну строку, не меняя подготовленные планы и курсоры.
     pub fn execute_insert(&mut self, sql: &str, binds: &[Value]) -> Result<RowId, Error> {
         let (name, values) = insert::parse(sql, binds)?;
+        let name = name.resolve(self);
         self.write_rows(
             crate::table_catalog::Target::Name(&name),
             &Execution::default(),

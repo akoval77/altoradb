@@ -6,8 +6,10 @@ use crate::{ColumnType, Error, Session, SessionId};
 use std::collections::HashMap;
 use std::sync::{atomic::AtomicU64, Arc, RwLock};
 
+mod identity;
 mod locks;
 mod tx;
+pub use identity::{PrincipalId, SchemaId};
 pub(super) use locks::Resource;
 pub(super) use tx::{ReadView, Target};
 
@@ -37,6 +39,7 @@ pub struct Table {
 
 #[derive(Default)]
 struct Catalog {
+    identities: identity::Identities,
     version: u64,
     tables: HashMap<Name, Arc<Table>>,
     rows: HashMap<TableId, Stored>,
@@ -53,7 +56,6 @@ struct Stored {
     committed: Rows,
 }
 
-#[derive(Default)]
 pub(super) struct TableCatalog(RwLock<Catalog>);
 
 const UNAVAILABLE: Error = Error("CATALOG_UNAVAILABLE");
@@ -106,9 +108,11 @@ impl Session {
             .ok_or(Error("VERSION_EXHAUSTED"))?;
         match operation {
             Ddl::Create(name, mut columns, key) => {
+                let name = name.resolve(self);
                 if matches!(name.1.as_str(), "DUAL" | "V$VERSION") {
                     return Err(Error("BUILTIN_TABLE"));
                 }
+                catalog.identities.schema(&name.0)?;
                 if catalog.tables.contains_key(&name) {
                     return Err(Error("TABLE_EXISTS"));
                 }
@@ -124,6 +128,7 @@ impl Session {
                 catalog.tables.insert(name, Arc::new(table));
             }
             Ddl::Drop(name) => {
+                let name = name.resolve(self);
                 let table = catalog.tables.remove(&name).ok_or(NO_TABLE)?;
                 catalog.rows.remove(&table.id);
             }
@@ -135,7 +140,11 @@ impl Session {
 
     /// Возвращает описание на момент чтения. После DROP оно может устареть.
     pub fn table(&self, name: &str) -> Result<Arc<Table>, Error> {
-        let name = ddl::name(name)?;
+        self.lookup_table(ddl::name(name)?)
+    }
+
+    pub(crate) fn lookup_table(&self, name: ddl::TableName) -> Result<Arc<Table>, Error> {
+        let name = name.resolve(self);
         let catalog = self.tables().0.read().map_err(|_| UNAVAILABLE)?;
         catalog.tables.get(&name).cloned().ok_or(NO_TABLE)
     }

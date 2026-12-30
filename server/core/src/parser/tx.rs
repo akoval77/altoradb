@@ -1,5 +1,5 @@
 //! Разбираем команду целиком до изменения транзакции.
-use super::{parser, Token, SYNTAX};
+use super::{parser, Token};
 use crate::Error;
 use Token::{End, Symbol, Word};
 
@@ -10,13 +10,7 @@ pub(crate) enum Command {
     RollbackTo(String),
 }
 
-pub(crate) fn name(input: &str) -> Result<String, Error> {
-    let name = parser(input)?.ddl_name()?;
-    if input.len() != name.len() {
-        return Err(SYNTAX);
-    }
-    Ok(name)
-}
+pub(crate) use super::ddl::identifier as name;
 
 pub(crate) fn parse(sql: &str) -> Result<Command, Error> {
     let mut p = parser(sql)?;
