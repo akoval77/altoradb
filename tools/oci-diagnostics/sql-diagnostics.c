@@ -76,6 +76,13 @@ int wmain(int argc,wchar_t **argv) {
             EXPECT(!strcmp((char *)message,"ALT-00003: Unsupported OCI operation or argument."));
             EXPECT(q.execute(h.svc,stmt,h.error,0,0,sql,NULL,0)==-1);
             EXPECT(q.execute(h.svc,stmt,h.error,0,0,NULL,&value,0)==-1);
+            EXPECT(q.execute(h.svc,stmt,h.error,1,0,NULL,NULL,16)==-1);
+            EXPECT(q.execute(h.svc,stmt,h.error,0,1,NULL,NULL,16)==-1);
+            EXPECT(q.execute(h.svc,stmt,h.error,0,0,sql,NULL,16)==-1);
+            EXPECT(q.execute(h.svc,stmt,h.error,0,0,NULL,&value,16)==-1);
+            EXPECT(q.execute(h.svc,stmt,h.error,0,0,NULL,NULL,17)==-1);
+            EXPECT(!q.execute(h.svc,stmt,h.error,0,0,NULL,NULL,16));
+            EXPECT(a.get(h.error,1,NULL,NULL,NULL,0,2)==100);
             EXPECT(value==8359291);
             EXPECT(!q.execute(h.svc,stmt,h.error,0,0,NULL,NULL,0));
             EXPECT(a.get(h.error,1,NULL,NULL,NULL,0,2)==100);

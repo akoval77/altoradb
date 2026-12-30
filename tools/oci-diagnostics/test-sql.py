@@ -96,11 +96,15 @@ def check_diagnostics(trace, case):
                             f'dtype={dtype} bytes={size} mode={mode} reason={reason} rc={rc}')
         for execution, iters, offset, mode, snap in [
             (1, 7, 19, 4294967295, 3), (2, 0, 0, 0, 1), (3, 0, 0, 0, 2),
+            (4, 1, 0, 16, 0), (5, 0, 1, 16, 0), (6, 0, 0, 16, 1), (7, 0, 0, 16, 2),
+            (8, 0, 0, 17, 0),
         ]:
             expected.append(f'CALL OCIStmtExecute session=1 stmt=5 exec={execution} rows=0 '
                             f'iters={iters} offset={offset} mode={mode} snap={snap} code=3 reason=3 rc=-1')
         expected.extend([
-            'CALL OCIStmtExecute session=1 stmt=5 exec=4 rows=0 rc=0',
+            'CALL OCIStmtExecute session=1 stmt=5 exec=9 rows=0 '
+            'iters=0 offset=0 mode=16 snap=0 code=0 reason=0 rc=0',
+            'CALL OCIStmtExecute session=1 stmt=5 exec=10 rows=0 rc=0',
             prepare(6, 1, 1, 1, 21), prepare(7, 2, 0, 0, 21),
             prepare(8, 3, 0, 2, 21, 'block=1 action=3 routine=0 binds=1 features=76 '),
             prepare(9, 1, 5, 0, 21), prepare(10, 1, 3, 0, 21), prepare(11, 1, 4, 3, 23),
@@ -146,7 +150,7 @@ def run():
             if test == 'sql-marker':
                 # Server execution failures retain their reason in both narrow and wide sessions.
                 assert re.findall(r'^CALL OCIStmtExecute .* rc=-1$', trace, re.M) == [
-                    f'CALL OCIStmtExecute session={session} stmt={stmt} exec=1 rows=0 '
+                    f'CALL OCIStmtExecute session={session} stmt={stmt} exec=2 rows=0 '
                     'iters=0 offset=0 mode=0 snap=0 code=7 reason=33 rc=-1'
                     for session, stmt in [(1, 7), (2, 14)]
                 ]

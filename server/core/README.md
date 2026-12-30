@@ -60,8 +60,8 @@ assert_eq!(next.fetch(2).unwrap(), [[1, 7], [2, -9]]);
 
 | Запрос | Колонка | Тип | Значение |
 |---|---|---|---|
-| `SELECT BANNER FROM V$VERSION` | `BANNER` | `VARCHAR2(24)` | `AltoraDB Database 0.13.0` |
-| `SELECT * FROM V$VERSION` | `BANNER` | `VARCHAR2(24)` | `AltoraDB Database 0.13.0` |
+| `SELECT BANNER FROM V$VERSION` | `BANNER` | `VARCHAR2(24)` | `AltoraDB Database 0.13.1` |
+| `SELECT * FROM V$VERSION` | `BANNER` | `VARCHAR2(24)` | `AltoraDB Database 0.13.1` |
 | `SELECT USER FROM DUAL` | `USER` | `VARCHAR2(6)` | `ALTORA` |
 | `SELECT USER FROM SYS.DUAL` | `USER` | `VARCHAR2(6)` | `ALTORA` |
 

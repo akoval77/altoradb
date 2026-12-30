@@ -18,7 +18,7 @@ void trace_call(const char *format, ...) __attribute__((format(printf,1,2)));
 enum { OK=0, ERROR_STATUS=-1, INVALID=-2, OCI_NO_DATA=100 };
 enum { H_ENV=1, H_ERROR=2, H_SVC=3, H_STMT=4, H_BIND=5, H_DEFINE=6,
        H_DESCRIBE=7, H_SERVER=8, H_SESSION=9, H_TRANS=10, D_PARAM=53, D_ROWID=54 };
-enum { FETCH_NEXT=2, NATIVE_SYNTAX=1 };
+enum { FETCH_NEXT=2, NATIVE_SYNTAX=1, OCI_DESCRIBE_ONLY=16 };
 enum { ATTR_DATA_SIZE=1, ATTR_DATA_TYPE=2, ATTR_NAME=4, ATTR_PRECISION=5,
        ATTR_SCALE=6, ATTR_IS_NULL=7, ATTR_ROW_COUNT=9,
        ATTR_PREFETCH_ROWS=11, ATTR_PREFETCH_MEMORY=13, ATTR_PARAM_COUNT=18,
@@ -906,7 +906,7 @@ int __cdecl OCIDefineByPos(void *stmt,void **out,void *err,uint32_t pos,
                            bytes,dtype,mode);
 }
 
-static int execute_query(Handle *svc,Handle *stmt,Handle *err,bool unsupported) {
+static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t mode,bool unsupported) {
     Query *q=stmt->query;
     if (!q || stmt->busy || !has_session(svc) || (stmt->owner && stmt->owner!=svc))
         return fail(err,BAD_STATE);
@@ -914,7 +914,10 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,bool unsupported) 
     ++stmt->execution;
     q->total=q->fetched=0;
     q->executed=q->eof=false;
-    if (unsupported) return fail(err,UNSUPPORTED);
+    if (unsupported || (mode && mode!=OCI_DESCRIBE_ONLY)) return fail(err,UNSUPPORTED);
+    // Prepare already supplied metadata for this SELECT. Invalidate any old
+    // cursor above, but do not read bind buffers or send an Execute request.
+    if (mode==OCI_DESCRIBE_ONLY) return OK;
 
     // Bind values are by reference and may change between executions.
     int64_t values[32];
@@ -949,8 +952,8 @@ int __cdecl OCIStmtExecute(void *service,void *statement,void *error,uint32_t it
     Handle *svc=lookup(service,H_SVC);
     int rc=INVALID;
     if (stmt && svc && stmt->env==svc->env)
-        rc=execute_query(svc,stmt,err,iters || offset || snap_in || snap_out || mode);
-    if (rc<0 && trace_details(statement,err)) {
+        rc=execute_query(svc,stmt,err,mode,iters || offset || snap_in || snap_out);
+    if ((rc<0 || mode==OCI_DESCRIBE_ONLY) && trace_details(statement,err)) {
         Event e=event(stmt);
         unsigned code=rc==INVALID ? 0 : err->error_code;
         unsigned reason=rc==INVALID ? AR_INVALID_HANDLE : statement_reason(stmt,err);

@@ -5,6 +5,7 @@
 
 #define WTEXT(x) ((const unsigned char *)(x)),(sizeof(x)-sizeof(WCHAR))
 #define EXECUTE(svc) q.execute((svc),stmt,err,0,0,NULL,NULL,0)
+#define DESCRIBE(svc) q.execute((svc),stmt,err,0,0,NULL,NULL,16)
 
 static int descriptors(HMODULE dll,Api a,SessionApi s,Sql q) {
     int (__cdecl *alloc)(const void *,void **,uint32_t,size_t,void **);
@@ -50,6 +51,8 @@ static int statements(Api a,SessionApi s,Sql q) {
     EXPECT(q.prepare(stmt,other.error,WTEXT(sql),1,0)==-2);
     EXPECT(q.prepare(stmt,err,(const unsigned char *)sql,sizeof(sql)-1,1,0)==-1);
     EXPECT(!q.prepare(stmt,err,WTEXT(sql),1,0));
+    EXPECT(DESCRIBE(other.svc)==-2);
+    EXPECT(!DESCRIBE(svc) && !DESCRIBE(svc)); // No bind or define yet.
     EXPECT(EXECUTE(other.svc)==-2 && EXECUTE(svc)==-1);
     EXPECT(!s.set(svc2,3,srv,0,6,err));
     EXPECT(!s.set(usr2,9,user,12,22,err) && !s.begin(svc2,err,usr2,1,0));
@@ -70,6 +73,7 @@ static int statements(Api a,SessionApi s,Sql q) {
     uint16_t length=4;
     EXPECT(q.bypos(stmt,&bind,err,1,&x,4,2,NULL,NULL,NULL,0,NULL,0)==-1 && !bind);
     EXPECT(!q.byname(stmt,&bind,err,WTEXT(L":X"),&x,4,3,&indicator,&length,NULL,0,NULL,0));
+    EXPECT(DESCRIBE(svc2)==-1 && !DESCRIBE(svc)); // Ignore the invalid indicator.
     EXPECT(EXECUTE(svc)==-1);
     indicator=0;
     EXPECT(EXECUTE(svc2)==-1);
@@ -86,6 +90,15 @@ static int statements(Api a,SessionApi s,Sql q) {
     EXPECT(!wcsncmp(message,L"ALT-00008",9));
     EXPECT(!s.read(stmt,4,&count,NULL,197,err) && !count);
     EXPECT(a.get(err,1,NULL,&code,(unsigned char *)message,sizeof(message),2)==100);
+    x=9;
+    EXPECT(!EXECUTE(svc) && !q.fetch(stmt,err,1,2,0) && values[0]==0);
+    EXPECT(!s.read(stmt,4,&count,NULL,9,err) && count==1);
+    EXPECT(!s.read(stmt,4,&count,NULL,197,err) && count==1);
+    EXPECT(!DESCRIBE(svc));
+    EXPECT(!s.read(stmt,4,&count,NULL,9,err) && !count);
+    EXPECT(!s.read(stmt,4,&count,NULL,197,err) && !count);
+    EXPECT(q.fetch2(stmt,err,1,2,0,0)==-1 && values[0]==0);
+    EXPECT(!a.get(err,1,NULL,&code,(unsigned char *)message,sizeof(message),2) && code==4);
     x=10;
     EXPECT(!EXECUTE(svc));
     EXPECT(!q.fetch(stmt,err,2,2,0) && values[0]==0 && values[1]==11 && values[2]==-3);
@@ -116,10 +129,12 @@ static int statements(Api a,SessionApi s,Sql q) {
     EXPECT(!q.end(svc,err,usr,0));
     EXPECT(q.free_desc(param,53)==-2 && q.fetch(stmt,err,1,2,0)==-1);
     EXPECT(!s.begin(svc,err,usr,1,0) && EXECUTE(svc)==-1);
+    EXPECT(DESCRIBE(svc)==-1);
     EXPECT(!q.prepare(stmt,err,WTEXT(sql),1,0));
     EXPECT(!q.param(stmt,4,err,&param,1));
     EXPECT(q.prepare(stmt,err,WTEXT(sql),1,1)==-1);
     EXPECT(q.free_desc(param,53)==-2 && EXECUTE(svc)==-1);
+    EXPECT(DESCRIBE(svc)==-1);
     EXPECT(!q.prepare(stmt,err,WTEXT(sql),1,0));
     EXPECT(!q.param(stmt,4,err,&param,1));
     EXPECT(!a.drop(srv,8) && q.free_desc(param,53)==-2);
