@@ -5,6 +5,7 @@ use super::{
 
 pub(super) mod ddl;
 pub(super) mod insert;
+pub(super) mod select;
 
 const SYNTAX: Error = Error("SYNTAX");
 const POSITION: Error = Error("ORDER_POSITION");
@@ -15,6 +16,7 @@ enum Token<'a> {
     Number(&'a str),
     Text(&'a str),
     Bind(&'a str),
+    Comparison(select::Comparison),
     Symbol(u8),
     End,
 }
@@ -45,7 +47,7 @@ fn quoted(input: &str) -> Result<(Token<'_>, &str), Error> {
     Err(SYNTAX)
 }
 
-fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
+fn scan(input: &str, comparisons: bool) -> Result<(Token<'_>, &str), Error> {
     let mut input = input.trim_ascii_start();
     loop {
         if let Some(comment) = input.strip_prefix("--") {
@@ -86,6 +88,7 @@ fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
             let (name, rest) = identifier(&input[1..], false)?;
             Ok((Token::Bind(name), rest))
         }
+        b'=' | b'<' | b'>' | b'!' if comparisons => select::comparison(input),
         b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b',' | b';' | b'.' => {
             Ok((Token::Symbol(first), &input[1..]))
         }
@@ -96,6 +99,7 @@ fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
 struct Parser<'a> {
     current: Token<'a>,
     rest: &'a str,
+    comparisons: bool,
     params: Vec<String>,
 }
 
@@ -111,17 +115,18 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
     if sql.contains('\0') {
         return Err(SYNTAX);
     }
-    let (current, rest) = scan(sql)?;
+    let (current, rest) = scan(sql, false)?;
     Ok(Parser {
         current,
         rest,
+        comparisons: false,
         params: Vec::new(),
     })
 }
 
 impl<'a> Parser<'a> {
     fn advance(&mut self) -> Result<(), Error> {
-        (self.current, self.rest) = scan(self.rest)?;
+        (self.current, self.rest) = scan(self.rest, self.comparisons)?;
         Ok(())
     }
 
@@ -321,14 +326,15 @@ impl<'a> Parser<'a> {
             return Err(POSITION);
         }
         self.advance()?;
+        self.direction(position - 1).map(Some)
+    }
+
+    fn direction(&mut self, column: usize) -> Result<Order, Error> {
         let descending = self.consume(Token::Word("DESC"))?;
         if !descending {
             self.consume(Token::Word("ASC"))?;
         }
-        Ok(Some(Order {
-            column: position - 1,
-            descending,
-        }))
+        Ok(Order { column, descending })
     }
 
     fn param(&mut self, name: &str) -> Result<usize, Error> {

@@ -1,10 +1,12 @@
 #![doc = include_str!("../README.md")]
 #![doc = include_str!("../tables.md")]
+#![doc = include_str!("../select-tables.md")]
 #![forbid(unsafe_code)]
 
 mod catalog;
 mod parser;
 mod rows;
+mod select;
 mod session;
 mod storage;
 mod table_catalog;
@@ -126,6 +128,17 @@ struct Order {
     descending: bool,
 }
 
+impl Order {
+    fn compare(&self, a: &[Value], b: &[Value]) -> std::cmp::Ordering {
+        let cmp = a[self.column].cmp(&b[self.column]);
+        if self.descending {
+            cmp.reverse()
+        } else {
+            cmp
+        }
+    }
+}
+
 enum Projection {
     Number(Expression),
     Text(String),
@@ -221,14 +234,7 @@ impl Statement {
             }
         }
         if let Some(order) = &self.order {
-            rows.sort_by(|a, b| {
-                let cmp = a[order.column].cmp(&b[order.column]);
-                if order.descending {
-                    cmp.reverse()
-                } else {
-                    cmp
-                }
-            });
+            rows.sort_by(|a, b| order.compare(a, b));
         }
         Ok(TypedCursor {
             rows: rows.into_iter(),
