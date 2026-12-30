@@ -6,18 +6,34 @@ import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.WeakHashMap;
 
 final class JdbcConnection extends JdbcHandle<Connection> {
+    private final String url;
+    // Снимки не владеют ресурсами сервера. Не удерживаем забытые клиентом результаты.
+    private final Set<JdbcRows> snapshots = Collections.newSetFromMap(new WeakHashMap<>());
     private final Set<JdbcStatement> statements = new HashSet<>();
     private final List<Point> points = new ArrayList<>();
     private int nextId;
     private boolean autoCommit = true;
 
-    JdbcConnection(V6Session session) { super(session, Connection.class); }
+    JdbcConnection(V6Session session, String url) {
+        super(session, Connection.class);
+        this.url = url;
+    }
+
+    ResultSet snapshot(JdbcColumns columns, List<List<Object>> data) {
+        JdbcRows rows = new JdbcRows(this, columns, data);
+        snapshots.add(rows);
+        return rows.jdbc;
+    }
+
+    void forget(JdbcRows rows) { snapshots.remove(rows); }
 
     private static void checkOptions(Object[] args, int offset) throws SQLException {
         if (args.length == offset) return;
@@ -39,6 +55,7 @@ final class JdbcConnection extends JdbcHandle<Connection> {
                 statements.add(statement);
                 return statement.jdbc;
             }
+            case "getMetaData": return new JdbcMetadata(this, url).jdbc;
             case "getAutoCommit": return autoCommit;
             case "setAutoCommit":
                 if (!autoCommit && (boolean) args[0]) finish("COMMIT");
@@ -188,6 +205,7 @@ final class JdbcConnection extends JdbcHandle<Connection> {
         points.clear();
         // C откатывает незавершённую запись и закрывает все планы и курсоры.
         try (session) {
+            for (JdbcRows rows : List.copyOf(snapshots)) rows.close();
             SQLException failure = null;
             for (JdbcStatement statement : List.copyOf(statements)) {
                 try {

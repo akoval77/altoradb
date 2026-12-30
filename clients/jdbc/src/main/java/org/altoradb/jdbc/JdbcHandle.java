@@ -59,7 +59,8 @@ abstract class JdbcHandle<T> implements InvocationHandler {
                 close();
                 return null;
             }
-            if (isClosed()) {
+            // getDriverMajorVersion и getDriverMinorVersion не допускают SQLException.
+            if (isClosed() && method.getExceptionTypes().length != 0) {
                 if (name.equals("isValid")) return false;
                 throw new SQLException("Ресурс JDBC закрыт");
             }

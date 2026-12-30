@@ -45,7 +45,7 @@ final class JdbcStatement extends JdbcHandle<Statement> {
         switch (method) {
             case "getConnection": return connection.jdbc;
             case "getMetaData":
-                return plan != null && plan.kind() == V6Session.Kind.SELECT ? new JdbcColumns(plan.columns()) : null;
+                return plan != null && plan.kind() == V6Session.Kind.SELECT ? JdbcColumns.plan(plan.columns()) : null;
             case "getResultSetType": return ResultSet.TYPE_FORWARD_ONLY;
             case "getResultSetConcurrency": return ResultSet.CONCUR_READ_ONLY;
             case "getResultSetHoldability": return ResultSet.HOLD_CURSORS_OVER_COMMIT;

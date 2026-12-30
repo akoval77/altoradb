@@ -1,14 +1,25 @@
 package org.altoradb.jdbc;
 
 import java.math.BigDecimal;
+import java.sql.JDBCType;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.List;
 
-/** Только описание плана P. Оно остаётся доступным после закрытия курсора. */
-record JdbcColumns(List<V6Session.Column> columns) implements ResultSetMetaData {
-    V6Session.Column column(int index) throws SQLException {
+/** Описание плана P или локального снимка. Доступно после закрытия курсора. */
+record JdbcColumns(List<Field> columns) implements ResultSetMetaData {
+    static final int NUMBER_PRECISION = 19;
+
+    record Field(String name, JDBCType type, int precision, int nullable) {}
+
+    static JdbcColumns plan(List<V6Session.Column> description) {
+        return new JdbcColumns(description.stream().map(c -> c.width() == 0
+                ? new Field(c.name(), JDBCType.NUMERIC, NUMBER_PRECISION, columnNullableUnknown)
+                : new Field(c.name(), JDBCType.VARCHAR, c.width(), columnNullableUnknown)).toList());
+    }
+
+    Field column(int index) throws SQLException {
         if (index < 1 || index > columns.size()) throw new SQLException("Нет такого столбца", "07009");
         return columns.get(index - 1);
     }
@@ -21,17 +32,29 @@ record JdbcColumns(List<V6Session.Column> columns) implements ResultSetMetaData 
     @Override public int getColumnCount() { return columns.size(); }
     @Override public String getColumnName(int i) throws SQLException { return column(i).name(); }
     @Override public String getColumnLabel(int i) throws SQLException { return getColumnName(i); }
-    @Override public boolean isSigned(int i) throws SQLException { return column(i).width() == 0; }
-    @Override public int getColumnType(int i) throws SQLException { return isSigned(i) ? Types.NUMERIC : Types.VARCHAR; }
-    @Override public String getColumnTypeName(int i) throws SQLException { return isSigned(i) ? "NUMBER" : "VARCHAR2"; }
+    @Override public boolean isSigned(int i) throws SQLException { return getColumnType(i) != Types.VARCHAR; }
+    @Override public int getColumnType(int i) throws SQLException { return column(i).type().getVendorTypeNumber(); }
+    @Override public String getColumnTypeName(int i) throws SQLException {
+        return switch (column(i).type()) {
+            case NUMERIC -> "NUMBER";
+            case VARCHAR -> "VARCHAR2";
+            default -> column(i).type().getName();
+        };
+    }
     @Override public String getColumnClassName(int i) throws SQLException {
-        return (isSigned(i) ? BigDecimal.class : String.class).getName();
+        return switch (column(i).type()) {
+            case NUMERIC -> BigDecimal.class.getName();
+            case INTEGER -> Integer.class.getName();
+            case SMALLINT -> Short.class.getName();
+            case VARCHAR -> String.class.getName();
+            default -> throw JdbcHandle.unsupported("Тип столбца");
+        };
     }
 
-    @Override public int getPrecision(int i) throws SQLException { return isSigned(i) ? 19 : column(i).width(); }
+    @Override public int getPrecision(int i) throws SQLException { return column(i).precision(); }
     @Override public int getScale(int i) throws SQLException { column(i); return 0; }
-    @Override public int getColumnDisplaySize(int i) throws SQLException { return isSigned(i) ? 20 : column(i).width(); }
-    @Override public int isNullable(int i) throws SQLException { column(i); return columnNullableUnknown; }
+    @Override public int getColumnDisplaySize(int i) throws SQLException { return getPrecision(i) + (isSigned(i) ? 1 : 0); }
+    @Override public int isNullable(int i) throws SQLException { return column(i).nullable(); }
     @Override public String getSchemaName(int i) throws SQLException { column(i); return ""; }
     @Override public String getCatalogName(int i) throws SQLException { column(i); return ""; }
     @Override public String getTableName(int i) throws SQLException { column(i); return ""; }

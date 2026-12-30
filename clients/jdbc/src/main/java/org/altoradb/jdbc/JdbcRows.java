@@ -9,6 +9,7 @@ import java.util.Iterator;
 import java.util.List;
 
 final class JdbcRows extends JdbcHandle<ResultSet> {
+    private final JdbcConnection snapshotOwner;
     private final JdbcStatement statement;
     private final V6Session.Cursor cursor;
     private final JdbcColumns columns;
@@ -22,9 +23,10 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
 
     JdbcRows(JdbcStatement statement, V6Session.Cursor cursor, List<V6Session.Column> description, int size) {
         super(statement.session, ResultSet.class);
+        snapshotOwner = null;
         this.statement = statement;
         this.cursor = cursor;
-        columns = new JdbcColumns(description);
+        columns = JdbcColumns.plan(description);
         fetchSize = size;
         // Не переполняем кадр даже при максимальной длине всех значений.
         int width = 0;
@@ -32,9 +34,19 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
         maxBatch = ((1 << 20) - 13) / width;
     }
 
+    JdbcRows(JdbcConnection connection, JdbcColumns columns, List<List<Object>> data) {
+        super(connection.session, ResultSet.class);
+        snapshotOwner = connection;
+        statement = null;
+        cursor = null;
+        this.columns = columns;
+        batch = data.iterator();
+        maxBatch = 0;
+    }
+
     @Override Object call(String method, Object[] args) throws SQLException {
         switch (method) {
-            case "getStatement": return statement.jdbc;
+            case "getStatement": return statement == null ? null : statement.jdbc;
             case "getMetaData": return columns;
             case "getType": return ResultSet.TYPE_FORWARD_ONLY;
             case "getConcurrency": return ResultSet.CONCUR_READ_ONLY;
@@ -64,13 +76,13 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
         if (eof) return false;
         row = null;
         wasNull = null;
-        if (!batch.hasNext()) {
+        if (!batch.hasNext() && cursor != null) {
             int limit = Math.min(maxBatch, fetchSize == 0 ? 64 : fetchSize);
             batch = session.fetch(cursor, limit).iterator();
-            if (!batch.hasNext()) {
-                eof = true;
-                return false;
-            }
+        }
+        if (!batch.hasNext()) {
+            eof = true;
+            return false;
         }
         row = batch.next();
         position++;
@@ -89,6 +101,7 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
             }
             if (args[1] == String.class) method = "getString";
             else if (args[1] == Long.class) method = "getLong";
+            else if (args[1] == Short.class) method = "getShort";
             else if (args[1] == Integer.class) method = "getInt";
             else if (args[1] == BigDecimal.class) method = "getBigDecimal";
             else throw unsupported(method);
@@ -100,7 +113,7 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
         if (method.equals("getBigDecimal") && raw == null) return null;
         try {
             BigDecimal number = raw == null ? BigDecimal.ZERO
-                    : raw instanceof Long n ? BigDecimal.valueOf(n) : new BigDecimal((String) raw);
+                    : raw instanceof Number n ? BigDecimal.valueOf(n.longValue()) : new BigDecimal((String) raw);
             return switch (method) {
                 case "getBigDecimal" -> number;
                 case "getLong" -> number.longValueExact();
@@ -119,6 +132,7 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
         closed = true;
         row = null;
         batch = Collections.emptyIterator();
-        statement.closeRows(cursor);
+        if (snapshotOwner != null) snapshotOwner.forget(this);
+        else statement.closeRows(cursor);
     }
 }
