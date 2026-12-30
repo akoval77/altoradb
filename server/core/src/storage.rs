@@ -104,13 +104,17 @@ impl Storage {
     }
 
     pub(super) fn create(dir: &Path) -> Result<Self, Error> {
+        // Рабочий каталог общий для всех потоков процесса. Привязываем
+        // относительное имя один раз до первой операции с файлами базы.
+        let target = std::path::absolute(dir).map_err(|_| IO)?;
         let id = random_id()?;
-        fs::create_dir(dir).map_err(|err| match err.kind() {
+        fs::create_dir(&target).map_err(|err| match err.kind() {
             ErrorKind::AlreadyExists => Error("DATABASE_EXISTS"),
             _ => IO,
         })?;
 
-        let absolute = fs::canonicalize(dir).map_err(|_| IO)?;
+        let absolute = fs::canonicalize(target).map_err(|_| IO)?;
+        let dir = absolute.as_path();
         // До публикации заголовка другой процесс не может его открыть.
         let pending = dir.join("altora.tmp");
         let file = File::create_new(&pending).map_err(|_| IO)?;
@@ -124,10 +128,7 @@ impl Storage {
         fs::rename(pending, dir.join(HEADER)).map_err(|_| IO)?;
         #[cfg(unix)]
         {
-            let parent = dir
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
+            let parent = dir.parent().ok_or(IO)?;
             sync_dir(dir)?;
             sync_dir(parent)?;
         }
@@ -140,10 +141,15 @@ impl Storage {
     }
 
     pub(super) fn open(dir: &Path) -> Result<(Self, TableCatalog), OpenError> {
+        let target = std::path::absolute(dir).map_err(|_| IO)?;
+        let absolute = fs::canonicalize(target).map_err(|err| match err.kind() {
+            ErrorKind::NotFound => Error("DATABASE_NOT_FOUND"),
+            _ => IO,
+        })?;
         let file = File::options()
             .read(true)
             .write(true)
-            .open(dir.join(HEADER))
+            .open(absolute.join(HEADER))
             .map_err(|err| match err.kind() {
                 ErrorKind::NotFound => Error("DATABASE_NOT_FOUND"),
                 _ => IO,
@@ -157,7 +163,6 @@ impl Storage {
         let mut bytes = [0; SIZE];
         file.read_exact(&mut bytes).map_err(|_| IO)?;
         let (id, version) = decode(&bytes)?;
-        let absolute = fs::canonicalize(dir).map_err(|_| IO)?;
         let mut journal = Journal::open(&absolute, id, version == 1)?;
         let snapshot = crate::checkpoint::load(&absolute, id)?;
         let tables = crate::session::initial_catalog(id);
