@@ -1,11 +1,11 @@
 # Linux pwsh. Exercise the complete host flow with simulated Windows process / registry APIs.
-param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.11.0-windows-x86'),
+param([string]$Bundle=(Join-Path $PSScriptRoot '../../dist/altoradb-oci-p1-0.12.0-windows-x86'),
       [string]$Control=(Join-Path $Bundle 'Test-AltoraIsolation.ps1'),
       [string]$ReportFile)
 $ErrorActionPreference='Stop'
 if ($env:OS -eq 'Windows_NT') {throw 'Use a Linux test environment'}
 $base=Join-Path ([IO.Path]::GetTempPath()) ('altora тест '+[guid]::NewGuid())
-$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.11.0-windows-x86'
+$docs=Join-Path $base 'builds/windows/altoradb-oci-p1-0.12.0-windows-x86'
 $builds=Join-Path $base 'builds/windows'
 $runId='AltoraP0123456789abc'
 $reportText="Altora P0 | diagnostic 0.6.0 | GetProcAddress x86`nIDE local | attachOK=1 serverBound=1 sessionBegin=1 ALT-00002 returned=1`nEnd of test"
@@ -252,11 +252,11 @@ function Get-Client($proc) {
 function Simulate-Start($info) {
     $name=[IO.Path]::GetFileName($info.FileName)
     $vars=$info.EnvironmentVariables
-    if ($Sql -and $name -in 'sql-check.exe','plsqldev.exe') {
+    if ($Sql -and $name -in 'sql-check.exe','sql-text.exe','plsqldev.exe') {
         if ($vars['ALTORA_OCI_TEST_PORT'] -ne '41807' -or $vars['ALTORA_OCI_LOCAL_SESSION'] -ne '1' -or
             $vars['ALTORA_OCI_LOCAL_ATTACH'] -ne '1' -or $server.HasExited) {throw 'SQL flags'}
     } elseif ($vars.ContainsKey('ALTORA_OCI_TEST_PORT')) {throw 'port inherited'}
-    if ($name -in 'altorad.exe','sql-check.exe') {
+    if ($name -in 'altorad.exe','sql-check.exe','sql-text.exe') {
         if (!$Sql -or $info.UseShellExecute -or !$info.CreateNoWindow -or !$info.RedirectStandardError -or
             !$info.RedirectStandardOutput -or $info.WorkingDirectory -ne $bin -or
             $info.FileName -ne (Join-Path $bin $name) -or !(Test-Path -LiteralPath $info.FileName)) {throw 'helper flags'}
@@ -276,23 +276,32 @@ function Simulate-Start($info) {
             $runningChecks.Server=$child.Id
             return $child
         }
-        if ($info.Arguments -cne ('"'+$target+'"') -or $vars['ALTORA_OCI_PROBE_DIR'] -eq $logDir) {throw 'SQL args'}
+        $textClient=$name -eq 'sql-text.exe'
+        $expectedDir=if ($textClient) {'sql-text-events'} else {'sql-check-events'}
+        if ($info.Arguments -cne ('"'+$target+'"') -or
+            $vars['ALTORA_OCI_PROBE_DIR'] -ne (Join-Path $work $expectedDir)) {throw 'SQL args'}
+        if ($textClient -and !$runningChecks['sql-check.exe']) {throw 'SQL check order'}
         $command=switch ($mode) {
             'sql-failed' {'echo PASS SQL x86; exit 1'}
             'sql-incomplete' {'echo PASS SQL x86; echo SECRET'}
             'sql-timeout' {'exec sleep 20'}
-            default {'echo PASS SQL x86'}
+            'text-wrong-marker' {'echo PASS SQL x86'}
+            default {if ($textClient) {'echo PASS SQL text x86'} else {'echo PASS SQL x86'}}
         }
         $info.Arguments="-c `"echo SECRET; echo SECRET >&2; $command`""
         $child=[System.Diagnostics.Process]::Start($info)
-        $runningChecks.Client=$child.Id
+        $runningChecks[$name]=$child.Id
         $calls=@('CALL OCIBindByName session=1 stmt=2 exec=0 rows=0 rc=0',
                  'CALL OCIStmtFetch session=1 stmt=2 exec=1 rows=1 rc=100')
         if ($mode -eq 'sql-diagnostic') {
             $calls+='CALL OCIStmtPrepare session=1 stmt=3 exec=0 rows=0 kind=1 obj=1 func=0 reason=0 rc=0'
             $calls+='CALL OCIDefineByPos session=1 stmt=2 exec=1 rows=0 pos=2 dtype=3 bytes=4 mode=0 reason=0 rc=0'
         }
-        if ($mode -eq 'sql-unsafe') {$calls+='CALL OCIStmtFetch SECRET'}
+        if ($textClient) {
+            $calls=@('CALL OCIDefineByPos session=1 stmt=2 exec=1 rows=0 pos=1 dtype=1 bytes=24 mode=0 reason=0 rc=0',
+                     'CALL OCIStmtFetch2 session=1 stmt=2 exec=1 rows=1 rc=0')
+        }
+        if ($mode -eq 'sql-unsafe' -or ($textClient -and $mode -eq 'text-unsafe')) {$calls+='CALL OCIStmtFetch SECRET'}
         Put (Join-Path $vars['ALTORA_OCI_PROBE_DIR'] ("p0-"+$child.Id+'.log')) $calls
         return $child
     }
@@ -425,10 +434,12 @@ $script:late=$false
     $short=$src.Replace('$line.Wait(15000)','$line.Wait(1000)').Replace('$child.WaitForExit(30000)','$child.WaitForExit(1000)')
     Set-Content $testFile $short
     foreach ($mode in 'sql','sql-diagnostic','sql-partial','sql-blocked-login','blocked','bad-ready','ready-zero','ready-prefix','ready-timeout',
-        'sql-failed','sql-incomplete','sql-timeout','sql-unsafe','tamper-server','tamper-client') {
-        foreach ($file in 'altorad.exe','sql-check.exe') {Copy-Item (Join-Path $Bundle $file) $bundleCopy -Force}
+        'sql-failed','sql-incomplete','sql-timeout','sql-unsafe','text-wrong-marker','text-unsafe',
+        'tamper-server','tamper-client','tamper-text') {
+        foreach ($file in 'altorad.exe','sql-check.exe','sql-text.exe') {Copy-Item (Join-Path $Bundle $file) $bundleCopy -Force}
         if ($mode -eq 'tamper-server') {Put (Join-Path $bundleCopy 'altorad.exe') 'altered'}
         if ($mode -eq 'tamper-client') {Put (Join-Path $bundleCopy 'sql-check.exe') 'altered'}
+        if ($mode -eq 'tamper-text') {Put (Join-Path $bundleCopy 'sql-text.exe') 'altered'}
         $runningChecks=@{}
         $trace=& $testFile -Lifecycle -Sql 6>&1 | Out-String
         $report=@(Get-ChildItem $docs -Filter 'ALT-6-session-*.txt')
@@ -442,6 +453,12 @@ $script:late=$false
             !$log.Contains('PASS standalone')) {throw "$mode $trace"}
         if ($runningChecks.Server -and (!$log.Contains('UNCHANGED LIFECYCLE') -or
             !$log.Contains('AFTER LIFECYCLE ordinary shortcut'))) {throw "SQL postcheck $mode $trace"}
+        if ($mode -eq 'tamper-text' -and $runningChecks['sql-text.exe']) {throw 'altered client started'}
+        if ($mode -in 'sql','sql-diagnostic','sql-blocked-login','sql-partial','blocked') {
+            if ($log -notlike '*SQL x86 step 2 | CALL OCIStmtFetch*PASS SQL x86*SQL text x86 step 1 | CALL OCIDefineByPos*PASS SQL text x86*') {
+                throw "SQL checks $mode $trace"
+            }
+        }
         if ($mode -eq 'sql-blocked-login') {
             if (!$log.Contains('code=LOAD_NOT_CONFIRMED') -or !$log.Contains('first unsupported or failed | OCISessionBegin') -or
                 !$log.Contains('failures=1 skipped=1') -or $log.Contains('PASS IDE')) {throw $trace}
@@ -460,7 +477,7 @@ $script:late=$false
                 if (!$log.Contains($expected)) {throw "Missing $expected in diagnostic report"}
             }
         } elseif ($mode -in 'sql','sql-partial','blocked') {
-            if ($log -notlike '*SQL x86 step 2 | CALL OCIStmtFetch*PASS SQL x86*PROBE exact*') {throw "$mode $trace"}
+            if ($log -notlike '*PASS SQL text x86*PROBE exact*') {throw "$mode $trace"}
             if ($mode -eq 'blocked') {
                 if (!$log.Contains('code=WINDOW_BLOCKED') -or $log.Contains('IDE idle')) {throw $trace}
             } else {
@@ -469,7 +486,8 @@ $script:late=$false
                     !$log.Contains("log line=$($limit+1) | CALL OCIStmtExecute") -or
                     !$log.Contains('session=3 stmt=2 exec=1 rows=1 rc=100') -or
                     !$log.Contains('begin=1 end=1 detach=1') -or !$log.Contains('PASS LIFECYCLE') -or
-                    !$log.Contains('SQL Window | verify results') -or !$trace.Contains('ALT-6-window.sql')) {throw "$mode $trace"}
+                    !$log.Contains('SQL Window | verify results') -or !$trace.Contains('ALT-6-window.sql') -or
+                    !$trace.Contains('ALT-7-window.sql')) {throw "$mode $trace"}
                 if ($mode -eq 'sql-partial') {
                     if (!$log.Contains('IDE attribute | type=4 attr=99') -or !$log.Contains('failures=1 skipped=1') -or
                         !$log.Contains('PARTIAL IDE')) {throw $trace}
@@ -479,10 +497,12 @@ $script:late=$false
             $code=switch -Wildcard ($mode) {
                 'tamper-*' {'INTEGRITY'}
                 '*ready*' {'SERVER_STARTUP'}
-                'sql-unsafe' {'SQL_TRACE'}
+                '*-unsafe' {'SQL_TRACE'}
                 default {'SQL_CHECK'}
             }
-            if (!$log.Contains("code=$code ") -or $log -match 'PROBE exact|PASS SQL x86|PASS LIFECYCLE') {throw "$mode $trace"}
+            $numericPassed=$mode -in 'tamper-text','text-wrong-marker','text-unsafe'
+            if (!$log.Contains("code=$code ") -or $log.Contains('PASS SQL x86') -ne $numericPassed -or
+                $log -match 'PROBE exact|PASS SQL text x86|PASS LIFECYCLE') {throw "$mode $trace"}
         }
         Remove-Item -LiteralPath $report[0].FullName
         Write-Host "PASS $mode"

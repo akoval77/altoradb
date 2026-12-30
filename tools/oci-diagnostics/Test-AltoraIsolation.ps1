@@ -316,11 +316,12 @@ function Read-ServerPort($server) {
         [int]$Matches[1] -gt 65535) {throw 'server startup'}
     [int]$Matches[1]
 }
-function Invoke-SqlCheck($port) {
-    $script:phase='SQL x86 self-test'
-    $info=New-HelperInfo 'sql-check.exe' '@SQL_SHA256@' ('"'+$target+'"')
-    # Avoid mixing events if Windows reuses this PID for the IDE.
-    $clientDir=Join-Path $work 'sql-events'
+function Invoke-SqlCheck($port,$client,$checksum,$label) {
+    $script:phase="$label self-test"
+    $info=New-HelperInfo ($client+'.exe') $checksum ('"'+$target+'"')
+    $expected='(?:\A|\n)'+[regex]::Escape("PASS $label")+'(?:\r?\n)?\z'
+    # Windows may reuse a PID across the two checks or the IDE.
+    $clientDir=Join-Path $work ($client+'-events')
     [void](New-Item -ItemType Directory -Path $clientDir)
     $info.EnvironmentVariables['ALTORA_OCI_PROBE_DIR']=$clientDir
     Set-SessionMode $info $true $port
@@ -329,17 +330,17 @@ function Invoke-SqlCheck($port) {
         $child.BeginErrorReadLine()
         $output=$child.StandardOutput.ReadToEndAsync()
         if (!$child.WaitForExit(30000) -or $child.ExitCode -ne 0 -or !$output.Wait(5000) -or
-            $output.Result -cnotmatch '(?:\A|\n)PASS SQL x86(?:\r?\n)?\z') {throw 'sql check'}
+            $output.Result -cnotmatch $expected) {throw 'sql check'}
         $events=Get-Content -LiteralPath (Join-Path $clientDir ("p0-"+$child.Id+'.log'))
         $step=0
         foreach ($event in $events) {
             if ($event -cin 'ATTACH main','DETACH main') {continue}
             if ($event -cnotmatch $callPattern -or $exports -cnotcontains $Matches[1]) {throw 'sql trace'}
             $step++
-            Note "SQL x86 step $step | $event"
+            Note "$label step $step | $event"
         }
         if (!$step) {throw 'sql trace'}
-        Note 'PASS SQL x86'
+        Note "PASS $label"
     } finally {Stop-Helper $child}
 }
 function Report-Session($proc,[switch]$Incomplete) {
@@ -448,6 +449,7 @@ function Wait-Session($proc) {
                 $script:idleLine=$idle
                 Note "IDE idle | through log line=$idle"
                 Write-Host 'Paste ALT-6-window.sql from the shared build folder. Run it twice with &delta as described in README.'
+                Write-Host 'Run ALT-7-window.sql separately and compare the text with README.'
                 Write-Host 'Fetch and export all rows for each run. When finished, close the test IDE manually. Waiting for exit...'
                 $proc.WaitForExit()
                 if ($proc.ExitCode -ne 0) {throw 'unexpected exit'}
@@ -483,7 +485,7 @@ function Observe-Probe($proc) {
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 60) {
         if ((Test-Path -LiteralPath $log) -and ((Read-LiveLog $log) -cmatch '^ATTACH main\r?\n')) {
             if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
-            Note 'PROBE exact 0.11.0 DLL loaded | process marker verified'
+            Note 'PROBE exact 0.12.0 DLL loaded | process marker verified'
             return
         }
         Start-Sleep -Milliseconds 250
@@ -707,7 +709,9 @@ function Invoke-Case($scenario) {
             $info=New-HelperInfo 'altorad.exe' '@SERVER_SHA256@' '--port 0'
             $server=[Diagnostics.Process]::Start($info)
             $port=Read-ServerPort $server
-            Invoke-SqlCheck $port
+            Invoke-SqlCheck $port 'sql-check' '@SQL_SHA256@' 'SQL x86'
+            if ($server.HasExited) {throw 'server exit'}
+            Invoke-SqlCheck $port 'sql-text' '@SQL_TEXT_SHA256@' 'SQL text x86'
             if ($server.HasExited) {throw 'server exit'}
         }
         $script:phase="probe $scenario"
@@ -787,10 +791,10 @@ function Invoke-Suite {
 $phase='preflight'
 $success=$false
 try {
-    if ($Sql) {Note 'ALT-6 | 0.11.0 | local SQL check'}
-    elseif ($Lifecycle) {Note 'ALT-11 | 0.11.0 | local synthetic session'}
-    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.11.0 | synthetic refusal only'}
-    else {Note 'ALT-10 control 3 | 0.11.0 | no login'}
+    if ($Sql) {Note 'ALT-6 | 0.12.0 | local SQL check'}
+    elseif ($Lifecycle) {Note 'ALT-11 | 0.12.0 | local synthetic session'}
+    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.12.0 | synthetic refusal only'}
+    else {Note 'ALT-10 control 3 | 0.12.0 | no login'}
     Write-Host ("Report: "+[IO.Path]::GetFileName($report))
     $phase='preflight paths and session'
     $session=(Get-Process -Id $PID).SessionId
@@ -880,7 +884,7 @@ try {
         'IDE_RUNNING'='PL/SQL Developer is still running in this session. Save and close it first.'
         'override'='Check params.ini for startup overrides.'
         'link'='A settings location is a link or reparse point.'
-        'source'='Expected the packaged 0.11.0 DLL beside this launcher.'
+        'source'='Expected the packaged 0.12.0 DLL beside this launcher.'
         'server startup'='The private local server did not return a valid READY port.'
         'server exit'='The private local server stopped unexpectedly.'
         'sql check'='The SQL x86 client did not complete its check.'

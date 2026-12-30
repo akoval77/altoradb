@@ -77,6 +77,18 @@ static uint16_t number_bytes(unsigned char *out,int64_t value) {
     return bytes;
 }
 
+static void finish_text(Buffer b,bool wide,unsigned char *out,unsigned bytes,bool is_null) {
+    unsigned unit=wide ? 2 : 1;
+    if (b.type==SQLT_STR) {
+        if (!is_null) memset(out+bytes,0,unit);
+    } else if (b.type==SQLT_CHR && !b.length) {
+        for (unsigned i=bytes;i<b.stride;i+=unit) {
+            out[i]=' ';
+            if (wide) out[i+1]=0;
+        }
+    }
+}
+
 static uint16_t write_output(Buffer b,bool wide,uint32_t row,int64_t value) {
     unsigned char *out=(unsigned char *)b.data+row*b.stride;
     switch (b.type) {
@@ -113,13 +125,7 @@ static uint16_t write_output(Buffer b,bool wide,uint32_t row,int64_t value) {
             out[i]=reversed[--count];
             if (wide) out[i+1]=0;
         }
-        if (b.type==SQLT_STR) memset(out+bytes,0,unit);
-        else if (!b.length) {
-            for (unsigned i=bytes;i<b.stride;i+=unit) {
-                out[i]=' ';
-                if (wide) out[i+1]=0;
-            }
-        }
+        finish_text(b,wide,out,bytes,false);
         return bytes;
     }
     }

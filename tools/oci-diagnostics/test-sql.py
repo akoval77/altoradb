@@ -107,9 +107,10 @@ def run():
         work = Path(tmp)
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
-        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-diagnostics']:
+        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-diagnostics']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
+        assert (work / 'sql-text.exe').read_bytes() == (OUT / 'sql-text.exe').read_bytes()
         assert (work / 'sql-check.exe').read_bytes() == (OUT / 'sql-check.exe').read_bytes()
         subprocess.run([CC, *FLAGS, SRC / 'sql-shape.c', SRC / 'sql-shape-test.c', '-o',
                         work / 'sql-shape-test.exe'], check=True)
@@ -194,6 +195,8 @@ def run():
                         (work / fixture).write_text(sql.replace('&delta', delta), encoding='ascii')
                         assert invoke(port, fixture, str(count), delta, test='sql-define') == ['PASS SQL define x86']
                 print('PASS SQL define x86 ->', command[-1].name, 'shared handle variable, 5/201 rows, repeat, ownership')
+                assert invoke(port, test='sql-text') == ['PASS SQL text x86']
+                print('PASS SQL text x86 ->', command[-1].name, 'CP1251, UTF-16, NULL, USER and V$VERSION')
                 assert invoke(port, test='sql-number') == ['PASS SQL NUMBER x86']
                 print('PASS SQL NUMBER x86 ->', command[-1].name, 'formats, int64 limits, overflow, UTF-16')
                 for variant in (False, True):
