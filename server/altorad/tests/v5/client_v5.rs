@@ -293,3 +293,62 @@ fn v5_transaction_opcode_is_not_available_before_negotiation() {
         old.close();
     }
 }
+
+#[test]
+fn v5_read_committed_across_fetches() {
+    read_committed(false);
+}
+
+#[test]
+fn v5_read_committed_with_v4_auto_writer() {
+    read_committed(true);
+}
+
+fn read_committed(auto: bool) {
+    let server = Server::start();
+    let mut a = if auto {
+        Multi::open_v4(&server)
+    } else {
+        Multi::open_v5(&server)
+    };
+    let mut b = Multi::open_v5(&server);
+    assert_eq!(
+        a.call(b'D', b"create table t (id number primary key, v number)"),
+        [0]
+    );
+    let insert = a.plan("insert into t values (:id,:v)", 2, &[], &["ID", "V"]);
+    let update = a.plan("update t set v = 200 where id = 2", 3, &[], &[]);
+    for id in 1..=3 {
+        a.affected(insert, &[Number(id), Number(id * 10)], 1);
+    }
+    if !auto {
+        a.tx("commit");
+    }
+    let scan = b.plan(
+        "select id,v from t where id <= 2 order by id",
+        1,
+        &[("ID", 0), ("V", 0)],
+        &[],
+    );
+    let lookup = b.plan("select v from t where id = 2", 1, &[("V", 0)], &[]);
+    let old = b.cursor(scan, &[]);
+    b.fetch_typed(old, 1, &[[Number(1), Number(10)]]);
+    a.affected(update, &[], 1);
+    if !auto {
+        let before = b.cursor(lookup, &[]);
+        b.fetch_typed(before, 1, &[[Number(20)]]);
+        assert_eq!(b.call(b'X', &before.to_le_bytes()), [0]);
+        a.tx("commit");
+    }
+    b.fetch_typed(old, 1, &[[Number(2), Number(20)]]);
+    b.fetch_typed::<2>(old, 1, &[]);
+    let fresh = b.cursor(lookup, &[]);
+    b.fetch_typed(fresh, 1, &[[Number(200)]]);
+    assert_eq!(b.call(b'X', &old.to_le_bytes()), [0]);
+    let mut args = old.to_le_bytes().to_vec();
+    args.extend_from_slice(&1u32.to_le_bytes());
+    assert_eq!(b.call(b'F', &args), b"\x01NO_CURSOR");
+    b.fetch_typed::<1>(fresh, 1, &[]);
+    a.close();
+    b.close();
+}

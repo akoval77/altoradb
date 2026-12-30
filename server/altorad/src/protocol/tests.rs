@@ -515,3 +515,28 @@ fn v6_get_line_validates_before_read_and_obeys_cancel() {
         b"\x03\x02\0\0\0\x02\x02\0\0\0ok\x01\0\0\0\0\0\0\0\0"
     );
 }
+
+#[test]
+fn cancelled_table_execute_closes_only_its_previous_cursor() {
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut conn = Connection::new(instance.open_session().unwrap());
+    conn.version = V5;
+    let s = &mut conn.session;
+    s.enable_transactions();
+    s.execute_ddl("create table t (n number)").unwrap();
+    s.execute_insert("insert into t values (7)", &[]).unwrap();
+    let plan = s.prepare("select n from t").unwrap();
+    let other = s.prepare_additional("select n from t").unwrap();
+    let old = s.execute(plan, &[]).unwrap();
+    let live = s.execute(other, &[]).unwrap();
+    s.rollback().unwrap();
+    let mut args = plan.number().to_le_bytes().to_vec();
+    args.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        conn.handle(b'E', &args, &mut vec![], 1, || Err("CANCELLED")),
+        Err("CANCELLED")
+    );
+    assert_eq!(conn.session.current_cursor(plan), None);
+    assert_eq!(conn.session.fetch(old, 1).unwrap_err().code(), "NO_CURSOR");
+    assert_eq!(conn.session.fetch(live, 1).unwrap(), [[Value::Number(7)]]);
+}

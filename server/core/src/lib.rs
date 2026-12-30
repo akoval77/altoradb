@@ -226,12 +226,17 @@ pub struct TypedCursor {
     rows: std::vec::IntoIter<Vec<Value>>,
 }
 
+fn check_fetch_limit(limit: usize) -> Result<(), Error> {
+    if !(1..=1024).contains(&limit) {
+        return Err(Error("FETCH_LIMIT"));
+    }
+    Ok(())
+}
+
 impl TypedCursor {
     /// Пустая порция означает конец данных. Ошибка не сдвигает курсор.
     pub fn fetch(&mut self, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
-        if !(1..=1024).contains(&limit) {
-            return Err(Error("FETCH_LIMIT"));
-        }
+        check_fetch_limit(limit)?;
         Ok(self.rows.by_ref().take(limit).collect())
     }
 }

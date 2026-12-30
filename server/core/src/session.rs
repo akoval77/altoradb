@@ -1,7 +1,7 @@
 //! Владение базой, экземпляром и ресурсами сессий. Номера сессий, операторов и курсоров уникальны в процессе.
 use crate::{
     parser::{self, StatementPlan},
-    select::Plan,
+    select::{Plan, TableCursor},
     storage, ColumnType, DbmsOutput, Error, OutputBind, OutputParam, TypedCursor, Value,
     TYPE_MISMATCH,
 };
@@ -127,9 +127,14 @@ impl CursorId {
     }
 }
 
+enum ResultCursor {
+    Builtin(TypedCursor),
+    Table(TableCursor),
+}
+
 struct Run {
     id: CursorId,
-    cursor: TypedCursor,
+    cursor: ResultCursor,
     bytes: usize,
 }
 
@@ -378,7 +383,7 @@ impl Session {
                 let row = insert.bind(values)?;
                 self.write_rows(
                     crate::table_catalog::Target::Plan(table),
-                    |table, rows, next| rows.insert(table, row, next),
+                    |table, rows, _, next| rows.insert(table, row, next),
                 )?;
                 Ok(Outcome::Affected(1))
             }
@@ -431,26 +436,27 @@ impl Session {
         let StatementPlan::Select(select) = &self.prepared[index].plan else {
             return Err(Error("NOT_SELECT"));
         };
-        let cursor = match select {
+        let (cursor, bytes) = match select {
             Plan::Builtin(statement) => {
                 let mut plan = statement.physical();
                 let cursor = plan.execute(values)?;
                 if analyze {
                     report = plan.report();
                 }
-                cursor
+                let bytes = result_bytes(&cursor);
+                (ResultCursor::Builtin(cursor), bytes)
             }
             Plan::Table(query) => {
+                let rhs = query.bind(values)?;
                 let snapshot = self.row_snapshot(&query.table)?;
                 let mut plan = query.physical(snapshot.scan().len());
-                let cursor = plan.execute(snapshot.scan(), values, remaining)?;
+                let (cursor, bytes) = plan.execute(snapshot, rhs, remaining)?;
                 if analyze {
                     report = plan.report();
                 }
-                cursor
+                (ResultCursor::Table(cursor), bytes)
             }
         };
-        let bytes = result_bytes(&cursor);
         if bytes > remaining {
             return Err(Error("RESULT_LIMIT"));
         }
@@ -466,7 +472,10 @@ impl Session {
             .filter_map(|p| p.cursor.as_mut())
             .find(|r| r.id == id)
             .ok_or(NO_CURSOR)?;
-        run.cursor.fetch(limit)
+        match &mut run.cursor {
+            ResultCursor::Builtin(cursor) => cursor.fetch(limit),
+            ResultCursor::Table(cursor) => cursor.fetch(limit),
+        }
     }
 
     /// Возвращает true только для текущего курсора. План остаётся доступным.
@@ -619,7 +628,7 @@ mod tests {
 
     #[test]
     fn sparse_projection_only_reserves_its_result() {
-        let db = Database::with_rows(&(0..5000).collect::<Vec<_>>());
+        let db = Database::new().unwrap();
         let instance = Instance::new(db).unwrap();
         let mut s = instance.open_session().unwrap();
         s.execute_ddl("create table t (n number)").unwrap();
@@ -628,24 +637,24 @@ mod tests {
         else {
             panic!()
         };
-        let snapshot = instance.database.snapshot("CHECK_ROWS").unwrap();
-        let empty = plan
-            .physical(5000)
-            .execute(snapshot.scan(), &[-1], 0)
-            .unwrap();
-        assert_eq!(result_bytes(&empty), 0);
-        let bytes = size_of::<Vec<Value>>() + size_of::<Value>();
-        let one = plan
-            .physical(5000)
-            .execute(snapshot.scan(), &[4999], bytes)
-            .unwrap();
-        assert_eq!(result_bytes(&one), bytes);
-        assert_eq!(
+        for i in 0..5000 {
+            s.execute_insert("insert into t values (:n)", &[Number(i)])
+                .unwrap();
+        }
+        let execute = |n, budget| {
+            let snapshot = s.row_snapshot(&plan.table).unwrap();
             plan.physical(5000)
-                .execute(snapshot.scan(), &[4999], bytes - 1)
-                .err()
-                .unwrap()
-                .code(),
+                .execute(snapshot, plan.bind(&[n]).unwrap(), budget)
+        };
+        let (mut empty, reserved) = execute(-1, 0).unwrap();
+        assert_eq!(reserved, 0);
+        assert!(empty.fetch(1).unwrap().is_empty());
+        let bytes = size_of::<Vec<Value>>() + size_of::<Value>();
+        let (mut one, reserved) = execute(4999, bytes).unwrap();
+        assert_eq!(reserved, bytes);
+        assert_eq!(one.fetch(1).unwrap(), [[Number(4999)]]);
+        assert_eq!(
+            execute(4999, bytes - 1).err().unwrap().code(),
             "RESULT_LIMIT"
         );
     }

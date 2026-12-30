@@ -6,6 +6,29 @@ use crate::rows::{Changes, Stamp, Undo};
 use crate::{Error, Session, SessionId};
 use std::collections::HashMap;
 
+/// Граница одного оператора. Чтение без транзакции не выдаёт TxId.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadView {
+    published: u64,
+    own: Option<(u64, u64)>,
+}
+
+impl ReadView {
+    // При одном писателе выбранная таблица уже содержит ровно нужные
+    // версии. Невидимая вершина означает нарушение этого инварианта.
+    pub(crate) fn check(self, stamp: Stamp) -> Result<(), Error> {
+        let visible = match self.own {
+            Some((author, change)) if author == stamp.author => stamp.change <= change,
+            _ => stamp.commit.is_some_and(|seq| seq <= self.published),
+        };
+        if visible {
+            Ok(())
+        } else {
+            Err(UNAVAILABLE)
+        }
+    }
+}
+
 pub(crate) enum Target<'a> {
     Name(&'a Name),
     Plan(&'a Table),
@@ -36,12 +59,21 @@ fn next(n: u64) -> Result<u64, Error> {
 }
 
 impl Catalog {
-    pub(super) fn visible(&self, session: SessionId, table: TableId) -> Result<&Rows, Error> {
-        self.active
-            .get(&session)
+    pub(super) fn visible(
+        &self,
+        session: SessionId,
+        table: TableId,
+    ) -> Result<(&Rows, ReadView), Error> {
+        let active = self.active.get(&session);
+        let view = ReadView {
+            published: self.published,
+            own: active.map(|tx| (tx.id, tx.change)),
+        };
+        let rows = active
             .and_then(|tx| tx.working.get(&table))
             .or_else(|| self.rows.get(&table).map(|stored| &stored.committed))
-            .ok_or(UNAVAILABLE)
+            .ok_or(UNAVAILABLE)?;
+        Ok((rows, view))
     }
 
     pub(super) fn check_writer(&self, session: SessionId) -> Result<(), Error> {
@@ -107,8 +139,9 @@ impl Catalog {
             };
             let stored = self.rows.get_mut(&table.id).ok_or(UNAVAILABLE)?;
             stored.next = changes.next;
-            stored.committed.apply(table, changes, stamp);
+            let undo = stored.committed.apply(table, changes, stamp);
             self.publish(publication);
+            drop(undo);
             return Ok(());
         }
 
@@ -158,6 +191,8 @@ impl Catalog {
             }
         }
         self.publish(publication);
+        // После публикации старые массивы нужны только живым читателям.
+        drop(tx.undo);
         Ok(())
     }
 
@@ -243,7 +278,7 @@ impl Session {
     pub(crate) fn write_rows<T>(
         &self,
         target: Target<'_>,
-        prepare: impl FnOnce(&Table, &Rows, usize) -> Result<(T, Changes), Error>,
+        prepare: impl FnOnce(&Table, &Rows, ReadView, usize) -> Result<(T, Changes), Error>,
     ) -> Result<T, Error> {
         let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
         catalog.check_writer(self.id())?;
@@ -252,9 +287,9 @@ impl Session {
             Target::Plan(plan) => catalog.current(plan)?,
         }
         .clone();
-        let rows = catalog.visible(self.id(), table.id)?;
+        let (rows, view) = catalog.visible(self.id(), table.id)?;
         let next = catalog.rows.get(&table.id).ok_or(UNAVAILABLE)?.next;
-        let (result, changes) = prepare(&table, rows, next)?;
+        let (result, changes) = prepare(&table, rows, view, next)?;
         catalog.apply(self, &table, changes)?;
         Ok(result)
     }
@@ -278,6 +313,53 @@ mod tests {
     fn counters(s: &Session) -> (u64, u64) {
         let catalog = s.tables().0.read().unwrap();
         (catalog.published, catalog.version)
+    }
+
+    #[test]
+    fn read_view_rejects_future_and_foreign_uncommitted_versions() {
+        let view = ReadView {
+            published: 5,
+            own: Some((8, 2)),
+        };
+        let own = Stamp {
+            author: 8,
+            change: 2,
+            commit: None,
+        };
+        assert_eq!(view.check(own), Ok(()));
+        assert_eq!(view.check(Stamp { change: 3, ..own }), Err(UNAVAILABLE));
+        let other = Stamp { author: 4, ..own };
+        assert_eq!(view.check(other), Err(UNAVAILABLE));
+        assert_eq!(
+            view.check(Stamp {
+                commit: Some(6),
+                ..other
+            }),
+            Err(UNAVAILABLE)
+        );
+        assert_eq!(
+            view.check(Stamp {
+                commit: Some(5),
+                ..other
+            }),
+            Ok(())
+        );
+        assert_eq!(ReadView { own: None, ..view }.check(own), Err(UNAVAILABLE));
+    }
+
+    #[test]
+    fn reads_and_cursor_cleanup_do_not_allocate_transaction_or_commit_ids() {
+        let db = Instance::new(Database::new().unwrap()).unwrap();
+        let mut s = db.open_session().unwrap();
+        s.enable_transactions();
+        s.execute_ddl("create table t (n number)").unwrap();
+        let stmt = s.prepare("select * from t").unwrap();
+        let (cursor, _) = s.analyze(stmt, &[]).unwrap();
+        assert!(s.fetch(cursor, 1).unwrap().is_empty());
+        assert!(s.close_cursor(cursor));
+        let catalog = s.tables().0.read().unwrap();
+        assert_eq!((catalog.last_tx, catalog.published), (1, 1));
+        assert!(catalog.active.is_empty());
     }
 
     #[test]

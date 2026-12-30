@@ -1,9 +1,9 @@
 //! Логический план табличного SELECT хранит описание и позиции столбцов, но не строки.
-//! Новый снимок нужен только до завершения материализации проекции.
+//! EXECUTE закрепляет версии результата, FETCH копирует только запрошенную порцию.
 use crate::parser::select::Comparison;
 use crate::{
-    evaluate, ColumnType, Description, Error, Expression, Order, Statement, Table, TypedCursor,
-    Value,
+    evaluate, rows::PinnedRow, table_catalog::ReadView, ColumnType, Description, Error, Expression,
+    Order, RowSnapshot, Statement, Table, Value,
 };
 use crate::{explain::Node, Operation, PlanNode};
 use std::sync::Arc;
@@ -80,10 +80,31 @@ impl Comparison {
     }
 }
 
-/// Сначала полное сканирование и отбор, затем сортировка ссылок
-/// и только после неё копирование нужных столбцов.
+/// Курсор не обращается к каталогу, даже после DROP или отката автора.
+pub(crate) struct TableCursor {
+    view: ReadView,
+    rows: Box<[PinnedRow]>,
+    projection: Box<[usize]>,
+    offset: usize,
+}
+
+impl TableCursor {
+    pub(crate) fn fetch(&mut self, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
+        crate::check_fetch_limit(limit)?;
+        let end = (self.offset + limit).min(self.rows.len());
+        let result = self.rows[self.offset..end]
+            .iter()
+            .map(|row| {
+                let values = row.values_at(self.view);
+                self.projection.iter().map(|&i| values[i].clone()).collect()
+            })
+            .collect();
+        self.offset = end;
+        Ok(result)
+    }
+}
+
 pub(crate) struct PhysicalTable<'a> {
-    params: usize,
     scan: Node<&'a Table>,
     filter: Option<Node<&'a Filter>>,
     sort: Option<Node<&'a Order>>,
@@ -91,6 +112,16 @@ pub(crate) struct PhysicalTable<'a> {
 }
 
 impl TablePlan {
+    pub(crate) fn bind(&self, values: &[i64]) -> Result<Option<Value>, Error> {
+        if values.len() != self.params.len() {
+            return Err(Error("BIND_COUNT"));
+        }
+        self.filter
+            .as_ref()
+            .map(|filter| filter.bind(values))
+            .transpose()
+    }
+
     pub(crate) fn physical(&self, count: usize) -> PhysicalTable<'_> {
         let mut estimate = count;
         let filter = self.filter.as_ref().map(|filter| {
@@ -101,7 +132,6 @@ impl TablePlan {
             Node::new(filter, estimate)
         });
         PhysicalTable {
-            params: self.params.len(),
             scan: Node::new(&self.table, count),
             filter,
             sort: self.order.as_ref().map(|order| Node::new(order, estimate)),
@@ -125,42 +155,40 @@ impl PhysicalTable<'_> {
         nodes
     }
 
-    pub(crate) fn execute<'a>(
+    pub(crate) fn execute(
         &mut self,
-        rows: impl Iterator<Item = &'a [Value]>,
-        values: &[i64],
-        mut remaining: usize,
-    ) -> Result<TypedCursor, Error> {
-        if values.len() != self.params {
-            return Err(Error("BIND_COUNT"));
-        }
-        let mut predicate = self
-            .filter
-            .as_mut()
-            .map(|node| {
-                let filter = node.op;
-                filter.bind(values).map(|rhs| (filter, rhs, node.start()))
-            })
-            .transpose()?;
+        snapshot: RowSnapshot,
+        rhs: Option<Value>,
+        budget: usize,
+    ) -> Result<(TableCursor, usize), Error> {
+        let mut remaining = budget;
+        let mut predicate = match (&mut self.filter, rhs) {
+            (Some(node), Some(rhs)) => Some((node.op, rhs, node.start())),
+            (None, None) => None,
+            _ => return Err(Error("BIND_COUNT")),
+        };
+        let table = self.scan.op.id;
         let scan = self.scan.start();
         let projection = self.project.op;
-        // Не копируем данные, пока не убедимся, что проекция поместится.
+        // Резервируем логический объём проекции, включая повторы столбцов.
         // Длина проекции ограничена 32, каждый элемент занимает ровно size_of::<Value>().
         let fixed = size_of::<Vec<Value>>() + projection.len() * size_of::<Value>();
         let mut selected = Vec::new();
-        for row in rows {
+        for row in snapshot.rows {
+            debug_assert_eq!(row.table_id(), table);
+            let values = row.as_ref();
             scan.reads += 1;
             scan.rows += 1;
             if let Some((filter, rhs, stats)) = &mut predicate {
                 stats.reads += 1;
-                if !filter.matches(row, rhs) {
+                if !filter.matches(values, rhs) {
                     continue;
                 }
                 stats.rows += 1;
             }
             remaining = remaining.checked_sub(fixed).ok_or(Error("RESULT_LIMIT"))?;
             for &column in projection {
-                if let Value::Text(text) = &row[column] {
+                if let Value::Text(text) = &values[column] {
                     remaining = remaining
                         .checked_sub(text.len())
                         .ok_or(Error("RESULT_LIMIT"))?;
@@ -171,16 +199,15 @@ impl PhysicalTable<'_> {
         if let Some(sort) = &mut self.sort {
             sort.sort(&mut selected);
         }
-        // Ёмкость массива результата равна числу отобранных строк.
-        let mut result = Vec::with_capacity(selected.len());
         let project = self.project.start();
-        for row in selected {
-            project.reads += 1;
-            result.push(projection.iter().map(|&i| row[i].clone()).collect());
-            project.rows += 1;
-        }
-        Ok(TypedCursor {
-            rows: result.into_iter(),
-        })
+        project.reads += selected.len();
+        project.rows += selected.len();
+        let cursor = TableCursor {
+            view: snapshot.view,
+            rows: selected.into_boxed_slice(),
+            projection: projection.into(),
+            offset: 0,
+        };
+        Ok((cursor, budget - remaining))
     }
 }
