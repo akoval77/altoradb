@@ -308,6 +308,14 @@ SqlShape sql_shape(const char *text,size_t length) {
     const char *p=text,*end=text+length;
     Token prev={0},t=next(&p,end),after=next(&p,end);
     SqlShape shape={.kind=kind(t,after)};
+    if (shape.kind==SK_DDL && is(after,"TABLE")) {
+        if (is(t,"CREATE")) shape.direct=SD_CREATE_TABLE;
+        else if (is(t,"DROP")) shape.direct=SD_DROP_TABLE;
+    } else if (shape.kind==SK_TRANSACTION) {
+        if (is(t,"COMMIT")) shape.direct=SD_COMMIT;
+        else if (is(t,"ROLLBACK")) shape.direct=SD_ROLLBACK;
+        else if (is(t,"SAVEPOINT")) shape.direct=SD_SAVEPOINT;
+    }
     if (shape.kind==SK_PLSQL) plsql(&shape,text,end);
     unsigned depth=0;
     while (t.n) {

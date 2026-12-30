@@ -48,7 +48,8 @@ typedef struct Query {
     struct Query *next;
     Login *login;
     AltoraClient *client;
-    // Only until an ambiguous Prepare is resolved or invalidated.
+    // D/T retain SQL until retire. Plans keep it only for ambiguous Prepare.
+    SqlDirect direct;
     unsigned char *pending_sql;
     uint32_t sql_bytes;
     AltoraMeta meta;
@@ -106,7 +107,7 @@ static void forget_sql(Query *q) {
 // loses several prepared statements at once.
 static void retire(Handle *stmt) {
     if (stmt->query) {
-        // Wipe provisional SQL before any deferred network cleanup can block.
+        // Wipe stored SQL before any deferred network cleanup can block.
         forget_sql(stmt->query);
         stmt->query->next=retired;
         retired=stmt->query;
@@ -756,7 +757,7 @@ int __cdecl OCIErrorGet(void *p,uint32_t record,unsigned char *sqlstate,int32_t 
     static const char *const messages[]={NULL,attach_message,session_message,
         "ALT-00003: Unsupported OCI operation or argument.",
         "ALT-00004: Invalid or busy statement, session or loopback configuration.",
-        "ALT-00005: Bind each input as a non-null signed 32-bit integer.",
+        "ALT-00005: Missing or invalid input bind.",
         "ALT-00006: Missing or unsupported output definition.",
         "ALT-00007: Query failed.",
         "ALT-00008: Result exceeds the output range or buffer size.",
@@ -796,28 +797,43 @@ int __cdecl OCIErrorGet(void *p,uint32_t record,unsigned char *sqlstate,int32_t 
 // Pin only the statement, its error handle and the enclosing login lifetime
 // while Winsock may block. Other logins can make progress independently.
 static void begin_io(Handle *stmt,Handle *err) {
-    stmt->busy=err->busy=true;
-    ++stmt->env->pending;
+    if (stmt) stmt->busy=true;
+    err->busy=true;
+    ++err->env->pending;
     unlock();
 }
 
 static int end_io(Handle *stmt,Handle *err,AltoraReason reason) {
     AcquireSRWLockExclusive(&registry);
-    --stmt->env->pending;
-    stmt->busy=err->busy=false;
+    --err->env->pending;
+    if (stmt) stmt->busy=false;
+    err->busy=false;
     err->reason=reason;
     return reason ? fail(err,QUERY_FAILED) : OK;
 }
 
-// Keep the OCI surface limited to SELECT and blocks, even for a temporary
-// description or a re-prepare on the selected login.
-static AltoraReason prepare_oci(AltoraClient **client,AltoraConnection *connection,
-                                const unsigned char *sql,uint32_t bytes,AltoraMeta *meta) {
-    AltoraReason reason=altora_prepare_on(client,connection,sql,bytes,meta);
-    if (reason || meta->kind==ALTORA_SELECT || meta->kind==ALTORA_BLOCK) return reason;
-    reason=altora_close(*client);
-    *client=NULL;
-    return reason ? reason : AR_UNSUPPORTED;
+static bool is_dml(uint32_t kind) {
+    return kind==ALTORA_INSERT || kind==ALTORA_UPDATE || kind==ALTORA_DELETE;
+}
+
+// OCI_ATTR_STMT_TYPE has its own numbering, independent of wire v6.
+static uint16_t statement_type(const Query *q,const SqlShape *shape) {
+    switch (q->direct) {
+        case SD_CREATE_TABLE: return 5;
+        case SD_DROP_TABLE: return 6;
+        case SD_COMMIT: return 21;
+        case SD_ROLLBACK: return 17;
+        case SD_SAVEPOINT: return 0; // OCI_STMT_UNKNOWN
+        case SD_NONE: break;
+    }
+    switch (q->meta.kind) {
+        case ALTORA_SELECT: return 1;
+        case ALTORA_UPDATE: return 2;
+        case ALTORA_DELETE: return 3;
+        case ALTORA_INSERT: return 4;
+        case ALTORA_BLOCK: return shape->block==SBL_DECLARE ? 9 : 8;
+        default: return 0;
+    }
 }
 
 // The caller holds login->channel. A poisoned connection is retained so
@@ -835,7 +851,15 @@ static AltoraReason prepare_plan(Login *login,AltoraClient **client,AltoraMeta *
                                  const unsigned char *sql,uint32_t bytes) {
     AltoraReason reason=ensure_connection(login);
     if (reason) return reason;
-    return prepare_oci(client,login->connection,sql,bytes,meta);
+    return altora_prepare_on(client,login->connection,sql,bytes,meta);
+}
+
+static AltoraReason direct_sql(Login *login,SqlDirect command,const unsigned char *sql,uint32_t bytes) {
+    AltoraReason reason=ensure_connection(login);
+    if (reason) return reason;
+    if (command==SD_CREATE_TABLE || command==SD_DROP_TABLE)
+        return altora_ddl(login->connection,sql,bytes);
+    return altora_transaction(login->connection,sql,bytes);
 }
 
 // No service was supplied and several are active. This temporary session
@@ -845,7 +869,7 @@ static AltoraReason temporary_description(Query *q,uint16_t port,const unsigned 
     AltoraReason reason=altora_connect_v6(&connection,port);
     if (reason) return reason;
     AltoraClient *client;
-    reason=prepare_oci(&client,connection,sql,bytes,&q->meta);
+    reason=altora_prepare_on(&client,connection,sql,bytes,&q->meta);
     altora_close(client);
     AltoraReason closed=altora_disconnect(connection);
     if (reason) return reason;
@@ -895,8 +919,13 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
         Login *login=stmt->owner ? stmt->owner->login : NULL;
         begin_io(stmt,err);
         *shape=sql_shape(text,length);
-        AltoraReason reason;
-        if (login) {
+        AltoraReason reason=AR_OK;
+        if (shape->direct) {
+            q->direct=shape->direct;
+            q->pending_sql=(unsigned char *)text;
+            q->sql_bytes=length;
+            text=NULL;
+        } else if (login) {
             AcquireSRWLockExclusive(&login->channel);
             reason=prepare_plan(login,&q->client,&q->meta,(unsigned char *)text,length);
             ReleaseSRWLockExclusive(&login->channel);
@@ -909,15 +938,15 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
             if (shape->kind==SK_PLSQL) capture_block(stmt->id,text,length);
         }
         if (rc==OK) {
-            // Protocol v6 has one block kind. Use the first token only for
-            // OCI_ATTR_STMT_TYPE after the server has accepted the block.
-            q->stmt_type=q->meta.kind==ALTORA_BLOCK ? (shape->block==SBL_DECLARE ? 9 : 8) : 1;
+            q->stmt_type=statement_type(q,shape);
             if (login) attach_query(q,login);
             stmt->query=q;
         } else HeapFree(GetProcessHeap(),0,q);
     } else rc=fail(err,OUT_OF_MEMORY);
-    SecureZeroMemory(text,length);
-    HeapFree(GetProcessHeap(),0,text);
+    if (text) {
+        SecureZeroMemory(text,length);
+        HeapFree(GetProcessHeap(),0,text);
+    }
     return rc;
 }
 
@@ -936,6 +965,7 @@ static AltoraReason statement_reason(Handle *stmt,Handle *err) {
         case OUT_OF_MEMORY: return AR_MEMORY;
         case UNSUPPORTED: return AR_UNSUPPORTED;
         case BAD_BIND: case BLOCK_BIND: return AR_INPUT;
+        case OUT_OF_RANGE: return AR_NUMERIC_OVERFLOW;
         default: return AR_BAD_STATE;
     }
 }
@@ -1070,7 +1100,8 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
         if (!define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
     } else {
         if (q->meta.direction[pos-1]!=ALTORA_IN && !buffer.indicator) return AR_DATA;
-        if (q->meta.param_bytes[pos-1]) {
+        // DML describes names only. Its scalar type comes from the OCI bind.
+        if (q->meta.param_bytes[pos-1] || (is_dml(q->meta.kind) && dtype!=SQLT_INT)) {
             if (dtype!=SQLT_CHR && dtype!=SQLT_STR) return AR_TYPE;
             if (dtype==SQLT_CHR && !buffer.length) return AR_DATA;
             if (bytes<=0 || bytes>UINT16_MAX || (stmt->wide && bytes%2)) return AR_SIZE;
@@ -1204,7 +1235,9 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t iters,uin
     q->total=q->fetched=0;
     q->executed=q->eof=false;
     bool is_block=q->meta.kind==ALTORA_BLOCK;
-    if (unsupported || iters!=(is_block ? 1u : 0u) || (mode && (is_block || mode!=OCI_DESCRIBE_ONLY)))
+    bool dml=is_dml(q->meta.kind);
+    bool select=q->meta.kind==ALTORA_SELECT;
+    if (unsupported || iters!=(select ? 0u : 1u) || (mode && (!select || mode!=OCI_DESCRIBE_ONLY)))
         return fail(err,UNSUPPORTED);
 
     // Bad arguments must not claim an ambiguous statement. Describe never
@@ -1213,19 +1246,19 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t iters,uin
     Block *block=NULL;
     uint32_t count=mode==OCI_DESCRIBE_ONLY ? 0 : q->meta.nparams;
     Login *login=svc->login;
-    if (is_block) {
+    if (is_block || dml) {
         begin_io(stmt,err);
-        AltoraReason reason=stage_block_inputs(q,stmt->wide,&block);
+        AltoraReason reason=stage_inputs(q,stmt->wide,&block);
         if (reason) {
             free_block(block);
             int rc=end_io(stmt,err,reason);
-            if (reason==AR_INPUT) return fail(err,BLOCK_BIND);
+            if (reason==AR_INPUT) return fail(err,is_block ? BLOCK_BIND : BAD_BIND);
             if (reason==AR_MEMORY) return fail(err,OUT_OF_MEMORY);
             return rc;
         }
         // Keep busy and pending set until both the RPC and conversion finish.
         AcquireSRWLockExclusive(&registry);
-    } else if (!select_inputs(q,values,count)) {
+    } else if (select && !select_inputs(q,values,count)) {
         SecureZeroMemory(values,sizeof(values));
         return fail(err,BAD_BIND);
     }
@@ -1233,18 +1266,23 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t iters,uin
         stmt->owner=svc;
         attach_query(q,login);
     }
-    if (is_block) unlock();
+    if (is_block || dml) unlock();
     else begin_io(stmt,err);
     AcquireSRWLockExclusive(&login->channel);
     AltoraReason reason=AR_OK;
-    if (q->pending_sql) {
+    if (!q->direct && q->pending_sql) {
         AltoraMeta meta;
         reason=prepare_plan(login,&q->client,&meta,q->pending_sql,q->sql_bytes);
         forget_sql(q);
         if (!reason && !same_description(&q->meta,&meta)) reason=AR_METADATA;
     }
     bool invalid_plan=reason!=AR_OK;
-    if (!reason && is_block) {
+    uint64_t affected=0;
+    if (q->direct) {
+        reason=direct_sql(login,q->direct,q->pending_sql,q->sql_bytes);
+    } else if (!reason && dml) {
+        reason=altora_execute_dml(q->client,block->dml,count,&affected);
+    } else if (!reason && is_block) {
         reason=altora_execute_block(q->client,block->slots,count);
         if (!reason) {
             reason=stage_block_outputs(q,stmt->wide,block);
@@ -1260,12 +1298,15 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t iters,uin
     SecureZeroMemory(values,sizeof(values));
     int rc=end_io(stmt,err,reason);
     if (invalid_plan) reset_query(stmt);
+    // A successful E may already have changed data. Never replay it.
+    else if (rc==OK && affected>UINT32_MAX) rc=fail(err,OUT_OF_RANGE);
     else if (rc==OK && is_block) publish_block(q,stmt->wide,block);
     else if (rc==OK && mode!=OCI_DESCRIBE_ONLY) {
         q->executed=true;
+        q->total=(uint32_t)affected;
         for (uint32_t i=0;i<count;i++) {
             Buffer b=q->binds[i]->buffer;
-            if (b.rcode) *b.rcode=0;
+            if (b.rcode) memset(b.rcode,0,sizeof(*b.rcode));
         }
     }
     free_block(block);
@@ -1292,7 +1333,39 @@ int __cdecl OCIStmtExecute(void *service,void *statement,void *error,uint32_t it
                    e.session,e.stmt,e.execution,iters,offset,mode,snap,code,reason,rc);
         return rc;
     }
-    return finish_call("OCIStmtExecute",stmt,0,rc);
+    return finish_call("OCIStmtExecute",stmt,rc==OK ? stmt->query->total : 0,rc);
+}
+
+static int transaction(const char *name,void *service,void *error,uint32_t flags,SqlDirect command) {
+    AcquireSRWLockExclusive(&registry);
+    Handle *err=lookup(error,H_ERROR);
+    Handle *svc=validate(service,H_SVC,err);
+    int rc=INVALID;
+    uint32_t id=svc ? svc->id : 0;
+    if (svc) {
+        Login *login=svc->login;
+        if (!has_session(svc) || !login) rc=fail(err,BAD_STATE);
+        else if (flags) rc=fail(err,UNSUPPORTED);
+        else {
+            const char *sql=command==SD_COMMIT ? "commit" : "rollback";
+            begin_io(NULL,err);
+            AcquireSRWLockExclusive(&login->channel);
+            AltoraReason reason=direct_sql(login,command,(const unsigned char *)sql,strlen(sql));
+            ReleaseSRWLockExclusive(&login->channel);
+            rc=end_io(NULL,err,reason);
+        }
+    }
+    unlock();
+    trace_call("CALL %s session=%u flags=%u rc=%d",name,id,flags,rc);
+    return rc;
+}
+
+int __cdecl OCITransCommit(void *service,void *error,uint32_t flags) {
+    return transaction("OCITransCommit",service,error,flags,SD_COMMIT);
+}
+
+int __cdecl OCITransRollback(void *service,void *error,uint32_t flags) {
+    return transaction("OCITransRollback",service,error,flags,SD_ROLLBACK);
 }
 
 static int deliver(Query *q,Handle *err,const AltoraCell *rows,uint32_t count,uint32_t limit) {
