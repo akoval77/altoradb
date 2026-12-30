@@ -1,0 +1,275 @@
+package org.altoradb.jdbc;
+
+import java.io.IOException;
+import java.math.BigInteger;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
+import java.net.Socket;
+import java.nio.BufferUnderflowException;
+import java.nio.ByteBuffer;
+import java.sql.SQLDataException;
+import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLNonTransientConnectionException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+
+import static org.altoradb.jdbc.Wire.require;
+
+/** Одна локальная сессия v6. Только cancel обходит очередь основного канала. */
+public final class V6Session implements AutoCloseable {
+    public enum Kind { SELECT, INSERT, UPDATE, DELETE, OUTPUT }
+    public record Column(String name, int width) {}
+    public sealed interface Result permits Cursor, Count {}
+    public record Count(BigInteger rows) implements Result {}
+
+    public static final class ServerError extends SQLException {
+        private static final long serialVersionUID = 1L;
+
+        ServerError(String code) {
+            super(code);
+        }
+
+        public String code() { return getMessage(); }
+    }
+
+    public final class Plan {
+        private final long id;
+        private final Kind kind;
+        private final List<Column> columns;
+        private final List<String> parameters;
+
+        private Plan(ByteBuffer in) throws IOException {
+            id = Wire.id(in);
+            int tag = in.get();
+            require(tag >= 1 && tag <= 5);
+            kind = Kind.values()[tag - 1];
+            List<String> names = Wire.columnNames(in);
+            require((kind == Kind.SELECT) == !names.isEmpty());
+            parameters = Wire.bindNames(in);
+            require(new HashSet<>(parameters).size() == parameters.size());
+            List<Column> description = new ArrayList<>();
+            for (String name : names) {
+                int width = in.getInt();
+                require(width >= 0 && width <= 4000);
+                description.add(new Column(name, width));
+            }
+            columns = List.copyOf(description);
+            if (kind == Kind.OUTPUT) {
+                for (int i = 0; i < parameters.size(); i++) {
+                    int direction = in.get();
+                    int width = in.getInt();
+                    require(direction >= 1 && direction <= 3 && (width == 0 || width == 32767));
+                }
+            }
+        }
+
+        public Kind kind() { return kind; }
+        public List<Column> columns() { return columns; }
+        public List<String> parameters() { return parameters; }
+
+        private void checkOwner(V6Session owner) throws SQLException {
+            if (owner != V6Session.this) throw new SQLException("Чужой план");
+        }
+    }
+
+    public static final class Cursor implements Result {
+        private final long id;
+        private final Plan plan;
+
+        private Cursor(long id, Plan plan) {
+            this.id = id;
+            this.plan = plan;
+        }
+    }
+
+    private record Running(Plan plan, long request) {}
+
+    private final Socket socket = new Socket(Proxy.NO_PROXY);
+    private final int timeoutMillis;
+    private final byte[] secret = new byte[16];
+    private final long sessionId;
+    private final int controlPort;
+    private long lastRequest;
+    private final Object cancelLock = new Object();
+    private Running running;
+
+    public V6Session(int port, int timeoutMillis) throws SQLException {
+        if (port < 1 || port > 65535 || timeoutMillis < 1) {
+            throw new SQLDataException("Недопустимый порт или тайм-аут");
+        }
+        this.timeoutMillis = timeoutMillis;
+        try {
+            connect(socket, port);
+            Wire.send(socket, Wire.buffer(2).put((byte) 'H').put((byte) 6));
+            ByteBuffer hello = Wire.receive(socket, 0);
+            try {
+                require(hello.limit() == 32 && hello.get() == 6 && hello.getInt() == 31);
+                sessionId = Wire.id(hello);
+                controlPort = Short.toUnsignedInt(hello.getShort());
+                require(controlPort != 0);
+                hello.get(secret);
+            } finally {
+                Arrays.fill(hello.array(), (byte) 0);
+            }
+        } catch (ServerError e) {
+            disconnect();
+            throw e;
+        } catch (IOException | BufferUnderflowException e) {
+            disconnect();
+            throw new SQLNonTransientConnectionException("Ошибка согласования v6", "08001", e);
+        }
+    }
+
+    private void connect(Socket channel, int port) throws IOException {
+        channel.connect(new InetSocketAddress("127.0.0.1", port), timeoutMillis);
+        channel.setSoTimeout(timeoutMillis);
+        channel.setTcpNoDelay(true);
+    }
+
+    public long sessionId() { return sessionId; }
+    public boolean isClosed() { return socket.isClosed(); }
+
+    public synchronized Plan prepare(String sql) throws SQLException {
+        Plan plan = exchange(Wire.sql('P', sql), null, Plan::new);
+        if (plan.kind == Kind.OUTPUT) {
+            release(plan);
+            throw new SQLFeatureNotSupportedException("Блоки DBMS_OUTPUT не поддерживаются");
+        }
+        return plan;
+    }
+
+    /** Привязки передаются в порядке Plan.parameters() как Long, String или null. */
+    public synchronized Result execute(Plan plan, List<?> args) throws SQLException {
+        plan.checkOwner(this);
+        return exchange(Wire.execute(plan.id, args, plan.parameters.size()), plan, in -> {
+            int tag = in.get();
+            if (plan.kind == Kind.SELECT) {
+                require(tag == 1);
+                return new Cursor(Wire.id(in), plan);
+            }
+            require(tag == 2);
+            return new Count(new BigInteger(Long.toUnsignedString(in.getLong())));
+        });
+    }
+
+    public synchronized List<List<Object>> fetch(Cursor cursor, int limit) throws SQLException {
+        cursor.plan.checkOwner(this);
+        if (limit < 1 || limit > 1024) throw new SQLDataException("Недопустимый размер порции");
+        return exchange(Wire.request('F', 12).putLong(cursor.id).putInt(limit), null,
+                in -> Wire.rows(in, cursor.plan.columns, limit));
+    }
+
+    public synchronized void closeCursor(Cursor cursor) throws SQLException {
+        cursor.plan.checkOwner(this);
+        command(Wire.request('X', 8).putLong(cursor.id));
+    }
+
+    public synchronized void release(Plan plan) throws SQLException {
+        plan.checkOwner(this);
+        command(Wire.request('R', 8).putLong(plan.id));
+    }
+
+    public synchronized void ddl(String sql) throws SQLException {
+        command(Wire.sql('D', sql));
+    }
+
+    public synchronized void transaction(String sql) throws SQLException {
+        command(Wire.sql('T', sql));
+    }
+
+    private void command(ByteBuffer body) throws SQLException {
+        exchange(body, null, in -> null);
+    }
+
+    @FunctionalInterface
+    private interface Decoder<T> {
+        T read(ByteBuffer reply) throws IOException;
+    }
+
+    // Вызывается только под монитором сессии. При потере ответа запрос не повторяем.
+    private <T> T exchange(ByteBuffer body, Plan executing, Decoder<T> decoder) throws SQLException {
+        if (isClosed()) throw new SQLNonTransientConnectionException("Сессия закрыта", "08003");
+        if (lastRequest == -1L) {
+            disconnect();
+            throw new SQLNonTransientConnectionException("Номера запросов исчерпаны", "08006");
+        }
+        long request = ++lastRequest;
+        body.putLong(1, request);
+        try {
+            if (executing == null) {
+                Wire.send(socket, body);
+            } else {
+                // После отправки E отмена должна видеть номер запроса.
+                // Освобождаем монитор до ожидания ответа на основном канале.
+                synchronized (cancelLock) {
+                    Wire.send(socket, body);
+                    running = new Running(executing, request);
+                }
+            }
+            ByteBuffer reply = Wire.receive(socket, request);
+            T result = decoder.read(reply);
+            require(!reply.hasRemaining());
+            if (body.get(0) == 'C') require(socket.getInputStream().read() == -1);
+            return result;
+        } catch (IOException | BufferUnderflowException e) {
+            disconnect();
+            throw new SQLNonTransientConnectionException("Ошибка обмена v6, результат неизвестен", "08006", e);
+        } finally {
+            if (executing != null) {
+                synchronized (cancelLock) {
+                    running = null;
+                }
+            }
+        }
+    }
+
+    /** true означает доставку K. Окончательный результат остаётся за execute. */
+    public boolean cancel(Plan plan) throws SQLException {
+        plan.checkOwner(this);
+        Running target;
+        ByteBuffer body;
+        synchronized (cancelLock) {
+            target = running;
+            if (target == null || target.plan != plan) return false;
+            body = Wire.buffer(33).put((byte) 'K').putLong(target.request).putLong(sessionId).put(secret);
+        }
+        try (Socket control = new Socket(Proxy.NO_PROXY)) {
+            connect(control, controlPort);
+            Wire.send(control, body);
+            require(!Wire.receive(control, target.request).hasRemaining());
+            return true;
+        } catch (ServerError e) {
+            if (e.code().equals("NO_REQUEST")) return false;
+            throw e;
+        } catch (IOException | BufferUnderflowException e) {
+            throw new SQLNonTransientConnectionException("Ошибка канала отмены", "08006", e);
+        } finally {
+            Arrays.fill(body.array(), (byte) 0);
+        }
+    }
+
+    private void disconnect() {
+        synchronized (cancelLock) {
+            running = null;
+            Arrays.fill(secret, (byte) 0);
+        }
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // Канал уже непригоден. Сохраняем исходную ошибку обмена.
+        }
+    }
+
+    @Override
+    public synchronized void close() throws SQLException {
+        if (isClosed()) return;
+        try {
+            command(Wire.request('C', 0));
+        } finally {
+            disconnect();
+        }
+    }
+}
