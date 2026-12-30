@@ -3,7 +3,7 @@ use crate::{journal::file::Journal, table_catalog::TableCatalog, Error, OpenErro
 use fs2::FileExt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const HEADER: &str = "altora.db";
@@ -89,6 +89,7 @@ pub(super) struct Storage {
     pub(super) id: [u8; 16],
     // Порядок полей важен. Закрываем журнал до снятия блокировки.
     pub(super) writer: Mutex<Writer>,
+    pub(super) dir: Option<PathBuf>,
     _header: Option<LockedHeader>,
 }
 
@@ -97,6 +98,7 @@ impl Storage {
         Ok(Self {
             id: random_id()?,
             writer: Writer::new(Journal::Temporary),
+            dir: None,
             _header: None,
         })
     }
@@ -108,6 +110,7 @@ impl Storage {
             _ => IO,
         })?;
 
+        let absolute = fs::canonicalize(dir).map_err(|_| IO)?;
         // До публикации заголовка другой процесс не может его открыть.
         let pending = dir.join("altora.tmp");
         let file = File::create_new(&pending).map_err(|_| IO)?;
@@ -131,6 +134,7 @@ impl Storage {
         Ok(Self {
             id,
             writer: Writer::new(journal),
+            dir: Some(absolute),
             _header: Some(header),
         })
     }
@@ -153,10 +157,13 @@ impl Storage {
         let mut bytes = [0; SIZE];
         file.read_exact(&mut bytes).map_err(|_| IO)?;
         let (id, version) = decode(&bytes)?;
-        let mut journal = Journal::open(dir, id, version == 1)?;
+        let absolute = fs::canonicalize(dir).map_err(|_| IO)?;
+        let mut journal = Journal::open(&absolute, id, version == 1)?;
+        let snapshot = crate::checkpoint::load(&absolute, id)?;
         let tables = crate::session::initial_catalog(id);
         let tables = match &mut journal {
-            Journal::Disk(file) => file.recover(tables)?,
+            Journal::Disk(file) => file.recover(tables, snapshot)?,
+            Journal::Legacy if snapshot.is_some() => return Err(crate::checkpoint::INVALID.into()),
             Journal::Legacy => tables,
             Journal::Temporary => unreachable!(),
         };
@@ -164,6 +171,7 @@ impl Storage {
             Self {
                 id,
                 writer: Writer::new(journal),
+                dir: Some(absolute),
                 _header: Some(header),
             },
             tables,
@@ -172,7 +180,7 @@ impl Storage {
 }
 
 #[cfg(unix)]
-fn sync_dir(path: &Path) -> Result<(), Error> {
+pub(super) fn sync_dir(path: &Path) -> Result<(), Error> {
     File::open(path).and_then(|d| d.sync_all()).map_err(|_| IO)
 }
 

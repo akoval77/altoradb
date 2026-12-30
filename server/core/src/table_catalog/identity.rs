@@ -27,6 +27,11 @@ const NO_PRINCIPAL: Error = Error("NO_PRINCIPAL");
 const NO_SCHEMA: Error = Error("NO_SCHEMA");
 
 impl Identities {
+    // Удаление и переименование отсутствуют. Исходные ID и владельцы неизменяемы.
+    pub(super) fn initial(&self) -> bool {
+        self.principals.len() == 1 && self.schemas.len() == 2
+    }
+
     pub(super) fn schema(&self, name: &str) -> Result<SchemaId, Error> {
         self.schemas.get(name).map(|&(id, _)| id).ok_or(NO_SCHEMA)
     }

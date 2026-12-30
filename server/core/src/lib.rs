@@ -6,6 +6,7 @@
 
 mod builtin;
 mod catalog;
+mod checkpoint;
 mod dbms_output;
 mod execution;
 mod explain;

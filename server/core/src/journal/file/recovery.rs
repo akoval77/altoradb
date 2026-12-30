@@ -2,7 +2,11 @@
 //! дескриптор остаётся у писателя после успешной проверки.
 use super::{JournalFile, IO, SYNC};
 use crate::{
-    journal::codec::{scan, scan_checked, Position, Scan},
+    checkpoint::{self, Loaded},
+    journal::{
+        checksum::Checked,
+        codec::{scan, scan_checked, Change, Position, Scan},
+    },
     table_catalog::{Pass, Replay, TableCatalog},
     Error, OpenError,
 };
@@ -30,29 +34,113 @@ impl Wal for File {
 }
 
 impl JournalFile {
-    pub(crate) fn recover(&mut self, tables: TableCatalog) -> Result<TableCatalog, OpenError> {
+    pub(crate) fn recover(
+        &mut self,
+        tables: TableCatalog,
+        snapshot: Option<Loaded>,
+    ) -> Result<TableCatalog, OpenError> {
         let mut position = Position::START;
-        let recovered =
-            rebuild(&mut self.file, tables, &mut position).map_err(|error| OpenError {
-                error,
-                group_lsn: Some(position.lsn),
-            })?;
+        let recovered = rebuild(
+            &mut self.file,
+            tables,
+            &mut position,
+            &mut self.crc,
+            snapshot,
+            #[cfg(any(test, feature = "journal-test"))]
+            &self.probe,
+        )
+        .map_err(|error| OpenError {
+            error,
+            group_lsn: Some(position.lsn),
+        })?;
         self.end = Some(position);
         Ok(recovered)
     }
+}
+
+// Проверяем историю до снимка одним проходом. Учитываем определения и
+// счётчики, но не устанавливаем версии строк и не перестраиваем индексы.
+fn prefix(
+    reader: &mut impl Read,
+    position: &mut Position,
+    crc: &mut crc32fast::Hasher,
+    loaded: &Loaded,
+    limit: u64,
+) -> Result<(), Error> {
+    let boundary = loaded.snapshot.position;
+    if boundary.lsn > limit {
+        return Err(checkpoint::INVALID);
+    }
+    let mut definitions = std::collections::BTreeMap::new();
+    let mut checked = Checked {
+        inner: reader,
+        crc: crc32fast::Hasher::new(),
+    };
+    while position.lsn < boundary.lsn {
+        let group = scan(&mut checked, *position, boundary.lsn, |edit| {
+            match edit {
+                Change::Create { object_id, .. } => {
+                    definitions.insert(object_id, (edit, 0));
+                }
+                Change::Drop { object_id } => {
+                    definitions.remove(&object_id).ok_or(INVALID)?;
+                }
+                Change::TableState {
+                    object_id,
+                    next_row,
+                } => {
+                    let (_, next) = definitions.get_mut(&object_id).ok_or(INVALID)?;
+                    if next_row < *next {
+                        return Err(INVALID);
+                    }
+                    *next = next_row;
+                }
+                Change::Put { .. } | Change::Delete { .. } => {}
+            }
+            Ok(())
+        })?;
+        let Scan::Complete { end, .. } = group else {
+            return Err(INVALID);
+        };
+        *position = end;
+    }
+    *crc = checked.crc;
+    if *position != boundary
+        || crc.clone().finalize() != loaded.wal_crc
+        || definitions.len() != loaded.snapshot.tables.len()
+        || definitions
+            .values()
+            .zip(&loaded.snapshot.tables)
+            .any(|((create, next), table)| create != &table.create || *next != table.next)
+    {
+        return Err(checkpoint::INVALID);
+    }
+    Ok(())
 }
 
 fn rebuild(
     wal: &mut impl Wal,
     tables: TableCatalog,
     position: &mut Position,
+    crc: &mut crc32fast::Hasher,
+    snapshot: Option<Loaded>,
+    #[cfg(any(test, feature = "journal-test"))] probe: &crate::journal_test::JournalProbe,
 ) -> Result<TableCatalog, Error> {
     let limit = wal.length().map_err(|_| IO)?;
-    let mut replay = Replay::new(tables);
     let mut reader = BufReader::new(&mut *wal);
     reader.seek(SeekFrom::Start(position.lsn)).map_err(|_| IO)?;
+    let mut replay = if let Some(loaded) = snapshot {
+        prefix(&mut reader, position, crc, &loaded, limit)?;
+        Replay::from_snapshot(tables, loaded.snapshot)?
+    } else {
+        Replay::new(tables)
+    };
     let tail = loop {
-        let first = scan_checked(&mut reader, *position, limit, |change| {
+        let mut checked = Checked {
+            inner: &mut reader,
+            crc: crc.clone(),
+        };
+        let first = scan_checked(&mut checked, *position, limit, |change| {
             replay.validate(change)
         })?;
         let (tx, end) = match first {
@@ -60,6 +148,8 @@ fn rebuild(
             Scan::Tail => break true,
             Scan::Complete { tx, end, .. } => (tx, end),
         };
+        // В сумму входят только целые группы и только их первое чтение.
+        *crc = checked.crc;
         // Удаляем все старые ключи до установки новых. Обмен ключами
         // внутри группы не создаёт ложного конфликта уникальности.
         for pass in [Pass::Remove, Pass::Install { tx, seq: end.seq }] {
@@ -75,6 +165,8 @@ fn rebuild(
             }
         }
         replay.commit(end)?;
+        #[cfg(any(test, feature = "journal-test"))]
+        probe.replay_commit();
         *position = end;
     };
     drop(reader);
@@ -186,7 +278,14 @@ mod tests {
     }
     fn run(file: &mut Fake) -> Result<Position, Error> {
         let mut pos = Position::START;
-        rebuild(file, crate::session::initial_catalog([1; 16]), &mut pos)?;
+        rebuild(
+            file,
+            crate::session::initial_catalog([1; 16]),
+            &mut pos,
+            &mut crc32fast::Hasher::new(),
+            None,
+            &Default::default(),
+        )?;
         Ok(pos)
     }
     #[test]

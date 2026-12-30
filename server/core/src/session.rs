@@ -133,6 +133,11 @@ impl Instance {
         self.id
     }
 
+    /// Сохраняет подтверждённое состояние дисковой базы без сокращения журнала.
+    pub fn checkpoint(&self) -> Result<(), Error> {
+        crate::checkpoint::publish(&self.database.storage, &self.database.tables)
+    }
+
     pub fn database_id(&self) -> DatabaseId {
         self.database.id()
     }

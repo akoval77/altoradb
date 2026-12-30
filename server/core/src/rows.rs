@@ -225,6 +225,21 @@ impl Rows {
         }
     }
 
+    pub(super) fn snapshot_rows(
+        &self,
+    ) -> Result<Vec<crate::table_catalog::snapshot::Row<Arc<[Value]>>>, Error> {
+        self.by_id
+            .iter()
+            .map(|(&number, version)| {
+                Ok(crate::table_catalog::snapshot::Row {
+                    number,
+                    stamp: version.stamp,
+                    values: Arc::clone(version.value.as_ref().ok_or(UNAVAILABLE)?),
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn len(&self) -> usize {
         self.by_id.len()
     }

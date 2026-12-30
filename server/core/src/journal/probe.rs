@@ -15,6 +15,9 @@ pub enum Step {
     Published,
     Replied,
     ReplyFailed,
+    BeforeRename,
+    Renamed,
+    DirectorySynced,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +38,8 @@ pub enum Fault {
     BeforeSync,
     AfterSync,
     Reply,
+    Rename,
+    DirectorySync,
 }
 
 #[derive(Default)]
@@ -42,6 +47,7 @@ struct State {
     events: Vec<Event>,
     fault: Option<(u64, Fault)>,
     stops: Vec<Stop>,
+    replayed: usize,
 }
 
 struct Stop {
@@ -69,6 +75,14 @@ impl Pause {
 pub struct JournalProbe(Arc<Mutex<State>>);
 
 impl JournalProbe {
+    pub fn replayed(&self) -> usize {
+        self.0.lock().unwrap().replayed
+    }
+
+    pub(crate) fn replay_commit(&self) {
+        self.0.lock().unwrap().replayed += 1;
+    }
+
     pub fn events(&self) -> Vec<Event> {
         self.0.lock().unwrap().events.clone()
     }
@@ -147,14 +161,18 @@ impl Attempt<'_> {
         Some(PendingStop(event, state.stops.remove(index)))
     }
 
-    pub(super) fn writer<'a>(&self, file: &'a mut File) -> impl Write + 'a {
+    pub(crate) fn fault(&self) -> Option<Fault> {
+        self.fault
+    }
+
+    pub(crate) fn writer<'a>(&self, file: &'a mut File) -> impl Write + 'a {
         Writer {
             file,
             fault: self.fault,
         }
     }
 
-    pub(super) fn sync(&self, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    pub(crate) fn sync(&self, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         self.record(Step::BeforeSync);
         let result = match self.fault {
             Some(Fault::BeforeSync) => Err(io::Error::other("before sync")),

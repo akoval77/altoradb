@@ -24,6 +24,8 @@ pub(crate) enum Journal {
 
 pub(crate) struct JournalFile {
     file: File,
+    // Контрольная сумма групп [HEADER_LEN, end.lsn), без заголовка.
+    crc: crc32fast::Hasher,
     // Только синхронизированная граница. None запрещает следующую запись,
     // в том числе при раскрутке стека после начала попытки.
     end: Option<Position>,
@@ -81,6 +83,7 @@ impl Journal {
     fn disk(file: File, end: Option<Position>) -> Self {
         Self::Disk(JournalFile {
             file,
+            crc: crc32fast::Hasher::new(),
             end,
             #[cfg(any(test, feature = "journal-test"))]
             probe: JournalProbe::default(),
@@ -91,6 +94,18 @@ impl Journal {
 impl JournalFile {
     pub(crate) fn position(&self) -> Option<Position> {
         self.end
+    }
+
+    pub(crate) fn checkpoint_crc(&self, position: Position) -> Result<u32, Error> {
+        if self.position() != Some(position)
+            || !self
+                .file
+                .metadata()
+                .is_ok_and(|info| info.len() == position.lsn)
+        {
+            return Err(RECOVERY);
+        }
+        Ok(self.crc.clone().finalize())
     }
 
     /// Возвращает позицию для последующей публикации. Не меняет каталог.
@@ -105,10 +120,18 @@ impl JournalFile {
             .probe
             .attempt(group.tx, start.seq.saturating_add(1))
             .for_request(request);
-        #[cfg(any(test, feature = "journal-test"))]
-        let encoded = codec::encode_group(start, group, &mut attempt.writer(&mut self.file));
-        #[cfg(not(any(test, feature = "journal-test")))]
-        let encoded = codec::encode_group(start, group, &mut self.file);
+        let (encoded, crc) = {
+            #[cfg(any(test, feature = "journal-test"))]
+            let out = attempt.writer(&mut self.file);
+            #[cfg(not(any(test, feature = "journal-test")))]
+            let out = &mut self.file;
+            let mut checked = super::checksum::Checked {
+                inner: out,
+                crc: self.crc.clone(),
+            };
+            let encoded = codec::encode_group(start, group, &mut checked);
+            (encoded, checked.crc)
+        };
 
         let end = match encoded {
             Ok(end) => end,
@@ -133,6 +156,7 @@ impl JournalFile {
         #[cfg(any(test, feature = "journal-test"))]
         let sync = || attempt.sync(sync);
         sync().map_err(|_| SYNC)?;
+        self.crc = crc;
         self.end = Some(end);
         Ok(end)
     }

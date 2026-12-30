@@ -140,7 +140,14 @@ impl Catalog {
             let committed = stored
                 .committed
                 .prepare(id, delta, next, seq, &mut changes)?;
-            replacements.push((id, Stored { next, committed }));
+            replacements.push((
+                id,
+                Stored {
+                    next,
+                    committed_next: next,
+                    committed,
+                },
+            ));
         }
         self.prepare_group(
             tx,
@@ -216,6 +223,7 @@ impl Catalog {
                         let stored = self.rows.get_mut(&table).unwrap();
                         stored.committed.install_insert(row);
                         stored.next = next;
+                        stored.committed_next = next;
                     }
                     Install::Rows {
                         replacements,
