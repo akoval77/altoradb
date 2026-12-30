@@ -28,7 +28,7 @@ enum { UTF16_MODE=0x4000, UTF16_CHARSET=1000 };
 enum { ATTR_SERVER=6, ATTR_SESSION=7, ATTR_USERNAME=22, ATTR_PASSWORD=23 };
 enum { NO_ERROR_CODE=0, ATTACH_FAILED=1, SESSION_UNAVAILABLE=2,
        UNSUPPORTED=3, BAD_STATE=4, BAD_BIND=5, BAD_DEFINE=6, QUERY_FAILED=7,
-       OUT_OF_RANGE=8, OUT_OF_MEMORY=9 };
+       OUT_OF_RANGE=8, OUT_OF_MEMORY=9, BLOCK_BIND=10 };
 static const char attach_message[]="ALT-00001: Welcome to AltoraDB. Server is not running.";
 static const char session_message[]="ALT-00002: AltoraDB local attach succeeded. Sessions are not available.";
 
@@ -74,6 +74,8 @@ typedef struct Handle {
     uint32_t diagnostic_stmt;
 } Handle;
 
+#include "sql-block.h"
+
 // Validate by registry membership before accessing foreign handle values.
 // Hold the registry lock across validation and use, including parent teardown.
 static SRWLOCK registry=SRWLOCK_INIT;
@@ -81,13 +83,13 @@ static Handle *live;
 static uint32_t session_id,statement_id;
 static Query *retired;
 static Login *retired_logins;
-// Win32 DEFINE values are opaque, never dereferenced. Odd values cannot
+// Win32 BIND and DEFINE values are opaque, never dereferenced. Odd values cannot
 // alias a HeapAlloc address. Do not recycle a value on reprepare or close.
 // Exhaustion fails allocation rather than reviving an old column.
-static uintptr_t next_define=0x10001;
+static uintptr_t next_buffer=0x10001;
 
 static void *external_handle(Handle *h) {
-    return h->type==H_DEFINE ? (void *)(uintptr_t)h->id : (void *)h;
+    return h->type==H_DEFINE || h->type==H_BIND ? (void *)(uintptr_t)h->id : (void *)h;
 }
 
 static void forget_sql(Query *q) {
@@ -391,7 +393,7 @@ int __cdecl OCIServerDetach(void *server,void *error,uint32_t mode) {
     return rc;
 }
 
-// Narrow SQL and names are ASCII. The UTF-16 profile uses byte lengths.
+// User and bind names are ASCII. The UTF-16 profile uses byte lengths.
 static bool ascii_text(const unsigned char *text,uint32_t bytes,bool wide,char *dest) {
     if (!text || !bytes || (wide && bytes%2)) return false;
     for (uint32_t i=0;i<bytes;i+=wide ? 2 : 1) {
@@ -493,7 +495,7 @@ static int get_attribute(Handle *h,void *value,uint32_t *size,uint32_t attr,Hand
         else if (!q) return fail(err,BAD_STATE);
         else if (attr==ATTR_PARAM_COUNT) number=q->meta.ncols;
         else if (attr==ATTR_BIND_COUNT) number=q->meta.nparams;
-        else if (attr==ATTR_STMT_TYPE) { number=1; bytes=sizeof(uint16_t); }
+        else if (attr==ATTR_STMT_TYPE) { number=q->meta.kind==ALTORA_BLOCK ? 8 : 1; bytes=sizeof(uint16_t); }
         else return fail(err,UNSUPPORTED);
     } else if (h->type==D_PARAM) {
         if (!h->parent) return fail(err,BAD_STATE);
@@ -706,7 +708,8 @@ int __cdecl OCIErrorGet(void *p,uint32_t record,unsigned char *sqlstate,int32_t 
         "ALT-00006: Missing or unsupported output definition.",
         "ALT-00007: Query failed.",
         "ALT-00008: Result exceeds the output range or buffer size.",
-        "ALT-00009: Allocation failed."};
+        "ALT-00009: Allocation failed.",
+        "ALT-00010: Missing or invalid scalar block bind."};
     unsigned diagnostic=0;
     AcquireSRWLockShared(&registry);
     Handle *h=(type==H_ERROR || type==H_ENV) ? lookup(p,type) : NULL;
@@ -759,7 +762,7 @@ static int end_io(Handle *stmt,Handle *err,AltoraReason reason) {
 static AltoraReason prepare_plan(Login *login,AltoraClient **client,AltoraMeta *meta,
                                  const unsigned char *sql,uint32_t bytes) {
     if (!login->connection) {
-        AltoraReason reason=altora_connect(&login->connection,login->port);
+        AltoraReason reason=altora_connect_v6(&login->connection,login->port);
         if (reason) return reason;
     }
     return altora_prepare_on(client,login->connection,sql,bytes,meta);
@@ -769,7 +772,7 @@ static AltoraReason prepare_plan(Login *login,AltoraClient **client,AltoraMeta *
 // can only describe the statement, never execute it.
 static AltoraReason temporary_description(Query *q,uint16_t port,const unsigned char *sql,uint32_t bytes) {
     AltoraConnection *connection;
-    AltoraReason reason=altora_connect(&connection,port);
+    AltoraReason reason=altora_connect_v6(&connection,port);
     if (reason) return reason;
     AltoraClient *client;
     reason=altora_prepare_on(&client,connection,sql,bytes,&q->meta);
@@ -859,7 +862,7 @@ static AltoraReason statement_reason(Handle *stmt,Handle *err) {
         case QUERY_FAILED: return err->reason;
         case OUT_OF_MEMORY: return AR_MEMORY;
         case UNSUPPORTED: return AR_UNSUPPORTED;
-        case BAD_BIND: return AR_INPUT;
+        case BAD_BIND: case BLOCK_BIND: return AR_INPUT;
         default: return AR_BAD_STATE;
     }
 }
@@ -943,16 +946,28 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
     if (!pos || pos>(bind ? q->meta.nparams : q->meta.ncols)) return AR_POSITION;
     if (!buffer.data) return AR_DATA;
     if (mode) return AR_MODE;
-    if (bind ? dtype!=SQLT_INT : !define_type(dtype)) return AR_TYPE;
-    if (!bind && q->meta.column_bytes[pos-1] && dtype!=SQLT_CHR && dtype!=SQLT_STR) return AR_TYPE;
-    if (bind ? bytes!=4 : !define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
+    if (!bind) {
+        if (!define_type(dtype)) return AR_TYPE;
+        if (q->meta.column_bytes[pos-1] && dtype!=SQLT_CHR && dtype!=SQLT_STR) return AR_TYPE;
+        if (!define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
+    } else {
+        if (q->meta.direction[pos-1]!=ALTORA_IN && !buffer.indicator) return AR_DATA;
+        if (q->meta.param_bytes[pos-1]) {
+            if (dtype!=SQLT_CHR && dtype!=SQLT_STR) return AR_TYPE;
+            if (dtype==SQLT_CHR && !buffer.length) return AR_DATA;
+            if (bytes<=0 || bytes>UINT16_MAX || (stmt->wide && bytes%2)) return AR_SIZE;
+        } else {
+            if (dtype!=SQLT_INT) return AR_TYPE;
+            if (bytes!=4) return AR_SIZE;
+        }
+    }
     Handle **slot=bind ? &q->binds[pos-1] : &q->defines[pos-1];
     // Some clients reuse the output variable across positions. Accept
     // only a live DEFINE of this preparation, and always publish the
     // destination column's own handle. Binds retain their strict contract.
     if (*out) {
         if (bind) {
-            if (*out!=*slot) return AR_HANDLE_MISMATCH;
+            if (!*slot || *out!=external_handle(*slot)) return AR_HANDLE_MISMATCH;
         } else {
             Handle *previous=lookup(*out,H_DEFINE);
             if (!previous || previous->parent!=stmt) return AR_HANDLE_MISMATCH;
@@ -960,14 +975,12 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
     }
     if (!*slot) {
         void *allocated=NULL;
-        if (!bind && next_define==UINTPTR_MAX) return AR_MEMORY;
+        if (next_buffer==UINTPTR_MAX) return AR_MEMORY;
         if (create(stmt->env,type,0,NULL,&allocated,false)!=OK) return AR_MEMORY;
         *slot=allocated;
         (*slot)->parent=stmt;
-        if (!bind) {
-            (*slot)->id=next_define;
-            next_define+=2;
-        }
+        (*slot)->id=next_buffer;
+        next_buffer+=2;
     }
     buffer.type=dtype;
     buffer.stride=(uint16_t)bytes;
@@ -989,7 +1002,10 @@ static int register_buffer(const char *fn,uint32_t type,void *statement,void **o
         case AR_INVALID_HANDLE: case AR_HANDLE_MISMATCH: rc=INVALID; break;
         case AR_BAD_STATE: rc=fail(err,BAD_STATE); break;
         case AR_MEMORY: rc=fail(err,OUT_OF_MEMORY); break;
-        default: rc=fail(err,type==H_BIND ? BAD_BIND : BAD_DEFINE); break;
+        default:
+            rc=fail(err,type==H_DEFINE ? BAD_DEFINE :
+                        stmt->query->meta.kind==ALTORA_BLOCK ? BLOCK_BIND : BAD_BIND);
+            break;
     }
     if (type==H_BIND || !trace_details(statement,err)) return finish_call(fn,stmt,0,rc);
     Event e=event(stmt);
@@ -1025,43 +1041,66 @@ int __cdecl OCIDefineByPos(void *stmt,void **out,void *err,uint32_t pos,
 }
 
 static bool same_description(const AltoraMeta *a,const AltoraMeta *b) {
-    if (a->ncols!=b->ncols || a->nparams!=b->nparams) return false;
+    if (a->kind!=b->kind || a->ncols!=b->ncols || a->nparams!=b->nparams) return false;
     for (uint32_t i=0;i<a->ncols;i++)
         if (a->column_bytes[i]!=b->column_bytes[i] || strcmp(a->columns[i],b->columns[i])) return false;
     for (uint32_t i=0;i<a->nparams;i++)
-        if (strcmp(a->params[i],b->params[i])) return false;
+        if (a->direction[i]!=b->direction[i] || a->param_bytes[i]!=b->param_bytes[i] ||
+            strcmp(a->params[i],b->params[i])) return false;
     return true;
 }
 
-static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t mode,bool unsupported) {
+static bool select_inputs(const Query *q,int64_t *values,uint32_t count) {
+    for (uint32_t i=0;i<count;i++) {
+        if (!q->binds[i]) return false;
+        Buffer b=q->binds[i]->buffer;
+        if ((b.indicator && *b.indicator) || (b.length && *b.length!=4)) return false;
+        int32_t value;
+        memcpy(&value,b.data,sizeof(value));
+        values[i]=value;
+    }
+    return true;
+}
+
+static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t iters,uint32_t mode,bool unsupported) {
     Query *q=stmt->query;
     if (!q || stmt->busy || !has_session(svc) || (stmt->owner && stmt->owner!=svc))
         return fail(err,BAD_STATE);
     ++stmt->execution;
     q->total=q->fetched=0;
     q->executed=q->eof=false;
-    if (unsupported || (mode && mode!=OCI_DESCRIBE_ONLY)) return fail(err,UNSUPPORTED);
+    bool is_block=q->meta.kind==ALTORA_BLOCK;
+    if (unsupported || iters!=(is_block ? 1u : 0u) || (mode && (is_block || mode!=OCI_DESCRIBE_ONLY)))
+        return fail(err,UNSUPPORTED);
 
     // Bad arguments must not claim an ambiguous statement. Describe never
     // reads a bind, even if the application has already registered it.
     int64_t values[32];
+    Block *block=NULL;
     uint32_t count=mode==OCI_DESCRIBE_ONLY ? 0 : q->meta.nparams;
-    for (uint32_t i=0;i<count;i++) {
-        if (!q->binds[i]) return fail(err,BAD_BIND);
-        Buffer b=q->binds[i]->buffer;
-        if ((b.indicator && *b.indicator) || (b.length && *b.length!=4))
-            return fail(err,BAD_BIND);
-        int32_t value;
-        memcpy(&value,b.data,sizeof(value));
-        values[i]=value;
-    }
-
     Login *login=svc->login;
+    if (is_block) {
+        begin_io(stmt,err);
+        AltoraReason reason=stage_block_inputs(q,stmt->wide,&block);
+        if (reason) {
+            free_block(block);
+            int rc=end_io(stmt,err,reason);
+            if (reason==AR_INPUT) return fail(err,BLOCK_BIND);
+            if (reason==AR_MEMORY) return fail(err,OUT_OF_MEMORY);
+            return rc;
+        }
+        // Keep busy and pending set until both the RPC and conversion finish.
+        AcquireSRWLockExclusive(&registry);
+    } else if (!select_inputs(q,values,count)) {
+        SecureZeroMemory(values,sizeof(values));
+        return fail(err,BAD_BIND);
+    }
     if (!q->login) {
         stmt->owner=svc;
         attach_query(q,login);
     }
-    begin_io(stmt,err);
+    if (is_block) unlock();
+    else begin_io(stmt,err);
     AcquireSRWLockExclusive(&login->channel);
     AltoraReason reason=AR_OK;
     if (q->pending_sql) {
@@ -1071,12 +1110,23 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t mode,bool
         if (!reason && !same_description(&q->meta,&meta)) reason=AR_METADATA;
     }
     bool invalid_plan=reason!=AR_OK;
-    if (!reason) reason=mode==OCI_DESCRIBE_ONLY ? altora_close_cursor(q->client)
-                                              : altora_execute(q->client,values,count);
+    if (!reason && is_block) {
+        reason=altora_execute_block(q->client,block->slots,count);
+        if (!reason) {
+            reason=stage_block_outputs(q,stmt->wide,block);
+            // E may have consumed a line. Never retry or reuse this session
+            // if a peer returned data outside the negotiated ENV profile.
+            if (reason) altora_abort(login->connection);
+        }
+    } else if (!reason) {
+        reason=mode==OCI_DESCRIBE_ONLY ? altora_close_cursor(q->client)
+                                       : altora_execute(q->client,values,count);
+    }
     ReleaseSRWLockExclusive(&login->channel);
     SecureZeroMemory(values,sizeof(values));
     int rc=end_io(stmt,err,reason);
     if (invalid_plan) reset_query(stmt);
+    else if (rc==OK && is_block) publish_block(q,stmt->wide,block);
     else if (rc==OK && mode!=OCI_DESCRIBE_ONLY) {
         q->executed=true;
         for (uint32_t i=0;i<count;i++) {
@@ -1084,6 +1134,7 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t mode,bool
             if (b.rcode) *b.rcode=0;
         }
     }
+    free_block(block);
     return rc;
 }
 
@@ -1095,7 +1146,7 @@ int __cdecl OCIStmtExecute(void *service,void *statement,void *error,uint32_t it
     Handle *svc=lookup(service,H_SVC);
     int rc=INVALID;
     if (stmt && svc && stmt->env==svc->env)
-        rc=execute_query(svc,stmt,err,mode,iters || offset || snap_in || snap_out);
+        rc=execute_query(svc,stmt,err,iters,mode,offset || snap_in || snap_out);
     if ((rc<0 || mode==OCI_DESCRIBE_ONLY) && trace_details(statement,err)) {
         Event e=event(stmt);
         unsigned code=rc==INVALID ? 0 : err->error_code;
@@ -1129,6 +1180,8 @@ static int deliver(Query *q,Handle *err,const AltoraCell *rows,uint32_t count,ui
             if (q->meta.column_bytes[c]) {
                 if (!convert_cell(&rows[i],def->wide,def->buffer,&out[i],scratch)) goto done;
                 scratch+=out[i].bytes;
+            } else if (rows[i].is_null) {
+                if (!def->buffer.indicator) goto done;
             } else if (!fits_output(def->buffer,def->wide,rows[i].number)) goto done;
         }
     }
@@ -1139,7 +1192,7 @@ static int deliver(Query *q,Handle *err,const AltoraCell *rows,uint32_t count,ui
             uint32_t i=r*cols+c;
             uint16_t bytes=0;
             if (!q->meta.column_bytes[c]) {
-                bytes=write_output(b,def->wide,r,rows[i].number);
+                if (!rows[i].is_null) bytes=write_output(b,def->wide,r,rows[i].number);
             } else {
                 unsigned char *dest=(unsigned char *)b.data+r*b.stride;
                 if (!rows[i].is_null) {
@@ -1175,7 +1228,7 @@ static int fetch_query(Handle *stmt,Handle *err,uint32_t limit,uint16_t orientat
     Query *q=stmt->query;
     if (!q || stmt->busy) return fail(err,BAD_STATE);
     q->fetched=0;
-    if (!q->executed) return fail(err,BAD_STATE);
+    if (q->meta.kind!=ALTORA_SELECT || !q->executed) return fail(err,BAD_STATE);
     if (orientation!=FETCH_NEXT || offset || mode || !limit || limit>1024)
         return fail(err,UNSUPPORTED);
     if (q->eof) return OCI_NO_DATA;

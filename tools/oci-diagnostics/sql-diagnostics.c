@@ -57,7 +57,7 @@ int wmain(int argc,wchar_t **argv) {
             map->magic=BLOCK_MAGIC;
             map->pid=GetCurrentProcessId();
             EXPECT(!rejected(a,q,stmt,h.error,"select )","SYNTAX [stmt=1]"));
-            EXPECT(!rejected(a,q,stmt,h.error,"select 1 from PRIVATE_FIXTURE","EXPECTED_DUAL"));
+            EXPECT(!rejected(a,q,stmt,h.error,"select 1 from PRIVATE_FIXTURE","SYNTAX [stmt=2]"));
             EXPECT(!rejected(a,q,stmt,h.error,"select PRIVATE_FIXTURE from dual","UNKNOWN_NAME"));
             EXPECT(q.prepare(stmt,h.error,sql,sizeof(sql)-1,1,1)==-1);
             EXPECT(!q.prepare(stmt,h.error,sql,sizeof(sql)-1,1,0));
@@ -102,7 +102,7 @@ int wmain(int argc,wchar_t **argv) {
             EXPECT(!rejected(a,q,stmt,h.error,
                 "select 'USER',q'[PRIVATE_FIXTURE '' from dual]' from all_objects","SYNTAX [stmt=10]"));
             EXPECT(!rejected(a,q,stmt,h.error,
-                "select sysdate from nls_session_parameters","UNKNOWN_NAME"));
+                "select sysdate from nls_session_parameters","NO_TABLE"));
             EXPECT(q.prepare(stmt,h.error,sql,65537,1,0)==-1);
             EXPECT(q.prepare(stmt,h.error,sql,sizeof(sql),1,0)==-1);
             EXPECT(!rejected(a,q,stmt,h.error,

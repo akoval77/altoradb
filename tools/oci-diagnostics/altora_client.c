@@ -65,7 +65,7 @@ static const char *const reasons[]={
     REASON(STATEMENT_LIMIT), REASON(RESULT_LIMIT), REASON(BAD_REQUEST_ID),
     REASON(CANCELLED), REASON(NO_ENTROPY), REASON(ID_EXHAUSTED), REASON(BIND_DIRECTION),
     REASON(OUT_CAPACITY), [AR_ORU_10027]="ORU-10027", [AR_ORU_10028]="ORU-10028",
-    REASON(ACTION_LIMIT), REASON(OUTPUT_LIMIT)
+    REASON(ACTION_LIMIT), REASON(OUTPUT_LIMIT), REASON(NO_TABLE)
 };
 #undef REASON
 
@@ -158,6 +158,10 @@ static AltoraReason rpc(AltoraConnection *c,unsigned char op,uint64_t target,
 static AltoraReason close_id(AltoraConnection *connection,unsigned char op,uint64_t id) {
     uint32_t n;
     return rpc(connection,op,id,NULL,0,NULL,0,&n);
+}
+
+void altora_abort(AltoraConnection *connection) {
+    if (connection) poison(connection,AR_CLOSED);
 }
 
 AltoraReason altora_disconnect(AltoraConnection *connection) {
@@ -445,13 +449,18 @@ static uint32_t number_bytes(int64_t value) {
 
 // All variable lengths are bounded before addition. Even 32 maximum-size
 // slots cannot overflow a Win32 size, but can exceed the protocol frame.
-static AltoraReason block_sizes(const AltoraMeta *m,const AltoraBind *binds,
+static AltoraReason block_sizes(const AltoraMeta *m,const AltoraBind *binds,uint32_t count,
                                 uint32_t *request,uint32_t *response) {
+    if (!m || count>32 || (count && !binds)) return AR_INPUT;
+    if (m->kind!=ALTORA_BLOCK) return AR_UNSUPPORTED;
+    if (count!=m->nparams) return AR_BIND_COUNT;
     *request=4;  // bind count
     *response=5; // outcome and output count
     for (uint32_t i=0;i<m->nparams;i++) {
         const AltoraBind *b=&binds[i];
         uint32_t width=m->param_bytes[i],required=width ? 0 : 4;
+        if (m->direction[i]<ALTORA_IN || m->direction[i]>ALTORA_IN_OUT ||
+            (width && width!=MAX_BLOCK_TEXT)) return AR_METADATA;
         if (b->direction!=m->direction[i]) return AR_BIND_DIRECTION;
         *request+=1;
         if (b->direction!=ALTORA_OUT) {
@@ -478,6 +487,11 @@ static AltoraReason block_sizes(const AltoraMeta *m,const AltoraBind *binds,
     }
     // Command/status and request ID on both legs, plus a plan ID on E.
     return *request>MAX_FRAME-17 || *response>MAX_FRAME-9 ? AR_FRAME_SIZE : AR_OK;
+}
+
+AltoraReason altora_check_block(const AltoraMeta *m,const AltoraBind *binds,uint32_t count) {
+    uint32_t request,response;
+    return block_sizes(m,binds,count,&request,&response);
 }
 
 static void write_block(unsigned char *p,const AltoraBind *binds,uint32_t count) {
@@ -526,10 +540,8 @@ AltoraReason altora_execute_block(AltoraClient *c,AltoraBind *binds,uint32_t cou
     if (!c || (count && !binds)) return AR_INPUT;
     AltoraConnection *connection=c->connection;
     if (!connection || connection->socket==INVALID_SOCKET) return AR_CLOSED;
-    if (c->meta.kind!=ALTORA_BLOCK) return AR_UNSUPPORTED;
-    if (count!=c->meta.nparams) return AR_BIND_COUNT;
     uint32_t request,response,n;
-    AltoraReason err=block_sizes(&c->meta,binds,&request,&response);
+    AltoraReason err=block_sizes(&c->meta,binds,count,&request,&response);
     if (err) return err;
 
     // Allocate before E. Keep the previous text alive for IN OUT and on any

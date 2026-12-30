@@ -21,6 +21,8 @@ static void shared_v3(void) {
     const char *numbers="select :k as n from dual union all select :k+1 from dual";
     const char *texts="select 'first' as s from dual union all select 'last' from dual";
     assert(altora_connect(&db,altora_port())==AR_OK);
+    assert(prepare(db,&other,"select 1 from PRIVATE_FIXTURE",&meta)==AR_EXPECTED_DUAL);
+    assert(prepare(db,&other,"select sysdate from nls_session_parameters",&meta)==AR_UNKNOWN_NAME);
     assert(prepare(db,&a,numbers,&meta)==AR_OK);
     assert(meta.nparams==1 && !strcmp(meta.params[0],"K") && !meta.column_bytes[0]);
     int64_t k=8;
@@ -131,6 +133,8 @@ static void shared_v6(void) {
 
     assert(prepare(db,&setup,"begin sys.dbms_output.enable; end;",&meta)==AR_OK);
     assert(meta.kind==ALTORA_BLOCK && !meta.ncols && !meta.nparams);
+    assert(altora_check_block(&meta,NULL,0)==AR_OK);
+    assert(altora_check_block(&meta,NULL,1)==AR_INPUT);
     assert(altora_execute_block(setup,NULL,0)==AR_OK);
     altora_close(setup);
     assert(prepare(db,&put,"begin dbms_output.put_line(:msg); end;",&meta)==AR_OK);
@@ -145,6 +149,14 @@ static void shared_v6(void) {
     uint32_t n=7;
     AltoraCell row;
     assert(altora_fetch_cells(get,1,&row,&n)==AR_NO_CURSOR && !n);
+    AltoraBind probe[2]={{.direction=ALTORA_OUT,.capacity=16},{.direction=ALTORA_OUT,.capacity=4}};
+    assert(altora_check_block(&meta,probe,2)==AR_OK);
+    AltoraMeta malformed=meta;
+    malformed.param_bytes[0]=UINT32_MAX;
+    assert(altora_check_block(&malformed,probe,2)==AR_METADATA);
+    malformed=meta;
+    malformed.direction[1]=0;
+    assert(altora_check_block(&malformed,probe,2)==AR_METADATA);
     AltoraBind in={.direction=ALTORA_IN,.value={.number=42}};
     assert(altora_execute_block(put,&in,1)==AR_TYPE_MISMATCH);
     in.value=(AltoraCell){.text=(const unsigned char *)"a\0b",.bytes=3};

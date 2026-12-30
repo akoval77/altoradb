@@ -39,7 +39,7 @@ typedef enum {
     AR_NO_CURSOR=45, AR_UNKNOWN_OPCODE=46, AR_TYPE_MISMATCH=47, AR_STRING_LENGTH=48,
     AR_STATEMENT_LIMIT=49, AR_RESULT_LIMIT=50, AR_BAD_REQUEST_ID=51, AR_CANCELLED=52,
     AR_NO_ENTROPY=53, AR_ID_EXHAUSTED=54, AR_BIND_DIRECTION=55, AR_OUT_CAPACITY=56,
-    AR_ORU_10027=57, AR_ORU_10028=58, AR_ACTION_LIMIT=59, AR_OUTPUT_LIMIT=60
+    AR_ORU_10027=57, AR_ORU_10028=58, AR_ACTION_LIMIT=59, AR_OUTPUT_LIMIT=60, AR_NO_TABLE=61
 } AltoraReason;
 const char *altora_reason(AltoraReason reason);
 // Serialize all calls on one connection, including calls on its statements.
@@ -51,12 +51,17 @@ AltoraReason altora_connect_v6(AltoraConnection **out,uint16_t port);
 AltoraReason altora_prepare_on(AltoraClient **out,AltoraConnection *connection,
                                const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_close_cursor(AltoraClient *client);
+// Stop I/O immediately. The caller still owns the connection and statements.
+void altora_abort(AltoraConnection *connection);
 AltoraReason altora_disconnect(AltoraConnection *connection);
 // Existing API: each prepare creates a private v2 session until altora_close.
 // The legacy prepare function accepts only numeric results.
 AltoraReason altora_prepare_typed(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_prepare(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_execute(AltoraClient *client,const int64_t *values,uint32_t count);
+// Validate a pending block against metadata returned by altora_prepare_on.
+// No network calls, ownership changes or writes to caller buffers.
+AltoraReason altora_check_block(const AltoraMeta *meta,const AltoraBind *binds,uint32_t count);
 // Bind all slots in metadata order. Returned text is owned by the statement
 // until its next successful block execution or close. Empty input text means NULL.
 AltoraReason altora_execute_block(AltoraClient *client,AltoraBind *binds,uint32_t count);

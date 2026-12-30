@@ -1,4 +1,4 @@
-"""A scripted v3 peer for the public OCI x86 tests, including blocking replies."""
+"""A scripted v6 peer for the public OCI x86 tests, including blocking replies."""
 from contextlib import contextmanager
 import select
 import socket
@@ -15,13 +15,21 @@ def u64(n):
 
 SQL = b'select 7 as n from dual'
 SUM = b'select :x + :y as n from dual'
-META = u32(1) + b'\x01N' + u32(0) + u32(0)
-BINDS = u32(1) + b'\x01N' + u32(2) + b'\x01X\x01Y' + u32(0)
+META = b'\x01' + u32(1) + b'\x01N' + u32(0) + u32(0)
+BINDS = b'\x01' + u32(1) + b'\x01N' + u32(2) + b'\x01X\x01Y' + u32(0)
 A, B, FIRST, SECOND = (u64(2**32 + k) for k in range(1, 5))
 
 
+def cursor(ident):
+    return b'\x01' + ident
+
+
+def number(n):
+    return b'\x01' + u64(n)
+
+
 def row(n):
-    return u32(1) + b'\x01' + u64(n)
+    return u32(1) + number(n)
 
 
 def frame(body):
@@ -54,8 +62,8 @@ class Peer:
 def connect(listener, wrong_id=False):
     with listener.accept()[0] as conn, conn.makefile('rb') as reader:
         conn.settimeout(5)
-        assert reader.read(6) == frame(b'H\x03')
-        conn.sendall(frame(b'\0\x03' + u32(3) + u64(1) + b'\x01\0' + bytes(16)))
+        assert reader.read(6) == frame(b'H\x06')
+        conn.sendall(frame(b'\0\x06' + u32(31) + u64(1) + b'\x01\0' + bytes(16)))
         yield Peer(conn, reader)
         try:
             assert reader.read(1) == b'', 'unexpected command after close'
@@ -96,12 +104,52 @@ def metadata(listener, child):
         peer.rpc(b'P' + SUM, b'STATEMENT_LIMIT', 1)
         describe()
         peer.rpc(b'P' + SUM, B + BINDS)
-        peer.rpc(b'E' + B + u32(2) + u64(3) + u64(4), FIRST)
+        peer.rpc(b'E' + B + u32(2) + number(3) + number(4), cursor(FIRST))
         peer.rpc(b'F' + FIRST + u32(1), row(7))
         peer.rpc(b'X' + FIRST)
-        peer.rpc(b'E' + B + u32(2) + u64(5) + u64(4), SECOND)
+        peer.rpc(b'E' + B + u32(2) + number(5) + number(4), cursor(SECOND))
         peer.rpc(b'F' + SECOND + u32(1), row(9))
         peer.finish(B)
+
+
+def blockwire(listener, child):
+    prepare = b'Pbegin sys.dbms_output.get_line(:s,:rc); end;'
+    get = b'\x05' + u32(0) + u32(2) + b'\x01S\x02RC\x02' + u32(32767) + b'\x02' + u32(0)
+    out = u32(2) + b'\x02' + u32(16) + b'\x02' + u32(4)
+    result = b'\x03' + u32(2) + b'\x02'
+    ok = result + u32(2) + b'ok' + number(0)
+
+    def describe():
+        with connect(listener) as temp:
+            temp.rpc(prepare, A + get)
+            temp.finish(A)
+
+    describe()
+    with connect(listener) as login:
+        for i, meta in enumerate((META, get.replace(b'S', b'T'), get[:-5] + b'\x03' + u32(0),
+                                  get[:-5] + b'\x02' + u32(32767), get)):
+            if i:
+                describe()
+            plan = u64(100 + i)
+            login.rpc(prepare, plan + meta)
+            if meta == get:
+                login.rpc(b'E' + plan + out, ok)
+            login.rpc(b'R' + plan)
+        login.rpc(b'C')
+
+    # The first answer is valid UTF-8 but cannot be published in Windows-1251.
+    emoji = '🌍'.encode()
+    for i, data in enumerate((result + u32(len(emoji)) + emoji + number(0),
+                              result + u32(1) + b'\xff' + number(0),
+                              ok[:-1], b'\x01' + ok[1:], ok, ok[:-9] + number(1 << 31), None)):
+        with connect(listener, wrong_id=i == 4) as login:
+            login.rpc(prepare, A + get)
+            login.read(b'E' + A + out)
+            if data is None:
+                login.conn.shutdown(socket.SHUT_WR)
+            else:
+                login.reply(data, offset=-1 if i == 4 else 0)
+            # connect() requires EOF without replay, release or another RPC.
 
 
 def broken(listener, child):
@@ -111,13 +159,13 @@ def broken(listener, child):
             with connect(listener, wrong_id=i>=3) as peer:
                 peer.rpc(b'P' + SQL, A + META)
                 peer.rpc(b'P' + SQL, B + META)
-                peer.rpc(b'E' + B + u32(0), SECOND)
+                peer.rpc(b'E' + B + u32(0), cursor(SECOND))
                 if i == 0:
                     peer.read(b'E' + A + u32(0))
                 elif i == 2:
                     peer.read(b'R' + A)
                 else:
-                    peer.rpc(b'E' + A + u32(0), FIRST)
+                    peer.rpc(b'E' + A + u32(0), cursor(FIRST))
                     peer.rpc(b'F' + FIRST + u32(1), row(7))
                     peer.read(b'F' + FIRST + u32(1))
                 if i < 3:
@@ -128,10 +176,10 @@ def broken(listener, child):
                     peer.reply(b'NO_CURSOR', 1, offset=-1)
             live.read(b'E' + A + u32(0))
             assert not select.select([listener], [], [], 0)[0], 'unexpected reconnect'
-            live.reply(u64(90 + i))
+            live.reply(cursor(u64(90 + i)))
         with connect(listener) as peer:
             peer.rpc(b'P' + SQL, A + META)
-            peer.rpc(b'E' + A + u32(0), FIRST)
+            peer.rpc(b'E' + A + u32(0), cursor(FIRST))
             peer.finish(A)
         live.finish(A)
 
@@ -146,15 +194,15 @@ def parallel(listener, child):
         with connect(listener) as live:
             live.rpc(b'P' + SQL, A + META)
             for i, (command, data) in enumerate([
-                (b'P' + SQL, A + META), (b'E' + A + u32(0), FIRST),
+                (b'P' + SQL, A + META), (b'E' + A + u32(0), cursor(FIRST)),
                 (b'F' + FIRST + u32(1), row(7)), (b'R' + A, b''),
             ]):
                 peer.read(command)
                 signal()
-                live.rpc(b'E' + A + u32(0), u64(80 + i))
+                live.rpc(b'E' + A + u32(0), cursor(u64(80 + i)))
                 assert not select.select([peer.conn], [], [], 0)[0], 'overlapping RPCs'
                 peer.reply(data)
-                peer.rpc(b'E' + B + u32(0), u64(90 + i))
+                peer.rpc(b'E' + B + u32(0), cursor(u64(90 + i)))
             peer.finish(B)
             live.finish(A)
     for _ in range(2):
@@ -170,7 +218,7 @@ def parallel(listener, child):
 
 
 def probe_peer(invoke):
-    for case in (diagnostics, metadata, broken, parallel):
+    for case in (diagnostics, metadata, broken, parallel, blockwire):
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             listener.listen()

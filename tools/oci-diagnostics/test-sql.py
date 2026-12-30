@@ -87,7 +87,7 @@ def check_diagnostics(trace, case):
         expected = [prepare(i, 1, 1, 0, reason, session=session)
                     for i, (session, reason) in enumerate([(1, 20), (1, 17), (2, 17), (3, 16)], 1)]
     else:
-        expected = [prepare(1, 1, 0, 0, 21), prepare(2, 1, 2, 0, 22), prepare(3, 1, 1, 0, 23),
+        expected = [prepare(1, 1, 0, 0, 21), prepare(2, 1, 2, 0, 21), prepare(3, 1, 1, 0, 23),
                     prepare(4, 0, 0, 0, 3), prepare(5, 1, 1, 0, 0)]
         for pos, dtype, size, mode, reason, rc in [
             (1, 3, 4, 0, 5, -1), (2, 3, 4, 0, 6, -1), (1, 3, 4, 0, 7, -1),
@@ -109,7 +109,7 @@ def check_diagnostics(trace, case):
             'CALL OCIStmtExecute session=1 stmt=5 exec=10 rows=0 rc=0',
             prepare(6, 1, 1, 1, 21), prepare(7, 2, 0, 0, 21),
             prepare(8, 3, 0, 2, 21, 'block=1 action=3 routine=0 binds=1 features=76 '),
-            prepare(9, 1, 5, 0, 21), prepare(10, 1, 3, 0, 21), prepare(11, 1, 4, 3, 23),
+            prepare(9, 1, 5, 0, 21), prepare(10, 1, 3, 0, 21), prepare(11, 1, 4, 3, 61),
             prepare(12, 0, 0, 0, 3), prepare(13, 0, 0, 0, 3),
             prepare(14, 3, 0, 15, 21, 'block=2 action=5 routine=3 binds=2 features=80 '),
         ])
@@ -122,7 +122,7 @@ def run():
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
         for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-marker',
-                     'sql-diagnostics', 'sql-session']:
+                     'sql-blocks', 'sql-diagnostics', 'sql-session']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
         assert (work / 'sql-text.exe').read_bytes() == (OUT / 'sql-text.exe').read_bytes()
@@ -157,7 +157,7 @@ def run():
             log.unlink()
             assert not any(s in trace.lower() for s in [
                 'private_fixture', 'select ', 'delta', '127.0.0.1', 'altora_p0', '8359291',
-                ':user', 'sys_context', 'dbms_output', 'get_line',
+                ':user', 'sys_context', 'dbms_output', 'get_line', 'block_sentinel',
             ])
             if test == 'sql-diagnostics':
                 check_diagnostics(trace, args[0])
@@ -227,6 +227,8 @@ def run():
         for command in ([server], ['wine', win]):
             with listening(command) as (port, _):
                 seed_table(port)
+                assert invoke(port, test='sql-blocks') == ['PASS SQL blocks x86']
+                print('PASS SQL blocks x86 ->', command[-1].name, 'CP1251, UTF-16, session state and atomic outputs')
                 subprocess.run(['wine', client], env=dict(os.environ, ALTORA_OCI_TEST_PORT=port),
                                cwd=work, timeout=30, check=True)
                 invoke(port, 'server', test='sql-diagnostics')
