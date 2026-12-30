@@ -458,7 +458,8 @@ mod publication {
             _ => return,
         };
         let database = Database::open(".").unwrap();
-        let pause = database.journal_probe().unwrap().pause(2, step);
+        let seq = env::var("ALTORA_CKP_SEQ").unwrap().parse().unwrap();
+        let pause = database.journal_probe().unwrap().pause(seq, step);
         let db = Instance::new(database).unwrap();
         let _worker = std::thread::spawn(move || db.checkpoint().unwrap());
         let event = pause.wait();
@@ -470,6 +471,14 @@ mod publication {
     #[cfg(feature = "journal-test")]
     #[test]
     fn kill_during_first_publication_or_replacement() {
+        for v2 in [false, true] {
+            interrupt_publication(v2);
+        }
+    }
+
+    #[cfg(feature = "journal-test")]
+    fn interrupt_publication(v2: bool) {
+        use altora_core::Privilege::{Metadata, Select, Update};
         use std::{
             io::{BufRead, BufReader},
             process::{Child, Command, Stdio},
@@ -484,13 +493,46 @@ mod publication {
             }
         }
         for replace in [false, true] {
-            let (source, db) = Dir::fresh();
-            let mut s = db.open_session().unwrap();
-            create(&mut s);
-            if replace {
-                db.checkpoint().unwrap()
+            let source = Dir::new();
+            let database = if v2 {
+                Database::create(&source.0).unwrap()
+            } else {
+                wal_v1::create(&source.0)
+            };
+            let db = Instance::new(database).unwrap();
+            let database_id = db.database_id();
+            let instance_id = db.id();
+            let schema = if v2 { "extra" } else { "altora" };
+            let name = if v2 { "author" } else { "altora" };
+            if v2 {
+                db.create_principal(name).unwrap();
+                db.create_schema(schema, name).unwrap();
             }
+            let as_owner = |db: &Arc<Instance>| {
+                let mut s = db.open_session_as(name).unwrap();
+                s.set_current_schema(schema).unwrap();
+                s
+            };
+            let mut s = as_owner(&db);
+            let ids = (s.principal_id(), s.schema_id());
+            create(&mut s);
+            let t = s.table("t").unwrap();
+            let grantee = v2.then(|| {
+                let reader = db.create_principal("reader").unwrap();
+                s.grant(&t, "reader", &[Metadata, Select, Update]).unwrap();
+                reader
+            });
+            let base = if replace {
+                db.checkpoint().unwrap();
+                s.journal_position().unwrap().0
+            } else {
+                0
+            };
             insert(&mut s, 42);
+            if v2 {
+                s.revoke(&t, "reader", &[Update]).unwrap();
+            }
+            let (seq, lsn) = s.journal_position().unwrap();
             drop((s, db));
             for step in [Step::BeforeRename, Step::Renamed, Step::DirectorySynced] {
                 let dir = Dir::new();
@@ -508,6 +550,7 @@ mod publication {
                             "publication::kill_target",
                             "--nocapture",
                         ])
+                        .env("ALTORA_CKP_SEQ", seq.to_string())
                         .env(STAGE, format!("{step:?}"))
                         .stdout(Stdio::piped())
                         .stdin(Stdio::piped())
@@ -531,24 +574,67 @@ mod publication {
                 let count = if step == Step::BeforeRename {
                     if replace {
                         assert_eq!(dir.read(CKP), source.read(CKP));
-                        1
                     } else {
                         assert!(!dir.0.join(CKP).exists());
-                        2
                     }
+                    usize::try_from(seq - base).unwrap()
                 } else {
+                    assert!(dir.0.join(CKP).is_file());
                     0
                 };
+                let mut previous = (instance_id, t.id);
                 for _ in 0..2 {
                     let db = replayed(&dir, count);
-                    assert_eq!(rows(&db.open_session().unwrap(), "t"), [[Number(42)]]);
+                    let owner = as_owner(&db);
+                    assert_eq!(db.database_id(), database_id);
+                    assert_eq!((owner.principal_id(), owner.schema_id()), ids);
+                    assert_eq!(owner.journal_position().unwrap(), (seq, lsn));
+                    let current = owner.table("t").unwrap();
+                    assert_ne!(db.id(), previous.0);
+                    assert_ne!(current.id, previous.1);
+                    previous = (db.id(), current.id);
+                    assert_eq!(current.schema, schema.to_ascii_uppercase());
+                    assert_eq!(current.name, "T");
+                    assert_eq!(current.version, t.version);
+                    assert_eq!(current.columns, t.columns);
+                    assert!(owner.has_privilege(&current, Update).unwrap());
+                    assert_eq!(rows(&owner, "t"), [[Number(42)]]);
+                    assert_eq!(
+                        owner.row_by_key(&current, &Number(42)).unwrap().unwrap().1,
+                        [Number(42)]
+                    );
+                    if let Some(id) = grantee {
+                        let r = db.open_session_as("reader").unwrap();
+                        assert_eq!(r.principal_id(), id);
+                        assert_eq!(rows(&r, "extra.t"), [[Number(42)]]);
+                        assert!(!r.has_privilege(&current, Update).unwrap());
+                        assert!(!db
+                            .open_session()
+                            .unwrap()
+                            .has_privilege(&current, Update)
+                            .unwrap());
+                    }
                     assert_eq!(dir.read(WAL), source.read(WAL));
                     assert_eq!(dir.read(DB), source.read(DB));
                 }
-                insert(&mut dir.open().open_session().unwrap(), 43);
-                assert_eq!(
-                    rows(&replayed(&dir, count + 1).open_session().unwrap(), "t"),
-                    [[Number(42)], [Number(43)]]
+                let end = {
+                    let mut owner = as_owner(&dir.open());
+                    insert(&mut owner, 43);
+                    owner.execute_ddl("create table u (k number)").unwrap();
+                    let pos = owner.journal_position().unwrap();
+                    assert_eq!(pos.0, seq + 2);
+                    assert!(pos.1 > lsn);
+                    assert!(dir.read(WAL).starts_with(&source.read(WAL)));
+                    pos
+                };
+                let db = replayed(&dir, count + 2);
+                let owner = as_owner(&db);
+                assert_eq!(owner.journal_position().unwrap(), end);
+                assert_eq!(end.1, dir.read(WAL).len() as u64);
+                assert_eq!(owner.table("u").unwrap().version, t.version + 1);
+                assert_eq!(rows(&owner, "t"), [[Number(42)], [Number(43)]]);
+                println!(
+                    "checkpoint v2={v2} replace={replace} step={step:?} verified=2 continued=1"
                 );
             }
         }
