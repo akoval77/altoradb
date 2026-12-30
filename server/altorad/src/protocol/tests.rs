@@ -96,12 +96,19 @@ impl Active {
         let (resume, barrier) = mpsc::channel();
         let (finished, done) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let result = serve_with(&mut stream, session, &control, send, |point| {
-                if point == step {
-                    ready.send(()).unwrap();
-                    barrier.recv_timeout(WAIT).unwrap();
-                }
-            });
+            let result = serve_with(
+                &mut stream,
+                session,
+                &control,
+                READ_TIMEOUTS,
+                send,
+                |point| {
+                    if point == step {
+                        ready.send(()).unwrap();
+                        barrier.recv_timeout(WAIT).unwrap();
+                    }
+                },
+            );
             finished.send(()).unwrap();
             result
         });
@@ -451,7 +458,14 @@ fn open_writer(
     let session = instance.open_session().unwrap();
     let worker = thread::spawn(move || {
         let control = Control::new(listener.local_addr().unwrap().port());
-        serve_with(&mut stream, session, &control, send_reply, |_| {})
+        serve_with(
+            &mut stream,
+            session,
+            &control,
+            READ_TIMEOUTS,
+            send_reply,
+            |_| {},
+        )
     });
     send(&mut client, &[b'H', V5]).unwrap();
     assert_eq!(&read(&mut client)[..6], &[0, V5, 15, 0, 0, 0]);
@@ -578,7 +592,7 @@ fn v5_lost_commit_reply_does_not_undo_publication() {
 }
 
 #[test]
-fn only_idle_readers_get_twelve_intervals_before_the_first_byte() {
+fn only_idle_readers_get_one_long_wait_before_the_first_byte() {
     struct Stall {
         kind: ErrorKind,
         attempts: u8,
@@ -586,7 +600,7 @@ fn only_idle_readers_get_twelve_intervals_before_the_first_byte() {
     impl Read for Stall {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             self.attempts += 1;
-            assert!(self.attempts <= 12);
+            assert_eq!(self.attempts, 1);
             Err(self.kind.into())
         }
     }
@@ -594,30 +608,34 @@ fn only_idle_readers_get_twelve_intervals_before_the_first_byte() {
     let instance = Instance::new(Database::new().unwrap()).unwrap();
     for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
         let mut conn = Connection::new(instance.open_session().unwrap());
-        let check = |conn: &Connection, prefix: &[u8], expected| {
-            let mut stall = Stall { kind, attempts: 0 };
-            let error = read_length(&mut prefix.chain(&mut stall), conn).unwrap_err();
-            assert_eq!(error.kind(), kind);
-            assert_eq!(stall.attempts, expected);
-        };
-        check(&conn, &[], 1);
+        assert_eq!(READ_TIMEOUTS.header(&conn), Duration::from_secs(300));
         conn.version = V6;
         conn.session.enable_transactions();
-        check(&conn, &[], 12);
-        for n in 1..4 {
-            check(&conn, &9u32.to_le_bytes()[..n], 1);
+        assert_eq!(READ_TIMEOUTS.header(&conn), Duration::from_secs(3600));
+        for n in 0..4 {
+            let mut stall = Stall { kind, attempts: 0 };
+            let mut resumed = false;
+            let prefix = 9u32.to_le_bytes();
+            let error = read_length(&mut prefix[..n].chain(&mut stall), |_| {
+                resumed = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(stall.attempts, 1);
+            assert_eq!(resumed, n > 0);
         }
         conn.session
             .execute_ddl("create table t (n number)")
             .unwrap();
         conn.session.savepoint("s").unwrap();
-        check(&conn, &[], 12);
+        assert_eq!(READ_TIMEOUTS.header(&conn), READ_TIMEOUTS.idle);
         conn.session
             .execute_insert("insert into t values (1)", &[])
             .unwrap();
-        check(&conn, &[], 1);
+        assert_eq!(READ_TIMEOUTS.header(&conn), READ_TIMEOUTS.frame);
         conn.session.rollback_to("s").unwrap();
-        check(&conn, &[], 12);
+        assert_eq!(READ_TIMEOUTS.header(&conn), READ_TIMEOUTS.idle);
         conn.session.execute_ddl("drop table t").unwrap();
     }
 }
@@ -629,17 +647,17 @@ fn v6_idle_does_not_break_release_or_prepare() {
     client.set_read_timeout(Some(WAIT)).unwrap();
     client.set_nodelay(true).unwrap();
     let mut stream = listener.accept().unwrap().0;
-    let options = stream.try_clone().unwrap();
     let instance = Instance::new(Database::new().unwrap()).unwrap();
     let session = instance.open_session().unwrap();
-    let worker = thread::spawn(move || serve(&mut stream, session, &Control::new(1)).unwrap());
+    let limits = ReadTimeouts {
+        frame: Duration::from_millis(100),
+        idle: Duration::from_secs(3),
+    };
+    let worker = thread::spawn(move || {
+        serve_with(&mut stream, session, &Control::new(1), limits, send, |_| {}).unwrap()
+    });
     send(&mut client, &[b'H', V6]).unwrap();
     assert_eq!(&read(&mut client)[..6], &[0, V6, 31, 0, 0, 0]);
-    // Меняем интервал сокета после инициализации обработчика, до первой паузы.
-    options
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
-    drop(options);
 
     send(&mut client, &frame(b'P', 1, b"select :x from dual")).unwrap();
     let plan = read(&mut client);
