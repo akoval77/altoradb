@@ -151,19 +151,29 @@ impl TablePlan {
             },
             None => None,
         };
-        self.physical(rows, access, literal.as_ref())
+        let eligible = self.eligible(rows, access)?;
+        Ok(self.physical(rows, access, eligible, literal.as_ref()))
     }
 
-    fn physical(
-        &self,
-        rows: &Rows,
-        access: AccessPath,
-        rhs: Option<&Value>,
-    ) -> Result<PhysicalTable<'_>, Error> {
-        let count = rows.len();
+    // После проверки прав, но до вычисления параметров, как и в EXPLAIN.
+    fn eligible(&self, rows: &Rows, access: AccessPath) -> Result<Option<&Filter>, Error> {
         let eligible = self.filter.as_ref().filter(|filter| {
             filter.op != Comparison::Ne && rows.secondary_column() == Some(filter.column)
         });
+        if access == AccessPath::IndexRange && eligible.is_none() {
+            return Err(Error("NO_INDEX_RANGE"));
+        }
+        Ok(eligible)
+    }
+
+    fn physical<'a>(
+        &'a self,
+        rows: &Rows,
+        access: AccessPath,
+        eligible: Option<&'a Filter>,
+        rhs: Option<&Value>,
+    ) -> PhysicalTable<'a> {
+        let count = rows.len();
         let (range, decision) = match eligible {
             Some(filter) => {
                 let (chosen, decision) =
@@ -173,7 +183,6 @@ impl TablePlan {
                     Some(decision),
                 )
             }
-            None if access == AccessPath::IndexRange => return Err(Error("NO_INDEX_RANGE")),
             None => (None, None),
         };
         let estimate = match (decision, &self.filter) {
@@ -186,7 +195,7 @@ impl TablePlan {
             (_, Some(_)) => count.div_ceil(2),
             (_, None) => count,
         };
-        Ok(PhysicalTable {
+        PhysicalTable {
             scan: Node::new(&self.table, if range.is_some() { estimate } else { count }),
             range,
             decision,
@@ -196,7 +205,7 @@ impl TablePlan {
                 .map(|filter| Node::new(filter, estimate)),
             sort: self.order.as_ref().map(|order| Node::new(order, estimate)),
             project: Node::new(&self.projection, estimate),
-        })
+        }
     }
 
     // Проверка таблицы и прав, оценка и закрепление версий относятся к одному ReadView.
@@ -210,8 +219,9 @@ impl TablePlan {
         session
             .tables()
             .read_rows(session, &self.table, |current, rows, view| {
+                let eligible = self.eligible(rows, access)?;
                 let rhs = self.bind(values)?;
-                let plan = self.physical(rows, access, rhs.as_ref())?;
+                let plan = self.physical(rows, access, eligible, rhs.as_ref());
                 let snapshot = match plan.range {
                     Some(filter) => {
                         let bounds = filter.op.bounds(rhs.as_ref().ok_or(Error("BIND_COUNT"))?)?;

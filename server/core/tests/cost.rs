@@ -225,3 +225,39 @@ fn execution_uses_bound_value_before_pinning_and_remains_cancellable() {
     );
     assert_eq!(s.current_cursor(plan), None);
 }
+
+#[test]
+fn forced_path_is_validated_before_binding_or_arithmetic() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl(CREATE).unwrap();
+    for predicate in ["v <> 1 / :n", "id = 1 / :n"] {
+        let stmt = s
+            .prepare(&format!("select id from t where {predicate}"))
+            .unwrap();
+        assert_eq!(
+            s.explain_with_access(&format!("select id from t where {predicate}"), IndexRange)
+                .unwrap_err()
+                .code(),
+            "NO_INDEX_RANGE"
+        );
+        for args in [&[0][..], &[], &[1]] {
+            assert_eq!(
+                s.analyze_with_access(stmt, args, IndexRange)
+                    .unwrap_err()
+                    .code(),
+                "NO_INDEX_RANGE"
+            );
+        }
+        assert_eq!(
+            s.analyze_with_access(stmt, &[0], Auto).unwrap_err().code(),
+            "DIVISION_BY_ZERO"
+        );
+        assert_eq!(
+            s.analyze_with_access(stmt, &[], TableScan)
+                .unwrap_err()
+                .code(),
+            "BIND_COUNT"
+        );
+    }
+}
