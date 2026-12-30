@@ -9,6 +9,7 @@ use std::sync::{atomic::AtomicU64, Arc, RwLock};
 mod identity;
 mod locks;
 mod privileges;
+mod publication;
 mod tx;
 pub use identity::{PrincipalId, SchemaId};
 pub(super) use locks::Resource;
@@ -43,13 +44,12 @@ pub struct Table {
 struct Catalog {
     identities: identity::Identities,
     privileges: privileges::Privileges,
-    version: u64,
+    position: crate::journal::codec::Position,
     tables: HashMap<Name, Arc<Table>>,
     rows: HashMap<TableId, Stored>,
     active: HashMap<SessionId, tx::Transaction>,
     locks: locks::Locks,
     last_tx: u64,
-    published: u64,
 }
 
 #[derive(Default)]
@@ -61,7 +61,7 @@ struct Stored {
 
 pub(super) struct TableCatalog(RwLock<Catalog>);
 
-const UNAVAILABLE: Error = Error("CATALOG_UNAVAILABLE");
+pub(super) const UNAVAILABLE: Error = Error("CATALOG_UNAVAILABLE");
 const NO_TABLE: Error = Error("NO_TABLE");
 
 impl TableCatalog {
@@ -100,46 +100,7 @@ impl Session {
         self.require_writable()?;
         let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
         catalog.commit(self.id())?;
-        // Незавершённая вставка без PK не захватывает ключ, но DROP
-        // лишил бы её цели публикации. Пустые точки не мешают DDL.
-        if catalog.active.values().any(|tx| tx.has_writes()) {
-            return Err(Error("WRITE_BUSY"));
-        }
-        let publication = catalog.prepare_publication(None)?;
-        let version = catalog
-            .version
-            .checked_add(1)
-            .ok_or(Error("VERSION_EXHAUSTED"))?;
-        match operation {
-            Ddl::Create(name, mut columns, key) => {
-                let name = name.resolve(self);
-                if matches!(name.1.as_str(), "DUAL" | "V$VERSION") {
-                    return Err(Error("BUILTIN_TABLE"));
-                }
-                catalog.require_owner(&name.0, self.principal_id())?;
-                if catalog.tables.contains_key(&name) {
-                    return Err(Error("TABLE_EXISTS"));
-                }
-                check_columns(&mut columns, key)?;
-                let table = Table {
-                    id: TableId(crate::session::next_id(&LAST_TABLE_ID)?),
-                    version,
-                    schema: name.0.clone(),
-                    name: name.1.clone(),
-                    columns,
-                };
-                catalog.rows.insert(table.id, Stored::default());
-                catalog.tables.insert(name, Arc::new(table));
-            }
-            Ddl::Drop(name) => {
-                let name = name.resolve(self);
-                catalog.require_owner(&name.0, self.principal_id())?;
-                let table = catalog.tables.remove(&name).ok_or(NO_TABLE)?;
-                catalog.privileges.remove_table(&table);
-                catalog.rows.remove(&table.id);
-            }
-        }
-        catalog.version = version;
+        let publication = catalog.prepare_ddl(self, operation)?;
         catalog.publish(publication);
         Ok(())
     }

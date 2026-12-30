@@ -66,6 +66,12 @@ pub(crate) struct Position {
     pub schema_version: u64,
 }
 
+impl Default for Position {
+    fn default() -> Self {
+        Self::START
+    }
+}
+
 impl Position {
     pub const START: Self = Self {
         lsn: HEADER_LEN as u64,

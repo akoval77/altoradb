@@ -2,8 +2,9 @@
 //! Снимок удерживает версии строк без блокировки и ссылки на каталог.
 use crate::{
     execution::BATCH,
+    journal::codec::Change,
     parser::insert,
-    table_catalog::{ReadView, Resource},
+    table_catalog::{ReadView, Resource, UNAVAILABLE},
     Checkpoint, ColumnType, Error, Execution, Session, Table, TableColumn, TableId, Value,
     TYPE_MISMATCH,
 };
@@ -28,6 +29,11 @@ pub(crate) struct PinnedRow {
 }
 
 impl PinnedRow {
+    #[cfg(test)]
+    pub(crate) fn value_references(&self) -> usize {
+        Arc::strong_count(&self.values)
+    }
+
     pub(crate) fn table_id(&self) -> TableId {
         self.id.0
     }
@@ -140,6 +146,12 @@ pub(super) struct Rows {
     keys: BTreeMap<Value, RowId>,
 }
 
+pub(super) struct PreparedInsert {
+    id: RowId,
+    key: Option<Value>,
+    version: Version,
+}
+
 type Edit = (RowId, Option<Arc<[Value]>>);
 
 pub(super) struct Changes {
@@ -153,6 +165,7 @@ pub(super) struct Changes {
 // Только последние собственные изменения. Отсутствие записи означает,
 // что строку нужно брать из текущего опубликованного состояния.
 pub(super) struct Delta {
+    pub object_id: u64,
     key: Option<usize>,
     by_id: BTreeMap<usize, Version>,
 }
@@ -162,6 +175,7 @@ pub(super) struct Undo(Vec<(usize, Option<Version>)>);
 impl Delta {
     pub(super) fn new(table: &Table) -> Self {
         Self {
+            object_id: table.version,
             key: table.columns.iter().position(|c| c.primary_key),
             by_id: BTreeMap::new(),
         }
@@ -286,15 +300,87 @@ impl Rows {
         ))
     }
 
-    // В Auto набор изменений уже проверен на этой же версии таблицы.
-    pub(super) fn apply(&mut self, table: &Table, changes: Changes, stamp: Stamp) {
-        let key = table.columns.iter().position(|c| c.primary_key);
-        for (id, _) in &changes.edits {
-            self.remove(key, id.1);
+    // В Auto между проверкой INSERT и публикацией нет других писателей.
+    // Для новой строки достаточно сохранить её значение и готовый ключ.
+    pub(super) fn prepare_insert(
+        &self,
+        table: &Table,
+        changes: Changes,
+        row_no: usize,
+        stamp: Stamp,
+    ) -> Result<(PreparedInsert, Change), Error> {
+        let [(id, Some(row))] = changes.edits.as_slice() else {
+            return Err(UNAVAILABLE);
+        };
+        if *id != RowId(table.id, row_no) || self.by_id.contains_key(&row_no) {
+            return Err(UNAVAILABLE);
         }
-        for (id, value) in changes.edits {
-            self.put(key, id, Version { stamp, value });
+        let key = table
+            .columns
+            .iter()
+            .position(|c| c.primary_key)
+            .map(|i| row[i].clone());
+        if key.as_ref().is_some_and(|k| self.keys.contains_key(k)) {
+            return Err(Error("DUPLICATE_KEY"));
         }
+        let insert = PreparedInsert {
+            id: *id,
+            key,
+            version: Version {
+                stamp,
+                value: Some(Arc::clone(row)),
+            },
+        };
+        let change = Change::Put {
+            object_id: table.version,
+            row_no,
+            change: stamp.change,
+            values: row.to_vec(),
+        };
+        Ok((insert, change))
+    }
+
+    pub(super) fn install_insert(&mut self, insert: PreparedInsert) {
+        if let Some(key) = insert.key {
+            self.keys.insert(key, insert.id);
+        }
+        self.by_id.insert(insert.id.1, insert.version);
+    }
+
+    // Порядок BTreeMap совпадает с порядком row_no в журнале. Удаление
+    // собственной вставки оставляет только увеличенный next_row.
+    pub(super) fn prepare(
+        &self,
+        table: TableId,
+        delta: &Delta,
+        next_row: usize,
+        commit: u64,
+        changes: &mut Vec<Change>,
+    ) -> Result<Self, Error> {
+        let rows = self.merge(table, delta, Some(commit))?;
+        let object_id = delta.object_id;
+        changes.push(Change::TableState {
+            object_id,
+            next_row,
+        });
+        for (&row_no, version) in &delta.by_id {
+            let change = version.stamp.change;
+            match &version.value {
+                Some(row) => changes.push(Change::Put {
+                    object_id,
+                    row_no,
+                    change,
+                    values: row.to_vec(),
+                }),
+                None if self.by_id.contains_key(&row_no) => changes.push(Change::Delete {
+                    object_id,
+                    row_no,
+                    change,
+                }),
+                None => {}
+            }
+        }
+        Ok(rows)
     }
 
     // Чтение и подготовка COMMIT используют одну и ту же основу. Снимаем

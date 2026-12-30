@@ -103,6 +103,35 @@ fn emit(out: &mut impl Write, buf: &mut [u8], lsn: u64, tx: u64, kind: u8) -> Re
         .map_err(|_| Error("JOURNAL_WRITE_FAILED"))
 }
 
+impl Group {
+    /// Проверяет размеры и счётчики без записи и вычисления CRC.
+    pub(crate) fn end(&self, start: Position) -> Result<Position, Error> {
+        self.measure(start, &mut Vec::with_capacity(COMMIT_LEN))
+    }
+
+    fn measure(&self, start: Position, buf: &mut Vec<u8>) -> Result<Position, Error> {
+        let schema_version = self.validate(start)?;
+        let seq = start.seq.checked_add(1).ok_or(OVERFLOW)?;
+        u64::try_from(self.changes.len()).map_err(|_| OVERFLOW)?;
+        let mut end = start.lsn;
+        for edit in &self.changes {
+            body(buf, edit)?;
+            if buf.len() > MAX_RECORD {
+                return Err(OVERFLOW);
+            }
+            end = end.checked_add(buf.len() as u64).ok_or(OVERFLOW)?;
+        }
+        end = end.checked_add(COMMIT_LEN as u64).ok_or(OVERFLOW)?;
+
+        Ok(Position {
+            lsn: end,
+            seq,
+            last_tx: self.last_tx,
+            schema_version,
+        })
+    }
+}
+
 /// До первого write_all проверяем всю группу, включая место под COMMIT.
 /// Синхронизация и публикация принадлежат вызывающему коду.
 pub(crate) fn encode_group(
@@ -110,20 +139,9 @@ pub(crate) fn encode_group(
     group: &Group,
     out: &mut impl Write,
 ) -> Result<Position, Error> {
-    let schema_version = group.validate(start)?;
-    let seq = start.seq.checked_add(1).ok_or(OVERFLOW)?;
-    let count = u64::try_from(group.changes.len()).map_err(|_| OVERFLOW)?;
     let mut buf = Vec::with_capacity(COMMIT_LEN);
-    let mut end = start.lsn;
-    for edit in &group.changes {
-        body(&mut buf, edit)?;
-        if buf.len() > MAX_RECORD {
-            return Err(OVERFLOW);
-        }
-        end = end.checked_add(buf.len() as u64).ok_or(OVERFLOW)?;
-    }
-    end = end.checked_add(COMMIT_LEN as u64).ok_or(OVERFLOW)?;
-
+    let end = group.measure(start, &mut buf)?;
+    let count = group.changes.len() as u64;
     let mut lsn = start.lsn;
     let mut crc = crc32fast::Hasher::new();
     for edit in &group.changes {
@@ -134,15 +152,10 @@ pub(crate) fn encode_group(
     }
     buf.clear();
     buf.resize(PREFIX, 0);
-    for n in [seq, start.lsn, count, group.last_tx, schema_version] {
+    for n in [end.seq, start.lsn, count, end.last_tx, end.schema_version] {
         buf.extend_from_slice(&n.to_le_bytes());
     }
     buf.extend_from_slice(&crc.finalize().to_le_bytes());
     emit(out, &mut buf, lsn, group.tx, COMMIT)?;
-    Ok(Position {
-        lsn: end,
-        seq,
-        last_tx: group.last_tx,
-        schema_version,
-    })
+    Ok(end)
 }
