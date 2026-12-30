@@ -259,3 +259,24 @@ fn sparse_numbers_and_identical_rows_without_a_key() {
     assert_eq!((stored.next, stored.committed.len()), (usize::MAX, 2));
     assert!(stored.committed.contains(usize::MAX - 1));
 }
+
+#[test]
+fn torn_object_may_match_a_larger_id_with_the_same_low_bytes() {
+    let mut replay = Replay::new(initial_catalog([1; 16]));
+    for id in (1..257).step_by(2) {
+        apply(&mut replay, id, || vec![create(id, "T")]).unwrap();
+        apply(&mut replay, id + 1, || vec![Drop { object_id: id }]).unwrap();
+    }
+    apply(&mut replay, 257, || vec![create(257, "T")]).unwrap();
+    let mut check = |bytes, ids| {
+        replay.validate(Check::ObjectPrefix {
+            bytes,
+            ids,
+            grant: false,
+        })
+    };
+    assert_eq!(check(&[1], 1..=257), Ok(None));
+    assert_eq!(check(&[1, 0], 1..=257), Err(INVALID));
+    assert_eq!(check(&[1, 1], 1..=257), Ok(None));
+    assert_eq!(check(&[1], 258..=513), Err(INVALID));
+}

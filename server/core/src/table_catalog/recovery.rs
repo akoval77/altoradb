@@ -112,6 +112,19 @@ impl Replay {
                 ddl::identifier(name).map_err(|_| INVALID)?;
                 return Ok(None);
             }
+            Check::ObjectPrefix { bytes, ids, grant } => {
+                // Удалённые номера попадают в диапазон версий. Проверяем
+                // все возможные старшие байты, не дополняя префикс нулями.
+                verify(
+                    self.objects
+                        .keys()
+                        .any(|id| ids.contains(id) && id.to_le_bytes().starts_with(bytes)),
+                )?;
+                if grant {
+                    verify(catalog.identities.has_grantee())?;
+                }
+                return Ok(None);
+            }
             Check::Object(id) => {
                 self.objects.get(&id).ok_or(INVALID)?;
                 return Ok(None);

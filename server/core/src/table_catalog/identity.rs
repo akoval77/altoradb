@@ -78,6 +78,11 @@ impl Identities {
         Ok(PrincipalId(self.principal(LOCAL_USER)?.0, id))
     }
 
+    // Владелец всегда существует и не получает явных прав.
+    pub(super) fn has_grantee(&self) -> bool {
+        self.principals.len() > 1
+    }
+
     pub(super) fn possible_principal(&self, bytes: &[u8], except: Option<PrincipalId>) -> bool {
         self.principals
             .values()

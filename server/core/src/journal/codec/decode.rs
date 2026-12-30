@@ -25,6 +25,11 @@ pub(crate) enum Check<'a> {
     Table(&'a str, &'a str),
     Column(&'a str),
     Object(u64),
+    ObjectPrefix {
+        bytes: &'a [u8],
+        ids: std::ops::RangeInclusive<u64>,
+        grant: bool,
+    },
     Delete(u64, usize),
 }
 
@@ -400,10 +405,33 @@ fn fits(bytes: &[u8], min: u64, max: u64) -> bool {
 }
 
 // Проверяет доступные номера до разбора оставшейся части оборванного тела.
-fn check_partial_ids(bytes: &[u8], order: &Order, kind: u8, version: u64) -> Result<(), Error> {
+fn check_partial_ids(
+    bytes: &[u8],
+    order: &Order,
+    kind: u8,
+    version: u64,
+    visit: &mut impl FnMut(Check<'_>) -> Result<Option<Arc<crate::Table>>, Error>,
+) -> Result<(), Error> {
     let (min, max) = order.objects(kind, version)?;
-    if !fits(&bytes[..bytes.len().min(8)], min, max) {
+    let id = &bytes[..bytes.len().min(8)];
+    if !fits(id, min, max) {
         return Err(INVALID);
+    }
+    match kind {
+        PRINCIPAL => {
+            visit(Check::PrincipalId(id))?;
+        }
+        SCHEMA => {
+            visit(Check::SchemaId(id))?;
+        }
+        DROP | TABLE_STATE | SET_PRIVILEGES if id.len() < 8 => {
+            visit(Check::ObjectPrefix {
+                bytes: id,
+                ids: min..=max,
+                grant: kind == SET_PRIVILEGES,
+            })?;
+        }
+        _ => {}
     }
     if let Order::NeedSchema { id, name } = order {
         if bytes.len() > 8 {
@@ -638,7 +666,14 @@ pub(crate) fn scan_checked(
             )) > available;
         let torn_table = if torn { table.as_deref() } else { None };
         let rec = match prefix(header, lsn, tx, &order, start.schema_version, torn_table) {
-            Err(TRUNCATED) => return Ok(Scan::Tail),
+            Err(TRUNCATED) => {
+                // Если код уже прочитан, даже пустой префикс номера должен
+                // допускать хотя бы одну живую таблицу.
+                if let Some(&kind @ (DROP | TABLE_STATE | SET_PRIVILEGES)) = header.get(24) {
+                    check_partial_ids(&[], &order, kind, start.schema_version, &mut visit)?;
+                }
+                return Ok(Scan::Tail);
+            }
             result => result?,
         };
         tx = Some(rec.tx);
@@ -693,17 +728,13 @@ pub(crate) fn scan_checked(
         }
 
         if size < rec.len {
-            check_partial_ids(body.data, &order, rec.kind, start.schema_version)?;
-            let id = &body.data[..body.data.len().min(8)];
-            match rec.kind {
-                PRINCIPAL => {
-                    visit(Check::PrincipalId(id))?;
-                }
-                SCHEMA => {
-                    visit(Check::SchemaId(id))?;
-                }
-                _ => {}
-            }
+            check_partial_ids(
+                body.data,
+                &order,
+                rec.kind,
+                start.schema_version,
+                &mut visit,
+            )?;
         }
         let edit = match body.change(
             rec.kind,

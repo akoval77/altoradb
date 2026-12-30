@@ -204,6 +204,87 @@ fn every_cut_before_commit_retains_only_preceding_groups() {
     }
 }
 
+#[test]
+fn torn_grant_must_reference_a_live_object_after_recreation() {
+    let dir = Dir::create();
+    let db = dir.open();
+    db.create_principal("beta").unwrap();
+    let mut owner = db.open_session().unwrap();
+    owner.execute_ddl(CREATE).unwrap();
+    owner.execute_ddl("drop table t").unwrap();
+    owner.execute_ddl(CREATE).unwrap();
+    let table = owner.table("t").unwrap();
+    assert_eq!(table.version, 3);
+    let start = dir.bytes().len();
+    owner.grant(&table, "beta", &GRANTS).unwrap();
+    drop((owner, db));
+    let wal = dir.bytes();
+    assert_eq!(wal[start + 24], 10);
+    for n in 1..=7 {
+        let mut cut = wal[..start + 32 + n].to_vec();
+        cut[start + 32] = 1;
+        dir.reject(&cut, start);
+    }
+    for n in 1..=8 {
+        let mut cut = wal[..start + 40 + n].to_vec();
+        cut[start + 40] = 1; // У владельца нет явных выдач.
+        dir.reject(&cut, start);
+    }
+}
+
+#[test]
+fn torn_object_fields_distinguish_live_definitions_from_dropped_ones() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut owner = db.open_session().unwrap();
+    owner.execute_ddl(CREATE).unwrap();
+    let only_owner = dir.bytes();
+    owner.execute_ddl("drop table t").unwrap();
+    db.create_principal("beta").unwrap();
+    let no_tables = dir.bytes();
+    owner.execute_ddl(CREATE).unwrap();
+    let grant = dir.bytes().len();
+    owner
+        .grant(&owner.table("t").unwrap(), "beta", &GRANTS)
+        .unwrap();
+    let state = dir.bytes().len();
+    owner
+        .execute_insert("insert into t values (42)", &[])
+        .unwrap();
+    let drop_table = dir.bytes().len();
+    owner.execute_ddl("drop table t").unwrap();
+    drop((owner, db));
+    let wal = dir.bytes();
+    for (start, kind) in [(grant, 10), (state, 3), (drop_table, 2)] {
+        assert_eq!(wal[start + 24], kind);
+        for len in 25..40 {
+            let mut cut = wal[..start + len].to_vec();
+            dir.write(&cut);
+            drop(dir.open());
+            assert_eq!(dir.bytes(), wal[..start]);
+            if len > 32 {
+                cut[start + 32] = 1;
+                dir.reject(&cut, start);
+            }
+        }
+        // После DROP нет живых объектов. Для GRANT недостаточно и
+        // единственного пользователя, которому принадлежит сама таблица.
+        for prefix in [&no_tables, &only_owner] {
+            if kind != 10 && prefix == &only_owner {
+                continue;
+            }
+            let mut cut = prefix.clone();
+            let at = prefix.len();
+            cut.extend_from_slice(&wal[start..start + 39]);
+            cut[at + 8..at + 16].copy_from_slice(&(at as u64).to_le_bytes());
+            cut[at + 32] = 1;
+            for len in [25, 32, 33, 39] {
+                dir.reject(&cut[..at + len], at);
+            }
+        }
+    }
+}
+
 fn repair(bytes: &mut [u8], at: usize) {
     let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
     let mut hash = crc32fast::Hasher::new();
