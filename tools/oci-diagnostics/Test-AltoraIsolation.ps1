@@ -1,5 +1,8 @@
 # Windows PowerShell x86. Suite uses synthetic loopback input for the refusal test only.
-param([switch]$Suite,[switch]$Lifecycle,[switch]$Sql)
+param([switch]$Suite,[switch]$Lifecycle,[switch]$Sql,[switch]$InspectBlocks)
+if ($InspectBlocks -and !$Sql) {throw 'Use -Lifecycle -Sql with -InspectBlocks.'}
+# @LOCAL_BLOCK_VIEW@
+$script:blockView=$null
 if ($Sql -and !$Lifecycle) {throw 'Use -Lifecycle -Sql for the local SQL check.'}
 if ($Suite -and $Lifecycle) {throw 'Select either Suite or Lifecycle.'}
 $ErrorActionPreference='Stop'
@@ -225,6 +228,7 @@ function Shortcut($label) {
     $identity
 }
 function Set-SessionMode($info,[bool]$enabled,[int]$port=0) {
+    [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_BLOCK_MAP')
     [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_TEST_PORT')
     if ($port) {
         if (!$enabled -or !$Sql -or $port -lt 1 -or $port -gt 65535) {throw 'invalid port'}
@@ -269,11 +273,14 @@ function Invoke-SelfTest {
 }
 # Share the build's allowlist with the SQL client trace. Never forward arbitrary log text.
 $exports='@EXPORTS@'.Split(' ')
-$callPattern='^CALL(?:_VERSION|_ERROR|_STOP|_NULL|_ZERO|_VOID|_NULL_REF)? ([A-Za-z0-9]+)(?: (?:mode|type|extra|record|bytes|custom|wide|attr|code|session|stmt|exec|rows|pos|dtype|kind|obj|func|reason|rc)=-?[0-9]{1,10})*$'
+$callPattern='^CALL(?:_VERSION|_ERROR|_STOP|_NULL|_ZERO|_VOID|_NULL_REF)? ([A-Za-z0-9]+)(?: (?:mode|type|extra|record|bytes|custom|wide|attr|code|session|stmt|exec|rows|pos|dtype|kind|obj|func|block|action|routine|binds|features|iters|offset|snap|reason|rc)=-?[0-9]{1,10})*$'
 $script:idleLine=$null
 $reasonNames='@SQL_REASONS@'.Split(' ')
 $kindNames='@SQL_KINDS@'.Split(' ')
 $objectNames='@SQL_OBJECTS@'.Split(' ')
+$blockNames='@SQL_BLOCKS@'.Split(' ')
+$actionNames='@SQL_ACTIONS@'.Split(' ')
+$routineNames='@SQL_ROUTINES@'.Split(' ')
 $functionNames='@SQL_FUNCTIONS@'.Split(' ')
 
 function Lookup-Label($labels,[int]$index) {
@@ -376,16 +383,26 @@ function Report-Session($proc,[switch]$Incomplete) {
         $sequence++
         if ($Sql) {Note "IDE step $sequence | log line=$line | $event"}
         else {Note "IDE step $sequence | $event"}
-        if ($Sql -and $name -cin 'OCIStmtPrepare','OCIDefineByPos') {
+        if ($Sql -and $name -cin 'OCIStmtPrepare','OCIDefineByPos','OCIStmtExecute') {
             $phaseName=if ($null -eq $script:idleLine) {'no-ready'}
                        elseif ($line -le $script:idleLine) {'before-ready'} else {'after-ready'}
             if ($name -ceq 'OCIStmtPrepare' -and
-                $event -cmatch ' kind=([0-9]{1,3}) obj=([0-9]{1,3}) func=([0-9]{1,3}) reason=([0-9]{1,3}) rc=-?[0-9]+$') {
+                $event -cmatch ' kind=([0-9]{1,3}) obj=([0-9]{1,3}) func=([0-9]{1,3})(?: block=[0-9]+ action=[0-9]+ routine=[0-9]+ binds=[0-9]+ features=[0-9]+)? reason=([0-9]{1,3}) rc=-?[0-9]+$') {
                 $kind=Lookup-Label $kindNames $Matches[1]
                 $objectName=Lookup-Label $objectNames $Matches[2]
                 $functionName=Lookup-Label $functionNames $Matches[3]
                 $resultName=Lookup-Label $reasonNames $Matches[4]
                 $sqlCounts["$phaseName $kind $objectName $functionName $resultName"]++
+                if ($kind -ceq 'PLSQL' -and
+                    $event -cmatch ' stmt=([0-9]+) .* block=([0-9]{1,3}) action=([0-9]{1,3}) routine=([0-9]{1,3}) binds=([0-3]) features=([0-9]{1,4}) ') {
+                    $number=$Matches[1]
+                    $block=Lookup-Label $blockNames $Matches[2]
+                    $action=Lookup-Label $actionNames $Matches[3]
+                    $routine=Lookup-Label $routineNames $Matches[4]
+                    $binds=$Matches[5]
+                    $features=$Matches[6]
+                    Note "IDE block | stmt=$number $phaseName $block $action $routine binds=$binds features=$features $resultName"
+                }
             }
         }
         if (!$seen -and $event -cmatch $beginPattern) {$seen=$true; continue}
@@ -398,7 +415,7 @@ function Report-Session($proc,[switch]$Incomplete) {
             $failures++
             if ($failures -eq 1) {Note "IDE first unsupported or failed | $name"}
             Note "IDE failure at step $sequence | $name"
-            if ($Sql -and $name -cin 'OCIStmtPrepare','OCIDefineByPos' -and
+            if ($Sql -and $name -cin 'OCIStmtPrepare','OCIDefineByPos','OCIStmtExecute' -and
                 $event -cmatch ' reason=([0-9]{1,3}) rc=-[0-9]+$') {
                 $id=[int]$Matches[1]
                 $label=if ($id -gt 0 -and $id -lt $reasonNames.Count) {$reasonNames[$id]} else {'UNKNOWN'}
@@ -477,6 +494,7 @@ function Start-Probe([int]$port=0) {
     }
     $info.EnvironmentVariables['ALTORA_OCI_PROBE_DIR']=$logDir
     Set-SessionMode $info $Lifecycle.IsPresent $port
+    if ($InspectBlocks) {$info.EnvironmentVariables['ALTORA_OCI_BLOCK_MAP']=$script:blockView.Name}
     [Diagnostics.Process]::Start($info)
 }
 function Observe-Probe($proc) {
@@ -485,7 +503,7 @@ function Observe-Probe($proc) {
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 60) {
         if ((Test-Path -LiteralPath $log) -and ((Read-LiveLog $log) -cmatch '^ATTACH main\r?\n')) {
             if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
-            Note 'PROBE exact 0.12.0 DLL loaded | process marker verified'
+            Note 'PROBE exact 0.13.0 DLL loaded | process marker verified'
             return
         }
         Start-Sleep -Milliseconds 250
@@ -715,7 +733,14 @@ function Invoke-Case($scenario) {
             if ($server.HasExited) {throw 'server exit'}
         }
         $script:phase="probe $scenario"
+        if ($InspectBlocks) {
+            $script:phase='local block viewer'
+            $script:blockView=New-BlockView
+            Write-Host 'Note the stmt numbers from this run. After the final Oracle check select them locally. Do not send SQL.'
+            $script:phase="probe $scenario"
+        }
         $test=Start-Probe $port
+        if ($InspectBlocks) {Set-BlockViewProcess $script:blockView $test.Id}
         Observe-Probe $test
         Assert-OnlyIDE $test
         if ($scenario -eq 'INTERRUPT') {Interrupt-Probe $test}
@@ -774,6 +799,10 @@ function Invoke-Case($scenario) {
     if ((Check-Ordinary "AFTER $scenario") -cne $oracle) {throw 'client changed'}
     Note "PASS $scenario | same Oracle path and SHA256"
     if ($traceFailure) { $script:phase="IDE session trace"; throw $traceFailure }
+    if ($InspectBlocks) {
+        $script:phase='local block viewer'
+        Show-BlockView $script:blockView $test.Id
+    }
 }
 function Invoke-Suite {
     $script:phase='automation initialization'
@@ -791,10 +820,10 @@ function Invoke-Suite {
 $phase='preflight'
 $success=$false
 try {
-    if ($Sql) {Note 'ALT-6 | 0.12.0 | local SQL check'}
-    elseif ($Lifecycle) {Note 'ALT-11 | 0.12.0 | local synthetic session'}
-    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.12.0 | synthetic refusal only'}
-    else {Note 'ALT-10 control 3 | 0.12.0 | no login'}
+    if ($Sql) {Note 'ALT-6 | 0.13.0 | local SQL check'}
+    elseif ($Lifecycle) {Note 'ALT-11 | 0.13.0 | local synthetic session'}
+    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.13.0 | synthetic refusal only'}
+    else {Note 'ALT-10 control 3 | 0.13.0 | no login'}
     Write-Host ("Report: "+[IO.Path]::GetFileName($report))
     $phase='preflight paths and session'
     $session=(Get-Process -Id $PID).SessionId
@@ -884,7 +913,7 @@ try {
         'IDE_RUNNING'='PL/SQL Developer is still running in this session. Save and close it first.'
         'override'='Check params.ini for startup overrides.'
         'link'='A settings location is a link or reparse point.'
-        'source'='Expected the packaged 0.12.0 DLL beside this launcher.'
+        'source'='Expected the packaged 0.13.0 DLL beside this launcher.'
         'server startup'='The private local server did not return a valid READY port.'
         'server exit'='The private local server stopped unexpectedly.'
         'sql check'='The SQL x86 client did not complete its check.'
@@ -913,6 +942,7 @@ try {
     Note $hint
     if ($Suite -or $Lifecycle) {Write-Host 'Close any remaining IDE manually without logging in. Do not change preferences.'}
 } finally {
+    if ($script:blockView) {Close-BlockView $script:blockView}
     if ($Lifecycle) {Note 'End of session check'} elseif ($Suite) {Note 'End of suite'} else {Note 'End of control'}
 }
 if (!$success) {exit 1}

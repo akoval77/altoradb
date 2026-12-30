@@ -72,15 +72,15 @@ def probe_peer(invoke):
 
 
 def check_diagnostics(trace, case):
-    calls = re.findall(r'^CALL (?:OCIStmtPrepare|OCIDefineByPos) .*$', trace, re.M)
+    calls = re.findall(r'^CALL (?:OCIStmtPrepare|OCIDefineByPos|OCIStmtExecute) .*$', trace, re.M)
     if case == 'local':
         assert calls == [f'CALL {fn} session=0 stmt=1 exec=0 rows=0 rc=-1'
-                         for fn in ('OCIStmtPrepare', 'OCIDefineByPos')]
+                         for fn in ('OCIStmtPrepare', 'OCIDefineByPos', 'OCIStmtExecute')]
         return
 
-    def prepare(i, kind, obj, func, reason):
+    def prepare(i, kind, obj, func, reason, shape=''):
         return (f'CALL OCIStmtPrepare session=1 stmt={i} exec=0 rows=0 kind={kind} obj={obj} '
-                f'func={func} reason={reason} rc={-int(bool(reason))}')
+                f'func={func} {shape}reason={reason} rc={-int(bool(reason))}')
 
     if case == 'peer':
         expected = [prepare(i, 1, 1, 0, reason) for i, reason in enumerate([20, 20, 17, 16], 1)]
@@ -94,10 +94,18 @@ def check_diagnostics(trace, case):
         ]:
             expected.append(f'CALL OCIDefineByPos session=1 stmt=5 exec=0 rows=0 pos={pos} '
                             f'dtype={dtype} bytes={size} mode={mode} reason={reason} rc={rc}')
+        for execution, iters, offset, mode, snap in [
+            (1, 7, 19, 4294967295, 3), (2, 0, 0, 0, 1), (3, 0, 0, 0, 2),
+        ]:
+            expected.append(f'CALL OCIStmtExecute session=1 stmt=5 exec={execution} rows=0 '
+                            f'iters={iters} offset={offset} mode={mode} snap={snap} code=3 reason=3 rc=-1')
         expected.extend([
-            prepare(6, 1, 1, 1, 21), prepare(7, 2, 0, 0, 21), prepare(8, 3, 0, 2, 21),
+            'CALL OCIStmtExecute session=1 stmt=5 exec=4 rows=0 rc=0',
+            prepare(6, 1, 1, 1, 21), prepare(7, 2, 0, 0, 21),
+            prepare(8, 3, 0, 2, 21, 'block=1 action=3 routine=0 binds=1 features=76 '),
             prepare(9, 1, 5, 0, 21), prepare(10, 1, 3, 0, 21), prepare(11, 1, 4, 3, 23),
             prepare(12, 0, 0, 0, 3), prepare(13, 0, 0, 0, 3),
+            prepare(14, 3, 0, 15, 21, 'block=2 action=5 routine=3 binds=2 features=80 '),
         ])
     assert calls == expected, 'unsafe or incomplete diagnostics'
 
@@ -115,6 +123,9 @@ def run():
         subprocess.run([CC, *FLAGS, SRC / 'sql-shape.c', SRC / 'sql-shape-test.c', '-o',
                         work / 'sql-shape-test.exe'], check=True)
         subprocess.run(['wine', work / 'sql-shape-test.exe'], check=True, cwd=work, timeout=30)
+        subprocess.run([CC, *FLAGS, SRC / 'local-blocks-test.c', '-o',
+                        work / 'local-blocks-test.exe'], check=True)
+        subprocess.run(['wine', work / 'local-blocks-test.exe'], check=True, cwd=work, timeout=30)
         path = subprocess.check_output(['winepath', '-w', tmp], text=True).strip()
 
         def invoke(port, *args, test='sql-check'):
@@ -126,10 +137,19 @@ def run():
             log, = work.glob('p0-*.log')
             trace = log.read_text(encoding='ascii')
             log.unlink()
-            assert not any(s in trace.lower() for s in ['private_fixture', 'select ', 'delta',
-                                                        '127.0.0.1', 'altora_p0', '8359291'])
+            assert not any(s in trace.lower() for s in [
+                'private_fixture', 'select ', 'delta', '127.0.0.1', 'altora_p0', '8359291',
+                ':user', 'sys_context', 'dbms_output', 'get_line',
+            ])
             if test == 'sql-diagnostics':
                 check_diagnostics(trace, args[0])
+            if test == 'sql-marker':
+                # Server execution failures retain their reason in both narrow and wide sessions.
+                assert re.findall(r'^CALL OCIStmtExecute .* rc=-1$', trace, re.M) == [
+                    f'CALL OCIStmtExecute session={session} stmt={stmt} exec=1 rows=0 '
+                    'iters=0 offset=0 mode=0 snap=0 code=7 reason=33 rc=-1'
+                    for session, stmt in [(1, 7), (2, 14)]
+                ]
             if test == 'sql-boundary':
                 # UTF-16LE after login. Odd lengths, invalid handles and modes are unclassified.
                 shapes = re.findall(r'^CALL OCIStmtPrepare .* kind=(\d+) obj=(\d+) func=(\d+)', trace, re.M)

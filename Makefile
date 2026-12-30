@@ -24,11 +24,12 @@ package: check
 
 .PHONY: check-oci
 check-oci:
+	pwsh -NoProfile -File tools/oci-diagnostics/test-local-blocks.ps1
 	pwsh -NoProfile -File tools/oci-diagnostics/test-profiles.ps1
 	python3 -B tools/oci-diagnostics/build.py
 	pwsh -NoProfile -File tools/oci-diagnostics/test-isolation.ps1
 	xvfb-run -a python3 -B tools/oci-diagnostics/test.py
-	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -Release "$(CURDIR)/dist/altoradb-oci-p1-0.12.0-windows-x86"
+	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -Release "$(CURDIR)/dist/altoradb-oci-p1-0.13.0-windows-x86"
 
 .PHONY: check-sql
 check-sql:

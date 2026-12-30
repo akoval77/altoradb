@@ -1,6 +1,6 @@
 use altora_core::{prepare, ColumnType, Value};
 
-const BANNER: &str = "AltoraDB Database 0.12.0";
+const BANNER: &str = "AltoraDB Database 0.13.0";
 const USER: &str = "ALTORA";
 
 #[test]

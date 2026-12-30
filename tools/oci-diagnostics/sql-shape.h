@@ -1,6 +1,7 @@
 #ifndef ALTORA_SQL_SHAPE_H
 #define ALTORA_SQL_SHAPE_H
 #include <stddef.h>
+#include <stdint.h>
 
 // Append-only trace codes. build.py derives the report's fixed labels here.
 typedef enum {
@@ -21,10 +22,40 @@ typedef enum {
     SF_DBMS_OUTPUT=15, SF_TO_CHAR=16, SF_COUNT=17
 } SqlFunction;
 
+typedef enum {
+    SBL_NONE=0, SBL_BEGIN=1, SBL_DECLARE=2
+} SqlBlock;
+typedef enum {
+    SA_NONE=0, SA_UNKNOWN=1, SA_NULL=2, SA_BIND_ASSIGN=3, SA_LOCAL_ASSIGN=4,
+    SA_CALL=5, SA_SELECT_INTO=6, SA_CONTROL=7, SA_OTHER=8
+} SqlAction;
+typedef enum {
+    SR_NONE=0, SR_DBMS_OUTPUT_ENABLE=1, SR_DBMS_OUTPUT_DISABLE=2,
+    SR_DBMS_OUTPUT_GET_LINE=3, SR_DBMS_OUTPUT_GET_LINES=4,
+    SR_DBMS_APPLICATION_INFO_SET_MODULE=5, SR_DBMS_APPLICATION_INFO_SET_ACTION=6,
+    SR_DBMS_APPLICATION_INFO_SET_CLIENT_INFO=7, SR_DBMS_SESSION_SET_IDENTIFIER=8,
+    SR_DBMS_SESSION_CLEAR_IDENTIFIER=9, SR_DBMS_UTILITY_NAME_RESOLVE=10,
+    SR_DBMS_SQL_PARSE=11, SR_DBMS_TRANSACTION_LOCAL_TRANSACTION_ID=12
+} SqlRoutine;
+
+// Packed into features to fit the bounded trace record.
+typedef enum {
+    RHS_NONE=0, RHS_UNKNOWN=1, RHS_BIND=2, RHS_CONSTANT=3,
+    RHS_BUILTIN=4, RHS_CALL=5, RHS_OTHER=6
+} SqlRhs;
+typedef enum {
+    SQ_NONE=0, SQ_SIMPLE=1, SQ_QUALIFIED=2, SQ_SYS=3
+} SqlQualification;
+enum {
+    SQL_QUAL_SHIFT=3, SQL_ARGS_SHIFT=5, SQL_NAMED=128,
+    SQL_HANDLER=256, SQL_MULTIPLE=512
+};
+
 typedef struct {
     SqlKind kind;
     SqlObject obj;
     SqlFunction func;
+    uint32_t block, action, routine, binds, features;
 } SqlShape;
 
 // Only the validated local UTF-8 copy, with its exact length in bytes.
