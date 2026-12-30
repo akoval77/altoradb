@@ -46,7 +46,7 @@ fn decode(bytes: &[u8; SIZE]) -> Result<[u8; 16], Error> {
 // Дескриптор закрывает сама ОС, в том числе при аварийном выходе процесса.
 pub(super) struct Storage {
     pub(super) id: [u8; 16],
-    _header: Option<File>,
+    _header: Option<LockedHeader>,
 }
 
 impl Storage {
@@ -66,8 +66,9 @@ impl Storage {
 
         // До публикации заголовка другой процесс не может его открыть.
         let pending = dir.join("altora.tmp");
-        let mut file = File::create_new(&pending).map_err(|_| IO)?;
-        lock(&file)?;
+        let file = File::create_new(&pending).map_err(|_| IO)?;
+        let header = lock(file)?;
+        let mut file = &header.0;
         file.write_all(&encode(id)).map_err(|_| IO)?;
         file.sync_all().map_err(|_| IO)?;
         fs::rename(pending, dir.join(HEADER)).map_err(|_| IO)?;
@@ -85,12 +86,12 @@ impl Storage {
         }
         Ok(Self {
             id,
-            _header: Some(file),
+            _header: Some(header),
         })
     }
 
     pub(super) fn open(dir: &Path) -> Result<Self, Error> {
-        let mut file = File::options()
+        let file = File::options()
             .read(true)
             .write(true)
             .open(dir.join(HEADER))
@@ -98,7 +99,8 @@ impl Storage {
                 ErrorKind::NotFound => Error("DATABASE_NOT_FOUND"),
                 _ => IO,
             })?;
-        lock(&file)?;
+        let header = lock(file)?;
+        let mut file = &header.0;
         let metadata = file.metadata().map_err(|_| IO)?;
         if !metadata.is_file() || metadata.len() != SIZE as u64 {
             return Err(INVALID);
@@ -107,17 +109,50 @@ impl Storage {
         file.read_exact(&mut bytes).map_err(|_| IO)?;
         Ok(Self {
             id: decode(&bytes)?,
-            _header: Some(file),
+            _header: Some(header),
         })
     }
 }
 
-fn lock(file: &File) -> Result<(), Error> {
+struct LockedHeader(File);
+
+impl Drop for LockedHeader {
+    fn drop(&mut self) {
+        // На Unix копия дескриптора у другого процесса между fork и exec
+        // продлевает flock после close. Явно снимаем его и при ошибке чтения.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+fn lock(file: File) -> Result<LockedHeader, Error> {
     file.try_lock_exclusive().map_err(|err| {
         if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
             Error("DATABASE_BUSY")
         } else {
             IO
         }
-    })
+    })?;
+    Ok(LockedHeader(file))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_descriptor_does_not_extend_database_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("altora-lock-{:016x}", getrandom::u64().unwrap()));
+        let storage = Storage::create(&dir).unwrap();
+        // try_clone разделяет открытое описание файла точно так же, как fork.
+        let duplicate = storage._header.as_ref().unwrap().0.try_clone().unwrap();
+        assert_eq!(Storage::open(&dir).err().unwrap().code(), "DATABASE_BUSY");
+        drop(storage);
+        let reopened = Storage::open(&dir).unwrap();
+        drop(duplicate);
+        assert_eq!(Storage::open(&dir).err().unwrap().code(), "DATABASE_BUSY");
+        drop(reopened);
+        fs::remove_file(dir.join(HEADER)).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }
