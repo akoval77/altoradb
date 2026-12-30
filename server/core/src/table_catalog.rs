@@ -55,7 +55,6 @@ struct Catalog {
     last_tx: u64,
 }
 
-#[derive(Default)]
 struct Stored {
     // Выданные RowId нельзя повторять даже после отката транзакции.
     next: usize,
@@ -100,7 +99,11 @@ impl Table {
 
 impl Catalog {
     fn install_table(&mut self, name: Name, table: Arc<Table>) {
-        self.rows.insert(table.id, Stored::default());
+        let stored = Stored {
+            next: 0,
+            committed: Rows::new(&table),
+        };
+        self.rows.insert(table.id, stored);
         self.tables.insert(name, table);
     }
 

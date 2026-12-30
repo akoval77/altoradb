@@ -1,4 +1,4 @@
-//! Строки и индекс первичного ключа живут в каталоге до DROP.
+//! Строки и индексы живут в каталоге до DROP.
 //! Снимок удерживает версии строк без блокировки и ссылки на каталог.
 use crate::{
     execution::BATCH,
@@ -10,6 +10,9 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+mod secondary;
+use secondary::Secondary;
 
 /// Идентификатор строки включает ID конкретного определения таблицы.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -51,6 +54,29 @@ impl AsRef<[Value]> for PinnedRow {
 }
 
 impl RowSnapshot {
+    // В Rows живут только актуальные версии. Метки удаления остаются в Delta.
+    fn pin<'a>(
+        table: TableId,
+        view: ReadView,
+        versions: impl Iterator<Item = Result<(&'a usize, &'a Version), Error>>,
+        execution: &Execution<'_>,
+    ) -> Result<Self, Error> {
+        let mut rows = Vec::with_capacity(versions.size_hint().0);
+        for (offset, entry) in versions.enumerate() {
+            let (&id, version) = entry?;
+            if offset > 0 && offset % BATCH == 0 {
+                execution.check_flag(Checkpoint::Pin)?;
+            }
+            view.check(version.stamp)?;
+            rows.push(PinnedRow {
+                id: RowId(table, id),
+                stamp: version.stamp,
+                values: Arc::clone(version.value.as_ref().ok_or(UNAVAILABLE)?),
+            });
+        }
+        Ok(Self { view, rows })
+    }
+
     /// Каждое сканирование начинает обход снимка заново.
     pub fn scan(&self) -> impl ExactSizeIterator<Item = &[Value]> + '_ {
         self.rows.iter().map(AsRef::as_ref)
@@ -106,21 +132,7 @@ impl Session {
         execution: &Execution<'_>,
     ) -> Result<RowSnapshot, Error> {
         self.tables().read_rows(self, table, |current, rows, view| {
-            let mut pinned = Vec::with_capacity(rows.len());
-            for (offset, (&id, version)) in rows.by_id.iter().enumerate() {
-                if offset > 0 && offset % BATCH == 0 {
-                    execution.check_flag(Checkpoint::Pin)?;
-                }
-                view.check(version.stamp)?;
-                if let Some(values) = &version.value {
-                    pinned.push(PinnedRow {
-                        id: RowId(current.id, id),
-                        stamp: version.stamp,
-                        values: Arc::clone(values),
-                    });
-                }
-            }
-            Ok(RowSnapshot { view, rows: pinned })
+            RowSnapshot::pin(current.id, view, rows.by_id.iter().map(Ok), execution)
         })
     }
 }
@@ -143,6 +155,7 @@ struct Version {
 pub(super) struct Rows {
     by_id: BTreeMap<usize, Version>,
     keys: BTreeMap<Value, RowId>,
+    secondary: Option<Secondary>,
 }
 
 pub(super) struct PreparedInsert {
@@ -205,6 +218,13 @@ impl Delta {
 }
 
 impl Rows {
+    pub(super) fn new(table: &Table) -> Self {
+        Self {
+            secondary: Secondary::new(table),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         self.by_id.len()
     }
@@ -348,6 +368,9 @@ impl Rows {
         if let Some(key) = insert.key {
             self.keys.insert(key, insert.id);
         }
+        if let (Some(index), Some(row)) = (&mut self.secondary, &insert.version.value) {
+            index.insert(row, insert.id.1);
+        }
         self.by_id.insert(insert.id.1, insert.version);
     }
 
@@ -408,21 +431,27 @@ impl Rows {
     }
 
     fn remove(&mut self, key: Option<usize>, id: usize) {
-        let prior = self.by_id.remove(&id);
-        if let (Some(k), Some(row)) = (key, prior.and_then(|v| v.value)) {
-            self.keys.remove(&row[k]);
+        if let Some(row) = self.by_id.remove(&id).and_then(|v| v.value) {
+            if let Some(k) = key {
+                self.keys.remove(&row[k]);
+            }
+            if let Some(index) = &mut self.secondary {
+                index.remove(&row, id);
+            }
         }
     }
 
     fn put(&mut self, key: Option<usize>, id: RowId, version: Version) -> Result<(), Error> {
         if let Some(row) = &version.value {
-            if let Some(k) = key {
-                if self.keys.contains_key(&row[k]) {
-                    return Err(Error("DUPLICATE_KEY"));
-                }
-                self.keys.insert(row[k].clone(), id);
+            let key = key.map(|k| &row[k]);
+            if key.is_some_and(|k| self.keys.contains_key(k)) {
+                return Err(Error("DUPLICATE_KEY"));
             }
-            self.by_id.insert(id.1, version);
+            self.install_insert(PreparedInsert {
+                id,
+                key: key.cloned(),
+                version,
+            });
         }
         Ok(())
     }
