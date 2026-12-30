@@ -138,6 +138,25 @@ fn extended(p: &mut Parser<'_>) -> Result<bool, Error> {
 
 impl Parser<'_> {
     fn constant(&mut self) -> Result<Option<Item>, Error> {
+        if self.at(Word("TO_DATE")) {
+            let cursor = (self.current, self.start, self.rest);
+            self.advance()?;
+            if self.consume(Symbol(b'('))? {
+                let Token::Text(value) = self.current else {
+                    return Err(super::SYNTAX);
+                };
+                self.advance()?;
+                self.expect(Symbol(b','))?;
+                let Token::Text(mask) = self.current else {
+                    return Err(super::SYNTAX);
+                };
+                self.advance()?;
+                self.expect(Symbol(b')'))?;
+                return Ok(Some(Item::Date(Some(crate::Date::parse(value, mask)?))));
+            }
+            (self.current, self.start, self.rest) = cursor;
+            return Ok(None);
+        }
         if !self.at(Word("CAST")) {
             return Ok(None);
         }
@@ -147,6 +166,16 @@ impl Parser<'_> {
             && (self.at(Word("NULL"))
                 || matches!(self.current, Token::Number(_) | Symbol(b'-' | b'+')))
         {
+            if self.at(Word("NULL")) {
+                let null = (self.current, self.start, self.rest);
+                self.advance()?;
+                self.expect(Word("AS"))?;
+                if self.consume(Word("DATE"))? {
+                    self.expect(Symbol(b')'))?;
+                    return Ok(Some(Item::Date(None)));
+                }
+                (self.current, self.start, self.rest) = null;
+            }
             return self.decimal().map(Some);
         }
         (self.current, self.start, self.rest) = cursor;

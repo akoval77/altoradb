@@ -4,6 +4,7 @@ use crate::{builtin::Inputs, ColumnType, Error, Projection};
 
 pub(crate) enum Item {
     Legacy(Projection),
+    Date(Option<crate::Date>),
     Decimal {
         precision: u8,
         scale: u8,
@@ -15,6 +16,14 @@ impl Item {
     fn descriptor(&self) -> Descriptor {
         match self {
             Self::Legacy(p) => p.column_type().into(),
+            Self::Date(value) => Descriptor {
+                data_type: ResultType::Date,
+                nullability: if value.is_some() {
+                    Nullability::NotNull
+                } else {
+                    Nullability::Nullable
+                },
+            },
             Self::Decimal {
                 precision,
                 scale,
@@ -91,6 +100,7 @@ impl Dual {
         let mut row = Vec::with_capacity(self.items.len());
         for item in &self.items {
             row.push(match item {
+                Item::Date(value) => value.map_or(ResultValue::Null, ResultValue::Date),
                 Item::Legacy(p) => inputs.project(p, 0, &mut stack, &mut remaining)?.into(),
                 Item::Decimal { value, .. } => {
                     value.map_or(ResultValue::Null, ResultValue::Decimal)
