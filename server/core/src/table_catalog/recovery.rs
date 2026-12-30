@@ -34,6 +34,15 @@ impl Replay {
 
     // Кодек на каждом проходе уже проверил структуру, границы и порядок
     // секций и строк. Здесь сверяем каждую запись с состоянием базы.
+    pub(crate) fn validate(&mut self, change: Change) -> Result<Option<Arc<Table>>, Error> {
+        let table = match &change {
+            Change::TableState { object_id, .. } => self.objects.get(object_id).cloned(),
+            _ => None,
+        };
+        self.visit(Pass::Validate, change)?;
+        Ok(table)
+    }
+
     pub(crate) fn visit(&mut self, pass: Pass, change: Change) -> Result<(), Error> {
         let catalog = self.tables.0.get_mut().map_err(|_| UNAVAILABLE)?;
         match change {

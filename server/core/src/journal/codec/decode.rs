@@ -1,5 +1,5 @@
 use super::*;
-use std::io::Read;
+use std::{io::Read, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scan {
@@ -69,8 +69,17 @@ impl<'a> Reader<'a> {
             return Err(INVALID);
         }
         if n > self.data.len() {
-            if std::str::from_utf8(self.data).is_err_and(|e| e.error_len().is_some()) {
-                return Err(INVALID);
+            if let Err(e) = std::str::from_utf8(self.data) {
+                let start = e.valid_up_to();
+                let width = match self.data[start] {
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => return Err(INVALID),
+                };
+                if e.error_len().is_some() || start + width > n {
+                    return Err(INVALID);
+                }
             }
             return Err(TRUNCATED);
         }
@@ -79,8 +88,18 @@ impl<'a> Reader<'a> {
             .to_owned())
     }
 
-    fn name(&mut self) -> Result<String, Error> {
+    // Проверяем не только длину текущего поля. Даже при обрыве
+    // оставшиеся обязательные поля должны помещаться в это тело.
+    fn reserve_suffix(&self, n: usize, (min, max): (usize, usize)) -> Result<(), Error> {
+        if !(n + min..=n + max).contains(&self.left) {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
+    fn name(&mut self, suffix: (usize, usize)) -> Result<String, Error> {
         let n = usize::from(self.byte()?);
+        self.reserve_suffix(n, suffix)?;
         let available = &self.data[..n.min(self.data.len())];
         if !available.is_empty()
             && !valid_name(std::str::from_utf8(available).map_err(|_| INVALID)?)
@@ -90,8 +109,8 @@ impl<'a> Reader<'a> {
         self.text(n, MAX_NAME)
     }
 
-    fn column(&mut self) -> Result<TableColumn, Error> {
-        let name = self.name()?;
+    fn column(&mut self, more: usize) -> Result<TableColumn, Error> {
+        let name = self.name((4 + more * 6, 4 + more * (5 + MAX_NAME)))?;
         let tag = self.byte()?;
         if !matches!(tag, 1 | 2) {
             return Err(INVALID);
@@ -118,20 +137,83 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn value(&mut self) -> Result<Value, Error> {
-        match self.byte()? {
-            0 => Ok(Value::Null),
-            1 => Ok(Value::Number(i64::from_le_bytes(self.fixed()?))),
+    fn value(
+        &mut self,
+        column: Option<&TableColumn>,
+        suffix: (usize, usize),
+    ) -> Result<Value, Error> {
+        let tag = self.byte()?;
+        match tag {
+            0 if column.is_none_or(|c| c.nullable) => {
+                self.reserve_suffix(0, suffix)?;
+                Ok(Value::Null)
+            }
+            1 if column.is_none_or(|c| c.column_type == ColumnType::Number) => {
+                self.reserve_suffix(8, suffix)?;
+                Ok(Value::Number(i64::from_le_bytes(self.fixed()?)))
+            }
             2 => {
-                let max = self.left.saturating_sub(4).min(MAX_TEXT);
-                if self.data.len() < 4 && !fits(self.data, 1, max as u64) {
+                let width = match column.map(|c| c.column_type) {
+                    Some(ColumnType::Number) => return Err(INVALID),
+                    Some(ColumnType::Varchar2(width)) => width,
+                    None => MAX_TEXT,
+                };
+                let max = self.left.saturating_sub(4 + suffix.0).min(width);
+                let min = self.left.saturating_sub(4 + suffix.1).max(1);
+                if min > max || (self.data.len() < 4 && !fits(self.data, min as u64, max as u64)) {
                     return Err(INVALID);
                 }
                 let n = usize::try_from(self.u32()?).map_err(|_| OVERFLOW)?;
-                Ok(Value::Text(self.text(n, MAX_TEXT)?))
+                self.reserve_suffix(n, suffix)?;
+                Ok(Value::Text(self.text(n, width)?))
             }
             _ => Err(INVALID),
         }
+    }
+
+    fn values(&mut self, columns: Option<&[TableColumn]>) -> Result<Vec<Value>, Error> {
+        let bounds = |i: usize| match columns.map(|c| &c[i]) {
+            Some(c) => {
+                let (min, max) = match c.column_type {
+                    ColumnType::Number => (9, 9),
+                    ColumnType::Varchar2(width) => (6, 5 + width),
+                };
+                (if c.nullable { 1 } else { min }, max)
+            }
+            None => (1, 5 + MAX_TEXT),
+        };
+        if let Some(cols) = columns {
+            if self
+                .data
+                .first()
+                .is_some_and(|n| usize::from(*n) != cols.len())
+            {
+                return Err(INVALID);
+            }
+            // Учитываем размер счётчика, даже если обрыв произошёл перед ним.
+            let mut size = (1, 1);
+            for i in 0..cols.len() {
+                let (min, max) = bounds(i);
+                size.0 += min;
+                size.1 += max;
+            }
+            self.reserve_suffix(0, size)?;
+        }
+        let count = self.count(1, 5 + MAX_TEXT)?;
+        let mut after = (0, 0);
+        for i in 0..count {
+            let (min, max) = bounds(i);
+            after.0 += min;
+            after.1 += max;
+        }
+        let mut values = Vec::with_capacity(count);
+        for i in 0..count {
+            let (min, max) = bounds(i);
+            after.0 -= min;
+            after.1 -= max;
+            values.push(self.value(columns.map(|c| &c[i]), after)?);
+        }
+        Ok(values)
     }
 
     fn commit(
@@ -160,16 +242,20 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn change(mut self, kind: u8) -> Result<Change, Error> {
+    fn change(mut self, kind: u8, columns: Option<&[TableColumn]>) -> Result<Change, Error> {
         let object_id = self.u64()?;
         let edit = match kind {
             CREATE => Change::Create {
                 object_id,
-                schema: self.name()?,
-                table: self.name()?,
-                columns: (0..self.count(6, 5 + MAX_NAME)?)
-                    .map(|_| self.column())
-                    .collect::<Result<_, _>>()?,
+                schema: self.name((2 + 1 + 6, 1 + MAX_NAME + 1 + MAX_COLUMNS * (5 + MAX_NAME)))?,
+                table: self.name((1 + 6, 1 + MAX_COLUMNS * (5 + MAX_NAME)))?,
+                columns: {
+                    let n = self.count(6, 5 + MAX_NAME)?;
+                    (0..n)
+                        .rev()
+                        .map(|more| self.column(more))
+                        .collect::<Result<_, _>>()?
+                },
             },
             DROP => Change::Drop { object_id },
             TABLE_STATE => Change::TableState {
@@ -180,9 +266,7 @@ impl<'a> Reader<'a> {
                 object_id,
                 row_no: self.row_no()?,
                 change: self.u64()?,
-                values: (0..self.count(1, 5 + MAX_TEXT)?)
-                    .map(|_| self.value())
-                    .collect::<Result<_, _>>()?,
+                values: self.values(columns)?,
             },
             DELETE => Change::Delete {
                 object_id,
@@ -322,6 +406,18 @@ pub(crate) fn scan(
     limit: u64,
     mut visit: impl FnMut(Change) -> Result<(), Error>,
 ) -> Result<Scan, Error> {
+    scan_checked(reader, start, limit, |edit| visit(edit).map(|()| None))
+}
+
+// При восстановлении TABLE_STATE задаёт схему для проверки даже
+// неполного PUT. У автономной проверки кодека нет каталога.
+pub(crate) fn scan_checked(
+    reader: &mut impl Read,
+    start: Position,
+    limit: u64,
+    mut visit: impl FnMut(Change) -> Result<Option<Arc<crate::Table>>, Error>,
+) -> Result<Scan, Error> {
+    let mut table: Option<Arc<crate::Table>> = None;
     if start.lsn < HEADER_LEN as u64 || start.lsn > limit {
         return Err(INVALID);
     }
@@ -398,14 +494,17 @@ pub(crate) fn scan(
         if size < rec.len {
             check_partial_ids(body.data, &order, rec.kind, start.schema_version)?;
         }
-        let edit = match body.change(rec.kind) {
+        let edit = match body.change(rec.kind, table.as_ref().map(|t| t.columns.as_slice())) {
             Err(TRUNCATED) => return Ok(Scan::Tail),
             result => result?,
         };
         order.push(start.schema_version, &edit)?;
         count = count.checked_add(1).ok_or(OVERFLOW)?;
         crc.update(&bytes);
-        visit(edit)?;
+        let schema = visit(edit)?;
+        if rec.kind == TABLE_STATE {
+            table = schema;
+        }
         lsn = rec.end;
     }
     Ok(Scan::Tail)

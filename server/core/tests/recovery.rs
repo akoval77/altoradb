@@ -198,3 +198,52 @@ fn ddl_precommit_survives_when_definition_is_incomplete() {
         "NO_TABLE"
     );
 }
+
+#[test]
+fn torn_create_still_reserves_space_for_each_required_field() {
+    let (dir, full) = CopyDir::sample();
+    for (at, n) in [(72, 15), (79, 7), (82, 5)] {
+        let mut damaged = full[..=at].to_vec();
+        damaged[at] = n;
+        dir.reject(&damaged, 32);
+    }
+}
+
+#[test]
+fn torn_put_still_matches_the_last_published_table_definition() {
+    let (dir, full) = CopyDir::sample();
+    for (at, n) in [(268, 2), (269, 2), (269, 0)] {
+        let mut damaged = full[..=at].to_vec();
+        damaged[at] = n;
+        dir.reject(&damaged, 164);
+    }
+}
+
+#[test]
+fn torn_text_obeys_column_width_and_reserves_space_for_the_last_number() {
+    let (dir, db) = CopyDir::fresh();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table t (v varchar2(3), x varchar2(8), n number not null)")
+        .unwrap();
+    let start = dir.bytes().len();
+    s.execute_insert("insert into t values ('аб', 'x', 1)", &[])
+        .unwrap_err();
+    s.execute_insert("insert into t values ('я', 'abcdef', 1)", &[])
+        .unwrap();
+    drop((s, db));
+    let full = dir.bytes();
+    let width = start + 48 + 58;
+    assert_eq!(full[width], 2);
+    for (at, n) in [(width, 4), (width + 7, 7), (width + 4, 0xf0)] {
+        let mut damaged = full[..=at].to_vec();
+        damaged[at] = n;
+        dir.reject(&damaged, start as u64);
+    }
+    dir.replace(&full[..=width + 4]);
+    let s = dir.open().open_session().unwrap();
+    assert_eq!(
+        s.row_snapshot(&s.table("t").unwrap()).unwrap().scan().len(),
+        0
+    );
+    assert_eq!(dir.bytes(), full[..start]);
+}

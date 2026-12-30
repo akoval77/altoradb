@@ -2,7 +2,7 @@
 //! дескриптор остаётся у писателя после успешной проверки.
 use super::{JournalFile, IO, SYNC};
 use crate::{
-    journal::codec::{scan, Position, Scan},
+    journal::codec::{scan, scan_checked, Position, Scan},
     table_catalog::{Pass, Replay, TableCatalog},
     Error, OpenError,
 };
@@ -52,8 +52,8 @@ fn rebuild(
     let mut reader = BufReader::new(&mut *wal);
     reader.seek(SeekFrom::Start(position.lsn)).map_err(|_| IO)?;
     let tail = loop {
-        let first = scan(&mut reader, *position, limit, |change| {
-            replay.visit(Pass::Validate, change)
+        let first = scan_checked(&mut reader, *position, limit, |change| {
+            replay.validate(change)
         })?;
         let (tx, end) = match first {
             Scan::Eof => break false,
