@@ -1,4 +1,4 @@
-//! Клиент протокола v1 и v2. Все проверки идут через TCP и отдельный процесс altorad.
+//! Клиент протокола v1–v3. Все проверки идут через TCP и отдельный процесс altorad.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -180,6 +180,19 @@ fn ordered_binds_and_duplicates() {
 #[test]
 fn errors_do_not_expose_stale_results() {
     let server = Server::start();
+    for version in [1, 2] {
+        let mut c = server.connect();
+        assert_eq!(c.call(&[b'H', version]), [0, version]);
+        assert_eq!(c.prepare(SQL)[0], 0);
+        assert_eq!(c.execute(&[1]), [0]);
+        assert_eq!(c.call(b"E\x01"), b"\x01BAD_REQUEST");
+        assert_eq!(c.call(b"F\x01\0\0\0"), b"\x01NO_CURSOR");
+        assert_eq!(c.execute(&[1]), [0]);
+        assert_eq!(c.call(b"P\xff"), b"\x01BAD_ENCODING");
+        assert_eq!(c.call(b"F\x01\0\0\0"), b"\x01NO_CURSOR");
+        assert_eq!(c.execute(&[1]), b"\x01NO_STATEMENT");
+        c.close();
+    }
     let mut c = server.session();
     assert_eq!(c.prepare(SQL)[0], 0);
     assert_eq!(c.execute(&[1]), [0]);
@@ -204,7 +217,7 @@ fn protocol_errors_are_recoverable_inside_valid_frames() {
     let server = Server::start();
     let mut c = server.connect();
     assert_eq!(c.prepare(SQL), b"\x01HANDSHAKE_REQUIRED");
-    assert_eq!(c.call(b"H\x03"), b"\x01BAD_VERSION");
+    assert_eq!(c.call(b"H\x04"), b"\x01BAD_VERSION");
     assert_eq!(c.call(b"H\x01\0"), b"\x01BAD_VERSION");
     assert_eq!(c.call(b"H\x01"), [0, 1]);
     assert_eq!(c.call(b"H\x01"), b"\x01ALREADY_OPEN");
@@ -403,4 +416,178 @@ fn v2_text_boundaries() {
     expected.extend_from_slice(text.as_bytes());
     assert_eq!(c.call(b"F\0\x04\0\0"), expected);
     c.close();
+}
+
+struct Multi {
+    client: Client,
+    session: u64,
+    control: u16,
+    secret: [u8; 16],
+    request: u64,
+}
+
+impl Multi {
+    fn open(server: &Server) -> Self {
+        let mut client = server.connect();
+        let hello = client.call(b"H\x03");
+        assert_eq!(hello.len(), 32);
+        assert_eq!(&hello[..6], b"\0\x03\x03\0\0\0");
+        let session = u64::from_le_bytes(hello[6..14].try_into().unwrap());
+        let control = u16::from_le_bytes(hello[14..16].try_into().unwrap());
+        assert_ne!(session, 0);
+        assert_ne!(control, 0);
+        assert_ne!(control, server.port);
+        Self {
+            client,
+            session,
+            control,
+            secret: hello[16..].try_into().unwrap(),
+            request: 0,
+        }
+    }
+
+    fn call(&mut self, op: u8, args: &[u8]) -> Vec<u8> {
+        self.request += 1;
+        let mut frame = vec![op];
+        frame.extend_from_slice(&self.request.to_le_bytes());
+        frame.extend_from_slice(args);
+        let mut reply = self.client.call(&frame);
+        assert_eq!(&reply[1..9], &self.request.to_le_bytes());
+        reply.drain(1..9);
+        reply
+    }
+
+    fn prepare(&mut self) -> u64 {
+        let reply = self.call(b'P', SQL.as_bytes());
+        assert_eq!(reply[0], 0);
+        assert_eq!(
+            &reply[9..],
+            b"\x02\0\0\0\x01K\x06AMOUNT\x01\0\0\0\x05DELTA\0\0\0\0\0\0\0\0"
+        );
+        u64::from_le_bytes(reply[1..9].try_into().unwrap())
+    }
+
+    fn execute(&mut self, statement: u64, delta: i64) -> u64 {
+        let mut args = statement.to_le_bytes().to_vec();
+        args.extend_from_slice(&1u32.to_le_bytes());
+        args.extend_from_slice(&delta.to_le_bytes());
+        let reply = self.call(b'E', &args);
+        assert_eq!(reply[0], 0);
+        u64::from_le_bytes(reply[1..].try_into().unwrap())
+    }
+
+    fn fetch(&mut self, cursor: u64, limit: u32, rows: &[[i64; 2]]) {
+        let mut expected = vec![0];
+        expected.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        for n in rows.iter().flatten() {
+            expected.push(1);
+            expected.extend_from_slice(&n.to_le_bytes());
+        }
+        let mut args = cursor.to_le_bytes().to_vec();
+        args.extend_from_slice(&limit.to_le_bytes());
+        assert_eq!(self.call(b'F', &args), expected);
+    }
+
+    fn cancel(&self, request: u64) -> Vec<u8> {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.control)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut client = Client(stream);
+        let mut args = vec![b'K'];
+        args.extend_from_slice(&request.to_le_bytes());
+        args.extend_from_slice(&self.session.to_le_bytes());
+        args.extend_from_slice(&self.secret);
+        let mut reply = client.call(&args);
+        assert_eq!(&reply[1..9], &request.to_le_bytes());
+        reply.drain(1..9);
+        client.eof();
+        reply
+    }
+
+    fn close(mut self) {
+        assert_eq!(self.call(b'C', &[]), [0]);
+        self.client.eof();
+    }
+}
+
+#[test]
+fn v3_independent_statements_and_ownership() {
+    let server = Server::start();
+    let mut a = Multi::open(&server);
+    let mut b = Multi::open(&server);
+    assert_ne!(a.session, b.session);
+    assert!(a.secret != b.secret);
+    let first = a.prepare();
+    let left = a.execute(first, 7);
+    let second = a.prepare();
+    let right = a.execute(second, -3);
+    let other = b.prepare();
+    let independent = b.execute(other, 2);
+    assert_ne!(first, second);
+    assert_ne!(left, right);
+    assert_eq!(b.call(b'E', &first.to_le_bytes()), b"\x01NO_STATEMENT");
+    assert_eq!(b.call(b'F', &right.to_le_bytes()), b"\x01NO_CURSOR");
+    assert_eq!(b.call(b'R', &first.to_le_bytes()), [0]);
+    assert_eq!(b.call(b'X', &right.to_le_bytes()), [0]);
+    b.fetch(independent, 1, &[[1, 12]]);
+    b.close();
+
+    assert_eq!(a.call(b'P', &[0xff]), b"\x01BAD_ENCODING");
+    assert_eq!(a.call(b'P', b"select from"), b"\x01UNKNOWN_NAME");
+    a.fetch(left, 1, &[[1, 17]]);
+    a.fetch(right, 2, &[[1, 7], [2, 20]]);
+    a.fetch(left, 1, &[[2, 20]]);
+    let new = a.execute(first, 9);
+    assert_ne!(new, left);
+    assert_eq!(a.call(b'F', &left.to_le_bytes()), b"\x01NO_CURSOR");
+    assert_eq!(a.call(b'X', &left.to_le_bytes()), [0]);
+    a.fetch(new, 1, &[[1, 19]]);
+    for _ in 0..2 {
+        assert_eq!(a.call(b'X', &new.to_le_bytes()), [0]);
+    }
+    assert_eq!(a.call(b'F', &new.to_le_bytes()), b"\x01NO_CURSOR");
+    let next = a.execute(first, 7);
+    assert_eq!(a.call(b'E', &first.to_le_bytes()), b"\x01BAD_REQUEST");
+    assert_eq!(a.call(b'F', &next.to_le_bytes()), b"\x01NO_CURSOR");
+    let last = a.execute(first, 8);
+    for _ in 0..2 {
+        assert_eq!(a.call(b'R', &first.to_le_bytes()), [0]);
+    }
+    assert_eq!(a.call(b'F', &last.to_le_bytes()), b"\x01NO_CURSOR");
+    assert_eq!(a.call(b'E', &first.to_le_bytes()), b"\x01NO_STATEMENT");
+    a.fetch(right, 3, &[[3, 30], [4, 40], [5, 50]]);
+    a.fetch(right, 1, &[]);
+    let another = a.prepare();
+    let run = a.execute(another, 3);
+    a.fetch(run, 1, &[[1, 13]]);
+    a.close();
+}
+
+#[test]
+fn v3_request_ids_and_limits() {
+    let server = Server::start();
+    let mut a = Multi::open(&server);
+    assert_eq!(a.client.call(b"C"), b"\x01\0\0\0\0\0\0\0\0BAD_REQUEST");
+    assert_eq!(a.call(b'H', &[2]), b"\x01ALREADY_OPEN");
+    let first = a.prepare();
+    let cursor = a.execute(first, 7);
+    a.request -= 1;
+    assert_eq!(a.call(b'R', &first.to_le_bytes()), b"\x01BAD_REQUEST_ID");
+    assert_eq!(a.call(b'R', &[0]), b"\x01BAD_REQUEST");
+    for _ in 1..16 {
+        a.prepare();
+    }
+    assert_eq!(a.call(b'P', SQL.as_bytes()), b"\x01STATEMENT_LIMIT");
+    a.fetch(cursor, 1, &[[1, 17]]);
+    assert_eq!(a.call(b'R', &first.to_le_bytes()), [0]);
+    a.prepare();
+    let clients: Vec<_> = (1..32).map(|_| server.session()).collect();
+    server.connect().eof();
+    assert_eq!(a.cancel(3), b"\x01NO_REQUEST");
+    a.client.0.write_all(b"\x09\0\0\0P").unwrap();
+    a.client.0.shutdown(Shutdown::Write).unwrap();
+    a.client.eof();
+    server.session().close();
+    drop(clients);
 }

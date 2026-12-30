@@ -16,6 +16,7 @@ name = "altorad"
 version = "0.1.0"
 dependencies = [
  "altora_core",
+ "getrandom",
 ]
 
 [[package]]

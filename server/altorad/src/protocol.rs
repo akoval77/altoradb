@@ -1,130 +1,301 @@
-use altora_core::{ColumnType, Statement, TypedCursor, Value};
-use std::io::{self, Read, Write};
+use crate::control::{Control, Secret};
+use altora_core::{ColumnType, CursorId, Session, StatementId, Value};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 const V1: u8 = 1;
 const V2: u8 = 2;
+const V3: u8 = 3;
+const MULTI_STATEMENT: u32 = 1;
+const CANCEL_SIGNAL: u32 = 2;
 const CELL_NULL: u8 = 0;
 const CELL_NUMBER: u8 = 1;
 const CELL_TEXT: u8 = 2;
 const MAX_FRAME: usize = 1 << 20;
 const MAX_BINDS: usize = 32;
+type Reply<T> = Result<T, &'static str>;
 
-fn send(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
+pub(crate) fn send(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
     stream.write_all(&(data.len() as u32).to_le_bytes())?;
     stream.write_all(data)
 }
 
-fn error(code: &'static str) -> Vec<u8> {
+pub(crate) fn error(code: &'static str) -> Vec<u8> {
     let mut reply = vec![1];
     reply.extend_from_slice(code.as_bytes());
     reply
 }
 
-pub fn serve(mut stream: TcpStream) -> io::Result<()> {
+fn request_error(id: u64, code: &'static str) -> Vec<u8> {
+    let mut reply = vec![1];
+    reply.extend_from_slice(&id.to_le_bytes());
+    reply.extend_from_slice(code.as_bytes());
+    reply
+}
+
+pub fn serve(stream: &mut TcpStream, session: Session, control: &Control) -> io::Result<()> {
+    serve_with(
+        stream,
+        session,
+        control,
+        |session, id, values, cancelled| {
+            if cancelled() {
+                return Err("CANCELLED");
+            }
+            session.execute(id, values).map_err(|e| e.code())
+        },
+    )
+}
+
+fn serve_with(
+    stream: &mut TcpStream,
+    session: Session,
+    control: &Control,
+    mut execute: impl FnMut(&mut Session, StatementId, &[i64], &dyn Fn() -> bool) -> Reply<CursorId>,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     stream.set_nodelay(true)?;
-    let mut session = Session::default();
+    let mut connection = Connection::new(session);
     loop {
         let mut header = [0; 4];
         stream.read_exact(&mut header)?;
         let len = u32::from_le_bytes(header) as usize;
         if !(1..=MAX_FRAME).contains(&len) {
-            return send(&mut stream, &error("FRAME_SIZE"));
+            return send(stream, &error("FRAME_SIZE"));
         }
         let mut request = vec![0; len];
         stream.read_exact(&mut request)?;
-        let reply = session.handle(&request);
-        let close = request == b"C" && reply.is_ok();
-        send(&mut stream, &reply.unwrap_or_else(error))?;
+        let op = request[0];
+        let mut payload = &request[1..];
+        let mut reply = vec![0];
+        let multi = connection.version == V3;
+        if multi {
+            let Ok((id, rest)) = read_id(payload) else {
+                send(stream, &request_error(0, "BAD_REQUEST"))?;
+                continue;
+            };
+            if id <= connection.last_request {
+                send(stream, &request_error(id, "BAD_REQUEST_ID"))?;
+                continue;
+            }
+            connection.last_request = id;
+            payload = rest;
+            reply.extend_from_slice(&id.to_le_bytes());
+        }
+
+        let registration = if multi && op == b'E' {
+            // Обработчик может проверить обрыв через peek без чтения следующего кадра.
+            stream.set_nonblocking(true)?;
+            Some(control.register(
+                connection.session.id().number(),
+                connection.last_request,
+                connection.secret,
+            ))
+        } else {
+            None
+        };
+        let cancelled = || {
+            registration.as_ref().is_some_and(|running| {
+                running.cancelled()
+                    || match stream.peek(&mut [0]) {
+                        Ok(n) => n == 0,
+                        Err(e) => {
+                            !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+                        }
+                    }
+            })
+        };
+        let result = connection.handle(
+            op,
+            payload,
+            &mut reply,
+            control.port,
+            |session, id, values| execute(session, id, values, &cancelled),
+        );
+        if registration.is_some() {
+            drop(registration);
+            stream.set_nonblocking(false)?;
+        }
+        let close = op == b'C' && result.is_ok();
+        if let Err(code) = result {
+            reply = if multi {
+                request_error(connection.last_request, code)
+            } else {
+                error(code)
+            };
+        }
+        send(stream, &reply)?;
         if close {
             return Ok(());
         }
     }
 }
 
-#[derive(Default)]
-struct Session {
+struct Connection {
+    session: Session,
     version: u8,
-    statement: Option<Statement>,
-    cursor: Option<TypedCursor>,
+    legacy: Option<StatementId>,
+    last_request: u64,
+    secret: Secret,
 }
 
-impl Session {
-    fn handle(&mut self, request: &[u8]) -> Result<Vec<u8>, &'static str> {
-        let (&op, payload) = request.split_first().ok_or("BAD_REQUEST")?;
-        let mut reply = vec![0];
+impl Connection {
+    fn new(session: Session) -> Self {
+        Self {
+            session,
+            version: 0,
+            legacy: None,
+            last_request: 0,
+            secret: [0; 16],
+        }
+    }
+
+    fn handle(
+        &mut self,
+        op: u8,
+        payload: &[u8],
+        reply: &mut Vec<u8>,
+        port: u16,
+        execute: impl FnOnce(&mut Session, StatementId, &[i64]) -> Reply<CursorId>,
+    ) -> Reply<()> {
         match op {
             b'H' if self.version != 0 => return Err("ALREADY_OPEN"),
-            b'H' if matches!(payload, [V1 | V2]) => {
+            b'H' if matches!(payload, [V1 | V2 | V3]) => {
+                reply.push(payload[0]);
+                if payload == [V3] {
+                    getrandom::fill(&mut self.secret).map_err(|_| "NO_ENTROPY")?;
+                    reply.extend_from_slice(&(MULTI_STATEMENT | CANCEL_SIGNAL).to_le_bytes());
+                    reply.extend_from_slice(&self.session.id().number().to_le_bytes());
+                    reply.extend_from_slice(&port.to_le_bytes());
+                    reply.extend_from_slice(&self.secret);
+                }
                 self.version = payload[0];
-                reply.push(self.version);
             }
             b'H' => return Err("BAD_VERSION"),
             _ if self.version == 0 => return Err("HANDSHAKE_REQUIRED"),
-            b'P' => {
-                self.cursor = None;
-                self.statement = None;
-                let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
-                let statement = altora_core::prepare(sql).map_err(|e| e.code())?;
-                names(&mut reply, statement.columns());
-                names(&mut reply, statement.params());
-                for ty in statement.column_types() {
-                    let width = match ty {
-                        ColumnType::Number => 0,
-                        ColumnType::Varchar2(_) if self.version == V1 => {
-                            return Err("TYPE_MISMATCH")
-                        }
-                        ColumnType::Varchar2(n) => *n as u32,
-                    };
-                    if self.version == V2 {
-                        reply.extend_from_slice(&width.to_le_bytes());
-                    }
-                }
-                self.statement = Some(statement);
-            }
+            b'P' => self.prepare(payload, reply)?,
             b'E' => {
-                self.cursor = None;
-                let statement = self.statement.as_ref().ok_or("NO_STATEMENT")?;
-                let values = binds(payload)?;
-                self.cursor = Some(statement.execute_typed(&values).map_err(|e| e.code())?);
+                let (id, args) = if self.version == V3 {
+                    let (number, rest) = read_id(payload)?;
+                    (
+                        self.session.statement_id(number).map_err(|e| e.code())?,
+                        rest,
+                    )
+                } else {
+                    (self.legacy.ok_or("NO_STATEMENT")?, payload)
+                };
+                if let Some(cursor) = self.session.current_cursor(id) {
+                    self.session.close_cursor(cursor);
+                }
+                let cursor = execute(&mut self.session, id, &binds(args)?)?;
+                if self.version == V3 {
+                    reply.extend_from_slice(&cursor.number().to_le_bytes());
+                }
             }
-            b'F' => {
-                let cursor = self.cursor.as_mut().ok_or("NO_CURSOR")?;
-                let limit = u32::from_le_bytes(payload.try_into().map_err(|_| "BAD_REQUEST")?);
-                let rows = cursor.fetch(limit as usize).map_err(|e| e.code())?;
-                reply.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-                for value in rows.into_iter().flatten() {
-                    match value {
-                        Value::Number(n) => {
-                            if self.version == V2 {
-                                reply.push(CELL_NUMBER);
-                            }
-                            reply.extend_from_slice(&n.to_le_bytes());
-                        }
-                        Value::Text(text) => {
-                            reply.push(CELL_TEXT);
-                            reply.extend_from_slice(&(text.len() as u32).to_le_bytes());
-                            reply.extend_from_slice(text.as_bytes());
-                        }
-                        Value::Null => reply.push(CELL_NULL),
-                    }
-                    // A future data source might exceed the current SQL literal limits.
-                    // Never publish a partial frame or continue after discarded rows.
-                    if reply.len() > MAX_FRAME {
-                        self.cursor = None;
-                        return Err("FRAME_SIZE");
-                    }
+            b'F' => self.fetch(payload, reply, MAX_FRAME)?,
+            b'R' if self.version == V3 => {
+                if let Ok(id) = self.session.statement_id(exact_id(payload)?) {
+                    self.session.release_stmt(id);
+                }
+            }
+            b'X' if self.version == V3 => {
+                if let Ok(id) = self.session.cursor_id(exact_id(payload)?) {
+                    self.session.close_cursor(id);
                 }
             }
             b'C' if payload.is_empty() => {}
             b'C' => return Err("BAD_REQUEST"),
             _ => return Err("UNKNOWN_OPCODE"),
         }
-        Ok(reply)
+        Ok(())
     }
+
+    fn prepare(&mut self, payload: &[u8], reply: &mut Vec<u8>) -> Reply<()> {
+        if let Some(id) = self.legacy.take() {
+            self.session.release_stmt(id);
+        }
+        let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
+        let id = if self.version == V3 {
+            let id = self.session.prepare_additional(sql).map_err(|e| e.code())?;
+            reply.extend_from_slice(&id.number().to_le_bytes());
+            id
+        } else {
+            self.session.prepare(sql).map_err(|e| e.code())?
+        };
+        let description = self.session.describe(id).map_err(|e| e.code())?;
+        names(reply, description.columns);
+        names(reply, description.params);
+        for ty in description.column_types {
+            let width = match ty {
+                ColumnType::Number => 0,
+                ColumnType::Varchar2(_) if self.version == V1 => {
+                    self.session.release_stmt(id);
+                    return Err("TYPE_MISMATCH");
+                }
+                ColumnType::Varchar2(n) => *n as u32,
+            };
+            if self.version >= V2 {
+                reply.extend_from_slice(&width.to_le_bytes());
+            }
+        }
+        if self.version != V3 {
+            self.legacy = Some(id);
+        }
+        Ok(())
+    }
+
+    fn fetch(&mut self, payload: &[u8], reply: &mut Vec<u8>, max: usize) -> Reply<()> {
+        let (id, args) = if self.version == V3 {
+            let (number, rest) = read_id(payload)?;
+            (self.session.cursor_id(number).map_err(|e| e.code())?, rest)
+        } else {
+            let cursor = self
+                .legacy
+                .and_then(|id| self.session.current_cursor(id))
+                .ok_or("NO_CURSOR")?;
+            (cursor, payload)
+        };
+        let limit = u32::from_le_bytes(args.try_into().map_err(|_| "BAD_REQUEST")?);
+        let rows = self
+            .session
+            .fetch(id, limit as usize)
+            .map_err(|e| e.code())?;
+        reply.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        for value in rows.into_iter().flatten() {
+            match value {
+                Value::Number(n) => {
+                    if self.version >= V2 {
+                        reply.push(CELL_NUMBER);
+                    }
+                    reply.extend_from_slice(&n.to_le_bytes());
+                }
+                Value::Text(text) => {
+                    reply.push(CELL_TEXT);
+                    reply.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                    reply.extend_from_slice(text.as_bytes());
+                }
+                Value::Null => reply.push(CELL_NULL),
+            }
+            if reply.len() > max {
+                self.session.close_cursor(id);
+                return Err("FRAME_SIZE");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_id(bytes: &[u8]) -> Reply<(u64, &[u8])> {
+    let (number, rest) = bytes.split_first_chunk().ok_or("BAD_REQUEST")?;
+    Ok((u64::from_le_bytes(*number), rest))
+}
+
+fn exact_id(bytes: &[u8]) -> Reply<u64> {
+    Ok(u64::from_le_bytes(
+        bytes.try_into().map_err(|_| "BAD_REQUEST")?,
+    ))
 }
 
 fn names(reply: &mut Vec<u8>, names: &[String]) {
@@ -144,3 +315,6 @@ fn binds(payload: &[u8]) -> Result<Vec<i64>, &'static str> {
     }
     Ok(values.iter().copied().map(i64::from_le_bytes).collect())
 }
+
+#[cfg(test)]
+mod tests;

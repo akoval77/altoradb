@@ -1,4 +1,4 @@
-//! Владение базой, экземпляром и ресурсами сессий. Сетевой протокол не знает об этих ID.
+//! Владение базой, экземпляром и ресурсами сессий. Номера сессий, операторов и курсоров уникальны в процессе.
 use crate::{prepare, storage, ColumnType, Error, Statement, TypedCursor, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -89,7 +89,7 @@ impl Instance {
         Ok(Session {
             id: SessionId(next_id(&LAST_ID)?),
             instance: Arc::clone(self),
-            prepared: None,
+            prepared: Vec::new(),
         })
     }
 }
@@ -102,21 +102,63 @@ pub struct Description<'a> {
     pub params: &'a [String],
 }
 
+impl SessionId {
+    pub fn number(self) -> u64 {
+        self.0
+    }
+}
+
+impl StatementId {
+    pub fn number(self) -> u64 {
+        self.0
+    }
+}
+
+impl CursorId {
+    pub fn number(self) -> u64 {
+        self.0
+    }
+}
+
+struct Run {
+    id: CursorId,
+    cursor: TypedCursor,
+    bytes: usize,
+}
+
 struct Prepared {
     id: StatementId,
     plan: Statement,
-    cursor: Option<(CursorId, TypedCursor)>,
+    cursor: Option<Run>,
 }
 
-/// Один подготовленный оператор и не более одного запуска. Drop освобождает оба.
+/// Каждый план владеет не более чем одним запуском. Drop освобождает все планы.
 pub struct Session {
     id: SessionId,
     instance: Arc<Instance>,
-    prepared: Option<Prepared>,
+    prepared: Vec<Prepared>,
 }
 
 const NO_STATEMENT: Error = Error("NO_STATEMENT");
 const NO_CURSOR: Error = Error("NO_CURSOR");
+const MAX_STATEMENTS: usize = 16;
+const MAX_RESULTS: usize = 2 << 20;
+
+// Резервируем объём до закрытия запуска, включая уже выданные строки.
+// Встроенные источники при выполнении создают ровно одну строку на ветвь.
+fn result_bytes(cursor: &TypedCursor) -> usize {
+    let rows = cursor.rows.as_slice();
+    let mut bytes = std::mem::size_of_val(rows);
+    for row in rows {
+        bytes += row.capacity() * size_of::<Value>();
+        for value in row {
+            if let Value::Text(text) = value {
+                bytes += text.capacity();
+            }
+        }
+    }
+    bytes
+}
 
 impl Session {
     pub(super) fn tables(&self) -> &crate::table_catalog::TableCatalog {
@@ -135,12 +177,20 @@ impl Session {
         self.instance.database_id()
     }
 
-    /// Новая попытка подготовки всегда отменяет предыдущую, даже при ошибке SQL.
+    /// Новая попытка подготовки всегда отменяет все предыдущие, даже при ошибке SQL.
     pub fn prepare(&mut self, sql: &str) -> Result<StatementId, Error> {
-        self.prepared = None;
+        self.prepared.clear();
+        self.prepare_additional(sql)
+    }
+
+    /// Сохраняет другие планы и их курсоры, в том числе при ошибке подготовки.
+    pub fn prepare_additional(&mut self, sql: &str) -> Result<StatementId, Error> {
+        if self.prepared.len() >= MAX_STATEMENTS {
+            return Err(Error("STATEMENT_LIMIT"));
+        }
         let plan = prepare(sql)?;
         let id = StatementId(next_id(&LAST_ID)?);
-        self.prepared = Some(Prepared {
+        self.prepared.push(Prepared {
             id,
             plan,
             cursor: None,
@@ -148,11 +198,38 @@ impl Session {
         Ok(id)
     }
 
+    /// Числовые ссылки извне разрешаются только в пределах текущей сессии.
+    pub fn statement_id(&self, number: u64) -> Result<StatementId, Error> {
+        self.prepared
+            .iter()
+            .find(|p| p.id.0 == number)
+            .map(|p| p.id)
+            .ok_or(NO_STATEMENT)
+    }
+
+    pub fn cursor_id(&self, number: u64) -> Result<CursorId, Error> {
+        self.prepared
+            .iter()
+            .filter_map(|p| p.cursor.as_ref())
+            .find(|r| r.id.0 == number)
+            .map(|r| r.id)
+            .ok_or(NO_CURSOR)
+    }
+
+    pub fn current_cursor(&self, id: StatementId) -> Option<CursorId> {
+        self.prepared
+            .iter()
+            .find(|p| p.id == id)?
+            .cursor
+            .as_ref()
+            .map(|r| r.id)
+    }
+
     pub fn describe(&self, id: StatementId) -> Result<Description<'_>, Error> {
         let prepared = self
             .prepared
-            .as_ref()
-            .filter(|p| p.id == id)
+            .iter()
+            .find(|p| p.id == id)
             .ok_or(NO_STATEMENT)?;
         Ok(Description {
             columns: prepared.plan.columns(),
@@ -163,39 +240,53 @@ impl Session {
 
     /// Ошибка привязки или вычисления оставляет план для повтора, но закрывает курсор.
     pub fn execute(&mut self, id: StatementId, values: &[i64]) -> Result<CursorId, Error> {
-        let prepared = self
+        let index = self
             .prepared
-            .as_mut()
-            .filter(|p| p.id == id)
+            .iter()
+            .position(|p| p.id == id)
             .ok_or(NO_STATEMENT)?;
-        prepared.cursor = None;
-        let cursor = prepared.plan.execute_typed(values)?;
+        self.prepared[index].cursor = None;
+        let cursor = self.prepared[index].plan.execute_typed(values)?;
+        let bytes = result_bytes(&cursor);
+        let used: usize = self
+            .prepared
+            .iter()
+            .filter_map(|p| p.cursor.as_ref())
+            .map(|r| r.bytes)
+            .sum();
+        if bytes > MAX_RESULTS - used {
+            return Err(Error("RESULT_LIMIT"));
+        }
         let id = CursorId(next_id(&LAST_ID)?);
-        prepared.cursor = Some((id, cursor));
+        self.prepared[index].cursor = Some(Run { id, cursor, bytes });
         Ok(id)
     }
 
     pub fn fetch(&mut self, id: CursorId, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
-        let (_, cursor) = self
+        let run = self
             .prepared
-            .as_mut()
-            .and_then(|p| p.cursor.as_mut())
-            .filter(|(current, _)| *current == id)
+            .iter_mut()
+            .filter_map(|p| p.cursor.as_mut())
+            .find(|r| r.id == id)
             .ok_or(NO_CURSOR)?;
-        cursor.fetch(limit)
+        run.cursor.fetch(limit)
     }
 
     /// Возвращает true только для текущего курсора. План остаётся доступным.
     pub fn close_cursor(&mut self, id: CursorId) -> bool {
         self.prepared
-            .as_mut()
-            .and_then(|p| p.cursor.take_if(|(current, _)| *current == id))
-            .is_some()
+            .iter_mut()
+            .any(|p| p.cursor.take_if(|run| run.id == id).is_some())
     }
 
     /// Освобождает оператор вместе с курсором. Чужой или устаревший ID игнорируется.
     pub fn release_stmt(&mut self, id: StatementId) -> bool {
-        self.prepared.take_if(|p| p.id == id).is_some()
+        if let Some(index) = self.prepared.iter().position(|p| p.id == id) {
+            self.prepared.swap_remove(index);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -289,16 +380,44 @@ mod tests {
         );
         assert_eq!(b.fetch(cursor, 1).unwrap(), [[Number(1)]]);
         assert!(b.close_cursor(cursor));
-        assert!(b.prepared.as_ref().unwrap().cursor.is_none());
+        assert!(b.prepared[0].cursor.is_none());
         b.execute(stmt, &[]).unwrap();
         assert!(b.release_stmt(stmt));
-        assert!(b.prepared.is_none());
+        assert!(b.prepared.is_empty());
         drop(b);
         assert!(weak.upgrade().is_none());
         let snapshot = c.instance.database.snapshot("CHECK_ROWS").unwrap();
         let mut rows = snapshot.scan();
         assert_eq!(rows.next().unwrap(), &[Number(91)]);
         assert_eq!(rows.next(), None);
+    }
+
+    #[test]
+    fn additional_results_reserve_and_release_session_memory() {
+        let instance = Instance::new(Database::new().unwrap()).unwrap();
+        let mut s = instance.open_session().unwrap();
+        let branch = format!("select {}1 from dual", "1,".repeat(15));
+        let sql = vec![branch; 1000].join(" union all ");
+        let mut runs = Vec::new();
+        let mut rejected = None;
+        for _ in 0..MAX_STATEMENTS {
+            let id = s.prepare_additional(&sql).unwrap();
+            match s.execute(id, &[]) {
+                Ok(cursor) => runs.push(cursor),
+                Err(e) => {
+                    assert_eq!(e.code(), "RESULT_LIMIT");
+                    rejected = Some(id);
+                    break;
+                }
+            }
+        }
+        let id = rejected.unwrap();
+        assert!(s.current_cursor(id).is_none());
+        assert_eq!(s.fetch(runs[0], 1).unwrap().len(), 1);
+        assert!(s.close_cursor(runs[0]));
+        s.execute(id, &[]).unwrap();
+        assert!(s.prepare("select from").is_err());
+        assert!(s.prepared.is_empty());
     }
 
     #[test]
