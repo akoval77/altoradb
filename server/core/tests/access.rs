@@ -235,3 +235,38 @@ fn revoke_does_not_undo_a_completed_statement_or_prevent_transaction_control() {
         assert_eq!(row[1], Number(if commit { 99 } else { 11 }));
     }
 }
+
+#[test]
+fn dml_debug_hides_definition_without_metadata() {
+    let (_db, mut owner, mut peer, _) = fixture();
+    owner
+        .execute_ddl("create table r (id number primary key, hidden_marker varchar2(20))")
+        .unwrap();
+    let table = owner.table("r").unwrap();
+    peer.set_current_schema("alpha").unwrap();
+    for (right, sql) in [
+        (Delete, "delete from r where id=:n"),
+        (Update, "update r set id=2 where id=:n"),
+    ] {
+        owner.grant(&table, "beta", &[right]).unwrap();
+        denied(peer.table("r"), "NO_TABLE");
+        let plan = peer.prepare_dml(sql).unwrap();
+        owner.revoke(&table, "beta", &[right]).unwrap();
+        for text in [format!("{plan:?}"), format!("{plan:#?}")] {
+            assert!(text.contains("DmlPlan"));
+            for hidden in [
+                "HIDDEN_MARKER",
+                "ALPHA",
+                "Table",
+                "primary_key",
+                "nullable",
+                "Varchar",
+            ] {
+                assert!(
+                    !text.contains(hidden),
+                    "unexpected metadata in DmlPlan debug"
+                );
+            }
+        }
+    }
+}

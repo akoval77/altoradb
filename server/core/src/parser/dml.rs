@@ -8,7 +8,6 @@ use std::sync::Arc;
 use Token::{Symbol, Word};
 
 /// Повторно исполняемый оператор изменения строк конкретной таблицы.
-#[derive(Debug)]
 pub struct DmlPlan {
     table: Arc<Table>,
     params: Vec<String>,
@@ -16,6 +15,17 @@ pub struct DmlPlan {
     column: usize,
     op: Comparison,
     rhs: Operand,
+}
+
+// План может пережить отзыв прав. Даже отладочный вывод не должен
+// раскрывать определение таблицы или значения выражений.
+impl std::fmt::Debug for DmlPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmlPlan")
+            .field("kind", &self.kind())
+            .field("parameter_count", &self.params.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl DmlPlan {
