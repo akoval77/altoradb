@@ -39,10 +39,233 @@ function Open-BlockWindow($memory,[long]$offset,[uint32]$number) {
     if (!('AltoraBlockWindow' -as [type])) {
         Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll,System.Windows.Forms.dll -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
+
+// Embedded alongside the viewer. Keep source spans in its temporary char[]
+// and emit only fixed tokens and block-local ordinals, never substrings.
+internal sealed class AltoraBlockShape {
+    readonly char[] text;
+    readonly int end;
+    int pos;
+    readonly List<ArraySegment<char>> names=new List<ArraySegment<char>>();
+    readonly List<ArraySegment<char>> binds=new List<ArraySegment<char>>();
+    static readonly string[] keywords=(
+        "BEGIN DECLARE END IF THEN ELSIF ELSE CASE WHEN LOOP WHILE FOR IN OUT EXIT CONTINUE "+
+        "AND OR NOT IS LIKE BETWEEN RETURN RAISE EXCEPTION OTHERS PROCEDURE FUNCTION AS "+
+        "SELECT INTO FROM WHERE EXECUTE IMMEDIATE USING OPEN CLOSE FETCH "+
+        "NUMBER INTEGER PLS_INTEGER BINARY_INTEGER VARCHAR VARCHAR2 CHAR BOOLEAN DATE CONSTANT").Split(' ');
+    static readonly string[] methods={"ENABLE","DISABLE","GET_LINE","GET_LINES"};
+
+    AltoraBlockShape(char[] text,int end) {
+        this.text=text;
+        this.end=end;
+    }
+
+    internal static string Describe(char[] text,int end) {
+        try {
+            var scan=new AltoraBlockShape(text,end);
+            var tokens=new List<string>();
+            while (scan.More()) {
+                if (tokens.Count>=512) return "UNKNOWN";
+                string token=scan.Next(tokens.Count==0 ? "" : tokens[tokens.Count-1]);
+                if (tokens.Count==0 && token!="BEGIN" && token!="DECLARE") return "UNKNOWN";
+                tokens.Add(token);
+            }
+            return tokens.Count==0 ? "UNKNOWN" : string.Join(" ",tokens);
+        } catch (Exception) {
+            // Even malformed input must not interrupt the local viewer.
+            return "UNKNOWN";
+        }
+    }
+
+    char Peek(int ahead=0) { return pos+ahead<end ? text[pos+ahead] : '\0'; }
+    static char Fold(char c) { return c>='a' && c<='z' ? (char)(c-32) : c; }
+    static bool Digit(char c) { return c>='0' && c<='9'; }
+    static bool Word(char c) { return char.IsLetterOrDigit(c) || c=='_' || c=='$' || c=='#'; }
+
+    bool More() {
+        while (pos<end) {
+            if (char.IsWhiteSpace(Peek())) ++pos;
+            else if (Peek()=='-' && Peek(1)=='-') {
+                pos+=2;
+                while (pos<end && Peek()!='\r' && Peek()!='\n') ++pos;
+            } else if (Peek()=='/' && Peek(1)=='*') {
+                pos+=2;
+                while (pos<end && !(Peek()=='*' && Peek(1)=='/')) ++pos;
+                if (pos==end) throw new FormatException();
+                pos+=2;
+            } else return true;
+        }
+        return false;
+    }
+
+    bool Take(string word) {
+        if (pos+word.Length>end || Word(Peek(word.Length))) return false;
+        for (int i=0;i<word.Length;++i) if (Fold(Peek(i))!=word[i]) return false;
+        pos+=word.Length;
+        return true;
+    }
+
+    bool Dot() {
+        if (!More() || Peek()!='.') return false;
+        ++pos;
+        return More();
+    }
+
+    // Only recognise standalone calls. Never pick a suffix of another schema
+    // or a name in a diagnostic message, a quoted identifier or a bind.
+    string OutputCall() {
+        bool sys=Take("SYS");
+        if ((sys && !Dot()) || !Take("DBMS_OUTPUT") || !Dot()) return null;
+        foreach (string method in methods) {
+            if (!Take(method)) continue;
+            if (!More() || (Peek()!='(' && Peek()!=';')) return null;
+            return (sys ? "SYS.DBMS_OUTPUT." : "DBMS_OUTPUT.")+method;
+        }
+        return null;
+    }
+
+    void Quoted(bool alternative) {
+        char close=text[pos++];
+        if (alternative) {
+            if (pos==end || char.IsWhiteSpace(Peek()) || char.IsSurrogate(Peek()))
+                throw new FormatException();
+            close=text[pos++];
+            int pair="[{(<".IndexOf(close);
+            if (pair>=0) close="]})>"[pair];
+        }
+        while (pos<end) {
+            if (text[pos++]!=close) continue;
+            if (alternative) {
+                if (Peek()=='\'') { ++pos; return; }
+            } else if (Peek()==close) ++pos;
+            else return;
+        }
+        throw new FormatException();
+    }
+
+    string Name(List<ArraySegment<char>> seen,string label) {
+        int start=pos;
+        bool quoted=Peek()=='"';
+        if (quoted) Quoted(false);
+        else while (Word(Peek())) ++pos;
+        if (start==pos) throw new FormatException();
+        int index=0;
+        foreach (var span in seen) {
+            if (span.Count==pos-start) {
+                int i=0;
+                for (;i<span.Count;++i) {
+                    char a=text[start+i],b=text[span.Offset+i];
+                    if (quoted ? a!=b : Fold(a)!=Fold(b)) break;
+                }
+                if (i==span.Count) break;
+            }
+            ++index;
+        }
+        if (index==seen.Count) seen.Add(new ArraySegment<char>(text,start,pos-start));
+        return label+(index+1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    string Number() {
+        while (Digit(Peek())) ++pos;
+        if (Peek()=='.' && Peek(1)!='.') {
+            ++pos;
+            while (Digit(Peek())) ++pos;
+        }
+        if (Fold(Peek())=='E') {
+            ++pos;
+            if (Peek()=='+' || Peek()=='-') ++pos;
+            if (!Digit(Peek())) throw new FormatException();
+            while (Digit(Peek())) ++pos;
+        }
+        if (Fold(Peek())=='F' || Fold(Peek())=='D') ++pos;
+        if (Word(Peek())) throw new FormatException();
+        return "LIT_NUM";
+    }
+
+    string Next(string previous) {
+        int start=pos;
+        char c=Peek();
+        if (Digit(c) || (c=='.' && Digit(Peek(1)))) return Number();
+        if (c=='\'' || Word(c)) {
+            bool alternative=Take("Q") || Take("NQ");
+            if (!alternative) Take("N");
+            if (Peek()=='\'') {
+                Quoted(alternative);
+                return "LIT_STR";
+            }
+            pos=start;
+            if (previous=="BEGIN" || previous=="THEN" || previous=="ELSE" ||
+                previous=="LOOP" || previous=="SEMI") {
+                string call=OutputCall();
+                if (call!=null) return call;
+                pos=start;
+            }
+            if (Take("TRUE") || Take("FALSE")) return "LIT_BOOL";
+            if (Take("NULL")) return "LIT_NULL";
+            foreach (string keyword in keywords) if (Take(keyword)) return keyword;
+            return Name(names,"ID");
+        }
+        if (c=='"') return Name(names,"ID");
+        ++pos;
+        switch (c) {
+            case ':': if (Peek()=='=') { ++pos; return "ASSIGN"; }
+                      return Name(binds,"B");
+            case '=': if (Peek()=='>') { ++pos; return "NAMED"; } return "EQ";
+            case '<': if (Peek()=='=') { ++pos; return "LE"; }
+                      if (Peek()=='>') { ++pos; return "NE"; } return "LT";
+            case '>': if (Peek()=='=') { ++pos; return "GE"; } return "GT";
+            case '!': if (Peek()=='=') { ++pos; return "NE"; } break;
+            case '|': if (Peek()=='|') { ++pos; return "CONCAT"; } break;
+            case '.': if (Peek()=='.') { ++pos; return "RANGE"; } return "DOT";
+            case '(': return "LP";
+            case ')': return "RP";
+            case ',': return "COMMA";
+            case ';': return "SEMI";
+            case '+': return "PLUS";
+            case '-': return "MINUS";
+            case '*': return "MUL";
+            case '/': return "DIV";
+            case '%': return "PERCENT";
+        }
+        throw new FormatException();
+    }
+}
+
+internal static class AltoraBlockReader {
+    internal static string Read(MemoryMappedViewAccessor map,long offset,uint number,Action<char[],int> display) {
+        int size=map.ReadInt32(offset+4);
+        if (size<1 || size>65536 || map.ReadUInt32(offset)!=number)
+            throw new InvalidOperationException();
+        byte[] raw=new byte[size];
+        char[] chars=new char[2*size+1];
+        try {
+            if (map.ReadArray(offset+8,raw,0,size)!=size || Array.IndexOf(raw,(byte)0)>=0)
+                throw new InvalidOperationException();
+            int n=new UTF8Encoding(false,true).GetChars(raw,0,size,chars,0);
+            string shape=AltoraBlockShape.Describe(chars,n);
+            // The Win32 multiline EDIT control needs CRLF for line breaks.
+            int end=chars.Length-1;
+            for (int i=n-1; i>=0; i--) {
+                chars[--end]=chars[i];
+                if (chars[i]=='\n' && (i==0 || chars[i-1]!='\r')) chars[--end]='\r';
+            }
+            Array.Copy(chars,end,chars,0,chars.Length-end);
+            display(chars,chars.Length-end-1);
+            return shape;
+        } catch (DecoderFallbackException) {
+            // Never forward exception messages containing undecodable bytes.
+            throw new InvalidOperationException();
+        } finally {
+            Array.Clear(raw,0,raw.Length);
+            Array.Clear(chars,0,chars.Length);
+        }
+    }
+}
 
 public sealed class AltoraBlockWindow : TextBox {
     const int WM_SETTEXT=0xC, WM_GETTEXTLENGTH=0xE;
@@ -55,10 +278,7 @@ public sealed class AltoraBlockWindow : TextBox {
         base.WndProc(ref m);
     }
 
-    public static void Display(MemoryMappedViewAccessor map, long offset, uint number) {
-        int size=map.ReadInt32(offset+4);
-        if (size<1 || size>65536 || map.ReadUInt32(offset)!=number)
-            throw new InvalidOperationException();
+    public static string Display(MemoryMappedViewAccessor map, long offset, uint number) {
         using (var form=new Form())
         using (var box=new AltoraBlockWindow())
         using (var font=new System.Drawing.Font("Consolas",11)) {
@@ -76,31 +296,14 @@ public sealed class AltoraBlockWindow : TextBox {
             box.MaxLength=131072;
             form.Controls.Add(box);
 
-            byte[] raw=new byte[size];
-            char[] chars=new char[2*size+1];
-            try {
-                if (map.ReadArray(offset+8,raw,0,size)!=size || Array.IndexOf(raw,(byte)0)>=0)
-                    throw new InvalidOperationException();
-                int n=new UTF8Encoding(false,true).GetChars(raw,0,size,chars,0);
-                // The Win32 multiline EDIT control needs CRLF for line breaks.
-                int end=chars.Length-1;
-                for (int i=n-1; i>=0; i--) {
-                    chars[--end]=chars[i];
-                    if (chars[i]=='\n' && (i==0 || chars[i-1]!='\r')) chars[--end]='\r';
-                }
-                Array.Copy(chars,end,chars,0,chars.Length-end);
+            string shape=AltoraBlockReader.Read(map,offset,number,delegate(char[] chars,int length) {
                 if (SendMessageW(box.Handle,WM_SETTEXT,IntPtr.Zero,chars)==IntPtr.Zero ||
-                    SendMessageW(box.Handle,WM_GETTEXTLENGTH,IntPtr.Zero,null).ToInt32()!=chars.Length-end-1)
+                    SendMessageW(box.Handle,WM_GETTEXTLENGTH,IntPtr.Zero,null).ToInt32()!=length)
                     throw new InvalidOperationException();
-            } catch (DecoderFallbackException) {
-                // Never forward exception messages containing undecodable bytes.
-                throw new InvalidOperationException();
-            } finally {
-                Array.Clear(raw,0,raw.Length);
-                Array.Clear(chars,0,chars.Length);
-            }
+            });
             form.FormClosing += delegate { SendMessageW(box.Handle,WM_SETTEXT,IntPtr.Zero,new char[1]); };
             form.ShowDialog();
+            return shape;
         }
     }
 }
@@ -129,6 +332,7 @@ function Show-BlockView($view,[int]$pidNumber) {
     }
     if ($memory.ReadInt32(12)) {Write-Host 'Only the first 250 failures were kept.'}
     Write-Host ('Local PL/SQL stmt numbers: '+(($slots.Keys | Sort-Object {[uint32]$_}) -join ' '))
+    Write-Host 'Only the anonymous structure of selected blocks will be added to the report.'
     while ($true) {
         $answer=Read-Host 'Enter one or two stmt numbers separated by a space, or Enter to skip'
         if (!$answer) {return}
@@ -140,6 +344,10 @@ function Show-BlockView($view,[int]$pidNumber) {
         }
         Write-Host 'Choose distinct numbers from the list.'
     }
-    Open-BlockWindow $memory $slots[$first] $first
-    if ($second) {Open-BlockWindow $memory $slots[$second] $second}
+    foreach ($id in $first,$second) {
+        if ($id) {
+            $shape=Open-BlockWindow $memory $slots[$id] $id
+            Note "IDE structure | stmt=$id $shape"
+        }
+    }
 }
