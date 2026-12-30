@@ -1,4 +1,5 @@
-//! SELECT из одной таблицы. К моменту исполнения все имена заменены индексами.
+//! SELECT из таблицы или соединения. К моменту исполнения все имена заменены индексами.
+mod join;
 use super::{parser, Parser, Token, POSITION, SYNTAX};
 use crate::select::{Filter, Operand, Plan, TablePlan};
 use crate::{ColumnType, Error, Session, TableColumn, Value, TYPE_MISMATCH};
@@ -95,7 +96,12 @@ impl Parser<'_> {
                 if columns.len() == 32 {
                     return Err(Error("COLUMN_LIMIT"));
                 }
-                columns.push(self.ddl_name()?);
+                let name = self.ddl_name()?;
+                columns.push(if self.consume(Symbol(b'.'))? {
+                    (Some(name), self.ddl_name()?)
+                } else {
+                    (None, name)
+                });
                 if !self.consume(Symbol(b','))? {
                     break;
                 }
@@ -103,6 +109,13 @@ impl Parser<'_> {
         }
         self.expect(Word("FROM"))?;
         let name = self.table_name()?;
+        if self.at(Word("JOIN")) || self.at(Word("INNER")) {
+            return self.join_select(session, name, columns);
+        }
+        if columns.iter().any(|(qualifier, _)| qualifier.is_some()) {
+            return Err(SYNTAX);
+        }
+        let columns = columns.into_iter().map(|(_, name)| name).collect();
         if let Some(view) = name.dictionary() {
             return self
                 .select_columns(view, &view.columns(), columns)

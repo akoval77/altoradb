@@ -1,0 +1,193 @@
+//! Цена полного обхода обоих снимков и соединения. Строки здесь не читаются.
+use super::Distribution;
+use crate::{execution::BATCH, rows::Rows, Checkpoint, Error, Execution};
+
+/// Сторона в порядке FROM, независимо от порядка операндов ON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinSide {
+    Left,
+    Right,
+}
+
+impl JoinSide {
+    pub(crate) fn index(self) -> usize {
+        usize::from(self == Self::Right)
+    }
+}
+
+/// У вложенных циклов задаётся внешняя сторона, у хеш-соединения — построение.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinMethod {
+    Auto,
+    NestedLoops(JoinSide),
+    Hash(JoinSide),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JoinOptions {
+    pub method: JoinMethod,
+    /// Только массивы голов и следующих позиций в байтах.
+    pub memory_limit: usize,
+}
+
+impl Default for JoinOptions {
+    fn default() -> Self {
+        Self {
+            method: JoinMethod::Auto,
+            memory_limit: 2 << 20,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinReason {
+    Cost,
+    Forced,
+    MemoryLimit,
+    AllocationFailed,
+}
+
+/// Массивы следуют порядку FROM. Для цен индекс означает первую сторону метода.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinDecision {
+    pub method: JoinMethod,
+    pub reason: JoinReason,
+    pub input_rows: [usize; 2],
+    /// Если отсутствует хотя бы одно распределение, выход оценивается по меньшему входу.
+    pub statistics: [bool; 2],
+    pub estimated_rows: usize,
+    pub nested_cost: [usize; 2],
+    pub hash_cost: [usize; 2],
+    /// None при переполнении размера.
+    pub hash_bytes: [Option<usize>; 2],
+    pub memory_limit: usize,
+    /// Проверки равенства ключей и логический резерв результата только после исполнения.
+    pub comparisons: Option<usize>,
+    pub result_bytes: Option<usize>,
+}
+
+pub(crate) const MEMORY_LIMIT: Error = Error("JOIN_MEMORY_LIMIT");
+
+impl Distribution {
+    fn non_null(&self) -> usize {
+        self.prefix.last().map_or(0, |(_, n)| *n)
+    }
+
+    // Слияние префиксов. При пропуске ключа также сдвигаем базу его частоты.
+    fn matches(&self, other: &Self, execution: &Execution<'_>) -> Result<usize, Error> {
+        let (mut a, mut b) = (0, 0);
+        let (mut before_a, mut before_b) = (0, 0);
+        let mut total = 0usize;
+        let mut steps = 0;
+        while let (Some((ka, ca)), Some((kb, cb))) = (self.prefix.get(a), other.prefix.get(b)) {
+            if steps % BATCH == 0 {
+                execution.check_flag(Checkpoint::Pin)?;
+            }
+            steps += 1;
+            let order = ka.cmp(kb);
+            if order.is_eq() {
+                total = total.saturating_add((ca - before_a).saturating_mul(cb - before_b));
+            }
+            if !order.is_gt() {
+                before_a = *ca;
+                a += 1;
+            }
+            if !order.is_lt() {
+                before_b = *cb;
+                b += 1;
+            }
+        }
+        Ok(total)
+    }
+}
+
+fn hash_bytes(rows: usize) -> Option<usize> {
+    rows.checked_mul(2 * size_of::<usize>())
+}
+
+impl JoinDecision {
+    pub(crate) fn choose(
+        rows: [&Rows; 2],
+        keys: [usize; 2],
+        options: JoinOptions,
+        execution: &Execution<'_>,
+    ) -> Result<Self, Error> {
+        let counts = rows.map(Rows::len);
+        let stats = [0, 1].map(|i| {
+            rows[i]
+                .stats()
+                .filter(|_| rows[i].secondary_column() == Some(keys[i]))
+        });
+        let output = match stats {
+            [Some(a), Some(b)] => a.matches(b, execution)?,
+            _ => counts[0].min(counts[1]),
+        };
+        let non_null = [0, 1].map(|i| stats[i].map_or(counts[i], Distribution::non_null));
+        let base = counts[0].saturating_add(counts[1]).saturating_add(output);
+        let mut plan = Self {
+            method: options.method,
+            reason: JoinReason::Forced,
+            input_rows: counts,
+            statistics: stats.map(|s| s.is_some()),
+            estimated_rows: output,
+            nested_cost: [0, 1].map(|i| {
+                base.saturating_add(counts[i])
+                    .saturating_add(non_null[i].saturating_mul(counts[1 - i]))
+            }),
+            hash_cost: [0, 1].map(|i| {
+                base.saturating_add(counts[i].saturating_mul(3))
+                    .saturating_add(counts[1 - i].saturating_mul(2))
+            }),
+            hash_bytes: counts.map(hash_bytes),
+            memory_limit: options.memory_limit,
+            comparisons: None,
+            result_bytes: None,
+        };
+        match options.method {
+            JoinMethod::Auto => {
+                plan.reason = JoinReason::Cost;
+                plan.choose_nested();
+                let mut cost = *plan.nested_cost.iter().min().unwrap();
+                for side in [JoinSide::Left, JoinSide::Right] {
+                    let candidate = plan.hash_cost[side.index()];
+                    if candidate < cost && plan.fits(side) {
+                        plan.method = JoinMethod::Hash(side);
+                        cost = candidate;
+                    }
+                }
+                if plan.hash_cost.iter().any(|&c| c < cost) {
+                    plan.reason = JoinReason::MemoryLimit;
+                }
+            }
+            JoinMethod::Hash(side) if !plan.fits(side) => return Err(MEMORY_LIMIT),
+            _ => {}
+        }
+        Ok(plan)
+    }
+
+    fn fits(&self, side: JoinSide) -> bool {
+        self.hash_bytes[side.index()].is_some_and(|bytes| bytes <= self.memory_limit)
+    }
+
+    pub(crate) fn choose_nested(&mut self) {
+        self.method = JoinMethod::NestedLoops(if self.nested_cost[0] <= self.nested_cost[1] {
+            JoinSide::Left
+        } else {
+            JoinSide::Right
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_size_is_checked_before_allocation() {
+        let max_rows = usize::MAX / (2 * size_of::<usize>());
+        assert_eq!(hash_bytes(0), Some(0));
+        assert!(hash_bytes(max_rows).is_some());
+        assert_eq!(hash_bytes(max_rows + 1), None);
+        assert_eq!(hash_bytes(usize::MAX), None);
+    }
+}

@@ -27,6 +27,7 @@ impl AccessPath {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Operation {
     TableScan(String),
+    Join(Box<crate::JoinDecision>),
     IndexRange { table: String, column: String },
     BuiltinScan(&'static str),
     MetadataCount(&'static str),
@@ -63,6 +64,18 @@ impl Session {
         self.explain_with_access(sql, AccessPath::Auto)
     }
 
+    /// Оценивает соединение без закрепления снимков и построения хеш-таблицы.
+    pub fn explain_with_join(
+        &self,
+        sql: &str,
+        options: crate::JoinOptions,
+    ) -> Result<Vec<PlanNode>, Error> {
+        let StatementPlan::Select(Plan::Join(query)) = parser::statement(self, sql, false)? else {
+            return Err(Error("NO_JOIN"));
+        };
+        query.explain(self, options)
+    }
+
     /// Выбор способа чтения для сравнения планов одного табличного SELECT.
     pub fn explain_with_access(
         &self,
@@ -87,6 +100,7 @@ impl Session {
             StatementPlan::Select(Plan::Dictionary(query)) => {
                 query.dictionary(self, &Execution::default())?.report()
             }
+            StatementPlan::Select(Plan::Join(query)) => query.explain(self, Default::default())?,
             StatementPlan::Select(Plan::Table(query)) => self
                 .tables()
                 .read_rows(self, &query.table, |_, rows, _| query.explain(rows, access))?

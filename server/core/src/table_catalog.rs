@@ -105,6 +105,34 @@ impl TableCatalog {
         Ok(tables)
     }
 
+    pub(super) fn check_pair(
+        &self,
+        session: &Session,
+        tables: &[Arc<Table>; 2],
+    ) -> Result<(), Error> {
+        let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
+        for table in tables {
+            catalog.authorized(table, session.principal_id(), Privilege::Select)?;
+        }
+        Ok(())
+    }
+
+    // COMMIT не может вклиниться между получением двух видимых наборов.
+    pub(super) fn read_pair<T>(
+        &self,
+        session: &Session,
+        tables: &[Arc<Table>; 2],
+        read: impl FnOnce([&Rows; 2], ReadView) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
+        for table in tables {
+            catalog.authorized(table, session.principal_id(), Privilege::Select)?;
+        }
+        let (a, view) = catalog.visible(session.id(), tables[0].id)?;
+        let (b, _) = catalog.visible(session.id(), tables[1].id)?;
+        read([&a, &b], view)
+    }
+
     pub(super) fn read_rows<T>(
         &self,
         session: &Session,

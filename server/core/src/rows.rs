@@ -24,7 +24,7 @@ pub struct RowSnapshot {
     pub(crate) rows: Vec<PinnedRow>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct PinnedRow {
     id: RowId,
     stamp: Stamp,
