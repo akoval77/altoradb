@@ -231,7 +231,14 @@ impl<'a> Reader<'a> {
             let (min, max) = bounds(i);
             after.0 -= min;
             after.1 -= max;
-            values.push(self.value(columns.map(|c| &c[i]), after)?);
+            let (prefix, left) = (self.data, self.left);
+            let value = self.value(columns.map(|c| &c[i]), after);
+            if matches!(value, Err(TRUNCATED))
+                && columns.is_some_and(|cols| !possible_values(prefix, left, &cols[i..]))
+            {
+                return Err(INVALID);
+            }
+            values.push(value?);
         }
         Ok(values)
     }
@@ -381,8 +388,7 @@ fn possible_len(kind: u8, bytes: &[u8], torn_table: Option<&crate::Table>) -> bo
 // есть два размера (1 и 9), промежуточные значения недопустимы.
 // После объединения соседних интервалов число разрывов ограничено
 // суммой минимальных размеров, а не произведением вариантов колонок.
-fn possible_put(bytes: &[u8], columns: &[TableColumn]) -> bool {
-    let base = PREFIX + 25;
+fn value_sizes(columns: &[TableColumn], base: usize) -> Vec<(usize, usize)> {
     let mut sizes = vec![(base, base)];
     for c in columns {
         let (min, max) = match c.column_type {
@@ -407,8 +413,38 @@ fn possible_put(bytes: &[u8], columns: &[TableColumn]) -> bool {
             sizes.push((a, b));
         }
     }
-    let len = &bytes[..bytes.len().min(4)];
     sizes
+}
+
+// Вызывается один раз при физическом обрыве внутри значений. Размеры
+// уже прочитанных значений вычтены. Сверяем тег и даже младшие байты
+// длины текста с каждым возможным интервалом оставшихся колонок.
+fn possible_values(prefix: &[u8], left: usize, columns: &[TableColumn]) -> bool {
+    let Some((&tag, bytes)) = prefix.split_first() else {
+        return value_sizes(columns, 0)
+            .into_iter()
+            .any(|(a, b)| (a..=b).contains(&left));
+    };
+    let width = match (tag, columns[0].column_type) {
+        (1, ColumnType::Number) => {
+            return value_sizes(&columns[1..], 9)
+                .into_iter()
+                .any(|(a, b)| (a..=b).contains(&left));
+        }
+        (2, ColumnType::Varchar2(width)) => width,
+        _ => return false,
+    };
+    let len = &bytes[..bytes.len().min(4)];
+    value_sizes(&columns[1..], 5).into_iter().any(|(a, b)| {
+        let min = left.saturating_sub(b).max(1);
+        let max = left.saturating_sub(a).min(width);
+        min <= max && fits(len, min as u64, max as u64)
+    })
+}
+
+fn possible_put(bytes: &[u8], columns: &[TableColumn]) -> bool {
+    let len = &bytes[..bytes.len().min(4)];
+    value_sizes(columns, PREFIX + 25)
         .into_iter()
         .any(|(a, b)| fits(len, a as u64, b as u64))
 }

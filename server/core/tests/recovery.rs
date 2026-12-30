@@ -306,3 +306,24 @@ fn torn_put_rejects_prefix_too_short_for_number_primary_key() {
     cut[216..220].copy_from_slice(&(!len).to_le_bytes());
     dir.reject(&cut, 164);
 }
+
+#[test]
+fn torn_put_leaves_exactly_one_or_nine_bytes_for_nullable_number() {
+    let (dir, db) = CopyDir::fresh();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table t (v varchar2(3), n number)")
+        .unwrap();
+    s.execute_insert("insert into t values ('a',42)", &[])
+        .unwrap();
+    drop((s, db));
+    let full = dir.bytes();
+    assert_eq!(&full[276..280], &1u32.to_le_bytes());
+    for end in 277..=281 {
+        check_valid_cut(&dir, &full[..end], 170);
+        for len in [2, 3] {
+            let mut cut = full[..end].to_vec();
+            cut[276] = len;
+            dir.reject(&cut, 170);
+        }
+    }
+}
