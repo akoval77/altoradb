@@ -72,7 +72,7 @@ impl TableCatalog {
         let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
         let current = catalog.current(table)?;
         let (rows, view) = catalog.visible(session, current.id)?;
-        read(current, rows, view)
+        read(current, &rows, view)
     }
 }
 
