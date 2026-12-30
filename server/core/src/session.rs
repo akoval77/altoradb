@@ -1,5 +1,6 @@
-//! Владение ресурсами в памяти одного процесса. Сетевой протокол не знает об этих ID.
-use crate::{prepare, ColumnType, Error, Statement, TypedCursor, Value};
+//! Владение базой, экземпляром и ресурсами сессий. Сетевой протокол не знает об этих ID.
+use crate::{prepare, storage, ColumnType, Error, Statement, TypedCursor, Value};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -14,9 +15,9 @@ pub(super) fn next_id(counter: &AtomicU64) -> Result<u64, Error> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DatabaseId(u64);
+pub struct DatabaseId([u8; 16]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct InstanceId(u64);
+pub struct InstanceId([u8; 16]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId(u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,24 +27,39 @@ pub struct CursorId(u64);
 
 /// База передаётся одному экземпляру по значению.
 pub struct Database {
-    id: DatabaseId,
+    storage: storage::Storage,
     tables: crate::table_catalog::TableCatalog,
     #[cfg(test)]
     catalog: fixture::Catalog,
 }
 
 impl Database {
+    /// Создаёт изолированную временную базу в памяти.
     pub fn new() -> Result<Self, Error> {
-        Ok(Self {
-            id: DatabaseId(next_id(&LAST_ID)?),
+        Ok(Self::from_storage(storage::Storage::temporary()?))
+    }
+
+    /// Создаёт новый каталог базы. Существующий путь не меняет.
+    pub fn create(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Ok(Self::from_storage(storage::Storage::create(path.as_ref())?))
+    }
+
+    /// Открывает существующую базу с исключительной блокировкой.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Ok(Self::from_storage(storage::Storage::open(path.as_ref())?))
+    }
+
+    fn from_storage(storage: storage::Storage) -> Self {
+        Self {
+            storage,
             tables: Default::default(),
             #[cfg(test)]
             catalog: fixture::Catalog::default(),
-        })
+        }
     }
 
     pub fn id(&self) -> DatabaseId {
-        self.id
+        DatabaseId(self.storage.id)
     }
 }
 
@@ -56,7 +72,7 @@ pub struct Instance {
 impl Instance {
     pub fn new(database: Database) -> Result<Arc<Self>, Error> {
         Ok(Arc::new(Self {
-            id: InstanceId(next_id(&LAST_ID)?),
+            id: InstanceId(storage::random_id()?),
             database,
         }))
     }

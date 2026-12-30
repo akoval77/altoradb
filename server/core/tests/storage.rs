@@ -1,0 +1,171 @@
+use altora_core::{Database, Instance};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new() -> Self {
+        let dir = env::temp_dir().join(format!("altora-{:016x}", getrandom::u64().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn db(&self) -> PathBuf {
+        self.0.join("db")
+    }
+
+    fn child_report(&self) -> String {
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "ownership_across_processes"])
+            .env("ALTORA_TEST_SANDBOX", &self.0)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let report = self.0.join("report");
+        let result = fs::read_to_string(&report).unwrap();
+        fs::remove_file(report).unwrap();
+        result
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn ownership_across_processes() {
+    if let Some(dir) = env::var_os("ALTORA_TEST_SANDBOX") {
+        let dir = Path::new(&dir);
+        let report = match Database::open(dir.join("db")).and_then(Instance::new) {
+            Ok(instance) => format!("{:?}\n{:?}", instance.database_id(), instance.id()),
+            Err(error) => error.code().to_owned(),
+        };
+        fs::write(dir.join("report"), report).unwrap();
+        return;
+    }
+
+    let sandbox = Sandbox::new();
+    let db = Database::create(sandbox.db()).unwrap();
+    let id = db.id();
+    assert_eq!(
+        Database::open(sandbox.db()).err().unwrap().code(),
+        "DATABASE_BUSY"
+    );
+    let instance = Instance::new(db).unwrap();
+    let first = instance.id();
+    let a = instance.open_session().unwrap();
+    let b = instance.open_session().unwrap();
+    drop(instance);
+    drop(a);
+    assert_eq!(sandbox.child_report(), "DATABASE_BUSY");
+    assert_eq!(b.database_id(), id);
+    drop(b);
+
+    let report = sandbox.child_report();
+    let (database, second) = report.split_once('\n').unwrap();
+    assert_eq!(database, format!("{id:?}"));
+    assert_ne!(second, format!("{first:?}"));
+
+    let reopened = Instance::new(Database::open(sandbox.db()).unwrap()).unwrap();
+    assert_eq!(reopened.database_id(), id);
+    assert_ne!(reopened.id(), first);
+    assert_ne!(format!("{:?}", reopened.id()), second);
+    assert_eq!(sandbox.child_report(), "DATABASE_BUSY");
+}
+
+#[test]
+fn independent_databases() {
+    let sandbox = Sandbox::new();
+    let disk = Database::create(sandbox.db()).unwrap();
+    let other = Database::create(sandbox.0.join("other")).unwrap();
+    assert_ne!(disk.id(), other.id());
+
+    let a = Instance::new(Database::new().unwrap()).unwrap();
+    let b = Instance::new(Database::new().unwrap()).unwrap();
+    assert_ne!(a.database_id(), b.database_id());
+    assert_ne!(a.id(), b.id());
+    assert_ne!(a.database_id(), disk.id());
+    assert_ne!(b.database_id(), disk.id());
+    let mut a = a.open_session().unwrap();
+    let b = b.open_session().unwrap();
+    let stmt = a.prepare("select 1 from dual").unwrap();
+    assert_eq!(b.describe(stmt).unwrap_err().code(), "NO_STATEMENT");
+}
+
+#[test]
+fn open_never_creates_and_create_never_replaces() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    assert_eq!(
+        Database::open(&db).err().unwrap().code(),
+        "DATABASE_NOT_FOUND"
+    );
+    assert!(!db.exists());
+    fs::create_dir(&db).unwrap();
+    assert_eq!(
+        Database::create(&db).err().unwrap().code(),
+        "DATABASE_EXISTS"
+    );
+    assert_eq!(
+        Database::open(&db).err().unwrap().code(),
+        "DATABASE_NOT_FOUND"
+    );
+    assert_eq!(fs::read_dir(&db).unwrap().count(), 0);
+}
+
+fn checksum(header: &mut [u8]) {
+    let crc = crc32fast::hash(&header[..28]);
+    header[28..].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn format_and_corruption() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    let id = Database::create(&db).unwrap().id();
+    let path = db.join("altora.db");
+    let valid = fs::read(&path).unwrap();
+    assert_eq!(valid.len(), 32);
+    assert_eq!(&valid[..12], b"AltoraDB\x01\x00\x20\x00");
+    assert_eq!(valid[28..], crc32fast::hash(&valid[..28]).to_le_bytes());
+
+    let reject = |bytes: &[u8], code| {
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(Database::open(&db).err().unwrap().code(), code);
+        assert_eq!(
+            Database::create(&db).err().unwrap().code(),
+            "DATABASE_EXISTS"
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    };
+
+    let invalid = "INVALID_DATABASE_HEADER";
+    let mut unknown = valid.clone();
+    unknown[8..10].copy_from_slice(&2u16.to_le_bytes());
+    checksum(&mut unknown);
+    reject(&unknown, "UNSUPPORTED_DATABASE_FORMAT");
+    for offset in [0, 10] {
+        let mut damaged = valid.clone();
+        damaged[offset] ^= 1;
+        checksum(&mut damaged);
+        reject(&damaged, invalid);
+    }
+    for offset in [8, 12, 27, 31] {
+        let mut damaged = valid.clone();
+        damaged[offset] ^= 1;
+        reject(&damaged, invalid);
+    }
+    reject(&valid[..0], invalid);
+    reject(&valid[..31], invalid);
+    let mut oversized = valid.clone();
+    oversized.push(0);
+    reject(&oversized, invalid);
+
+    fs::write(&path, valid).unwrap();
+    assert_eq!(Database::open(db).unwrap().id(), id);
+}

@@ -1,0 +1,123 @@
+//! Формат и владение каталогом описаны в storage.md.
+use crate::Error;
+use fs2::FileExt;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
+
+const HEADER: &str = "altora.db";
+const MAGIC: &[u8; 8] = b"AltoraDB";
+const VERSION: u16 = 1;
+const SIZE: usize = 32;
+const INVALID: Error = Error("INVALID_DATABASE_HEADER");
+const IO: Error = Error("STORAGE_IO");
+
+pub(super) fn random_id() -> Result<[u8; 16], Error> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| Error("RANDOM_UNAVAILABLE"))?;
+    Ok(id)
+}
+
+fn encode(id: [u8; 16]) -> [u8; SIZE] {
+    let mut bytes = [0; SIZE];
+    bytes[..8].copy_from_slice(MAGIC);
+    bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
+    bytes[10..12].copy_from_slice(&(SIZE as u16).to_le_bytes());
+    bytes[12..28].copy_from_slice(&id);
+    let crc = crc32fast::hash(&bytes[..28]);
+    bytes[28..].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+fn decode(bytes: &[u8; SIZE]) -> Result<[u8; 16], Error> {
+    if &bytes[..8] != MAGIC
+        || bytes[10..12] != (SIZE as u16).to_le_bytes()
+        || bytes[28..] != crc32fast::hash(&bytes[..28]).to_le_bytes()
+    {
+        return Err(INVALID);
+    }
+    if bytes[8..10] != VERSION.to_le_bytes() {
+        return Err(Error("UNSUPPORTED_DATABASE_FORMAT"));
+    }
+    Ok(bytes[12..28].try_into().unwrap())
+}
+
+// Файл заголовка служит общей точкой блокировки для всех путей к каталогу.
+// Дескриптор закрывает сама ОС, в том числе при аварийном выходе процесса.
+pub(super) struct Storage {
+    pub(super) id: [u8; 16],
+    _header: Option<File>,
+}
+
+impl Storage {
+    pub(super) fn temporary() -> Result<Self, Error> {
+        Ok(Self {
+            id: random_id()?,
+            _header: None,
+        })
+    }
+
+    pub(super) fn create(dir: &Path) -> Result<Self, Error> {
+        let id = random_id()?;
+        fs::create_dir(dir).map_err(|err| match err.kind() {
+            ErrorKind::AlreadyExists => Error("DATABASE_EXISTS"),
+            _ => IO,
+        })?;
+
+        // До публикации заголовка другой процесс не может его открыть.
+        let pending = dir.join("altora.tmp");
+        let mut file = File::create_new(&pending).map_err(|_| IO)?;
+        lock(&file)?;
+        file.write_all(&encode(id)).map_err(|_| IO)?;
+        file.sync_all().map_err(|_| IO)?;
+        fs::rename(pending, dir.join(HEADER)).map_err(|_| IO)?;
+        #[cfg(unix)]
+        {
+            let parent = dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            for path in [dir, parent] {
+                File::open(path)
+                    .and_then(|d| d.sync_all())
+                    .map_err(|_| IO)?;
+            }
+        }
+        Ok(Self {
+            id,
+            _header: Some(file),
+        })
+    }
+
+    pub(super) fn open(dir: &Path) -> Result<Self, Error> {
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.join(HEADER))
+            .map_err(|err| match err.kind() {
+                ErrorKind::NotFound => Error("DATABASE_NOT_FOUND"),
+                _ => IO,
+            })?;
+        lock(&file)?;
+        let metadata = file.metadata().map_err(|_| IO)?;
+        if !metadata.is_file() || metadata.len() != SIZE as u64 {
+            return Err(INVALID);
+        }
+        let mut bytes = [0; SIZE];
+        file.read_exact(&mut bytes).map_err(|_| IO)?;
+        Ok(Self {
+            id: decode(&bytes)?,
+            _header: Some(file),
+        })
+    }
+}
+
+fn lock(file: &File) -> Result<(), Error> {
+    file.try_lock_exclusive().map_err(|err| {
+        if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            Error("DATABASE_BUSY")
+        } else {
+            IO
+        }
+    })
+}

@@ -5,6 +5,7 @@
 mod catalog;
 mod parser;
 mod session;
+mod storage;
 mod table_catalog;
 #[cfg(test)]
 mod transaction;
