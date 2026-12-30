@@ -5,7 +5,8 @@ use crate::{
     evaluate, execution::BATCH, rows::PinnedRow, table_catalog::ReadView, Checkpoint, ColumnType,
     Description, Error, Execution, Expression, Order, RowSnapshot, Statement, Table, Value,
 };
-use crate::{explain::Node, Operation, PlanNode};
+use crate::{explain::Node, rows::Rows, AccessPath, Operation, PlanNode, Session};
+use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::Arc;
 
 pub(crate) enum Plan {
@@ -65,6 +66,17 @@ impl Filter {
 }
 
 impl Comparison {
+    fn bounds(self, rhs: &Value) -> Result<(Bound<&Value>, Bound<&Value>), Error> {
+        Ok(match self {
+            Self::Eq => (Included(rhs), Included(rhs)),
+            Self::Lt => (Unbounded, Excluded(rhs)),
+            Self::Le => (Unbounded, Included(rhs)),
+            Self::Gt => (Excluded(rhs), Unbounded),
+            Self::Ge => (Included(rhs), Unbounded),
+            Self::Ne => return Err(Error("NO_INDEX_RANGE")),
+        })
+    }
+
     pub(super) fn matches(self, lhs: &Value, rhs: &Value) -> bool {
         if lhs == &Value::Null || rhs == &Value::Null {
             return false;
@@ -106,13 +118,14 @@ impl TableCursor {
 
 pub(crate) struct PhysicalTable<'a> {
     scan: Node<&'a Table>,
+    range: Option<&'a Filter>,
     filter: Option<Node<&'a Filter>>,
     sort: Option<Node<&'a Order>>,
     project: Node<&'a [usize]>,
 }
 
 impl TablePlan {
-    pub(crate) fn bind(&self, values: &[i64]) -> Result<Option<Value>, Error> {
+    fn bind(&self, values: &[i64]) -> Result<Option<Value>, Error> {
         if values.len() != self.params.len() {
             return Err(Error("BIND_COUNT"));
         }
@@ -122,7 +135,20 @@ impl TablePlan {
             .transpose()
     }
 
-    pub(crate) fn physical(&self, count: usize) -> PhysicalTable<'_> {
+    pub(crate) fn physical(
+        &self,
+        rows: &Rows,
+        access: AccessPath,
+    ) -> Result<PhysicalTable<'_>, Error> {
+        let range = self.filter.as_ref().filter(|filter| {
+            access != AccessPath::TableScan
+                && filter.op != Comparison::Ne
+                && rows.secondary_column() == Some(filter.column)
+        });
+        if access == AccessPath::IndexRange && range.is_none() {
+            return Err(Error("NO_INDEX_RANGE"));
+        }
+        let count = rows.len();
         let mut estimate = count;
         let filter = self.filter.as_ref().map(|filter| {
             estimate = match filter.op {
@@ -131,19 +157,51 @@ impl TablePlan {
             };
             Node::new(filter, estimate)
         });
-        PhysicalTable {
-            scan: Node::new(&self.table, count),
+        Ok(PhysicalTable {
+            scan: Node::new(&self.table, if range.is_some() { estimate } else { count }),
+            range,
             filter,
             sort: self.order.as_ref().map(|order| Node::new(order, estimate)),
             project: Node::new(&self.projection, estimate),
-        }
+        })
+    }
+
+    // Проверка таблицы и прав, оценка и закрепление версий относятся к одному ReadView.
+    pub(crate) fn read(
+        &self,
+        session: &Session,
+        values: &[i64],
+        access: AccessPath,
+        execution: &Execution<'_>,
+    ) -> Result<(PhysicalTable<'_>, RowSnapshot, Option<Value>), Error> {
+        session
+            .tables()
+            .read_rows(session, &self.table, |current, rows, view| {
+                let plan = self.physical(rows, access)?;
+                let rhs = self.bind(values)?;
+                let snapshot = match plan.range {
+                    Some(filter) => {
+                        let bounds = filter.op.bounds(rhs.as_ref().ok_or(Error("BIND_COUNT"))?)?;
+                        rows.pin_range(current, view, filter.column, bounds, execution)?
+                    }
+                    None => rows.pin_all(current.id, view, execution)?,
+                };
+                Ok((plan, snapshot, rhs))
+            })
     }
 }
 
 impl PhysicalTable<'_> {
     pub(crate) fn report(self) -> Vec<PlanNode> {
         let table = self.scan.op;
-        let access = Operation::TableScan(format!("{}.{}", table.schema, table.name));
+        let name = format!("{}.{}", table.schema, table.name);
+        let access = match self.range {
+            Some(filter) => Operation::IndexRange {
+                table: name,
+                column: table.columns[filter.column].name.clone(),
+            },
+            None => Operation::TableScan(name),
+        };
         let mut nodes = vec![self.scan.into_report(access)];
         if let Some(filter) = self.filter {
             nodes.push(filter.into_report(Operation::Filter));
@@ -157,11 +215,16 @@ impl PhysicalTable<'_> {
 
     pub(crate) fn execute(
         &mut self,
-        snapshot: RowSnapshot,
+        mut snapshot: RowSnapshot,
         rhs: Option<Value>,
         budget: usize,
         execution: &Execution<'_>,
     ) -> Result<(TableCursor, usize), Error> {
+        // Внутри одного ключа индекс уже упорядочен по номеру строки.
+        // Между ключами восстанавливаем порядок обхода до стабильного ORDER BY.
+        if self.range.is_some_and(|filter| filter.op != Comparison::Eq) {
+            snapshot.restore_order(execution)?;
+        }
         let mut remaining = budget;
         let mut predicate = match (&mut self.filter, rhs) {
             (Some(node), Some(rhs)) => Some((node.op, rhs, node.start())),
