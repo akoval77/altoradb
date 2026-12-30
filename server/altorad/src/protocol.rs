@@ -218,11 +218,14 @@ impl Connection {
         }
         let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
         let id = if self.version == V3 {
-            let id = self.session.prepare_additional(sql).map_err(|e| e.code())?;
+            let id = self
+                .session
+                .prepare_additional_builtin(sql)
+                .map_err(|e| e.code())?;
             reply.extend_from_slice(&id.number().to_le_bytes());
             id
         } else {
-            self.session.prepare(sql).map_err(|e| e.code())?
+            self.session.prepare_builtin(sql).map_err(|e| e.code())?
         };
         let description = self.session.describe(id).map_err(|e| e.code())?;
         names(reply, description.columns);

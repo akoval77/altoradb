@@ -5,6 +5,7 @@ use super::{
 
 pub(super) mod ddl;
 pub(super) mod insert;
+pub(super) mod select;
 
 const SYNTAX: Error = Error("SYNTAX");
 const POSITION: Error = Error("ORDER_POSITION");
@@ -15,6 +16,7 @@ enum Token<'a> {
     Number(&'a str),
     Text(&'a str),
     Bind(&'a str),
+    Comparison(select::Comparison),
     Symbol(u8),
     End,
 }
@@ -86,6 +88,7 @@ fn scan(input: &str) -> Result<(Token<'_>, &str), Error> {
             let (name, rest) = identifier(&input[1..], false)?;
             Ok((Token::Bind(name), rest))
         }
+        b'=' | b'<' | b'>' | b'!' => select::comparison(input),
         b'+' | b'-' | b'*' | b'/' | b'(' | b')' | b',' | b';' | b'.' => {
             Ok((Token::Symbol(first), &input[1..]))
         }
@@ -321,14 +324,15 @@ impl<'a> Parser<'a> {
             return Err(POSITION);
         }
         self.advance()?;
+        self.direction(position - 1).map(Some)
+    }
+
+    fn direction(&mut self, column: usize) -> Result<Order, Error> {
         let descending = self.consume(Token::Word("DESC"))?;
         if !descending {
             self.consume(Token::Word("ASC"))?;
         }
-        Ok(Some(Order {
-            column: position - 1,
-            descending,
-        }))
+        Ok(Order { column, descending })
     }
 
     fn param(&mut self, name: &str) -> Result<usize, Error> {

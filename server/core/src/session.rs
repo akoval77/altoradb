@@ -1,5 +1,5 @@
 //! Владение базой, экземпляром и ресурсами сессий. Номера сессий, операторов и курсоров уникальны в процессе.
-use crate::{prepare, storage, ColumnType, Error, Statement, TypedCursor, Value};
+use crate::{parser, select::Plan, storage, ColumnType, Error, TypedCursor, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -128,7 +128,7 @@ struct Run {
 
 struct Prepared {
     id: StatementId,
-    plan: Statement,
+    plan: Plan,
     cursor: Option<Run>,
 }
 
@@ -185,10 +185,28 @@ impl Session {
 
     /// Сохраняет другие планы и их курсоры, в том числе при ошибке подготовки.
     pub fn prepare_additional(&mut self, sql: &str) -> Result<StatementId, Error> {
+        self.add_plan(|session| parser::select::prepare(session, sql))
+    }
+
+    /// Как prepare, но ограничивает запрос встроенными источниками для TCP v1–3.
+    pub fn prepare_builtin(&mut self, sql: &str) -> Result<StatementId, Error> {
+        self.prepared.clear();
+        self.prepare_additional_builtin(sql)
+    }
+
+    /// Как prepare_additional, но не обращается к пользовательским таблицам.
+    pub fn prepare_additional_builtin(&mut self, sql: &str) -> Result<StatementId, Error> {
+        self.add_plan(|_| parser::prepare(sql).map(Plan::Builtin))
+    }
+
+    fn add_plan(
+        &mut self,
+        prepare: impl FnOnce(&Self) -> Result<Plan, Error>,
+    ) -> Result<StatementId, Error> {
         if self.prepared.len() >= MAX_STATEMENTS {
             return Err(Error("STATEMENT_LIMIT"));
         }
-        let plan = prepare(sql)?;
+        let plan = prepare(self)?;
         let id = StatementId(next_id(&LAST_ID)?);
         self.prepared.push(Prepared {
             id,
@@ -231,11 +249,7 @@ impl Session {
             .iter()
             .find(|p| p.id == id)
             .ok_or(NO_STATEMENT)?;
-        Ok(Description {
-            columns: prepared.plan.columns(),
-            column_types: prepared.plan.column_types(),
-            params: prepared.plan.params(),
-        })
+        Ok(prepared.plan.describe())
     }
 
     /// Ошибка привязки или вычисления оставляет план для повтора, но закрывает курсор.
@@ -246,15 +260,22 @@ impl Session {
             .position(|p| p.id == id)
             .ok_or(NO_STATEMENT)?;
         self.prepared[index].cursor = None;
-        let cursor = self.prepared[index].plan.execute_typed(values)?;
-        let bytes = result_bytes(&cursor);
         let used: usize = self
             .prepared
             .iter()
             .filter_map(|p| p.cursor.as_ref())
             .map(|r| r.bytes)
             .sum();
-        if bytes > MAX_RESULTS - used {
+        let remaining = MAX_RESULTS - used;
+        let cursor = match &self.prepared[index].plan {
+            Plan::Builtin(plan) => plan.execute_typed(values)?,
+            Plan::Table(plan) => {
+                let snapshot = self.row_snapshot(&plan.table)?;
+                plan.execute(snapshot.scan(), values, remaining)?
+            }
+        };
+        let bytes = result_bytes(&cursor);
+        if bytes > remaining {
             return Err(Error("RESULT_LIMIT"));
         }
         let id = CursorId(next_id(&LAST_ID)?);
@@ -418,6 +439,32 @@ mod tests {
         s.execute(id, &[]).unwrap();
         assert!(s.prepare("select from").is_err());
         assert!(s.prepared.is_empty());
+    }
+
+    #[test]
+    fn sparse_projection_only_reserves_its_result() {
+        let db = Database::with_rows(&(0..5000).collect::<Vec<_>>());
+        let instance = Instance::new(db).unwrap();
+        let mut s = instance.open_session().unwrap();
+        s.execute_ddl("create table t (n number)").unwrap();
+        let Plan::Table(plan) =
+            parser::select::prepare(&s, "select n from t where n = :x").unwrap()
+        else {
+            panic!()
+        };
+        let snapshot = instance.database.snapshot("CHECK_ROWS").unwrap();
+        let empty = plan.execute(snapshot.scan(), &[-1], 0).unwrap();
+        assert_eq!(result_bytes(&empty), 0);
+        let bytes = size_of::<Vec<Value>>() + size_of::<Value>();
+        let one = plan.execute(snapshot.scan(), &[4999], bytes).unwrap();
+        assert_eq!(result_bytes(&one), bytes);
+        assert_eq!(
+            plan.execute(snapshot.scan(), &[4999], bytes - 1)
+                .err()
+                .unwrap()
+                .code(),
+            "RESULT_LIMIT"
+        );
     }
 
     #[test]

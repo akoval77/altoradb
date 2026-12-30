@@ -1,0 +1,163 @@
+//! SELECT из одной таблицы. К моменту исполнения все имена заменены индексами.
+use super::{parser, Parser, Token, POSITION, SYNTAX};
+use crate::select::{Filter, Operand, Plan, TablePlan};
+use crate::{ColumnType, Error, Session, Table, Value, TYPE_MISMATCH};
+use Token::{Symbol, Word};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+pub(super) fn comparison(input: &str) -> Result<(Token<'_>, &str), Error> {
+    use Comparison::*;
+    let (op, len) = match input.as_bytes() {
+        [b'<', b'=', ..] => (Le, 2),
+        [b'>', b'=', ..] => (Ge, 2),
+        [b'<', b'>', ..] => (Ne, 2),
+        [b'!', b'=', ..] => (Ne, 2),
+        [b'=', ..] => (Eq, 1),
+        [b'<', ..] => (Lt, 1),
+        [b'>', ..] => (Gt, 1),
+        _ => return Err(SYNTAX),
+    };
+    Ok((Token::Comparison(op), &input[len..]))
+}
+
+pub(crate) fn prepare(session: &Session, sql: &str) -> Result<Plan, Error> {
+    let p = parser(sql)?;
+    if p.at(Word("SELECT")) && user_table(p.rest)? {
+        p.table_select(session).map(Plan::Table)
+    } else {
+        p.query().map(Plan::Builtin)
+    }
+}
+
+// Определяем источник по первому FROM вне комментариев и литералов.
+// Зарезервированные имена во всех схемах разбирает автономный парсер.
+fn user_table(sql: &str) -> Result<bool, Error> {
+    let mut p = parser(sql)?;
+    while !p.at(Token::End) && !p.at(Symbol(b';')) {
+        if p.consume(Word("FROM"))? {
+            if let Word(mut name) = p.current {
+                p.advance()?;
+                if p.consume(Symbol(b'.'))? {
+                    let Word(table) = p.current else {
+                        return Ok(false);
+                    };
+                    name = table;
+                }
+                return Ok(
+                    !name.eq_ignore_ascii_case("DUAL") && !name.eq_ignore_ascii_case("V$VERSION")
+                );
+            }
+            break;
+        }
+        p.advance()?;
+    }
+    Ok(false)
+}
+
+fn resolve(table: &Table, name: &str) -> Result<usize, Error> {
+    table
+        .columns
+        .iter()
+        .position(|c| c.name == name)
+        .ok_or(Error("UNKNOWN_NAME"))
+}
+
+impl Parser<'_> {
+    fn table_select(mut self, session: &Session) -> Result<TablePlan, Error> {
+        self.expect(Word("SELECT"))?;
+        let mut columns = Vec::new();
+        if !self.consume(Symbol(b'*'))? {
+            loop {
+                if columns.len() == 32 {
+                    return Err(Error("COLUMN_LIMIT"));
+                }
+                columns.push(self.ddl_name()?);
+                if !self.consume(Symbol(b','))? {
+                    break;
+                }
+            }
+        }
+        self.expect(Word("FROM"))?;
+        let (schema, name) = self.table_name()?;
+        let table = session.table(&format!("{schema}.{name}"))?;
+        if columns.is_empty() {
+            columns.extend(table.columns.iter().map(|c| c.name.clone()));
+        }
+        let projection = columns
+            .iter()
+            .map(|name| resolve(&table, name))
+            .collect::<Result<Vec<_>, _>>()?;
+        let column_types = projection
+            .iter()
+            .map(|&i| table.columns[i].column_type)
+            .collect();
+
+        let filter = if self.consume(Word("WHERE"))? {
+            let column = resolve(&table, &self.ddl_name()?)?;
+            let Token::Comparison(op) = self.current else {
+                return Err(SYNTAX);
+            };
+            self.advance()?;
+            let rhs = match (table.columns[column].column_type, self.current) {
+                (ColumnType::Varchar2(_), Token::Text(raw)) => {
+                    let text = raw.replace("''", "'");
+                    if text.len() > 4000 {
+                        return Err(Error("STRING_LENGTH"));
+                    }
+                    self.advance()?;
+                    Operand::Literal(if text.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Text(text)
+                    })
+                }
+                (ColumnType::Number, Token::Text(_)) | (ColumnType::Varchar2(_), _) => {
+                    return Err(TYPE_MISMATCH)
+                }
+                (ColumnType::Number, _) => {
+                    let mut expr = Vec::new();
+                    self.expression(&mut expr, 0, 0)?;
+                    Operand::Number(expr)
+                }
+            };
+            Some(Filter { column, op, rhs })
+        } else {
+            None
+        };
+        let order = if self.consume(Word("ORDER"))? {
+            self.expect(Word("BY"))?;
+            let column = if let Token::Number(text) = self.current {
+                let position = text.parse::<usize>().map_err(|_| POSITION)?;
+                self.advance()?;
+                *projection
+                    .get(position.checked_sub(1).ok_or(POSITION)?)
+                    .ok_or(POSITION)?
+            } else {
+                resolve(&table, &self.ddl_name()?)?
+            };
+            Some(self.direction(column)?)
+        } else {
+            None
+        };
+        self.consume(Symbol(b';'))?;
+        self.expect(Token::End)?;
+        Ok(TablePlan {
+            table,
+            columns,
+            column_types,
+            projection,
+            params: self.params,
+            filter,
+            order,
+        })
+    }
+}

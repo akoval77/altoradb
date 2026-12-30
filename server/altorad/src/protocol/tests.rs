@@ -140,3 +140,33 @@ fn busy_handler_sees_matching_cancel_and_disconnect() {
     assert_eq!(Arc::strong_count(&instance), 1);
     cancel(&listener, &control, session, secret, 3, false);
 }
+
+#[test]
+fn existing_protocols_keep_builtin_sources_and_errors() {
+    let instance = Instance::new(Database::new().unwrap()).unwrap();
+    let mut local = instance.open_session().unwrap();
+    local
+        .execute_ddl("create table private_fixture (n number)")
+        .unwrap();
+    local.prepare("select * from private_fixture").unwrap();
+    for version in [V1, V2, V3] {
+        let mut connection = Connection::new(instance.open_session().unwrap());
+        connection.version = version;
+        for (sql, code) in [
+            ("select * from private_fixture", "EXPECTED_DUAL"),
+            ("select 1 from private_fixture", "EXPECTED_DUAL"),
+            ("select private_fixture from dual", "UNKNOWN_NAME"),
+            ("select sysdate from nls_session_parameters", "UNKNOWN_NAME"),
+            ("select user from dual where 1=1", "SYNTAX"),
+        ] {
+            assert_eq!(
+                connection.prepare(sql.as_bytes(), &mut vec![]),
+                Err(code),
+                "v{version} {sql}"
+            );
+        }
+        connection
+            .prepare(b"select 1 from dual", &mut vec![])
+            .unwrap();
+    }
+}
