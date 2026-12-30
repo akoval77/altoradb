@@ -13,9 +13,18 @@ use std::sync::Arc;
 
 #[must_use]
 pub(super) struct Publication {
-    start: Position,
-    end: Position,
+    pub(super) start: Position,
+    pub(super) end: Position,
     body: Body,
+}
+
+impl Publication {
+    pub(super) fn disk_group(&self) -> Result<&Group, Error> {
+        match &self.body {
+            Body::V1(group, _) => Ok(group),
+            Body::Metadata(_) => Err(Error("UNSUPPORTED_JOURNAL_METADATA")),
+        }
+    }
 }
 
 enum Body {
@@ -201,8 +210,7 @@ impl Catalog {
         self.prepare_group(tx, vec![change], install)
     }
 
-    // Во временной базе вызываем сразу. Для диска ALT-78 должен сохранять
-    // исключительное право записи от подготовки до установки после sync_all.
+    // Установка целиком под записью каталога. Проверки завершены до sync_all.
     pub(super) fn publish(&mut self, publication: Publication) {
         debug_assert_eq!(self.position, publication.start);
         let mut finished = None;

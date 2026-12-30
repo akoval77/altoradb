@@ -23,6 +23,7 @@ pub struct Event {
     pub tx: u64,
     pub seq: u64,
     pub step: Step,
+    pub request: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,6 +102,7 @@ impl JournalProbe {
             .map(|(_, fault)| fault);
         Attempt {
             probe: self,
+            request: None,
             tx,
             seq,
             fault,
@@ -110,35 +112,39 @@ impl JournalProbe {
 
 pub struct Attempt<'a> {
     probe: &'a JournalProbe,
+    request: Option<(u64, u64)>,
     tx: u64,
     seq: u64,
     fault: Option<Fault>,
 }
 
 impl Attempt<'_> {
+    pub(crate) fn for_request(mut self, request: Option<(u64, u64)>) -> Self {
+        self.request = request;
+        self
+    }
+
     pub fn record(&self, step: Step) {
+        if let Some(stop) = self.mark(step) {
+            stop.wait();
+        }
+    }
+
+    pub(crate) fn mark(&self, step: Step) -> Option<PendingStop> {
         let mut state = self.probe.0.lock().unwrap();
         let event = Event {
             ordinal: state.events.len() + 1,
             tx: self.tx,
             seq: self.seq,
             step,
+            request: self.request,
         };
         state.events.push(event);
-        if let Some(index) = state
+        let index = state
             .stops
             .iter()
-            .position(|s| s.seq == self.seq && s.step == step)
-        {
-            let stop = state.stops.remove(index);
-            drop(state);
-            if stop.reached.send(event).is_ok() {
-                // Drop(Pause) закрывает канал, в том числе при панике теста.
-                if let Err(mpsc::RecvTimeoutError::Timeout) = stop.resume.recv_timeout(TIMEOUT) {
-                    panic!("тест не освободил этап {step:?}");
-                }
-            }
-        }
+            .position(|s| s.seq == self.seq && s.step == step)?;
+        Some(PendingStop(event, state.stops.remove(index)))
     }
 
     pub(super) fn writer<'a>(&self, file: &'a mut File) -> impl Write + 'a {
@@ -176,6 +182,21 @@ impl Attempt<'_> {
             Step::ReplyFailed
         });
         result
+    }
+}
+
+// Запись Published упорядочивает писатель. Пауза начинается после снятия замков.
+pub(crate) struct PendingStop(Event, Stop);
+
+impl PendingStop {
+    pub(crate) fn wait(self) {
+        let Self(event, stop) = self;
+        if stop.reached.send(event).is_ok() {
+            // Drop(Pause) закрывает канал, в том числе при панике теста.
+            if let Err(mpsc::RecvTimeoutError::Timeout) = stop.resume.recv_timeout(TIMEOUT) {
+                panic!("тест не освободил этап {:?}", event.step);
+            }
+        }
     }
 }
 

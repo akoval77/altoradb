@@ -1,5 +1,6 @@
 //! Состояние одной базы под блокировкой каталога. Владение записью
 //! переживает запрос, сама блокировка — только исполнение оператора.
+use super::coordinator::{Access, Boundary};
 use super::locks::{Decision, Resource, Wait};
 use super::publication::Publication;
 use super::{Catalog, Name, Privilege, Rows, Table, TableId, UNAVAILABLE};
@@ -49,6 +50,12 @@ impl Transaction {
     pub(super) fn has_writes(&self) -> bool {
         !self.undo.is_empty()
     }
+}
+
+enum Applied {
+    Done,
+    Wait(Wait),
+    Auto(Publication),
 }
 
 struct Entry {
@@ -102,12 +109,12 @@ impl Catalog {
         table: &Table,
         mut changes: Changes,
         execution: &Execution<'_>,
-    ) -> Result<Option<Wait>, Error> {
+    ) -> Result<Applied, Error> {
         let id = session.id();
         let active = self.active.get(&id);
         let resources = std::mem::take(&mut changes.resources);
         let grant = match self.locks.request(id, active.map(|tx| tx.id), resources)? {
-            Decision::Wait(wait) => return Ok(Some(wait)),
+            Decision::Wait(wait) => return Ok(Applied::Wait(wait)),
             Decision::Ready(grant) => grant,
         };
         if changes.duplicate {
@@ -116,15 +123,13 @@ impl Catalog {
         let next_row = changes.next.ok_or(Error("ID_EXHAUSTED"))?;
         if changes.edits.is_empty() {
             execution.check_flag(Checkpoint::Apply)?;
-            return Ok(None);
+            return Ok(Applied::Done);
         }
 
         if !session.manual {
             drop(grant);
             let publication = self.prepare_auto(table, changes, next_row)?;
-            execution.check_flag(Checkpoint::Apply)?;
-            self.publish(publication);
-            return Ok(None);
+            return Ok(Applied::Auto(publication));
         }
 
         let (author, change) = match active {
@@ -156,7 +161,7 @@ impl Catalog {
             resources,
         });
         tx.change = change;
-        Ok(None)
+        Ok(Applied::Done)
     }
 
     pub(super) fn finish(&mut self, session: SessionId) {
@@ -174,15 +179,6 @@ impl Catalog {
             tables.push((id, delta, next));
         }
         self.prepare_rows(tx.id, Some(session), tables).map(Some)
-    }
-
-    pub(super) fn commit(&mut self, session: SessionId) -> Result<(), Error> {
-        if let Some(publication) = self.prepare_commit(session)? {
-            self.publish(publication);
-        } else {
-            self.finish(session);
-        }
-        Ok(())
     }
 
     fn rollback_to(&mut self, session: SessionId, name: &str) -> Result<(), Error> {
@@ -252,18 +248,18 @@ impl Session {
             return Err(Error("TX_DISABLED"));
         }
         let cmd = parse()?;
-        if !matches!(cmd, Command::Rollback | Command::RollbackTo(_)) {
-            self.require_writable()?;
-        }
-        let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
+        let access = match cmd {
+            Command::Rollback | Command::RollbackTo(_) => Access::Rollback,
+            _ => Access::Write,
+        };
+        let mut writer = self.writer(access)?;
         let id = self.id();
         match cmd {
-            Command::Commit => catalog.commit(id)?,
-            Command::Rollback => {
-                catalog.finish(id);
-            }
-            Command::RollbackTo(name) => catalog.rollback_to(id, &name)?,
+            Command::Commit => writer.commit(Boundary::Final)?,
+            Command::Rollback => writer.catalog()?.finish(id),
+            Command::RollbackTo(name) => writer.catalog()?.rollback_to(id, &name)?,
             Command::Savepoint(name) => {
+                let mut catalog = writer.catalog()?;
                 let tx = catalog.transaction(id)?;
                 tx.points.retain(|(old, _)| *old != name);
                 if tx.points.len() >= 256 {
@@ -282,8 +278,8 @@ impl Session {
         execution: &Execution<'_>,
         prepare: impl Fn(&Table, &Rows, ReadView, usize) -> Result<(T, Changes), Error>,
     ) -> Result<T, Error> {
-        self.require_writable()?;
-        let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
+        let mut writer = self.writer(Access::Dml(execution))?;
+        let mut catalog = writer.catalog()?;
         let table = match target {
             Target::Name(name) => catalog.lookup(name, self.principal_id(), action)?,
             Target::Plan(plan) => catalog.authorized(plan, self.principal_id(), action)?,
@@ -294,37 +290,48 @@ impl Session {
             let next = catalog.rows.get(&table.id).ok_or(UNAVAILABLE)?.next;
             let (result, changes) = prepare(&table, &rows, view, next)?;
             drop(rows);
-            let Some(wait) = catalog.try_apply(self, &table, changes, execution)? else {
-                return Ok(result);
+            let wait = match catalog.try_apply(self, &table, changes, execution)? {
+                Applied::Done => return Ok(result),
+                Applied::Auto(publication) => {
+                    execution.check_flag(Checkpoint::Apply)?;
+                    writer.install(catalog, publication, Boundary::Final)?;
+                    return Ok(result);
+                }
+                Applied::Wait(wait) => wait,
             };
             drop(catalog);
+            drop(writer);
             drop(result);
             wait.wait(
                 || execution.check(Checkpoint::Wait),
                 |w| {
-                    self.tables()
-                        .0
-                        .write()
-                        .map_err(|_| UNAVAILABLE)?
-                        .locks
-                        .cancel(w);
+                    let writer = self.writer(Access::Write)?;
+                    writer.catalog()?.locks.cancel(w);
                     Ok(())
                 },
             )?;
-            catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
+            writer = self.writer(Access::Dml(execution))?;
+            execution.check_flag(Checkpoint::Change)?;
+            catalog = writer.catalog()?;
             // В том числе для прямого INSERT по имени сохраняем первое определение.
             catalog.authorized(&table, self.principal_id(), action)?;
+        }
+    }
+
+    /// Внутренняя очистка перед закрытием соединения, в том числе после отказа WAL.
+    pub fn close_transaction(&mut self) {
+        if self.manual {
+            let _writer = self.writer_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut catalog) = self.tables().0.write() {
+                catalog.finish(self.id());
+            }
         }
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.manual {
-            if let Ok(mut catalog) = self.tables().0.write() {
-                catalog.finish(self.id());
-            }
-        }
+        self.close_transaction();
     }
 }
 
@@ -468,10 +475,13 @@ mod tests {
                 .insert(&t, &[Number(1)], stored.next)
                 .unwrap();
             changes.resources.clear();
-            assert!(catalog
+            let Applied::Auto(publication) = catalog
                 .try_apply(&b, &t, changes, &Execution::default())
                 .unwrap()
-                .is_none());
+            else {
+                panic!()
+            };
+            catalog.publish(publication);
             id
         };
         assert_ne!(winner, lost);

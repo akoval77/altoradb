@@ -1085,3 +1085,5 @@ fn trusted_session_rechecks_prepare_and_execute_without_leaking_slots() {
     assert_eq!(request(b'C', 39, &[]), frame(0, 39, &[]));
     worker.join().unwrap().unwrap();
 }
+
+mod journal;

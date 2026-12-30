@@ -110,6 +110,10 @@ fn serve_with(
             reply.extend_from_slice(&id.to_le_bytes());
         }
 
+        #[cfg(test)]
+        connection
+            .session
+            .begin_journal_request(connection.last_request);
         let registration = if multi && op == b'E' {
             // Обработчик может проверить обрыв через peek без чтения следующего кадра.
             stream.set_nonblocking(true)?;
@@ -155,7 +159,16 @@ fn serve_with(
                 error(code)
             };
         }
-        send(stream, &reply)?;
+        // In tests, tie the whole successful frame to the final publication
+        // of this exact request. A DDL precommit alone has no success reply.
+        #[cfg(test)]
+        let sent = match connection.session.journal_attempt() {
+            Some(attempt) if result.is_ok() => attempt.reply(|| send(stream, &reply)),
+            _ => send(stream, &reply),
+        };
+        #[cfg(not(test))]
+        let sent = send(stream, &reply);
+        sent?;
         if close {
             return Ok(());
         }
@@ -321,7 +334,7 @@ impl<'a> Connection<'a> {
             b'C' if !payload.is_empty() => return Err("BAD_REQUEST"),
             b'C' => {
                 if self.version >= V5 {
-                    self.session.rollback().map_err(|e| e.code())?;
+                    self.session.close_transaction();
                 }
             }
             _ => return Err("UNKNOWN_OPCODE"),

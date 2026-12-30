@@ -457,7 +457,11 @@ mod tests {
     }
 
     fn sessions() -> (Session, Session, Arc<Table>, RowId) {
-        let db = Instance::new(Database::new().unwrap()).unwrap();
+        sessions_at(Database::new().unwrap())
+    }
+
+    fn sessions_at(database: Database) -> (Session, Session, Arc<Table>, RowId) {
+        let db = Instance::new(database).unwrap();
         let mut a = db.open_session().unwrap();
         let mut b = db.open_session().unwrap();
         a.enable_transactions();
@@ -473,7 +477,12 @@ mod tests {
 
     #[test]
     fn read_committed_cursor_releases_old_version() {
-        let (mut a, mut b, t, _) = sessions();
+        check_cursor_lifetime(Database::new().unwrap());
+        crate::storage::with_test_disk(check_cursor_lifetime);
+    }
+
+    fn check_cursor_lifetime(database: Database) {
+        let (mut a, mut b, t, _) = sessions_at(database);
         let two = a
             .execute_insert("insert into t values (2,20)", &[])
             .unwrap();

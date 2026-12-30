@@ -7,3 +7,6 @@ publish = false
 [dependencies]
 altora_core = { path = "../core" }
 getrandom = "0.3"
+
+[dev-dependencies]
+altora_core = { path = "../core", features = ["journal-test"] }
