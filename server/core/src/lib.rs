@@ -15,7 +15,7 @@ mod table_catalog;
 #[cfg(test)]
 mod transaction;
 pub use dbms_output::DbmsOutput;
-pub use parser::prepare;
+pub use parser::{dml::DmlPlan, prepare};
 pub use rows::{RowId, RowSnapshot};
 pub use session::{
     CursorId, Database, DatabaseId, Description, Instance, InstanceId, Session, SessionId,
@@ -65,6 +65,7 @@ pub enum Value {
 /// исполняются и освобождаются без рекурсии.
 type Expression = Vec<Op>;
 
+#[derive(Debug)]
 enum Op {
     Literal(i64),
     Param(usize),
@@ -72,6 +73,7 @@ enum Op {
     Binary(Binary),
 }
 
+#[derive(Debug)]
 enum Binary {
     Add,
     Subtract,

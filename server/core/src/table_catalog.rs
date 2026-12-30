@@ -61,13 +61,33 @@ impl TableCatalog {
         read: impl FnOnce(&Table, &Rows) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
+        let current = catalog.current(table)?;
+        read(current, catalog.rows.get(&current.id).ok_or(UNAVAILABLE)?)
+    }
+
+    pub(super) fn change_rows(
+        &self,
+        table: &Table,
+        assignment: Option<(usize, Value)>,
+        matches: impl Fn(&[Value]) -> bool,
+    ) -> Result<u64, Error> {
+        let mut catalog = self.0.write().map_err(|_| UNAVAILABLE)?;
+        let current = Arc::clone(catalog.current(table)?);
+        catalog
+            .rows
+            .get_mut(&current.id)
+            .ok_or(UNAVAILABLE)?
+            .change(&current, assignment, matches)
+    }
+}
+
+impl Catalog {
+    fn current(&self, table: &Table) -> Result<&Arc<Table>, Error> {
         let name = (table.schema.clone(), table.name.clone());
-        let current = catalog
-            .tables
+        self.tables
             .get(&name)
             .filter(|t| t.id == table.id && t.version == table.version)
-            .ok_or(Error("STALE_TABLE"))?;
-        read(current, catalog.rows.get(&current.id).ok_or(UNAVAILABLE)?)
+            .ok_or(Error("STALE_TABLE"))
     }
 }
 
