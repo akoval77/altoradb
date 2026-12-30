@@ -1,5 +1,5 @@
 //! Формат и владение каталогом описаны в storage.md.
-use crate::Error;
+use crate::{journal::file::Journal, Error};
 use fs2::FileExt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
@@ -7,7 +7,7 @@ use std::path::Path;
 
 const HEADER: &str = "altora.db";
 const MAGIC: &[u8; 8] = b"AltoraDB";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const SIZE: usize = 32;
 const INVALID: Error = Error("INVALID_DATABASE_HEADER");
 const IO: Error = Error("STORAGE_IO");
@@ -29,23 +29,26 @@ fn encode(id: [u8; 16]) -> [u8; SIZE] {
     bytes
 }
 
-fn decode(bytes: &[u8; SIZE]) -> Result<[u8; 16], Error> {
+fn decode(bytes: &[u8; SIZE]) -> Result<([u8; 16], u16), Error> {
     if &bytes[..8] != MAGIC
         || bytes[10..12] != (SIZE as u16).to_le_bytes()
         || bytes[28..] != crc32fast::hash(&bytes[..28]).to_le_bytes()
     {
         return Err(INVALID);
     }
-    if bytes[8..10] != VERSION.to_le_bytes() {
+    let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+    if !matches!(version, 1 | VERSION) {
         return Err(Error("UNSUPPORTED_DATABASE_FORMAT"));
     }
-    Ok(bytes[12..28].try_into().unwrap())
+    Ok((bytes[12..28].try_into().unwrap(), version))
 }
 
 // Файл заголовка служит общей точкой блокировки для всех путей к каталогу.
 // Дескриптор закрывает сама ОС, в том числе при аварийном выходе процесса.
 pub(super) struct Storage {
     pub(super) id: [u8; 16],
+    // Порядок полей важен. Закрываем журнал до снятия блокировки.
+    pub(super) journal: Journal,
     _header: Option<LockedHeader>,
 }
 
@@ -53,6 +56,7 @@ impl Storage {
     pub(super) fn temporary() -> Result<Self, Error> {
         Ok(Self {
             id: random_id()?,
+            journal: Journal::Temporary,
             _header: None,
         })
     }
@@ -68,6 +72,9 @@ impl Storage {
         let pending = dir.join("altora.tmp");
         let file = File::create_new(&pending).map_err(|_| IO)?;
         let header = lock(file)?;
+        let journal = Journal::create(dir, id)?;
+        #[cfg(unix)]
+        sync_dir(dir)?;
         let mut file = &header.0;
         file.write_all(&encode(id)).map_err(|_| IO)?;
         file.sync_all().map_err(|_| IO)?;
@@ -78,14 +85,12 @@ impl Storage {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            for path in [dir, parent] {
-                File::open(path)
-                    .and_then(|d| d.sync_all())
-                    .map_err(|_| IO)?;
-            }
+            sync_dir(dir)?;
+            sync_dir(parent)?;
         }
         Ok(Self {
             id,
+            journal,
             _header: Some(header),
         })
     }
@@ -107,11 +112,19 @@ impl Storage {
         }
         let mut bytes = [0; SIZE];
         file.read_exact(&mut bytes).map_err(|_| IO)?;
+        let (id, version) = decode(&bytes)?;
+        let journal = Journal::open(dir, id, version == 1)?;
         Ok(Self {
-            id: decode(&bytes)?,
+            id,
+            journal,
             _header: Some(header),
         })
     }
+}
+
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> Result<(), Error> {
+    File::open(path).and_then(|d| d.sync_all()).map_err(|_| IO)
 }
 
 struct LockedHeader(File);
@@ -153,6 +166,7 @@ mod tests {
         assert_eq!(Storage::open(&dir).err().unwrap().code(), "DATABASE_BUSY");
         drop(reopened);
         fs::remove_file(dir.join(HEADER)).unwrap();
+        fs::remove_file(dir.join("altora.wal")).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 }

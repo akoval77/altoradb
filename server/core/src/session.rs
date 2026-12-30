@@ -63,6 +63,14 @@ impl Database {
         }
     }
 
+    #[cfg(any(test, feature = "journal-test"))]
+    pub fn journal_probe(&self) -> Option<crate::journal_test::JournalProbe> {
+        match &self.storage.journal {
+            crate::journal::file::Journal::Disk(file) => Some(file.probe.clone()),
+            _ => None,
+        }
+    }
+
     pub fn id(&self) -> DatabaseId {
         DatabaseId(self.storage.id)
     }
@@ -92,6 +100,7 @@ impl Instance {
 
     /// Доверенный инициализатор создаёт пользователя вместе с одноимённой схемой.
     pub fn create_principal(&self, name: &str) -> Result<PrincipalId, Error> {
+        self.database.storage.journal.require_writable()?;
         self.database
             .tables
             .create_principal(self.database_id(), parser::ddl::identifier(name)?)
@@ -99,6 +108,7 @@ impl Instance {
 
     /// Создаёт дополнительную схему существующего пользователя.
     pub fn create_schema(&self, name: &str, owner: &str) -> Result<SchemaId, Error> {
+        self.database.storage.journal.require_writable()?;
         self.database.tables.create_schema(
             parser::ddl::identifier(name)?,
             &parser::ddl::identifier(owner)?,
@@ -251,6 +261,10 @@ impl Session {
     /// Состояние SYS.DBMS_OUTPUT сохраняется до DISABLE или закрытия сессии.
     pub fn dbms_output(&mut self) -> &mut DbmsOutput {
         &mut self.dbms_output
+    }
+
+    pub(super) fn require_writable(&self) -> Result<(), Error> {
+        self.instance.database.storage.journal.require_writable()
     }
 
     pub(super) fn tables(&self) -> &crate::table_catalog::TableCatalog {

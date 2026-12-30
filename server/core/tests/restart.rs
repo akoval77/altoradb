@@ -1,3 +1,5 @@
+mod common;
+
 use altora_core::{Database, Instance};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
@@ -78,18 +80,47 @@ fn start_owner(run: u64) -> (Owner, String) {
 
 #[test]
 fn restart_after_kill() {
+    restart(false);
+}
+
+#[test]
+fn restart_after_kill_v1() {
+    restart(true);
+}
+
+fn restart(legacy: bool) {
     let run = getrandom::u64().unwrap();
     let root = directory(run);
     fs::create_dir(&root).unwrap();
     let sandbox = Sandbox(root);
     let source = sandbox.0.join("source");
-    let database_id = Database::create(&source).unwrap().id();
-    let original = source.join("altora.db");
-    let header = fs::read(&original).unwrap();
+    let database_id = if legacy {
+        common::create_v1(&source);
+        Database::open(&source).unwrap().id()
+    } else {
+        Database::create(&source).unwrap().id()
+    };
     let copy = sandbox.0.join("copy");
     fs::create_dir(&copy).unwrap();
-    let file = copy.join("altora.db");
-    fs::copy(&original, &file).unwrap();
+    let files = fs::read_dir(&source)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let destination = copy.join(entry.file_name());
+            let bytes = fs::read(&path).unwrap();
+            fs::copy(&path, &destination).unwrap();
+            (path, destination, bytes)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(files.len(), if legacy { 1 } else { 2 });
+    let check_files = || {
+        assert_eq!(fs::read_dir(&copy).unwrap().count(), files.len());
+        for (path, destination, bytes) in &files {
+            assert_eq!(fs::read(path).unwrap(), *bytes);
+            assert_eq!(fs::read(destination).unwrap(), *bytes);
+        }
+    };
 
     let (mut owner, report) = start_owner(run);
     let (database, first) = report.split_once('|').unwrap();
@@ -102,16 +133,15 @@ fn restart_after_kill() {
     #[cfg(unix)]
     assert!(std::os::unix::process::ExitStatusExt::signal(&status).is_some());
 
-    assert_eq!(fs::read(&file).unwrap(), header);
+    check_files();
     let reopen = || {
         let instance = Instance::new(Database::open(&copy).unwrap()).unwrap();
         assert_eq!(instance.database_id(), database_id);
         let id = instance.id();
         assert_ne!(format!("{id:?}"), first);
         drop(instance);
-        assert_eq!(fs::read(&file).unwrap(), header);
+        check_files();
         id
     };
     assert_ne!(reopen(), reopen());
-    assert_eq!(fs::read(&original).unwrap(), header);
 }

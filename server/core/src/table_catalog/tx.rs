@@ -288,6 +288,9 @@ impl Session {
             return Err(Error("TX_DISABLED"));
         }
         let cmd = parse()?;
+        if !matches!(cmd, Command::Rollback | Command::RollbackTo(_)) {
+            self.require_writable()?;
+        }
         let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
         let id = self.id();
         match cmd {
@@ -314,6 +317,7 @@ impl Session {
         execution: &Execution<'_>,
         prepare: impl Fn(&Table, &Rows, ReadView, usize) -> Result<(T, Changes), Error>,
     ) -> Result<T, Error> {
+        self.require_writable()?;
         let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
         let table = match target {
             Target::Name(name) => catalog.tables.get(name).ok_or(NO_TABLE)?,
