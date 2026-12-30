@@ -405,7 +405,7 @@ impl Session {
                 self.write_rows(
                     crate::table_catalog::Target::Plan(table),
                     execution,
-                    |table, rows, _, next| rows.insert(table, row, next),
+                    |table, rows, _, next| rows.insert(table, &row, next),
                 )?;
                 Ok(Outcome::Affected(1))
             }

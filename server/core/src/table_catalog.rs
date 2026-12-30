@@ -8,6 +8,7 @@ use std::sync::{atomic::AtomicU64, Arc, RwLock};
 
 mod locks;
 mod tx;
+pub(super) use locks::Resource;
 pub(super) use tx::{ReadView, Target};
 
 static LAST_TABLE_ID: AtomicU64 = AtomicU64::new(0);
@@ -40,7 +41,7 @@ struct Catalog {
     tables: HashMap<Name, Arc<Table>>,
     rows: HashMap<TableId, Stored>,
     active: HashMap<SessionId, tx::Transaction>,
-    writer: Option<SessionId>,
+    locks: locks::Locks,
     last_tx: u64,
     published: u64,
 }
@@ -93,7 +94,11 @@ impl Session {
         let operation = ddl::parse(sql)?;
         let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
         catalog.commit(self.id())?;
-        catalog.check_writer(self.id())?;
+        // Незавершённая вставка без PK не захватывает ключ, но DROP
+        // лишил бы её цели публикации. Пустые точки не мешают DDL.
+        if catalog.active.values().any(|tx| tx.has_writes()) {
+            return Err(Error("WRITE_BUSY"));
+        }
         let publication = catalog.prepare_publication(None)?;
         let version = catalog
             .version

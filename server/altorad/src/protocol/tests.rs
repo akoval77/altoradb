@@ -494,10 +494,22 @@ fn v5_session_end_discards_uncommitted_rows_and_releases_writer() {
         peer.execute_ddl("create table t (n number primary key)")
             .unwrap();
         let (mut client, worker) = open_writer(&instance, send);
-        assert_eq!(
-            peer.execute_insert(sql, &[]).unwrap_err().code(),
-            "WRITE_BUSY"
-        );
+        let (plan, _) = peer.prepare_statement(sql).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let blocked = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + WAIT;
+            let notified = std::cell::Cell::new(false);
+            let check = |point| {
+                if point == Checkpoint::Wait && !notified.replace(true) {
+                    tx.send(()).unwrap();
+                }
+                std::time::Instant::now() >= deadline
+            };
+            let result = peer.execute_prepared_with(plan, &[], &Execution::new(&check, &|| false));
+            assert!(matches!(result, Ok(Outcome::Affected(1))));
+            peer
+        });
+        rx.recv_timeout(WAIT).unwrap();
         client.write_all(end).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         if end == oversized {
@@ -509,7 +521,7 @@ fn v5_session_end_discards_uncommitted_rows_and_releases_writer() {
                 ErrorKind::UnexpectedEof
             );
         }
-        peer.execute_insert(sql, &[]).unwrap();
+        peer = blocked.join().unwrap();
         peer.execute_ddl("drop table t").unwrap();
     }
 }
