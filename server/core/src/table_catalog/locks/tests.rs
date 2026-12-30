@@ -25,7 +25,7 @@ fn row(n: usize) -> Resource {
     };
     Resource::Row(
         crate::rows::Rows::default()
-            .insert(&table, vec![], n)
+            .insert(&table, &[], n)
             .unwrap()
             .0,
     )

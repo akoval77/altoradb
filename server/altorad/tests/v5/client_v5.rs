@@ -1,6 +1,5 @@
 //! Транзакции через TCP. Используем те же проверки кадров P/E/F, что и в v4.
 use super::*;
-use std::time::Instant;
 
 impl Multi {
     fn open_v5(server: &Server) -> Self {
@@ -99,21 +98,12 @@ fn v5_visibility_savepoints_stable_cursors_and_disconnect() {
     a.affected(delete, &[Number(1)], 1);
     a.check_rows(left, &remaining[1..]);
     b.check_rows(right, &remaining);
+    // Тот же ключ. После разрыва одно выполнение видит отмену удаления.
+    let remove = b.plan(DELETE, 4, &[], &["ID"]);
+    let pending = b.send_request(b'E', &execution(remove, &[Number(1)]));
     drop(a);
-
-    // Ждём освобождения писателя, повторяя только явно отклонённое изменение.
-    let retry = b.plan(DELETE, 4, &[], &["ID"]);
-    let args = execution(retry, &[Number(3)]);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let reply = b.call(b'E', &args);
-        if reply != b"\x01WRITE_BUSY" {
-            assert_eq!(reply, b"\x00\x02\x01\0\0\0\0\0\0\0");
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::yield_now();
-    }
+    assert_eq!(b.receive(pending), b"\x00\x02\x01\0\0\0\0\0\0\0");
+    b.check_rows(right, &remaining[1..]);
     b.tx("rollback");
     b.check_rows(right, &remaining);
     b.close();
@@ -138,7 +128,7 @@ fn v5_writer_conflicts_and_v4_autocommit() {
         let read = peer.table_select(8);
         peer.check_rows::<3>(read, &[]);
         let write = peer.plan("insert into other values (1)", 2, &[], &[]);
-        assert_eq!(peer.call(b'E', &execution(write, &[])), b"\x01WRITE_BUSY");
+        peer.affected(write, &[], 1);
         assert_eq!(peer.call(b'D', b"drop table other"), b"\x01WRITE_BUSY");
     }
     assert_eq!(b.call(b'T', b"rollback to before_ddl"), b"\x01NO_SAVEPOINT");

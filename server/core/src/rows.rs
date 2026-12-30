@@ -1,8 +1,11 @@
 //! Строки и индекс первичного ключа живут в каталоге до DROP.
 //! Снимок удерживает версии строк без блокировки и ссылки на каталог.
 use crate::{
-    execution::BATCH, parser::insert, table_catalog::ReadView, Checkpoint, ColumnType, Error,
-    Execution, Session, Table, TableColumn, TableId, Value, TYPE_MISMATCH,
+    execution::BATCH,
+    parser::insert,
+    table_catalog::{ReadView, Resource},
+    Checkpoint, ColumnType, Error, Execution, Session, Table, TableColumn, TableId, Value,
+    TYPE_MISMATCH,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -55,7 +58,7 @@ impl Session {
         self.write_rows(
             crate::table_catalog::Target::Name(&name),
             &Execution::default(),
-            |table, rows, _, next| rows.insert(table, values, next),
+            |table, rows, _, next| rows.insert(table, &values, next),
         )
     }
 
@@ -140,7 +143,10 @@ type Edit = (RowId, Option<Arc<[Value]>>);
 
 pub(super) struct Changes {
     pub edits: Vec<Edit>,
-    pub next: usize,
+    pub next: Option<usize>,
+    pub resources: Vec<Resource>,
+    // Итог проверки имеет силу только после разрешения конфликтов.
+    pub duplicate: bool,
 }
 
 // Только последние собственные изменения. Отсутствие записи означает,
@@ -192,29 +198,30 @@ impl Rows {
     pub(super) fn insert(
         &self,
         table: &Table,
-        values: Vec<Value>,
+        values: &[Value],
         next: usize,
     ) -> Result<(RowId, Changes), Error> {
         if table.columns.len() != values.len() {
             return Err(Error("COLUMN_COUNT"));
         }
         let mut key = None;
-        for (column, value) in table.columns.iter().zip(&values) {
+        for (column, value) in table.columns.iter().zip(values) {
             validate(column, value)?;
             if column.primary_key {
                 key = Some(value);
             }
         }
-        if key.is_some_and(|k| self.keys.contains_key(k)) {
-            return Err(Error("DUPLICATE_KEY"));
-        }
         let id = RowId(table.id, next);
-        let next = next.checked_add(1).ok_or(Error("ID_EXHAUSTED"))?;
         Ok((
             id,
             Changes {
                 edits: vec![(id, Some(values.into()))],
-                next,
+                next: next.checked_add(1),
+                resources: key
+                    .into_iter()
+                    .map(|k| Resource::Key(table.id, k.clone()))
+                    .collect(),
+                duplicate: key.is_some_and(|k| self.keys.contains_key(k)),
             },
         ))
     }
@@ -224,14 +231,17 @@ impl Rows {
         table: &Table,
         view: ReadView,
         next: usize,
-        assignment: Option<(usize, Value)>,
+        assignment: Option<&(usize, Value)>,
         execution: &Execution<'_>,
         matches: impl Fn(&[Value]) -> bool,
     ) -> Result<(u64, Changes), Error> {
-        if let Some((column, value)) = &assignment {
+        if let Some((column, value)) = assignment {
             validate(&table.columns[*column], value)?;
         }
+        let key = table.columns.iter().position(|c| c.primary_key);
         let mut edits = Vec::new();
+        let mut resources = Vec::new();
+        let mut duplicate = false;
         for (offset, (&id, version)) in self.by_id.iter().enumerate() {
             if offset > 0 && offset % BATCH == 0 {
                 execution.check_flag(Checkpoint::Change)?;
@@ -242,13 +252,19 @@ impl Rows {
                 continue;
             }
             let id = RowId(table.id, id);
-            let value = if let Some((column, value)) = &assignment {
+            resources.push(Resource::Row(id));
+            if let Some(k) = key {
+                resources.push(Resource::Key(table.id, row[k].clone()));
+            }
+            let value = if let Some((column, value)) = assignment {
                 // SET задаёт одно значение для всех строк. Два совпадения
                 // при замене ключа всегда дают дубликат.
-                if table.columns[*column].primary_key
-                    && (!edits.is_empty() || self.keys.get(value).is_some_and(|&other| other != id))
-                {
-                    return Err(Error("DUPLICATE_KEY"));
+                if key == Some(*column) {
+                    if edits.is_empty() && row[*column] != *value {
+                        resources.push(Resource::Key(table.id, value.clone()));
+                    }
+                    duplicate |=
+                        !edits.is_empty() || self.keys.get(value).is_some_and(|&other| other != id);
                 }
                 let mut row = row.to_vec();
                 row[*column] = value.clone();
@@ -258,7 +274,15 @@ impl Rows {
             };
             edits.push((id, value));
         }
-        Ok((edits.len() as u64, Changes { edits, next }))
+        Ok((
+            edits.len() as u64,
+            Changes {
+                edits,
+                next: Some(next),
+                resources,
+                duplicate,
+            },
+        ))
     }
 
     // В Auto набор изменений уже проверен на этой же версии таблицы.

@@ -141,7 +141,7 @@ impl Session {
             crate::table_catalog::Target::Plan(&plan.table),
             execution,
             |table, rows, view, next| {
-                rows.change(table, view, next, assignment, execution, |row| {
+                rows.change(table, view, next, assignment.as_ref(), execution, |row| {
                     plan.op.matches(&row[plan.column], &rhs)
                 })
             },

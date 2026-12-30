@@ -1,5 +1,6 @@
 use altora_core::{Database, Error, Instance, Outcome, RowId, Session, Value::*};
-use std::sync::{Arc, Barrier};
+use std::sync::mpsc;
+use std::time::Duration;
 
 fn sessions() -> (Session, Session, Session) {
     let db = Instance::new(Database::new().unwrap()).unwrap();
@@ -173,7 +174,7 @@ fn writer_lifetime_and_interleaved_tables() {
     let (mut a, mut b, mut auto) = sessions();
     a.execute_ddl("create table u (n number)").unwrap();
     let u = a.table("u").unwrap();
-    let empty = a.prepare_dml("delete from t where id=1").unwrap();
+    let empty = a.prepare_dml("delete from t where id=99").unwrap();
     a.savepoint("root").unwrap();
     assert_eq!(a.execute_dml(&empty, &[]).unwrap(), 0);
     error(
@@ -189,18 +190,16 @@ fn writer_lifetime_and_interleaved_tables() {
     b.savepoint("b").unwrap();
     error(b.execute_ddl("drop table u"), "WRITE_BUSY");
     error(b.rollback_to("b"), "NO_SAVEPOINT");
-    error(
-        b.execute_insert("insert into u values (2)", &[]),
-        "WRITE_BUSY",
-    );
+    b.execute_insert("insert into u values (2)", &[]).unwrap();
     error(auto.execute_ddl("drop table t"), "WRITE_BUSY");
-    error(auto.execute_dml(&empty, &[]), "WRITE_BUSY");
+    assert_eq!(auto.execute_dml(&empty, &[]), Ok(0));
     b.rollback().unwrap();
     check(&auto, &[(1, original, "")]);
     a.rollback_to("mid").unwrap();
     check(&a, &[(5, original, "")]);
     assert_eq!(a.row_snapshot(&u).unwrap().scan().len(), 0);
-    error(insert(&mut b, 6), "WRITE_BUSY");
+    insert(&mut b, 6).unwrap();
+    b.rollback().unwrap();
     a.rollback_to("root").unwrap();
     let extra = insert(&mut b, 2).unwrap();
     b.commit().unwrap();
@@ -215,25 +214,46 @@ fn writer_lifetime_and_interleaved_tables() {
 #[test]
 fn concurrent_writers_are_scoped_to_one_database() {
     let (a, b, reader) = sessions();
-    let gate = Arc::new(Barrier::new(2));
+    let limit = Duration::from_secs(5);
+    let (done, results) = mpsc::channel();
     let workers = [a, b].map(|mut s| {
-        let ready = Arc::clone(&gate);
+        let done = done.clone();
         std::thread::spawn(move || {
-            ready.wait();
-            let result = insert(&mut s, 1);
-            (s, result)
+            let row = insert(&mut s, 1).unwrap();
+            done.send((s, row)).unwrap();
         })
     });
-    let mut results = workers.map(|worker| worker.join().unwrap());
-    results.sort_by_key(|(_, result)| result.is_err());
-    let [(winner, ok), (mut other, busy)] = results;
-    ok.unwrap();
-    error(busy, "WRITE_BUSY");
+    let (winner, first) = results.recv_timeout(limit).unwrap();
     check(&reader, &[]);
     let (mut independent, _, _) = sessions();
     insert(&mut independent, 1).unwrap();
     drop(winner);
-    insert(&mut other, 1).unwrap();
+    let (mut other, second) = results.recv_timeout(limit).unwrap();
+    assert_ne!(first, second);
+    other.commit().unwrap();
+    check(&reader, &[(1, second, "")]);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn ddl_commits_first_and_protects_pending_inserts_without_primary_key() {
+    let (mut a, mut b, mut auto) = sessions();
+    a.execute_ddl("create table u (n number)").unwrap();
+    let u = a.table("u").unwrap();
+    a.savepoint("before_insert").unwrap();
+    a.execute_insert("insert into u values (1)", &[]).unwrap();
+    b.execute_insert("insert into u values (2)", &[]).unwrap();
+    error(b.execute_ddl("drop table u"), "WRITE_BUSY");
+    assert_eq!(
+        auto.row_snapshot(&u).unwrap().scan().collect::<Vec<_>>(),
+        [[Number(2)]]
+    );
+    assert_eq!(a.row_snapshot(&u).unwrap().scan().len(), 2);
+    a.rollback_to("before_insert").unwrap();
+    auto.execute_ddl("drop table u").unwrap();
+    a.rollback_to("before_insert").unwrap();
 }
 
 #[test]

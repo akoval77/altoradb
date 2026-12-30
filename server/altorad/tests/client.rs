@@ -78,11 +78,15 @@ impl Client {
         data
     }
 
-    fn call(&mut self, request: &[u8]) -> Vec<u8> {
+    fn send(&mut self, request: &[u8]) {
         self.0
             .write_all(&(request.len() as u32).to_le_bytes())
             .unwrap();
         self.0.write_all(request).unwrap();
+    }
+
+    fn call(&mut self, request: &[u8]) -> Vec<u8> {
+        self.send(request);
         self.read()
     }
 
@@ -458,13 +462,23 @@ impl Multi {
         }
     }
 
-    fn call(&mut self, op: u8, args: &[u8]) -> Vec<u8> {
+    fn send_request(&mut self, op: u8, args: &[u8]) -> u64 {
         self.request += 1;
         let mut frame = vec![op];
         frame.extend_from_slice(&self.request.to_le_bytes());
         frame.extend_from_slice(args);
-        let mut reply = self.client.call(&frame);
-        assert_eq!(&reply[1..9], &self.request.to_le_bytes());
+        self.client.send(&frame);
+        self.request
+    }
+
+    fn call(&mut self, op: u8, args: &[u8]) -> Vec<u8> {
+        let id = self.send_request(op, args);
+        self.receive(id)
+    }
+
+    fn receive(&mut self, id: u64) -> Vec<u8> {
+        let mut reply = self.client.read();
+        assert_eq!(&reply[1..9], &id.to_le_bytes());
         reply.drain(1..9);
         reply
     }

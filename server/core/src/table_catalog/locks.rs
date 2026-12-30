@@ -1,6 +1,5 @@
 //! Один экземпляр на каталог. Проверка, выдача и снятие прав проходят
 //! под записью каталога. Только Wait переживает выход из этой секции.
-#![cfg_attr(not(test), expect(dead_code, reason = "подключение к DML в ALT-73"))]
 
 use super::{TableId, UNAVAILABLE};
 use crate::{Error, RowId, SessionId, Value};
@@ -10,7 +9,7 @@ use std::thread::{self, Thread};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(super) enum Resource {
+pub(crate) enum Resource {
     Row(RowId),
     Key(TableId, Value),
 }
@@ -205,3 +204,6 @@ impl Wait {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod sessions;
