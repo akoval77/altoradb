@@ -97,6 +97,7 @@ impl Session {
     /// Разбирает один CREATE TABLE или DROP TABLE без изменения открытого курсора.
     pub fn execute_ddl(&mut self, sql: &str) -> Result<(), Error> {
         let operation = ddl::parse(sql)?;
+        self.require_writable()?;
         let mut catalog = self.tables().0.write().map_err(|_| UNAVAILABLE)?;
         catalog.commit(self.id())?;
         // Незавершённая вставка без PK не захватывает ключ, но DROP

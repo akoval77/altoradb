@@ -1,3 +1,5 @@
+mod common;
+
 use altora_core::{Database, Instance};
 use std::env;
 use std::fs;
@@ -131,7 +133,7 @@ fn format_and_corruption() {
     let path = db.join("altora.db");
     let valid = fs::read(&path).unwrap();
     assert_eq!(valid.len(), 32);
-    assert_eq!(&valid[..12], b"AltoraDB\x01\x00\x20\x00");
+    assert_eq!(&valid[..12], b"AltoraDB\x02\x00\x20\x00");
     assert_eq!(valid[28..], crc32fast::hash(&valid[..28]).to_le_bytes());
 
     let reject = |bytes: &[u8], code| {
@@ -146,7 +148,7 @@ fn format_and_corruption() {
 
     let invalid = "INVALID_DATABASE_HEADER";
     let mut unknown = valid.clone();
-    unknown[8..10].copy_from_slice(&2u16.to_le_bytes());
+    unknown[8..10].copy_from_slice(&3u16.to_le_bytes());
     checksum(&mut unknown);
     reject(&unknown, "UNSUPPORTED_DATABASE_FORMAT");
     for offset in [0, 10] {
@@ -168,4 +170,152 @@ fn format_and_corruption() {
 
     fs::write(&path, valid).unwrap();
     assert_eq!(Database::open(db).unwrap().id(), id);
+}
+
+#[test]
+fn journal_header_and_nonempty_tail_are_never_repaired_on_open() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    let id = Database::create(&db).unwrap().id();
+    let header = fs::read(db.join("altora.db")).unwrap();
+    let path = db.join("altora.wal");
+    let valid = fs::read(&path).unwrap();
+    assert_eq!(valid.len(), 32);
+    assert_eq!(&valid[..12], b"AltoraWL\x01\x00\x20\x00");
+    assert_eq!(valid[12..28], header[12..28]);
+    assert_eq!(valid[28..], crc32fast::hash(&valid[..28]).to_le_bytes());
+
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        Database::open(&db).err().unwrap().code(),
+        "JOURNAL_NOT_FOUND"
+    );
+    assert!(!path.exists());
+    fs::create_dir(&path).unwrap();
+    assert_eq!(
+        Database::open(&db).err().unwrap().code(),
+        "INVALID_JOURNAL_HEADER"
+    );
+    fs::remove_dir(&path).unwrap();
+
+    let reject = |bytes: &[u8], code| {
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(Database::open(&db).err().unwrap().code(), code);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(db.join("altora.db")).unwrap(), header);
+    };
+    for len in [0, 1, 31] {
+        reject(&valid[..len], "INVALID_JOURNAL_HEADER");
+    }
+    for (offset, expected) in [
+        (0, "INVALID_JOURNAL_HEADER"),
+        (8, "UNSUPPORTED_JOURNAL_FORMAT"),
+        (10, "INVALID_JOURNAL_HEADER"),
+        (12, "JOURNAL_DATABASE_MISMATCH"),
+        (31, "INVALID_JOURNAL_HEADER"),
+    ] {
+        let mut damaged = valid.clone();
+        damaged[offset] ^= 2;
+        if offset < 28 {
+            checksum(&mut damaged);
+        }
+        reject(&damaged, expected);
+    }
+    let mut tail = valid.clone();
+    tail.push(0);
+    reject(&tail, "RECOVERY_REQUIRED");
+    fs::write(&path, &valid).unwrap();
+    for _ in 0..2 {
+        assert_eq!(Database::open(&db).unwrap().id(), id);
+        assert_eq!(fs::read(&path).unwrap(), valid);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_cannot_be_shared_by_a_link() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    drop(Database::create(&db).unwrap());
+    let path = db.join("altora.wal");
+    let original = sandbox.0.join("shared");
+    fs::rename(&path, &original).unwrap();
+    let valid = fs::read(&original).unwrap();
+    std::os::unix::fs::symlink(&original, &path).unwrap();
+    assert_eq!(
+        Database::open(&db).err().unwrap().code(),
+        "INVALID_JOURNAL_HEADER"
+    );
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(&original, &path).unwrap();
+    assert_eq!(
+        Database::open(&db).err().unwrap().code(),
+        "INVALID_JOURNAL_HEADER"
+    );
+    assert_eq!(fs::read(original).unwrap(), valid);
+}
+
+fn assert_read_only(db: Database, code: &str) {
+    let instance = Instance::new(db).unwrap();
+    assert_eq!(instance.create_principal("P").unwrap_err().code(), code);
+    assert_eq!(
+        instance.create_schema("S", "ALTORA").unwrap_err().code(),
+        code
+    );
+    let mut session = instance.open_session().unwrap();
+    let select = session.prepare("select 1 from dual").unwrap();
+    let cursor = session.execute(select, &[]).unwrap();
+    assert_eq!(session.fetch(cursor, 1).unwrap().len(), 1);
+    assert_eq!(
+        session
+            .execute_ddl("create table t (n number)")
+            .unwrap_err()
+            .code(),
+        code
+    );
+    session.enable_transactions();
+    assert_eq!(session.savepoint("P").unwrap_err().code(), code);
+    assert_eq!(session.commit().unwrap_err().code(), code);
+    session.rollback().unwrap();
+    assert_eq!(session.table("t").unwrap_err().code(), "NO_TABLE");
+}
+
+#[test]
+fn legacy_header_is_read_only_and_never_adds_a_journal() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    common::create_v1(&db);
+    let header = fs::read(db.join("altora.db")).unwrap();
+    let wal = db.join("altora.wal");
+    let first = Database::open(&db).unwrap();
+    let id = first.id();
+    assert_eq!(Database::open(&db).err().unwrap().code(), "DATABASE_BUSY");
+    assert_read_only(first, "DATABASE_UPGRADE_REQUIRED");
+    assert_eq!(Database::open(&db).unwrap().id(), id);
+    assert!(!wal.exists());
+    fs::write(&wal, b"unexpected").unwrap();
+    assert_eq!(
+        Database::open(&db).err().unwrap().code(),
+        "UNEXPECTED_JOURNAL"
+    );
+    assert_eq!(fs::read(wal).unwrap(), b"unexpected");
+    assert_eq!(fs::read(db.join("altora.db")).unwrap(), header);
+}
+
+#[test]
+fn disk_has_no_volatile_writes_before_journal_integration() {
+    let sandbox = Sandbox::new();
+    let db = sandbox.db();
+    let disk = Database::create(&db).unwrap();
+    let path = db.join("altora.wal");
+    let header = fs::read(&path).unwrap();
+    let memory = Instance::new(Database::new().unwrap()).unwrap();
+    memory
+        .open_session()
+        .unwrap()
+        .execute_ddl("create table t (n number)")
+        .unwrap();
+    assert_read_only(disk, "JOURNAL_NOT_CONNECTED");
+    assert_read_only(Database::open(&db).unwrap(), "JOURNAL_NOT_CONNECTED");
+    assert_eq!(fs::read(path).unwrap(), header);
 }

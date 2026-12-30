@@ -21,6 +21,8 @@ mod transaction;
 pub use dbms_output::DbmsOutput;
 pub use execution::{Checkpoint, Execution};
 pub use explain::{Counters, Operation, PlanNode};
+#[cfg(any(test, feature = "journal-test"))]
+pub use journal::probe as journal_test;
 pub use parser::{
     dml::DmlPlan,
     output::{BindDirection, OutputBind, OutputParam, OutputPlan},
