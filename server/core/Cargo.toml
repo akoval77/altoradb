@@ -3,3 +3,8 @@ name = "altora_core"
 version = "0.1.0"
 edition = "2021"
 publish = false
+
+[dependencies]
+crc32fast = "1"
+fs2 = "0.4"
+getrandom = "0.3"
