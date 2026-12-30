@@ -6,6 +6,7 @@ use crate::{ColumnType, Description, Error, Value};
 pub enum ResultType {
     Number,
     Decimal { precision: u8, scale: u8 },
+    Date,
     Varchar2(usize),
 }
 
@@ -36,13 +37,13 @@ impl Descriptor {
         match self.data_type {
             ResultType::Number => 19,
             ResultType::Decimal { precision, .. } => precision,
-            ResultType::Varchar2(_) => 0,
+            ResultType::Varchar2(_) | ResultType::Date => 0,
         }
     }
 
     pub fn scale(self) -> u8 {
         match self.data_type {
-            ResultType::Number | ResultType::Varchar2(_) => 0,
+            ResultType::Number | ResultType::Varchar2(_) | ResultType::Date => 0,
             ResultType::Decimal { scale, .. } => scale,
         }
     }
@@ -52,6 +53,7 @@ impl Descriptor {
         match self.data_type {
             ResultType::Number => 8,
             ResultType::Decimal { .. } => 16,
+            ResultType::Date => 7,
             ResultType::Varchar2(width) => width,
         }
     }
@@ -74,6 +76,7 @@ impl From<ColumnType> for Descriptor {
 pub enum ResultValue {
     Number(i64),
     Decimal(i128),
+    Date(crate::Date),
     Text(String),
     Null,
 }
@@ -177,7 +180,8 @@ impl ResultDescription<'_> {
             for (cell, desc) in row.iter().zip(self.descriptors) {
                 let valid = match (cell, desc.data_type) {
                     (ResultValue::Null, _) => desc.nullability != Nullability::NotNull,
-                    (ResultValue::Number(_), ResultType::Number) => true,
+                    (ResultValue::Number(_), ResultType::Number)
+                    | (ResultValue::Date(_), ResultType::Date) => true,
                     (ResultValue::Decimal(n), ResultType::Decimal { precision, .. }) => {
                         let bound = 10i128.pow(precision.into());
                         if *n <= -bound || *n >= bound {
