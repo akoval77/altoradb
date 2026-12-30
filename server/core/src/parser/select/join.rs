@@ -66,8 +66,7 @@ impl Parser<'_> {
         Ok(Plan::Join(JoinPlan {
             tables,
             keys,
-            columns,
-            column_types,
+            result: crate::result::ResultColumns::new(columns, column_types),
             projection,
         }))
     }

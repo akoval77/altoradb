@@ -265,8 +265,7 @@ impl<'a> Parser<'a> {
         self.consume(Token::Symbol(b';'))?;
         self.expect(Token::End)?;
         Ok(Statement {
-            columns,
-            column_types,
+            result: crate::result::ResultColumns::new(columns, column_types),
             params: std::mem::take(&mut self.params),
             bind_types: self.bind_types.take().unwrap_or_default(),
             branches,

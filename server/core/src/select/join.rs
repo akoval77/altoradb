@@ -1,9 +1,9 @@
 //! Снимки закрепляются вместе. Оба метода передают совпавшие версии общему курсору.
 use super::{reserve_projection, BATCH};
 use crate::{
-    cost::join::MEMORY_LIMIT, rows::PinnedRow, table_catalog::ReadView, Checkpoint, ColumnType,
-    Counters, Error, Execution, JoinDecision, JoinMethod, JoinOptions, JoinReason, Operation,
-    PlanNode, RowSnapshot, Session, Table, Value,
+    cost::join::MEMORY_LIMIT, rows::PinnedRow, table_catalog::ReadView, Checkpoint, Counters,
+    Error, Execution, JoinDecision, JoinMethod, JoinOptions, JoinReason, Operation, PlanNode,
+    RowSnapshot, Session, Table, Value,
 };
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -16,8 +16,7 @@ type Pair = [PinnedRow; 2];
 pub(crate) struct JoinPlan {
     pub tables: [Arc<Table>; 2],
     pub keys: [usize; 2],
-    pub columns: Vec<String>,
-    pub column_types: Vec<ColumnType>,
+    pub result: crate::result::ResultColumns,
     pub projection: Vec<Projection>,
 }
 
@@ -66,6 +65,10 @@ pub(crate) struct JoinCursor {
 }
 
 impl JoinCursor {
+    pub(crate) fn width(&self) -> usize {
+        self.projection.len()
+    }
+
     pub(crate) fn fetch(&mut self, limit: usize) -> Result<Vec<Vec<Value>>, Error> {
         crate::check_fetch_limit(limit)?;
         let end = (self.offset + limit).min(self.pairs.len());

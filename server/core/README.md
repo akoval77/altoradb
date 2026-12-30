@@ -161,6 +161,25 @@ assert_eq!(b.current_schema(), "ALPHA");
 Тесты в `tests/identity.rs`, `tests/sessions.rs` и `tests/prepared.rs` проверяют публичный API. Модульные тесты проверяют время жизни экземпляра и независимые обходы снимка на тестовом каталоге. Для пользовательских таблиц доступны [CREATE TABLE, DROP TABLE, INSERT, UPDATE, DELETE, поиск по ключу и снимки строк](tables.md). Для чтения используй [табличный SELECT](select-tables.md). [TCP-сервер](../altorad/) использует API сессии во всех версиях протокола. В версиях 3–5 он передаёт клиенту числовые ID через `number()`. Методы `statement_id` и `cursor_id` сопоставляют номера только с действующими объектами данной сессии.
 
 
+### Отдельная выдача SELECT
+
+Сразу после подготовки `Session::describe` возвращает `descriptors` в порядке `columns`. Автономный план предоставляет тот же срез через `Statement::descriptors()`. Дескрипторы принадлежат плану и сохраняются при пустом результате, NULL, повторном запуске и ошибке. Для UNION ALL ширина учитывает все ветви. У прежних выражений допуск NULL равен `Nullability::Unknown`. Методы `precision()`, `scale()` и `size()` возвращают для целого NUMBER значения 19, 0 и 8, для VARCHAR2 — 0, 0 и максимальное число байтов UTF-8. У DML и блоков список дескрипторов пуст.
+
+```rust
+use altora_core::{Database, Instance, ResultType, ResultValue, Value};
+
+let mut s = Instance::new(Database::new()?)?.open_session()?;
+let (id, _) = s.prepare_with_output("select cast(:p as varchar2(8)) as x from dual")?;
+assert_eq!(s.describe(id)?.descriptors[0].data_type, ResultType::Varchar2(8));
+let cursor = s.execute_result(id, &[Value::Null])?;
+assert_eq!(s.fetch_result(cursor, 1)?, [[ResultValue::Null]]);
+# Ok::<(), altora_core::Error>(())
+```
+
+`execute_result` и `execute_result_with` принимают только подготовленный SELECT и обычные привязки `Value`. Курсор читается через `fetch_result`. Попытка смешать его с `fetch` или вызвать `fetch_result` для обычного курсора даёт `TYPE_MISMATCH` без сдвига. Встроенные источники резервируют в тех же 2 МиБ ёмкости массивов строк, ячеек `ResultValue` и текста. Таблицы, JOIN и словарь сохраняют расчёт по проекции и преобразуют только выдаваемую порцию. До выдачи ядро сверяет число имён, типов, дескрипторов и ячеек. Нарушение формы даёт `INVALID_PLAN`.
+
+Эти методы относятся к API ядра. TCP v1–v6 продолжает использовать прежние ширины и `fetch`. Согласование v7, кодирование дескрипторов и проверка сетевого лимита порции до чтения курсора относятся к будущему серверному протоколу. Синтаксис точного NUMBER и DATE ещё не включён. Типы таблиц и параметров, каталог и журнал v1/v2 остаются прежними.
+
 ### Подготовленные операторы
 
 Вызов `Session::prepare_statement` добавляет один SELECT, INSERT, UPDATE или DELETE в тот же реестр, что и `prepare_additional`. Метод `Session::prepare_with_output` дополнительно принимает блоки BEGIN с вызовами DBMS_OUTPUT. Прежние планы и результаты сохраняются даже при ошибке подготовки. Для CREATE и DROP используй `execute_ddl`. Метод `describe` для DML возвращает пустые списки столбцов и типов, а имена параметров перечисляет по первому появлению в операторе.

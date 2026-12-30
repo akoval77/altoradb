@@ -104,7 +104,7 @@ impl<'a> BlockParser<'a> {
         if matches!(plan, Plan::Join(_)) {
             return Err(SYNTAX);
         }
-        let desc = plan.describe();
+        let desc = plan.describe()?;
         if desc.column_types.len() != targets.len() {
             self.error_offset = Some(into);
             return Err(Error("COLUMN_COUNT"));
