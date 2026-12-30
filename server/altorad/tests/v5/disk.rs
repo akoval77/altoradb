@@ -1,0 +1,245 @@
+//! Независимые запуски штатного altorad. Все изменения касаются одноразовых каталогов.
+use super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("altora-{:016x}", getrandom::u64().unwrap()));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.0.join("База 1")
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(&self.0).args(["--port", "0"]);
+        cmd
+    }
+
+    fn start(&self, mode: &str) -> Server {
+        Server::launch(self.command().arg(mode).arg(self.dir()))
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn v5_two_restarts_keep_only_committed_rows() {
+    let db = Sandbox::new();
+    let server = db.start("--create");
+    let mut a = Multi::open_v5(&server);
+    let mut b = Multi::open_v5(&server);
+    assert_eq!(a.call(b'D', CREATE.as_bytes()), [0]);
+    let one = [Number(1), Text("ёж"), Number(7)];
+    let two = [Number(2), Text("x"), Number(8)];
+    let three = [Number(3), Null, Number(9)];
+    let insert = a.app_insert();
+    let left = a.table_select(8);
+    let right = b.table_select(8);
+    a.affected(insert, &one, 1);
+    a.check_rows(left, &[one]);
+    b.check_rows::<3>(right, &[]);
+    a.tx("commit");
+    b.check_rows(right, &[one]);
+    a.affected(insert, &two, 1);
+    a.tx("rollback");
+    a.check_rows(left, &[one]);
+    a.close();
+    b.close();
+    assert_eq!(
+        rejected(db.command().arg("--open").arg(db.dir()), 1),
+        "altorad: DATABASE_BUSY\n"
+    );
+
+    let mut a = Multi::open_v5(&server);
+    let mut b = Multi::open_v5(&server);
+    let left = a.table_select(8);
+    let right = b.table_select(8);
+    let update = a.plan(UPDATE, 3, &[], &["V", "G"]);
+    let insert = a.app_insert();
+    a.affected(update, &[Text("edit"), Number(7)], 1);
+    a.affected(insert, &two, 1);
+    a.check_rows(left, &[[Number(1), Text("edit"), Number(7)], two]);
+    b.check_rows(right, &[one]);
+    drop(server);
+    drop((a, b));
+
+    let server = db.start("--open");
+    let mut a = Multi::open_v5(&server);
+    let mut b = Multi::open_v5(&server);
+    let left = a.table_select(8);
+    a.check_rows(left, &[one]);
+    let insert = a.app_insert();
+    a.affected(insert, &three, 1);
+    a.tx("commit");
+    let right = b.table_select(8);
+    b.check_rows(right, &[one, three]);
+    a.close();
+    b.close();
+    drop(server);
+
+    let server = db.start("--open");
+    let mut a = Multi::open_v5(&server);
+    let left = a.table_select(8);
+    a.check_rows(left, &[one, three]);
+    let insert = a.app_insert();
+    assert_eq!(a.call(b'E', &execution(insert, &one)), b"\x01DUPLICATE_KEY");
+    a.affected(insert, &two, 1);
+    a.tx("commit");
+    a.check_rows(left, &[one, two, three]);
+    a.close();
+}
+
+#[test]
+fn default_is_temporary_and_modes_are_exclusive() {
+    let db = Sandbox::new();
+    for flags in [
+        &["--create"][..],
+        &["--open", ""],
+        &["--create", "--open"],
+        &["--create", "test", "--open", "test"],
+        &["--open", "test", "extra"],
+        &["--create", "test", "--create", "test"],
+    ] {
+        assert!(rejected(db.command().args(flags), 2).starts_with("usage:"));
+    }
+    for _ in 0..2 {
+        let server = Server::launch(&mut db.command());
+        let mut a = Multi::open_v5(&server);
+        assert_eq!(a.call(b'D', CREATE.as_bytes()), [0]);
+        a.close();
+    }
+    assert_eq!(fs::read_dir(&db.0).unwrap().count(), 0);
+}
+
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|item| {
+            let path = item.unwrap().path();
+            let data = fs::read(&path).unwrap();
+            (path, data)
+        })
+        .collect()
+}
+
+#[test]
+fn errors_leave_the_directory_intact() {
+    let db = Sandbox::new();
+    let dir = db.dir();
+    let failure = |mode: &str, code: &str| {
+        let before = dir.exists().then(|| files(&dir));
+        assert_eq!(
+            rejected(db.command().arg(mode).arg(&dir), 1),
+            format!("altorad: {code}\n")
+        );
+        assert_eq!(dir.exists().then(|| files(&dir)), before);
+    };
+    failure("--open", "DATABASE_NOT_FOUND");
+    fs::create_dir(&dir).unwrap();
+    failure("--create", "DATABASE_EXISTS");
+    fs::remove_dir(&dir).unwrap();
+    let server = db.start("--create");
+    let mut a = Multi::open_v5(&server);
+    assert_eq!(a.call(b'D', CREATE.as_bytes()), [0]);
+    a.close();
+    drop(server);
+    failure("--create", "DATABASE_EXISTS");
+
+    let wal = dir.join("altora.wal");
+    let data = fs::read(&wal).unwrap();
+    fs::remove_file(&wal).unwrap();
+    failure("--open", "JOURNAL_NOT_FOUND");
+    let mut corrupt = data.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(&wal, corrupt).unwrap();
+    failure("--open", "INVALID_JOURNAL");
+    fs::write(wal, data).unwrap();
+
+    let header = dir.join("altora.db");
+    let mut bytes = fs::read(&header).unwrap();
+    bytes[0] ^= 1;
+    fs::write(header, bytes).unwrap();
+    failure("--open", "INVALID_DATABASE_HEADER");
+}
+
+#[test]
+fn recovery_before_ready_truncates_only_incomplete_last_group() {
+    let db = Sandbox::new();
+    let path = db.dir().join("altora.wal");
+    let server = db.start("--create");
+    let mut a = Multi::open_v5(&server);
+    assert_eq!(a.call(b'D', CREATE.as_bytes()), [0]);
+    let insert = a.app_insert();
+    let row = [Number(4), Null, Number(1)];
+    a.affected(insert, &row, 1);
+    a.tx("commit");
+    let end = fs::metadata(&path).unwrap().len() as usize;
+    a.affected(insert, &[Number(5), Null, Number(2)], 1);
+    a.tx("commit");
+    a.close();
+    drop(server);
+    let all = fs::read(&path).unwrap();
+    assert!(all.len() > end + 1);
+    fs::write(&path, &all[..all.len() - 1]).unwrap();
+    let server = db.start("--open");
+    assert_eq!(fs::read(&path).unwrap(), &all[..end]);
+    let mut b = Multi::open_v5(&server);
+    let select = b.table_select(8);
+    b.check_rows(select, &[row]);
+    b.close();
+}
+
+#[test]
+fn failed_bind_releases_the_created_database() {
+    let db = Sandbox::new();
+    let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let error = rejected(
+        Command::new(BIN)
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--create")
+            .arg(db.dir()),
+        1,
+    );
+    assert!(error.starts_with("altorad: "));
+    db.start("--open").session().close();
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_plus_journal_with_non_unicode_directory() {
+    use altora_core::{Database, Instance};
+    use std::os::unix::ffi::OsStrExt;
+    let db = Sandbox::new();
+    let dir = db.0.join(std::ffi::OsStr::from_bytes(b"db-\xff"));
+    {
+        let instance = Instance::new(Database::create(&dir).unwrap()).unwrap();
+        let mut a = instance.open_session().unwrap();
+        a.execute_ddl(CREATE).unwrap();
+        a.execute_insert("insert into app.t values (1, null, 3)", &[])
+            .unwrap();
+        instance.checkpoint().unwrap();
+        a.execute_insert("insert into app.t values (2, null, 4)", &[])
+            .unwrap();
+    }
+    let server = Server::launch(db.command().arg("--open").arg(dir));
+    let mut a = Multi::open_v5(&server);
+    let select = a.table_select(8);
+    a.check_rows(
+        select,
+        &[[Number(1), Null, Number(3)], [Number(2), Null, Number(4)]],
+    );
+    a.close();
+}

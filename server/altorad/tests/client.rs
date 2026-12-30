@@ -29,16 +29,24 @@ impl Drop for Server {
 
 impl Server {
     fn start() -> Self {
-        let child = Command::new(BIN)
-            .args(["--port", "0"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut server = Self { child, port: 0 };
-        let mut ready = String::new();
-        BufReader::new(server.child.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
+        Self::launch(Command::new(BIN).args(["--port", "0"]))
+    }
+
+    fn spawn(command: &mut Command) -> Self {
+        let child = command.stdout(Stdio::piped()).spawn().unwrap();
+        Self { child, port: 0 }
+    }
+
+    fn launch(command: &mut Command) -> Self {
+        let mut server = Self::spawn(command);
+        let pipe = server.child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut ready = String::new();
+            BufReader::new(pipe).read_line(&mut ready).unwrap();
+            let _ = tx.send(ready);
+        });
+        let ready = rx.recv_timeout(Duration::from_secs(10)).expect("READY");
         server.port = ready
             .trim_end()
             .strip_prefix("READY ")
@@ -279,6 +287,32 @@ fn active_session_limit() {
     server.session().close();
 }
 
+fn rejected(command: &mut Command, code: i32) -> String {
+    let mut server = Server::spawn(command.stderr(Stdio::piped()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "server did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(code));
+    assert_eq!(
+        server.child.stdout.take().unwrap().read(&mut [0]).unwrap(),
+        0
+    );
+    let mut error = String::new();
+    server
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    error
+}
+
 #[test]
 fn invalid_arguments_fail_before_listening() {
     for args in [
@@ -289,9 +323,7 @@ fn invalid_arguments_fail_before_listening() {
         vec!["--port", "0", "extra"],
         vec!["--host", "0.0.0.0"],
     ] {
-        let output = Command::new(BIN).args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
+        rejected(Command::new(BIN).args(args), 2);
     }
 }
 
