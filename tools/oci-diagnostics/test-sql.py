@@ -159,6 +159,15 @@ def run():
                 'private_fixture', 'select ', 'delta', '127.0.0.1', 'altora_p0', '8359291',
                 ':user', 'sys_context', 'dbms_output', 'get_line', 'block_sentinel',
             ])
+            if test == 'sql-blocks':
+                binds = [line for line in trace.splitlines() if line.startswith('CALL OCIBindBy')
+                         and ' fields=' in line]
+                assert any('ByName ' in b and ' fields=7 reason=0 rc=0' in b for b in binds)
+                assert any('ByPos ' in b and ' fields=0 reason=7 rc=-1' in b for b in binds)
+                assert all(re.fullmatch(
+                    r'CALL OCIBindBy(?:Name|Pos) session=\d+ stmt=\d+ exec=\d+ rows=0 '
+                    r'pos=\d+ dtype=\d+ bytes=-?\d+ mode=\d+ fields=\d+ reason=\d+ rc=-?\d+', b)
+                    for b in binds)
             if test == 'sql-diagnostics':
                 check_diagnostics(trace, args[0])
             if test == 'sql-session' and args[0] == 'metadata':

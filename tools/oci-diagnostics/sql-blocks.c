@@ -1,9 +1,9 @@
-// ALT-69. Independent x86 caller, over the same OCI login as SELECT.
+// ALT-69, ALT-62. Independent x86 caller, over the same OCI login as SELECT.
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include "sql-test.h"
 
-enum { SQLT_CHR=1, SQLT_INT=3, SQLT_STR=5 };
+enum { SQLT_CHR=1, SQLT_INT=3, SQLT_STR=5, SQLT_VNU=6 };
 static Api a;
 static SessionApi s;
 static Sql q;
@@ -59,14 +59,18 @@ static int number(Slot *v,I n) {
     return !v->ind && !v->rc && v->len==4 && v->number==n;
 }
 
-static int metadata(P st,U slots) {
-    const U attributes[][3]={{190,4,slots},{18,4,0},{197,4,0},{9,4,0},{24,2,8}};
+static int block_metadata(P st,U slots,U type) {
+    const U attributes[][3]={{190,4,slots},{18,4,0},{197,4,0},{9,4,0},{24,2,type}};
     for (U i=0;i<ARRAYSIZE(attributes);i++) {
         U n=0,bytes=0;
         EXPECT(!s.read(st,4,&n,&bytes,attributes[i][0],h.error));
         EXPECT(bytes==attributes[i][1] && n==attributes[i][2]);
     }
     return 0;
+}
+
+static int metadata(P st,U slots) {
+    return block_metadata(st,slots,8);
 }
 
 static int nullable(P st) {
@@ -351,6 +355,98 @@ static int limits(P st,P put,P get,P enable) {
     return 0;
 }
 
+// A local collection on the server, eleven scalar OUT binds on the wire.
+// Poisoned lengths and indicators must never become inputs, even for :qty.
+static int batch(P st,P read,P write,P toggle) {
+    WCHAR sql[1024]=L" -- begin\r\n /* begin */ dEcLaRe items sys.dbms_output.chararr; "
+                    L"begin :qty := 10; sys.dbms_output.get_lines(lines => items, numlines => :Qty); ";
+    for (unsigned i=1;i<=10;i++) {
+        WCHAR action[80];
+        swprintf(action,ARRAYSIZE(action),L"if :QTY >= %u then :piece%u := items(%u); end if; ",i,i,i);
+        wcscat(sql,action);
+    }
+    wcscat(sql,L"end;");
+    EXPECT(!prepare(read,sql));
+    EXPECT(!block_metadata(read,11,9));
+    Slot v[11],before[11],flag={0};
+    memset(v,0x6b,sizeof(v));
+    P b=NULL;
+    EXPECT(bind_slot(read,1,v,22,SQLT_VNU)==-1 && !failure(10,NULL));
+    EXPECT(!bind_slot(read,1,v,4,SQLT_INT));
+    for (unsigned i=9;i>=1;i--) {
+        WCHAR wide[16];
+        char narrow[16];
+        swprintf(wide,ARRAYSIZE(wide),L":PIECE%u",i);
+        snprintf(narrow,sizeof(narrow),":PIECE%u",i);
+        const unsigned char *name=unit==2 ? (const unsigned char *)wide : (const unsigned char *)narrow;
+        b=NULL;
+        EXPECT(!q.byname(read,&b,h.error,name,strlen(narrow)*unit,v[i].data,i*unit,SQLT_CHR,
+                         &v[i].ind,&v[i].len,&v[i].rc,0,NULL,0));
+    }
+    b=NULL;
+    EXPECT(q.bypos(read,&b,h.error,11,v[10].data,64,SQLT_STR,NULL,NULL,NULL,0,NULL,0)==-1);
+    EXPECT(!failure(10,NULL) && !b);
+    EXPECT(q.bypos(read,&b,h.error,11,v[10].data,64,SQLT_CHR,&v[10].ind,NULL,NULL,0,NULL,0)==-1);
+    EXPECT(!failure(10,NULL) && !b);
+    EXPECT(!bind_slot(read,11,v+10,4*unit,SQLT_STR));
+    EXPECT(!prepare(toggle,L"/* declare */ begin if :onoff = 1 then dbms_output.enable; "
+                           L"else dbms_output.disable; end if; end;") && !metadata(toggle,1));
+    flag.len=4;
+    EXPECT(!bind_slot(toggle,1,&flag,4,SQLT_INT) && !execute(toggle));
+    EXPECT(!prepare(write,L"begin dbms_output.put_line('a'); dbms_output.put_line('b'); "
+                          L"dbms_output.put_line('c'); dbms_output.put_line('d'); dbms_output.put_line('e'); "
+                          L"dbms_output.put_line('f'); dbms_output.put_line('g'); dbms_output.put_line('h'); "
+                          L"dbms_output.put_line('i'); dbms_output.put_line('ёж'); dbms_output.put_line(null); end;"));
+    EXPECT(!execute(write) && !execute(read) && number(v,0));
+    for (U i=1;i<=10;i++) EXPECT(v[i].ind==-1 && !v[i].len && !v[i].rc && v[i].data[0]==0x6b);
+
+    I id=0;
+    P def=NULL;
+    EXPECT(!prepare(st,L"select 31 from dual union all select 32 from dual"));
+    EXPECT(!q.define(st,&def,h.error,1,&id,4,SQLT_INT,NULL,NULL,NULL,0));
+    EXPECT(!q.execute(h.svc,st,h.error,0,0,NULL,NULL,0) && !q.fetch(st,h.error,1,2,0) && id==31);
+    flag.number=1;
+    EXPECT(!execute(toggle) && !execute(write));
+    memset(v,0x53,sizeof(v));
+    memcpy(before,v,sizeof(v));
+    // The last output needs four UTF-8 bytes plus the STR terminator.
+    EXPECT(execute(read)==-1 && !failure(7,"OUT_CAPACITY") && !memcmp(v,before,sizeof(v)));
+    EXPECT(!bind_slot(read,11,v+10,5*unit,SQLT_STR));
+    EXPECT(!execute(read) && number(v,10) && !block_metadata(read,11,9));
+    for (U i=1;i<=9;i++) {
+        EXPECT(!v[i].ind && !v[i].rc && v[i].len==unit && v[i].data[0]=='a'+i-1);
+        EXPECT((unit==1 || !v[i].data[1]) && v[i].data[unit]==0x53);
+    }
+    const void *last=unit==2 ? (const void *)L"ёж" : (const void *)"\xb8\xe6";
+    EXPECT(!v[10].ind && !v[10].rc && v[10].len==2*unit && !memcmp(v[10].data,last,3*unit));
+    EXPECT(v[10].data[3*unit]==0x53);
+    EXPECT(!q.fetch(st,h.error,1,2,0) && id==32 && q.fetch(st,h.error,1,2,0)==100);
+
+    // One queued empty line differs from a skipped assignment. Re-execution
+    // initializes :qty again even when its preceding result was 0 or 1.
+    EXPECT(!execute(read) && number(v,1) && !v[1].ind && !v[1].len && !v[1].rc);
+    for (U i=2;i<=10;i++) EXPECT(v[i].ind==-1 && !v[i].len && !v[i].rc);
+    EXPECT(!execute(read) && number(v,0) && v[1].ind==-1);
+    EXPECT(q.fetch(read,h.error,1,2,0)==-1 && !failure(4,NULL));
+
+    // Without the initial assignment the caller supplies an IN OUT count.
+    EXPECT(!prepare(read,L"declare buf dbms_output.chararr; begin "
+                         L"dbms_output.get_lines(numlines=>:take,lines=>buf); "
+                         L"if :take > 0 then :head := buf(1); end if; end;"));
+    EXPECT(!block_metadata(read,2,9) && !bind_slot(read,1,v,4,SQLT_INT));
+    EXPECT(!bind_slot(read,2,v+1,3*unit,SQLT_STR));
+    EXPECT(!prepare(write,L"begin dbms_output.put_line('XY'); end;") && !execute(write));
+    v[0].number=-1;
+    memcpy(before,v,sizeof(v));
+    EXPECT(execute(read)==-1 && !failure(7,"INVALID_NUMLINES") && !memcmp(v,before,sizeof(v)));
+    v[0].number=0;
+    EXPECT(!execute(read) && number(v,0) && v[1].ind==-1);
+    v[0].number=1;
+    EXPECT(!execute(read) && number(v,1) && !v[1].ind && !v[1].rc && v[1].len==2*unit);
+    EXPECT(!memcmp(v[1].data,unit==2 ? (const void *)L"XY" : (const void *)"XY",3*unit));
+    return 0;
+}
+
 static int sessions(P st,P get) {
     const WCHAR save[]=L"begin dbms_output.put_line('block_sentinel'); end;";
     EXPECT(!prepare(st,save) && !execute(st));
@@ -396,7 +492,8 @@ static int run(U width) {
     EXPECT(!a.alloc(h.env,&get,4,0,NULL) && !a.alloc(h.env,&disable,4,0,NULL));
     EXPECT(!cursor(st,put,get,disable) && !nullable(st));
     EXPECT(!execute(enable) && !invalid(put,get) && !conditional(st,get) && !compound(st,get));
-    EXPECT(!limits(st,put,get,enable) && !sessions(st,get));
+    EXPECT(!limits(st,put,get,enable));
+    EXPECT(!batch(st,enable,put,disable) && !sessions(st,get));
     EXPECT(!q.end(h.svc,h.error,h.session,0));
     EXPECT(!s.detach(h.server,h.error,0));
     return a.drop(h.env,1);

@@ -154,7 +154,7 @@ static AltoraReason stage_block_inputs(const Query *q,bool wide,Block **out) {
         if (slot->direction==ALTORA_IN) continue;
         slot->capacity=4;
         if (m->param_bytes[i]) {
-            // GET_LINE checks UTF-8 capacity before consuming the line.
+            // The server checks UTF-8 capacity before committing the read.
             // A byte can expand to at most one unit in the ENV encoding.
             unsigned capacity=b.stride/(wide ? 2 : 1)-(b.type==SQLT_STR);
             slot->capacity=capacity<LINE_UTF8 ? capacity : LINE_UTF8;

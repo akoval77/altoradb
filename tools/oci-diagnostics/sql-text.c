@@ -59,8 +59,8 @@ static int row_counts(Test t,U fetched,U total) {
 
 static int catalog(Test t) {
     const struct { const WCHAR *sql; const char *name,*value; } cases[]={
-        {L"select * from v$version","BANNER","AltoraDB Database 0.13.1"},
-        {L"select banner as product from v$version","PRODUCT","AltoraDB Database 0.13.1"},
+        {L"select * from v$version","BANNER","AltoraDB Database 0.14.0"},
+        {L"select banner as product from v$version","PRODUCT","AltoraDB Database 0.14.0"},
         {L"select user from dual","USER","ALTORA"},
         {L"select user login from sys.dual","LOGIN","ALTORA"}
     };
@@ -183,7 +183,7 @@ static int demo(Test t) {
     double k[2]={0};
     EXPECT(!t.q.define(t.stmt,&def,t.err,4,k,8,4,NULL,NULL,NULL,0));
     EXPECT(t.q.fetch2(t.stmt,t.err,2,2,0,0)==100 && !row_counts(t,1,1));
-    EXPECT(!ascii(t,data[0][0],lengths[0][0],"AltoraDB Database 0.13.1"));
+    EXPECT(!ascii(t,data[0][0],lengths[0][0],"AltoraDB Database 0.14.0"));
     EXPECT(!ascii(t,data[1][0],lengths[1][0],"ALTORA") && k[0]==7 && !k[1]);
     WCHAR decoded[40]={0};
     if (t.unit==2) memcpy(decoded,data[2][0],lengths[2][0]);

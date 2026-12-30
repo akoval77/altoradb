@@ -241,3 +241,65 @@ fn v6_registry_ownership_limits_and_legacy_versions() {
     a.close();
     b.close();
 }
+
+#[test]
+fn v6_chararr_batches_use_scalar_slots_and_keep_live_select() {
+    let server = Server::start();
+    let mut a = Multi::open_v6(&server);
+    let mut b = Multi::open_v6(&server);
+    let select = a.plan("select 23 as k from dual", 1, &[("K", 0)], &[]);
+    let cursor = a.cursor(select, &[]);
+    let control = a.block(
+        "begin if :mode = 7 then sys.dbms_output.enable(buffer_size => :bytes);
+         else sys.dbms_output.disable; end if; end;",
+        &[("MODE", 1, 0), ("BYTES", 1, 0)],
+    );
+    let put = a.block(PUT, &[("MSG", 1, LINE)]);
+    let sql = "declare spool sys.dbms_output.chararr;
+        begin
+            :qty := 2;
+            sys.dbms_output.get_lines(numlines => :qty, lines => spool);
+            if :qty > 0 then :first := spool(1); end if;
+            if :qty > 1 then :last := spool(2); end if;
+        end;";
+    let params = [("QTY", 2, 0), ("FIRST", 2, LINE), ("LAST", 2, LINE)];
+    let batch = a.block(sql, &params);
+    let mut old = Multi::handshake(&server, 5, 15);
+    assert_eq!(old.call(b'P', sql.as_bytes()), b"\x01SYNTAX");
+    old.close();
+    let (put_other, _) = b.output_plans();
+    let other = b.block(sql, &params);
+    let slots = [Out(4), Out(5), Out(4)];
+    let enable = [In(Number(7)), In(Number(4093))];
+    a.run_block(control, &enable, &[]);
+    for value in [Text("start"), Text("юг"), Null] {
+        a.run_block(put, &[In(value)], &[]);
+    }
+    b.run_block(put_other, &[In(Text("solo"))], &[]);
+    b.run_block(other, &slots, &[Number(1), Text("solo"), Null]);
+    assert_eq!(
+        a.call(b'P', sql.replace("spool(2)", "spool(0)").as_bytes()),
+        b"\x01ARRAY_INDEX"
+    );
+    assert_eq!(
+        a.call(b'E', &packet(batch, &[In(Number(2)), Out(5), Out(4)])),
+        b"\x01BAD_REQUEST"
+    );
+    assert_eq!(
+        a.call(b'E', &packet(batch, &[Out(4), Out(5), Out(3)])),
+        b"\x01OUT_CAPACITY"
+    );
+    a.run_block(batch, &slots, &[Number(2), Text("start"), Text("юг")]);
+    a.run_block(batch, &slots, &[Number(1), Text(""), Null]);
+    a.run_block(batch, &slots, &[Number(0), Null, Null]);
+
+    a.run_block(put, &[In(Text("drop"))], &[]);
+    a.run_block(control, &[In(Number(8)), In(Null)], &[]);
+    a.run_block(put, &[In(Text("skip"))], &[]);
+    a.run_block(control, &enable, &[]);
+    a.run_block(put, &[In(Text("new"))], &[]);
+    a.run_block(batch, &slots, &[Number(1), Text("new"), Null]);
+    a.fetch_typed(cursor, 1, &[[Number(23)]]);
+    a.close();
+    b.close();
+}

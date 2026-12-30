@@ -273,7 +273,7 @@ function Invoke-SelfTest {
 }
 # Share the build's allowlist with the SQL client trace. Never forward arbitrary log text.
 $exports='@EXPORTS@'.Split(' ')
-$callPattern='^CALL(?:_VERSION|_ERROR|_STOP|_NULL|_ZERO|_VOID|_NULL_REF)? ([A-Za-z0-9]+)(?: (?:mode|type|extra|record|bytes|custom|wide|attr|code|session|stmt|exec|rows|pos|dtype|kind|obj|func|block|action|routine|binds|features|iters|offset|snap|reason|rc)=-?[0-9]{1,10})*$'
+$callPattern='^CALL(?:_VERSION|_ERROR|_STOP|_NULL|_ZERO|_VOID|_NULL_REF)? ([A-Za-z0-9]+)(?: (?:mode|type|extra|record|bytes|custom|wide|attr|code|session|stmt|exec|rows|pos|dtype|kind|obj|func|block|action|routine|binds|features|iters|offset|snap|fields|reason|rc)=-?[0-9]{1,10})*$'
 $script:idleLine=$null
 $reasonNames='@SQL_REASONS@'.Split(' ')
 $kindNames='@SQL_KINDS@'.Split(' ')
@@ -383,7 +383,7 @@ function Report-Session($proc,[switch]$Incomplete) {
         $sequence++
         if ($Sql) {Note "IDE step $sequence | log line=$line | $event"}
         else {Note "IDE step $sequence | $event"}
-        if ($Sql -and $name -cin 'OCIStmtPrepare','OCIDefineByPos','OCIStmtExecute') {
+        if ($Sql -and $name -cin 'OCIStmtPrepare','OCIDefineByPos','OCIStmtExecute','OCIBindByPos','OCIBindByName') {
             $phaseName=if ($null -eq $script:idleLine) {'no-ready'}
                        elseif ($line -le $script:idleLine) {'before-ready'} else {'after-ready'}
             if ($name -ceq 'OCIStmtPrepare' -and
@@ -415,7 +415,7 @@ function Report-Session($proc,[switch]$Incomplete) {
             $failures++
             if ($failures -eq 1) {Note "IDE first unsupported or failed | $name"}
             Note "IDE failure at step $sequence | $name"
-            if ($Sql -and $name -cin 'OCIStmtPrepare','OCIDefineByPos','OCIStmtExecute' -and
+            if ($Sql -and $name -cin 'OCIStmtPrepare','OCIDefineByPos','OCIStmtExecute','OCIBindByPos','OCIBindByName' -and
                 $event -cmatch ' reason=([0-9]{1,3}) rc=-[0-9]+$') {
                 $id=[int]$Matches[1]
                 $label=if ($id -gt 0 -and $id -lt $reasonNames.Count) {$reasonNames[$id]} else {'UNKNOWN'}
@@ -503,7 +503,7 @@ function Observe-Probe($proc) {
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 60) {
         if ((Test-Path -LiteralPath $log) -and ((Read-LiveLog $log) -cmatch '^ATTACH main\r?\n')) {
             if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
-            Note 'PROBE exact 0.13.1 DLL loaded | process marker verified'
+            Note 'PROBE exact 0.14.0 DLL loaded | process marker verified'
             return
         }
         Start-Sleep -Milliseconds 250
@@ -820,10 +820,10 @@ function Invoke-Suite {
 $phase='preflight'
 $success=$false
 try {
-    if ($Sql) {Note 'ALT-6 | 0.13.1 | local SQL check'}
-    elseif ($Lifecycle) {Note 'ALT-11 | 0.13.1 | local synthetic session'}
-    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.13.1 | synthetic refusal only'}
-    else {Note 'ALT-10 control 3 | 0.13.1 | no login'}
+    if ($Sql) {Note 'ALT-6 | 0.14.0 | local SQL check'}
+    elseif ($Lifecycle) {Note 'ALT-11 | 0.14.0 | local synthetic session'}
+    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.14.0 | synthetic refusal only'}
+    else {Note 'ALT-10 control 3 | 0.14.0 | no login'}
     Write-Host ("Report: "+[IO.Path]::GetFileName($report))
     $phase='preflight paths and session'
     $session=(Get-Process -Id $PID).SessionId
@@ -913,7 +913,7 @@ try {
         'IDE_RUNNING'='PL/SQL Developer is still running in this session. Save and close it first.'
         'override'='Check params.ini for startup overrides.'
         'link'='A settings location is a link or reparse point.'
-        'source'='Expected the packaged 0.13.1 DLL beside this launcher.'
+        'source'='Expected the packaged 0.14.0 DLL beside this launcher.'
         'server startup'='The private local server did not return a valid READY port.'
         'server exit'='The private local server stopped unexpectedly.'
         'sql check'='The SQL x86 client did not complete its check.'
