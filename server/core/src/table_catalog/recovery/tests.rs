@@ -53,7 +53,7 @@ fn apply(replay: &mut Replay, tx: u64, changes: impl Fn() -> Vec<Change>) -> Res
         last_tx: start.last_tx.max(tx),
         changes: changes(),
     };
-    let end = group.end(start)?;
+    let end = group.end(crate::journal::codec::WalVersion::V1, start)?;
     for change in group.changes {
         replay.visit(Pass::Validate, change)?;
     }

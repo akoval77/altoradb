@@ -1,4 +1,6 @@
 //! Реальный журнал каждой проверки живёт только в её временном каталоге.
+#[path = "common/wal_v1.rs"]
+mod wal_v1;
 use altora_core::{Database, Instance, Privilege, Session, Value::Number};
 use std::{env, fs, path::PathBuf, sync::Arc};
 
@@ -131,7 +133,8 @@ fn manual_merges_two_tables_in_reverse_author_order_and_logs_only_final_edits() 
 
 #[test]
 fn empty_groups_rollbacks_disconnect_and_unsupported_metadata_do_not_append() {
-    let (dir, disk) = Dir::create();
+    let dir = Dir(env::temp_dir().join(format!("altora-v1-{:016x}", getrandom::u64().unwrap())));
+    let disk = wal_v1::create(&dir.0);
     let db = Instance::new(disk).unwrap();
     let mut auto = db.open_session().unwrap();
     auto.execute_ddl(CREATE).unwrap();

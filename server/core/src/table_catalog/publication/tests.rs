@@ -24,13 +24,16 @@ fn ddl(s: &Session, sql: &str) -> Publication {
 }
 
 fn verify(p: &Publication) -> &Group {
-    let Body::V1(group, _) = &p.body else {
+    let Body::Logged(group, _) = &p.body else {
         panic!("expected a v1 group")
     };
     let mut bytes = Vec::new();
-    assert_eq!(encode_group(p.start, group, &mut bytes), Ok(p.end));
+    assert_eq!(
+        encode_group(WalVersion::V1, p.start, group, &mut bytes),
+        Ok(p.end)
+    );
     assert_eq!(bytes.len() as u64, p.end.lsn - p.start.lsn);
-    let (decoded, end) = decode_group(p.start, &bytes).unwrap();
+    let (decoded, end) = decode_group(WalVersion::V1, p.start, &bytes).unwrap();
     assert_eq!(&decoded, group);
     assert_eq!(end, p.end);
     group

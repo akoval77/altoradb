@@ -48,17 +48,23 @@ fn create(tx: u64) -> Group {
     Group {
         tx,
         last_tx: tx,
-        changes: vec![Change::Create {
-            object_id: 1,
-            schema: "ALTORA".into(),
-            table: "T".into(),
-            columns: vec![TableColumn {
-                name: "N".into(),
-                column_type: ColumnType::Number,
-                nullable: false,
-                primary_key: true,
-            }],
-        }],
+        changes: vec![
+            Change::Create {
+                object_id: 1,
+                schema: "ALTORA".into(),
+                table: "T".into(),
+                columns: vec![TableColumn {
+                    name: "N".into(),
+                    column_type: ColumnType::Number,
+                    nullable: false,
+                    primary_key: true,
+                }],
+            },
+            Change::BindSchema {
+                object_id: 1,
+                schema_id: 1,
+            },
+        ],
     }
 }
 
@@ -91,11 +97,11 @@ fn reopened_file_allows_short_writes_after_validation_failure() {
     assert_eq!(bytes.len() as u64, second.lsn);
     assert_eq!(&bytes[..HEADER_LEN], header);
     assert_eq!(
-        codec::decode_group(Position::START, &bytes[HEADER_LEN..]),
+        codec::decode_group(WalVersion::V2, Position::START, &bytes[HEADER_LEN..]),
         Ok((create(4), first))
     );
     assert_eq!(
-        codec::decode_group(first, &bytes[first.lsn as usize..]),
+        codec::decode_group(WalVersion::V2, first, &bytes[first.lsn as usize..]),
         Ok((drop_table(), second))
     );
     assert_eq!(steps(&log.probe), [BeforeSync, Synced, BeforeSync, Synced]);
@@ -119,7 +125,7 @@ fn write_and_sync_failures_preserve_prefix_and_stop_append() {
         let log = file(&mut storage);
         let first = log.append(&create(4), None).unwrap();
         let mut expected = dir.bytes();
-        codec::encode_group(first, &drop_table(), &mut expected).unwrap();
+        codec::encode_group(WalVersion::V2, first, &drop_table(), &mut expected).unwrap();
         expected.truncate(first.lsn as usize + count);
         log.probe.set_fault(Some((2, fault)));
         let error = log.append(&drop_table(), None).unwrap_err();

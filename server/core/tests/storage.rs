@@ -1,5 +1,7 @@
 mod common;
 
+#[path = "common/wal_v1.rs"]
+mod wal_v1;
 use altora_core::{Database, Instance};
 use std::env;
 use std::fs;
@@ -181,7 +183,7 @@ fn journal_header_is_never_repaired_but_a_torn_prefix_is_removed() {
     let path = db.join("altora.wal");
     let valid = fs::read(&path).unwrap();
     assert_eq!(valid.len(), 32);
-    assert_eq!(&valid[..12], b"AltoraWL\x01\x00\x20\x00");
+    assert_eq!(&valid[..12], b"AltoraWL\x02\x00\x20\x00");
     assert_eq!(valid[12..28], header[12..28]);
     assert_eq!(valid[28..], crc32fast::hash(&valid[..28]).to_le_bytes());
 
@@ -305,7 +307,7 @@ fn legacy_header_is_read_only_and_never_adds_a_journal() {
 fn disk_writes_and_recovers_reference_groups_without_rewriting_wal() {
     let sandbox = Sandbox::new();
     let db = sandbox.db();
-    drop(Database::create(&db).unwrap());
+    drop(wal_v1::create(&db));
     let path = db.join("altora.wal");
     let header = fs::read(&path).unwrap();
     let instance = Instance::new(Database::open(&db).unwrap()).unwrap();

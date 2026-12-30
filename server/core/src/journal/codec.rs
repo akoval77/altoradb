@@ -1,4 +1,4 @@
-//! Журнал v1. Отдельный файл и блокировка для работы с байтами не нужны.
+//! Журнал v1 и v2. Отдельный файл и блокировка для работы с байтами не нужны.
 use crate::{ColumnType, Error, TableColumn, Value};
 
 mod decode;
@@ -13,7 +13,12 @@ mod tests;
 
 pub(crate) const HEADER_LEN: usize = 32;
 const MAGIC: &[u8; 8] = b"AltoraWL";
-pub(crate) const VERSION: u16 = 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub(crate) enum WalVersion {
+    V1 = 1,
+    V2 = 2,
+}
 const PREFIX: usize = 32;
 pub(crate) const MAX_RECORD: usize = 1 << 20;
 const COMMIT_LEN: usize = PREFIX + 44;
@@ -27,15 +32,20 @@ const TABLE_STATE: u8 = 3;
 const PUT: u8 = 4;
 const DELETE: u8 = 5;
 const COMMIT: u8 = 6;
+const PRINCIPAL: u8 = 7;
+const SCHEMA: u8 = 8;
+const BIND_SCHEMA: u8 = 9;
+const SET_PRIVILEGES: u8 = 10;
+pub(crate) const PRIVILEGE_MASK: u8 = 0x1f;
 
 const INVALID: Error = Error("INVALID_JOURNAL");
 const TRUNCATED: Error = Error("INCOMPLETE_JOURNAL_GROUP");
 const OVERFLOW: Error = Error("JOURNAL_OVERFLOW");
 
-pub(crate) fn encode_header(id: [u8; 16]) -> [u8; HEADER_LEN] {
+pub(crate) fn encode_header(wal: WalVersion, id: [u8; 16]) -> [u8; HEADER_LEN] {
     let mut bytes = [0; HEADER_LEN];
     bytes[..8].copy_from_slice(MAGIC);
-    bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
+    bytes[8..10].copy_from_slice(&(wal as u16).to_le_bytes());
     bytes[10..12].copy_from_slice(&(HEADER_LEN as u16).to_le_bytes());
     bytes[12..28].copy_from_slice(&id);
     let crc = crc32fast::hash(&bytes[..28]);
@@ -43,7 +53,7 @@ pub(crate) fn encode_header(id: [u8; 16]) -> [u8; HEADER_LEN] {
     bytes
 }
 
-pub(crate) fn check_header(bytes: &[u8], id: [u8; 16]) -> Result<(), Error> {
+pub(crate) fn check_header(bytes: &[u8], id: [u8; 16]) -> Result<WalVersion, Error> {
     if bytes.len() != HEADER_LEN
         || &bytes[..8] != MAGIC
         || bytes[10..12] != (HEADER_LEN as u16).to_le_bytes()
@@ -51,13 +61,15 @@ pub(crate) fn check_header(bytes: &[u8], id: [u8; 16]) -> Result<(), Error> {
     {
         return Err(Error("INVALID_JOURNAL_HEADER"));
     }
-    if bytes[8..10] != VERSION.to_le_bytes() {
-        return Err(Error("UNSUPPORTED_JOURNAL_FORMAT"));
-    }
+    let wal = match u16::from_le_bytes([bytes[8], bytes[9]]) {
+        1 => WalVersion::V1,
+        2 => WalVersion::V2,
+        _ => return Err(Error("UNSUPPORTED_JOURNAL_FORMAT")),
+    };
     if bytes[12..28] != id {
         return Err(Error("JOURNAL_DATABASE_MISMATCH"));
     }
-    Ok(())
+    Ok(wal)
 }
 
 /// Граница после последнего целого COMMIT. lsn — начало следующей записи.
@@ -93,6 +105,24 @@ pub(crate) struct Group {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Change {
+    Principal {
+        id: u64,
+        name: String,
+    },
+    Schema {
+        id: u64,
+        name: String,
+        owner_id: u64,
+    },
+    BindSchema {
+        object_id: u64,
+        schema_id: u64,
+    },
+    SetPrivileges {
+        object_id: u64,
+        principal_id: u64,
+        mask: u8,
+    },
     Create {
         object_id: u64,
         schema: String,
@@ -144,7 +174,13 @@ fn valid_columns(columns: &[TableColumn]) -> bool {
 // Одинаковая проверка порядка для записи и восстановления. Наличие
 // объекта и соответствие значений его схеме проверяет каталог.
 enum Order {
-    First,
+    First(WalVersion),
+    NeedSchema {
+        id: u64,
+        name: String,
+    },
+    NeedBinding(u64),
+    Metadata,
     Ddl,
     Rows {
         table: u64,
@@ -156,19 +192,23 @@ enum Order {
 impl Order {
     fn schema_version(&self, version: u64) -> Result<u64, Error> {
         match self {
-            Self::First => Err(INVALID),
+            Self::First(_) | Self::NeedSchema { .. } | Self::NeedBinding(_) => Err(INVALID),
             Self::Ddl => version.checked_add(1).ok_or(OVERFLOW),
-            Self::Rows { .. } => Ok(version),
+            Self::Rows { .. } | Self::Metadata => Ok(version),
         }
     }
 
     fn objects(&self, kind: u8, version: u64) -> Result<(u64, u64), Error> {
         match (self, kind) {
-            (Self::First, CREATE) => {
+            (Self::First(WalVersion::V2), PRINCIPAL | SCHEMA)
+            | (Self::NeedSchema { .. }, SCHEMA) => Ok((1, u64::MAX)),
+            (Self::First(WalVersion::V2), SET_PRIVILEGES) if version > 0 => Ok((1, version)),
+            (Self::NeedBinding(id), BIND_SCHEMA) => Ok((*id, *id)),
+            (Self::First(_), CREATE) => {
                 let id = version.checked_add(1).ok_or(OVERFLOW)?;
                 Ok((id, id))
             }
-            (Self::First, DROP | TABLE_STATE) if version > 0 => Ok((1, version)),
+            (Self::First(_), DROP | TABLE_STATE) if version > 0 => Ok((1, version)),
             (Self::Rows { table, .. }, TABLE_STATE) if *table < version => {
                 Ok((*table + 1, version))
             }
@@ -193,6 +233,10 @@ impl Order {
 
     fn push(&mut self, version: u64, edit: &Change) -> Result<(), Error> {
         let (kind, id) = match *edit {
+            Change::Principal { id, .. } => (PRINCIPAL, id),
+            Change::Schema { id, .. } => (SCHEMA, id),
+            Change::BindSchema { object_id, .. } => (BIND_SCHEMA, object_id),
+            Change::SetPrivileges { object_id, .. } => (SET_PRIVILEGES, object_id),
             Change::Create { object_id, .. } => (CREATE, object_id),
             Change::Drop { object_id } => (DROP, object_id),
             Change::TableState { object_id, .. } => (TABLE_STATE, object_id),
@@ -204,6 +248,40 @@ impl Order {
             return Err(INVALID);
         }
         match edit {
+            Change::Principal { name, .. } => {
+                if !valid_name(name) {
+                    return Err(INVALID);
+                }
+                *self = Self::NeedSchema {
+                    id,
+                    name: name.clone(),
+                };
+            }
+            Change::Schema { name, owner_id, .. } => {
+                if !valid_name(name) || *owner_id == 0 {
+                    return Err(INVALID);
+                }
+                if let Self::NeedSchema { id, name: expected } = self {
+                    if id != owner_id || expected != name {
+                        return Err(INVALID);
+                    }
+                }
+                *self = Self::Metadata;
+            }
+            Change::BindSchema { schema_id, .. } => {
+                if *schema_id == 0 {
+                    return Err(INVALID);
+                }
+                *self = Self::Ddl;
+            }
+            Change::SetPrivileges {
+                principal_id, mask, ..
+            } => {
+                if *principal_id == 0 || mask & !PRIVILEGE_MASK != 0 {
+                    return Err(INVALID);
+                }
+                *self = Self::Metadata;
+            }
             Change::Create {
                 schema,
                 table,
@@ -213,7 +291,11 @@ impl Order {
                 if !valid_name(schema) || !valid_name(table) || !valid_columns(columns) {
                     return Err(INVALID);
                 }
-                *self = Self::Ddl;
+                *self = if matches!(self, Self::First(WalVersion::V2)) {
+                    Self::NeedBinding(id)
+                } else {
+                    Self::Ddl
+                };
             }
             Change::Drop { .. } => *self = Self::Ddl,
             Change::TableState { next_row, .. } => {
@@ -245,14 +327,14 @@ impl Order {
 }
 
 impl Group {
-    fn validate(&self, start: Position) -> Result<u64, Error> {
+    fn validate(&self, wal: WalVersion, start: Position) -> Result<u64, Error> {
         if start.lsn < HEADER_LEN as u64
             || self.tx == 0
             || self.last_tx < self.tx.max(start.last_tx)
         {
             return Err(INVALID);
         }
-        let mut order = Order::First;
+        let mut order = Order::First(wal);
         for edit in &self.changes {
             order.push(start.schema_version, edit)?;
         }

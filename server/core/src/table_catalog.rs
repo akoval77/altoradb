@@ -46,6 +46,7 @@ pub struct Table {
 
 #[derive(Default)]
 struct Catalog {
+    wal: Option<crate::journal::codec::WalVersion>,
     identities: identity::Identities,
     privileges: privileges::Privileges,
     position: crate::journal::codec::Position,
@@ -70,6 +71,10 @@ pub(super) const UNAVAILABLE: Error = Error("CATALOG_UNAVAILABLE");
 const NO_TABLE: Error = Error("NO_TABLE");
 
 impl TableCatalog {
+    pub(crate) fn set_wal(&mut self, version: crate::journal::codec::WalVersion) {
+        self.0.get_mut().unwrap().wal = Some(version);
+    }
+
     #[cfg(test)]
     pub(super) fn has_transaction(&self, session: SessionId) -> bool {
         self.0.read().unwrap().active.contains_key(&session)

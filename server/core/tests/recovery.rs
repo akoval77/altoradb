@@ -1,4 +1,6 @@
 //! Проверки открытия через публичный API с независимой разметкой WAL v1.
+#[path = "common/wal_v1.rs"]
+mod wal_v1;
 use altora_core::{Database, Instance, Session, Value::Number};
 use std::{env, fs, path::PathBuf, sync::Arc};
 
@@ -15,7 +17,7 @@ impl CopyDir {
     fn fresh() -> (Self, Arc<Instance>) {
         let dir =
             Self(env::temp_dir().join(format!("altora-open-{:016x}", getrandom::u64().unwrap())));
-        let db = Instance::new(Database::create(&dir.0).unwrap()).unwrap();
+        let db = Instance::new(wal_v1::create(&dir.0)).unwrap();
         (dir, db)
     }
     fn sample() -> (Self, Vec<u8>) {

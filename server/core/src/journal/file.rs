@@ -1,5 +1,5 @@
 //! Файл принадлежит Storage, который удерживает блокировку заголовка базы.
-use super::codec::{self, Group, Position, HEADER_LEN};
+use super::codec::{self, Group, Position, WalVersion, HEADER_LEN};
 #[cfg(any(test, feature = "journal-test"))]
 use super::probe::{JournalProbe, Step};
 use crate::Error;
@@ -24,6 +24,7 @@ pub(crate) enum Journal {
 
 pub(crate) struct JournalFile {
     file: File,
+    pub(crate) version: WalVersion,
     // Контрольная сумма групп [HEADER_LEN, end.lsn), без заголовка.
     crc: crc32fast::Hasher,
     // Только синхронизированная граница. None запрещает следующую запись,
@@ -40,10 +41,11 @@ impl Journal {
             .append(true)
             .open(dir.join(NAME))
             .map_err(|_| IO)?;
-        file.write_all(&codec::encode_header(id))
+        let version = WalVersion::V2;
+        file.write_all(&codec::encode_header(version, id))
             .map_err(|_| WRITE)?;
         file.sync_all().map_err(|_| SYNC)?;
-        Ok(Self::disk(file, Some(Position::START)))
+        Ok(Self::disk(file, version, Some(Position::START)))
     }
 
     pub(crate) fn open(dir: &Path, id: [u8; 16], legacy: bool) -> Result<Self, Error> {
@@ -75,14 +77,15 @@ impl Journal {
         }
         let mut header = [0; HEADER_LEN];
         file.read_exact(&mut header).map_err(|_| IO)?;
-        codec::check_header(&header, id)?;
+        let version = codec::check_header(&header, id)?;
         // До успешной проверки групп и синхронизации добавление запрещено.
-        Ok(Self::disk(file, None))
+        Ok(Self::disk(file, version, None))
     }
 
-    fn disk(file: File, end: Option<Position>) -> Self {
+    fn disk(file: File, version: WalVersion, end: Option<Position>) -> Self {
         Self::Disk(JournalFile {
             file,
+            version,
             crc: crc32fast::Hasher::new(),
             end,
             #[cfg(any(test, feature = "journal-test"))]
@@ -129,7 +132,7 @@ impl JournalFile {
                 inner: out,
                 crc: self.crc.clone(),
             };
-            let encoded = codec::encode_group(start, group, &mut checked);
+            let encoded = codec::encode_group(self.version, start, group, &mut checked);
             (encoded, checked.crc)
         };
 

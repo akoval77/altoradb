@@ -57,7 +57,7 @@ pub(crate) fn publish(storage: &Storage, tables: &TableCatalog) -> Result<(), Er
         return Err(UNSUPPORTED);
     }
     let dir = storage.dir.as_deref().ok_or(UNSUPPORTED)?;
-    let snapshot = tables.snapshot()?;
+    let snapshot = tables.snapshot(wal.version)?;
     let Ok(crc) = wal.checkpoint_crc(snapshot.position) else {
         writer.require_recovery(tables);
         return Err(RECOVERY);
