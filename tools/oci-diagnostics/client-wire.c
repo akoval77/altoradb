@@ -148,9 +148,76 @@ static void blocks(const char *test) {
     assert(altora_disconnect(db)==AR_CLOSED);
 }
 
+static void writes(const char *test) {
+    static const unsigned char ddl[]="create table t(id number, s varchar2(8), a number, b number)";
+    static const unsigned char sql[]="insert into t values (:i,:s,:a,:b)";
+    static const unsigned char commit[]="commit";
+    AltoraConnection *db;
+    AltoraClient *plan=NULL;
+    AltoraMeta meta;
+    uint64_t affected=17;
+    assert(altora_connect_v6(&db,altora_port())==AR_OK);
+    assert(altora_ddl(db,NULL,1)==AR_INPUT && altora_ddl(db,ddl,65537)==AR_INPUT);
+    assert(altora_transaction(db,commit,0)==AR_INPUT);
+    assert(altora_transaction(db,commit,sizeof(commit))==AR_BAD_ENCODING);
+    AltoraReason err=altora_ddl(db,ddl,sizeof(ddl)-1);
+    if (!strcmp(test,"bad-frame-ddl")) {
+        assert(err==AR_PROTOCOL);
+        goto closed;
+    }
+    assert(err==AR_OK);
+    err=altora_prepare_on(&plan,db,sql,sizeof(sql)-1,&meta);
+    if (!strcmp(test,"meta")) {
+        assert(err==AR_METADATA && !plan);
+        goto closed;
+    }
+    assert(err==AR_OK && meta.kind==ALTORA_INSERT && !meta.ncols && meta.nparams==4);
+    AltoraCell values[]={{.number=-4294967297LL},{.text=(const unsigned char *)"ёж",.bytes=4},
+                         {.is_null=1},{.text=(const unsigned char *)""}};
+    assert(altora_execute_dml(plan,NULL,4,&affected)==AR_INPUT);
+    assert(altora_execute_dml(plan,values,4,NULL)==AR_INPUT);
+    assert(altora_execute_dml(plan,values,33,&affected)==AR_INPUT);
+    assert(altora_execute_dml(plan,values,3,&affected)==AR_BIND_COUNT);
+    AltoraCell saved=values[1];
+    values[1].bytes=3;
+    assert(altora_execute_dml(plan,values,4,&affected)==AR_BAD_ENCODING);
+    values[1].bytes=5;
+    assert(altora_execute_dml(plan,values,4,&affected)==AR_BAD_ENCODING);
+    values[1].bytes=4001;
+    assert(altora_execute_dml(plan,values,4,&affected)==AR_STRING_LENGTH);
+    values[1].text=NULL;
+    assert(altora_execute_dml(plan,values,4,&affected)==AR_TYPE_MISMATCH && affected==17);
+    values[1]=saved;
+    err=altora_execute_dml(plan,values,4,&affected);
+    if (!strcmp(test,"bad-frame-dml") || !strcmp(test,"eof-dml")) {
+        assert(err==(!strcmp(test,"eof-dml") ? AR_TRANSPORT : AR_PROTOCOL) && affected==17);
+        goto closed;
+    }
+    assert(err==AR_OK && affected==UINT64_MAX);
+    err=altora_transaction(db,commit,sizeof(commit)-1);
+    if (!strcmp(test,"bad-frame-tx") || !strcmp(test,"eof-tx")) {
+        assert(err==(!strcmp(test,"eof-tx") ? AR_TRANSPORT : AR_PROTOCOL));
+        goto closed;
+    }
+    assert(!strcmp(test,"success") && err==AR_OK);
+    assert(altora_execute_dml(plan,values,4,&affected)==AR_DEADLOCK && affected==UINT64_MAX);
+    assert(altora_execute_dml(plan,values,4,&affected)==AR_CANCELLED && affected==UINT64_MAX);
+    assert(altora_execute_dml(plan,values,4,&affected)==AR_OK && !affected);
+    assert(altora_close(plan)==AR_OK);
+    assert(altora_disconnect(db)==AR_OK);
+    return;
+closed:
+    assert(altora_ddl(db,ddl,sizeof(ddl)-1)==AR_CLOSED);
+    assert(altora_transaction(db,commit,sizeof(commit)-1)==AR_CLOSED);
+    if (plan) assert(altora_execute_dml(plan,NULL,0,&affected)==AR_CLOSED);
+    assert(altora_disconnect(db)==AR_CLOSED);
+    altora_close(plan);
+}
+
 int main(int argc,char **argv) {
     for (int i=1;i<argc;i++) {
         if (!strncmp(argv[i],"v3-",3)) shared(argv[i]+3);
+        else if (!strncmp(argv[i],"dml-",4)) writes(argv[i]+4);
         else if (!strncmp(argv[i],"v6-",3)) blocks(argv[i]+3);
         else check(argv[i]);
     }

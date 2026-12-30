@@ -74,6 +74,11 @@ static int metadata(P st,U slots) {
 }
 
 static int nullable(P st) {
+    // The standalone C client accepts DML. OCI must reject and free each plan.
+    const WCHAR *dml[]={L"insert into t_check values (2,3)",L"update t_check set v$col=:v where id=1",
+                        L"delete from t_check where id=1"};
+    for (int i=0;i<18;i++) EXPECT(prepare(st,dml[i%3])==-1 && !failure(7,"REJECTED"));
+    EXPECT(execute(st)==-1 && !failure(4,NULL));
     EXPECT(!prepare(st,L"select id, v$col from t_check order by id"));
     Slot v[2],before[2];
     memset(v,0x69,sizeof(v));
@@ -521,6 +526,7 @@ static int sessions(P st,P get) {
     LoginHandles other=h;
     EXPECT(!a.alloc(h.env,&other.svc,3,0,NULL) && !a.alloc(h.env,&other.session,9,0,NULL));
     EXPECT(!begin(other));
+    EXPECT(prepare(st,L"delete from t_check where id=1")==-1 && !failure(7,"REJECTED"));
     EXPECT(!prepare(st,read_line));
     EXPECT(q.execute(h.svc,st,h.error,1,0,NULL,NULL,16)==-1 && !failure(3,NULL));
     EXPECT(execute(st)==-1 && !failure(10,NULL));

@@ -8,6 +8,14 @@ static AltoraReason prepare(AltoraConnection *db,AltoraClient **out,const char *
     return altora_prepare_on(out,db,(const unsigned char *)sql,strlen(sql),meta);
 }
 
+static AltoraReason ddl(AltoraConnection *db,const char *sql) {
+    return altora_ddl(db,(const unsigned char *)sql,strlen(sql));
+}
+
+static AltoraReason transaction(AltoraConnection *db,const char *sql) {
+    return altora_transaction(db,(const unsigned char *)sql,strlen(sql));
+}
+
 static void expect_number(AltoraClient *c,int64_t expected) {
     uint32_t n;
     int64_t row;
@@ -21,6 +29,8 @@ static void shared_v3(void) {
     const char *numbers="select :k as n from dual union all select :k+1 from dual";
     const char *texts="select 'first' as s from dual union all select 'last' from dual";
     assert(altora_connect(&db,altora_port())==AR_OK);
+    assert(ddl(db,"drop table t")==AR_UNSUPPORTED);
+    assert(transaction(db,"commit")==AR_UNSUPPORTED);
     assert(prepare(db,&other,"select 1 from PRIVATE_FIXTURE",&meta)==AR_EXPECTED_DUAL);
     assert(prepare(db,&other,"select sysdate from nls_session_parameters",&meta)==AR_UNKNOWN_NAME);
     assert(prepare(db,&a,numbers,&meta)==AR_OK);
@@ -68,15 +78,9 @@ static void shared_v3(void) {
     puts("PASS shared v3 client x86");
 }
 
-static void read_only(AltoraConnection *db) {
-    // Seeded by test-sql.py. Rejected plans must not occupy any of the 16 slots.
-    const char *dml[]={"insert into t_check values (2, 3)",
-                       "update t_check set v$col = :v where id = 1",
-                       "delete from t_check where id = 1"};
+static void nullable(AltoraConnection *db) {
     AltoraClient *c;
     AltoraMeta meta;
-    for (int i=0;i<18;i++)
-        assert(prepare(db,&c,dml[i%3],&meta)==AR_UNSUPPORTED && !c);
     assert(prepare(db,&c,"select id, v$col from t_check order by id",&meta)==AR_OK);
     assert(!strcmp(meta.columns[1],"V$COL"));
     assert(altora_execute(c,NULL,0)==AR_OK);
@@ -89,6 +93,103 @@ static void read_only(AltoraConnection *db) {
     assert(altora_fetch(c,1,numbers,&n)==AR_TYPE_MISMATCH && !n);
     assert(numbers[0]==-1 && numbers[1]==-2);
     altora_close(c);
+}
+
+static void table_lifecycle(AltoraConnection *a) {
+    const char *create="create table app.t(id number primary key,label varchar2(8),grp number)";
+    const char *insert="insert into app.t values (:id,:label,:grp)";
+    const char *select="select id,label,grp from app.t order by id";
+    AltoraConnection *b;
+    AltoraClient *ins,*upd,*del,*conflict,*query,*other;
+    AltoraMeta m;
+    assert(altora_connect_v6(&b,altora_port())==AR_OK);
+    assert(ddl(a,create)==AR_OK);
+    assert(prepare(b,&query,select,&m)==AR_OK && m.column_bytes[1]==8);
+    assert(prepare(a,&ins,insert,&m)==AR_OK && m.kind==ALTORA_INSERT && !m.ncols && m.nparams==3);
+    assert(!strcmp(m.params[1],"LABEL") && m.direction[1]==ALTORA_IN);
+    assert(prepare(a,&upd,"update app.t set label=:v where grp=:g",&m)==AR_OK);
+    assert(m.kind==ALTORA_UPDATE && !m.ncols && m.nparams==2);
+    assert(prepare(a,&del,"delete from app.t where id=:id",&m)==AR_OK);
+    assert(m.kind==ALTORA_DELETE && !m.ncols && m.nparams==1);
+    assert(prepare(a,&conflict,"update app.t set id=9 where grp=7",&m)==AR_OK && !m.nparams);
+    AltoraCell row[]={{.number=1},{.text=(const unsigned char *)"ёж",.bytes=4},{.number=7}};
+    AltoraCell result[9];
+    uint32_t n;
+    uint64_t count=42;
+    assert(altora_execute(ins,NULL,0)==AR_UNSUPPORTED);
+    assert(altora_execute_block(ins,NULL,0)==AR_UNSUPPORTED);
+    assert(altora_close_cursor(ins)==AR_UNSUPPORTED);
+    assert(altora_execute_dml(query,NULL,0,&count)==AR_UNSUPPORTED && count==42);
+    assert(altora_execute_dml(ins,row,3,&count)==AR_OK && count==1);
+    assert(altora_fetch_cells(ins,1,result,&n)==AR_NO_CURSOR && !n);
+    assert(ddl(b,"drop table app.t")==AR_WRITE_BUSY);
+    assert(altora_execute(query,NULL,0)==AR_OK);
+    assert(altora_fetch_cells(query,3,result,&n)==AR_OK && !n);
+    assert(transaction(a,"savepoint s")==AR_OK);
+    assert(altora_execute_dml(del,row,1,&count)==AR_OK && count==1);
+    assert(transaction(a,"rollback to s")==AR_OK);
+    assert(transaction(a,"commit")==AR_OK);
+    assert(transaction(a,"rollback to s")==AR_NO_SAVEPOINT);
+    assert(altora_execute(query,NULL,0)==AR_OK);
+    assert(altora_fetch_cells(query,3,result,&n)==AR_OK && n==1);
+    assert(result[0].number==1 && result[1].bytes==4 && !memcmp(result[1].text,row[1].text,4));
+    row[0].number=2;
+    row[1]=(AltoraCell){.is_null=1};
+    assert(altora_execute_dml(ins,row,3,&count)==AR_OK && count==1);
+    row[0].number=3;
+    row[1]=(AltoraCell){.text=(const unsigned char *)"x",.bytes=1};
+    row[2].number=8;
+    assert(altora_execute_dml(ins,row,3,&count)==AR_OK && count==1);
+    assert(transaction(a,"commit")==AR_OK);
+    assert(altora_execute(query,NULL,0)==AR_OK);
+    assert(altora_fetch_cells(query,3,result,&n)==AR_OK && n==3 && result[4].is_null);
+
+    AltoraCell change[]={{.text=(const unsigned char *)"y",.bytes=1},{.number=9}};
+    assert(altora_execute_dml(upd,change,2,&count)==AR_OK && !count);
+    change[1].number=7;
+    assert(altora_execute_dml(upd,change,2,&count)==AR_OK && count==2);
+    assert(altora_execute_dml(conflict,NULL,0,&count)==AR_DUPLICATE_KEY && count==2);
+    assert(ddl(a,create)==AR_TABLE_EXISTS); // valid DDL commits the preceding update
+    AltoraCell id={.number=2};
+    assert(altora_execute_dml(del,&id,1,&count)==AR_OK && count==1);
+    assert(altora_execute_dml(del,&id,1,&count)==AR_OK && !count);
+    assert(transaction(a,"commit")==AR_OK);
+    assert(altora_execute(query,NULL,0)==AR_OK);
+    assert(altora_fetch_cells(query,1,result,&n)==AR_OK && n==1 && result[0].number==1);
+    assert(result[1].bytes==1 && *result[1].text=='y');
+    assert(ddl(a,"drop table app.t")==AR_OK);
+    assert(prepare(b,&other,select,&m)==AR_NO_TABLE && !other);
+    assert(ddl(a,"create table app.t(id number primary key,label varchar2(4000),grp number)")==AR_OK);
+    assert(altora_execute_dml(ins,row,3,&count)==AR_STALE_TABLE);
+    assert(altora_fetch_cells(query,1,result,&n)==AR_OK && n==1 && result[0].number==3);
+    assert(altora_fetch_cells(query,1,result,&n)==AR_OK && !n);
+    assert(altora_execute(query,NULL,0)==AR_STALE_TABLE);
+    altora_close(query);
+    altora_close(ins);
+    altora_close(upd);
+    altora_close(del);
+    altora_close(conflict);
+
+    unsigned char large[4000];
+    memset(large,'x',sizeof(large));
+    row[1]=(AltoraCell){.text=large,.bytes=sizeof(large)};
+    assert(prepare(a,&ins,insert,&m)==AR_OK);
+    assert(prepare(a,&query,select,&m)==AR_OK && m.column_bytes[1]==sizeof(large));
+    assert(altora_execute_dml(ins,row,3,&count)==AR_OK && count==1);
+    assert(altora_execute(query,NULL,0)==AR_OK);
+    assert(altora_fetch_cells(query,1,result,&n)==AR_OK && n==1 && result[1].bytes==sizeof(large));
+    assert(!memcmp(result[1].text,large,sizeof(large)));
+    assert(ddl(a,"drop table")==AR_SYNTAX);
+    assert(transaction(a,"rollback")==AR_OK);
+    assert(altora_execute(query,NULL,0)==AR_OK);
+    assert(altora_fetch_cells(query,1,result,&n)==AR_OK && !n);
+    altora_close(query);
+    altora_close(ins);
+    assert(prepare(b,&other,insert,&m)==AR_OK);
+    assert(altora_disconnect(b)==AR_OK);
+    assert(altora_execute_dml(other,row,3,&count)==AR_CLOSED);
+    altora_close(other);
+    assert(ddl(a,"drop table app.t")==AR_OK);
 }
 
 static void check_output(AltoraBind *out,const unsigned char *text,uint32_t bytes) {
@@ -129,7 +230,8 @@ static void shared_v6(void) {
     assert(altora_execute(query,&k,1)==AR_OK);
     expect_number(query,k);
     assert(altora_execute_block(query,NULL,0)==AR_UNSUPPORTED);
-    read_only(db);
+    nullable(db);
+    table_lifecycle(db);
 
     assert(prepare(db,&setup,"begin sys.dbms_output.enable; end;",&meta)==AR_OK);
     assert(meta.kind==ALTORA_BLOCK && !meta.ncols && !meta.nparams);

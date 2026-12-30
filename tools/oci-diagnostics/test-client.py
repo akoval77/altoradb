@@ -155,6 +155,41 @@ def block_cases():
                           (request(b'C', 9), ok(9))]
 
 
+def write_cases():
+    hello = b'\x06' + u32(31) + u64(1) + b'\x01\0' + bytes(16)
+    start = [(b'H\x06', b'\0' + hello)]
+    ddl = request(b'D', 1, b'create table t(id number, s varchar2(8), a number, b number)')
+    for bad in (ok(1, b'!'), ok(2), b'\0', b'\x01' + u64(1)):
+        yield 'bad-frame-ddl', start + [(ddl, bad)]
+    start.append((ddl, ok(1)))
+    plan = u64(2**32 + 1)
+    prepare = request(b'P', 2, b'insert into t values (:i,:s,:a,:b)')
+    params = u32(4) + b'\x01I\x01S\x01A\x01B'
+    meta = b'\x02' + u32(0) + params
+    for bad in (meta[:-1], meta + b'!', b'\x02' + u32(1) + b'\x01X' + params + u32(0)):
+        yield 'meta', start + [(prepare, ok(2, plan + bad))]
+    start.append((prepare, ok(2, plan + meta)))
+    args = (plan + u32(4) + b'\x01' + struct.pack('<q', -4294967297)
+            + b'\x02' + u32(4) + 'ёж'.encode() + b'\0\0')
+    execute = request(b'E', 3, args)
+    count = b'\x02' + u64(2**64-1)
+    for bad in (b'', b'\x01' + u64(7), b'\x03' + u64(7), count[:-1], count + b'!'):
+        yield 'bad-frame-dml', start + [(execute, ok(3, bad))]
+    for bad in (ok(4, count), b'\x01' + u64(2) + b'DEADLOCK'):
+        yield 'bad-frame-dml', start + [(execute, bad)]
+    yield 'eof-dml', start + [(execute, None)]
+    start.append((execute, ok(3, count)))
+    commit = request(b'T', 4, b'commit')
+    for bad in (ok(4, b'!'), ok(3), b'\0' + u32(4)):
+        yield 'bad-frame-tx', start + [(commit, bad)]
+    yield 'eof-tx', start + [(commit, None)]
+    yield 'success', start + [(commit, ok(4)),
+                              (request(b'E', 5, args), b'\x01' + u64(5) + b'DEADLOCK'),
+                              (request(b'E', 6, args), b'\x01' + u64(6) + b'CANCELLED'),
+                              (request(b'E', 7, args), ok(7, b'\x02' + u64(0))),
+                              (request(b'R', 8, plan), ok(8)), (request(b'C', 9), ok(9))]
+
+
 def serve_shared(listener, name, steps):
     with listener.accept()[0] as conn, conn.makefile('rb') as reader:
         conn.settimeout(5)
@@ -170,7 +205,7 @@ def serve_shared(listener, name, steps):
             assert reader.read(1) == b''
         except ConnectionResetError:
             # A mismatched request ID leaves unread bytes when the client closes.
-            if name != 'bad-frame':
+            if not name.startswith('bad-frame'):
                 raise
 
 
@@ -185,11 +220,12 @@ def run():
         env = dict(os.environ, ALTORA_OCI_TEST_PORT=str(listener.getsockname()[1]))
         names = [name for name, _, _ in cases()] + ['v3-' + name for name, _ in shared_cases()]
         names += ['v6-' + name for name, _ in block_cases()]
+        names += ['dml-' + name for name, _ in write_cases()]
         with subprocess.Popen(['wine', exe, *names], env=env, cwd=tmp) as child:
             try:
                 for _, meta, rows in cases():
                     serve(listener, meta, rows)
-                for name, steps in chain(shared_cases(), block_cases()):
+                for name, steps in chain(shared_cases(), block_cases(), write_cases()):
                     serve_shared(listener, name, steps)
                 assert child.wait(10) == 0
             finally:

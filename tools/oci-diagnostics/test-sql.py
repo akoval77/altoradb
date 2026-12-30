@@ -36,7 +36,7 @@ def listening(command, interrupt=False):
 
 
 def seed_table(port):
-    # Use v4 autocommit to give the read-only x86 client a real nullable NUMBER.
+    # Use v4 autocommit to give both x86 clients a real nullable NUMBER.
     with socket.create_connection(('127.0.0.1', int(port)), 5) as conn, conn.makefile('rb') as reader:
         def call(command, number=None, payload=b''):
             rid = b'' if number is None else u64(number)

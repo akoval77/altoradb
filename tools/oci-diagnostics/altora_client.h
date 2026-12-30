@@ -3,13 +3,13 @@
 #include <stdint.h>
 typedef struct AltoraConnection AltoraConnection;
 typedef struct AltoraClient AltoraClient;
-enum { ALTORA_SELECT=1, ALTORA_BLOCK=5 };
+enum { ALTORA_SELECT=1, ALTORA_INSERT=2, ALTORA_UPDATE=3, ALTORA_DELETE=4, ALTORA_BLOCK=5 };
 enum { ALTORA_IN=1, ALTORA_OUT=2, ALTORA_IN_OUT=3 };
 typedef struct {
     uint32_t ncols, nparams;
     char columns[32][31], params[32][31];
     uint32_t column_bytes[32]; // 0 for NUMBER, otherwise max VARCHAR2 bytes in UTF-8
-    uint32_t kind, direction[32], param_bytes[32]; // SELECT API accepts only NUMBER IN
+    uint32_t kind, direction[32], param_bytes[32]; // only blocks describe parameter widths
 } AltoraMeta;
 typedef struct {
     int64_t number;
@@ -40,15 +40,22 @@ typedef enum {
     AR_STATEMENT_LIMIT=49, AR_RESULT_LIMIT=50, AR_BAD_REQUEST_ID=51, AR_CANCELLED=52,
     AR_NO_ENTROPY=53, AR_ID_EXHAUSTED=54, AR_BIND_DIRECTION=55, AR_OUT_CAPACITY=56,
     AR_ORU_10027=57, AR_ORU_10028=58, AR_ACTION_LIMIT=59, AR_OUTPUT_LIMIT=60, AR_NO_TABLE=61,
-    AR_ARRAY_INDEX=62, AR_INVALID_NUMLINES=63
+    AR_ARRAY_INDEX=62, AR_INVALID_NUMLINES=63,
+    AR_DUPLICATE_KEY=64, AR_STALE_TABLE=65, AR_TABLE_EXISTS=66, AR_NOT_NULL=67,
+    AR_NO_SAVEPOINT=68, AR_SAVEPOINT_LIMIT=69, AR_WRITE_BUSY=70, AR_DEADLOCK=71,
+    AR_NO_REQUEST=72, AR_DUPLICATE_COLUMN=73, AR_MULTIPLE_PRIMARY_KEYS=74,
+    AR_BUILTIN_TABLE=75, AR_NO_SCHEMA=76, AR_ACCESS_DENIED=77
 } AltoraReason;
 const char *altora_reason(AltoraReason reason);
 // Serialize all calls on one connection, including calls on its statements.
 // Explicit v3 session. Disconnect consumes the connection, even on error.
 // Close each statement exactly once, before or after disconnect.
 AltoraReason altora_connect(AltoraConnection **out,uint16_t port);
-// Explicit v6 session for SELECT and SYS.DBMS_OUTPUT blocks. No version fallback.
+// Explicit v6 session for SELECT, DML, DDL, transactions and blocks. No version fallback.
 AltoraReason altora_connect_v6(AltoraConnection **out,uint16_t port);
+// v6 only. Send one SQL command directly, without a plan. Never retry a lost reply.
+AltoraReason altora_ddl(AltoraConnection *connection,const unsigned char *sql,uint32_t bytes);
+AltoraReason altora_transaction(AltoraConnection *connection,const unsigned char *sql,uint32_t bytes);
 AltoraReason altora_prepare_on(AltoraClient **out,AltoraConnection *connection,
                                const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_close_cursor(AltoraClient *client);
@@ -60,6 +67,10 @@ AltoraReason altora_disconnect(AltoraConnection *connection);
 AltoraReason altora_prepare_typed(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_prepare(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_execute(AltoraClient *client,const int64_t *values,uint32_t count);
+// v6 INSERT/UPDATE/DELETE. Inputs in metadata order, empty text maps to NULL.
+// Text is UTF-8 without NUL, at most 4000 bytes. Only success updates affected.
+AltoraReason altora_execute_dml(AltoraClient *client,const AltoraCell *values,uint32_t count,
+                                uint64_t *affected);
 // Validate a pending block against metadata returned by altora_prepare_on.
 // No network calls, ownership changes or writes to caller buffers.
 AltoraReason altora_check_block(const AltoraMeta *meta,const AltoraBind *binds,uint32_t count);
@@ -71,5 +82,6 @@ AltoraReason altora_execute_block(AltoraClient *client,AltoraBind *binds,uint32_
 AltoraReason altora_fetch_cells(AltoraClient *client,uint32_t limit,AltoraCell *rows,uint32_t *received);
 // Numeric statements only. A v6 batch with NULL is consumed and returns AR_TYPE_MISMATCH.
 AltoraReason altora_fetch(AltoraClient *client,uint32_t limit,int64_t *rows,uint32_t *received);
-void altora_close(AltoraClient *client);
+// Consumes the statement even if remote release fails.
+AltoraReason altora_close(AltoraClient *client);
 #endif

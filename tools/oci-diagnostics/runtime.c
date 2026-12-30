@@ -758,6 +758,17 @@ static int end_io(Handle *stmt,Handle *err,AltoraReason reason) {
     return reason ? fail(err,QUERY_FAILED) : OK;
 }
 
+// Keep the OCI surface limited to SELECT and blocks, even for a temporary
+// description or a re-prepare on the selected login.
+static AltoraReason prepare_oci(AltoraClient **client,AltoraConnection *connection,
+                                const unsigned char *sql,uint32_t bytes,AltoraMeta *meta) {
+    AltoraReason reason=altora_prepare_on(client,connection,sql,bytes,meta);
+    if (reason || meta->kind==ALTORA_SELECT || meta->kind==ALTORA_BLOCK) return reason;
+    reason=altora_close(*client);
+    *client=NULL;
+    return reason ? reason : AR_UNSUPPORTED;
+}
+
 // The caller holds login->channel. A poisoned connection is retained so
 // that later operations fail closed until a new OCISessionBegin.
 static AltoraReason prepare_plan(Login *login,AltoraClient **client,AltoraMeta *meta,
@@ -766,7 +777,7 @@ static AltoraReason prepare_plan(Login *login,AltoraClient **client,AltoraMeta *
         AltoraReason reason=altora_connect_v6(&login->connection,login->port);
         if (reason) return reason;
     }
-    return altora_prepare_on(client,login->connection,sql,bytes,meta);
+    return prepare_oci(client,login->connection,sql,bytes,meta);
 }
 
 // No service was supplied and several are active. This temporary session
@@ -776,7 +787,7 @@ static AltoraReason temporary_description(Query *q,uint16_t port,const unsigned 
     AltoraReason reason=altora_connect_v6(&connection,port);
     if (reason) return reason;
     AltoraClient *client;
-    reason=altora_prepare_on(&client,connection,sql,bytes,&q->meta);
+    reason=prepare_oci(&client,connection,sql,bytes,&q->meta);
     altora_close(client);
     AltoraReason closed=altora_disconnect(connection);
     if (reason) return reason;
