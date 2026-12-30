@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod catalog;
 mod parser;
 pub use parser::prepare;
 
@@ -112,12 +113,10 @@ struct Order {
     descending: bool,
 }
 
-// Для текущих выражений нужна только строка DUAL, без её полей.
-const DUAL: [(); 1] = [()];
-
 enum Projection {
     Number(Expression),
     Text(String),
+    Column(catalog::Column),
 }
 
 impl Projection {
@@ -125,6 +124,9 @@ impl Projection {
         match self {
             Self::Number(_) => ColumnType::Number,
             Self::Text(text) => ColumnType::Varchar2(text.len().max(1)),
+            Self::Column(column) => {
+                ColumnType::Varchar2(column.values.iter().map(|s| s.len()).max().unwrap_or(1))
+            }
         }
     }
 }
@@ -143,12 +145,12 @@ impl Branch {
     }
 }
 
-/// План запроса. Каждая ветвь читает DUAL независимо.
+/// План запроса. У каждой ветви свой источник данных.
 pub struct Statement {
     columns: Vec<String>,
     column_types: Vec<ColumnType>,
     params: Vec<String>,
-    branches: Vec<Branch>,
+    branches: Vec<(catalog::Relation, Branch)>,
     order: Option<Order>,
 }
 
@@ -182,10 +184,10 @@ impl Statement {
         }
         let mut stack = Vec::new();
         let mut rows = Vec::with_capacity(self.branches.len());
-        for branch in &self.branches {
+        for (source, branch) in &self.branches {
             match branch {
                 Branch::Project(items) => {
-                    for _ in DUAL {
+                    for index in 0..source.row_count {
                         let mut row = Vec::with_capacity(items.len());
                         for item in items {
                             row.push(match item {
@@ -194,12 +196,15 @@ impl Statement {
                                 }
                                 Projection::Text(text) if text.is_empty() => Value::Null,
                                 Projection::Text(text) => Value::Text(text.clone()),
+                                Projection::Column(column) => {
+                                    Value::Text(column.values[index].into())
+                                }
                             });
                         }
                         rows.push(row);
                     }
                 }
-                Branch::CountStar => rows.push(vec![Value::Number(DUAL.len() as i64)]),
+                Branch::CountStar => rows.push(vec![Value::Number(source.row_count as i64)]),
             }
         }
         if let Some(order) = &self.order {

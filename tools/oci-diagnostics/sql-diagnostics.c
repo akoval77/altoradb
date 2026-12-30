@@ -61,13 +61,13 @@ int wmain(int argc,wchar_t **argv) {
             EXPECT(q.define(stmt,&foreign,h.error,1,&value,4,3,NULL,NULL,NULL,0)==-2);
             EXPECT(!q.define(stmt,&def,h.error,1,&value,4,3,NULL,NULL,NULL,0) && def);
             EXPECT(a.get(h.error,1,NULL,NULL,NULL,0,2)==100);
-            EXPECT(!rejected(a,q,stmt,h.error,"select user from dual","UNKNOWN_NAME"));
+            EXPECT(!rejected(a,q,stmt,h.error,"select user from dual where 1=1","SYNTAX"));
             EXPECT(!rejected(a,q,stmt,h.error,
                 "alter session set current_schema = PRIVATE_FIXTURE","SYNTAX"));
             EXPECT(!rejected(a,q,stmt,h.error,
                 "begin :user := sys_context('PRIVATE_FIXTURE','SYSDATE'); end;","SYNTAX"));
             EXPECT(!rejected(a,q,stmt,h.error,
-                "select * from v$version /* PRIVATE_FIXTURE */","SYNTAX"));
+                "select * from v$version where 1=1 /* PRIVATE_FIXTURE */","SYNTAX"));
             EXPECT(!rejected(a,q,stmt,h.error,
                 "select 'USER',q'[PRIVATE_FIXTURE '' from dual]' from all_objects","SYNTAX"));
             EXPECT(!rejected(a,q,stmt,h.error,
