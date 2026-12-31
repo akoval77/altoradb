@@ -43,7 +43,7 @@ typedef struct Login {
     AltoraConnection *connection;
     void *volatile break_source; // Published once, stable until the last drop_login.
     uint16_t port;
-    bool v7;
+    uint8_t protocol;
 } Login;
 
 typedef struct Query {
@@ -73,7 +73,7 @@ typedef struct Handle {
     Buffer buffer;
     uint32_t id,execution,name_bytes,pending;
     AltoraColumn column;
-    bool v7;
+    uint8_t protocol;
     uint16_t port;
     bool wide, local_attach, local_session, attached, test_user, busy;
     uint8_t error_code;
@@ -277,14 +277,13 @@ static int environment(const char *fn,void **out,uint32_t mode,bool custom,
     SetLastError(ERROR_SUCCESS);
     DWORD length=GetEnvironmentVariableW(L"ALTORA_OCI_PROTOCOL",protocol,ARRAYSIZE(protocol));
     bool missing=!length && GetLastError()==ERROR_ENVVAR_NOT_FOUND;
-    bool v7=length==1 && protocol[0]==L'7';
-    bool valid=missing || v7 || (length==1 && protocol[0]==L'6');
+    bool valid=missing || (length==1 && protocol[0]>=L'6' && protocol[0]<=L'8');
     int rc=custom || !valid ? ERROR_STATUS : create(NULL,H_ENV,extra,user,out,wide);
     if (rc==OK) {
         WCHAR flag[2];
         DWORD n=GetEnvironmentVariableW(L"ALTORA_OCI_LOCAL_ATTACH",flag,ARRAYSIZE(flag));
         Handle *env=*out;
-        env->v7=v7;
+        env->protocol=missing ? 6 : protocol[0]-L'0';
         env->local_attach=n==1 && flag[0]==L'1';
         n=GetEnvironmentVariableW(L"ALTORA_OCI_LOCAL_SESSION",flag,ARRAYSIZE(flag));
         env->local_session=env->local_attach && n==1 && flag[0]==L'1';
@@ -609,7 +608,7 @@ static int start_login(Handle *svc,Handle *usr,Handle *err) {
         InitializeSRWLock(&login->channel);
         login->refs=1;
         login->port=svc->env->port;
-        login->v7=svc->env->v7;
+        login->protocol=svc->env->protocol;
         svc->login=login;
         invalidate_queries(svc->env,NULL);
     }
@@ -860,12 +859,20 @@ static uint16_t statement_type(const Query *q,const SqlShape *shape) {
     }
 }
 
+static AltoraReason connect_protocol(AltoraConnection **out,uint16_t port,uint8_t protocol) {
+    switch (protocol) {
+    case 6: return altora_connect_v6(out,port);
+    case 7: return altora_connect_v7(out,port);
+    case 8: return altora_connect_v8(out,port);
+    default: return AR_VERSION;
+    }
+}
+
 // The caller holds login->channel. A poisoned connection is retained so
 // that later operations fail closed until a new OCISessionBegin.
 static AltoraReason ensure_connection(Login *login) {
     if (!login->connection) {
-        AltoraReason reason=(login->v7 ? altora_connect_v7 : altora_connect_v6)(
-            &login->connection,login->port);
+        AltoraReason reason=connect_protocol(&login->connection,login->port,login->protocol);
         if (reason) return reason;
         InterlockedExchangePointer(&login->break_source,login->connection);
     }
@@ -891,7 +898,7 @@ static AltoraReason direct_sql(Login *login,SqlDirect command,const unsigned cha
 // can only describe the statement, never execute it.
 static AltoraReason temporary_description(Query *q,const Handle *env,const unsigned char *sql,uint32_t bytes) {
     AltoraConnection *connection;
-    AltoraReason reason=(env->v7 ? altora_connect_v7 : altora_connect_v6)(&connection,env->port);
+    AltoraReason reason=connect_protocol(&connection,env->port,env->protocol);
     if (reason) return reason;
     AltoraClient *client;
     reason=altora_prepare_on(&client,connection,sql,bytes,&q->meta);

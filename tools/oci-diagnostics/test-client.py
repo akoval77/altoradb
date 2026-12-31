@@ -209,15 +209,25 @@ def write_cases():
                               (request(b'R', 8, plan), ok(8)), (request(b'C', 9), ok(9))]
 
 
-def exact_cases():
+def exact_cases(version):
     def column(tag, nullable, precision, scale, size):
         return struct.pack('<4BI', tag, nullable, precision, scale, size)
 
-    hello = b'\x07' + u32(63) + u64(1) + b'\x01\0' + bytes(16)
-    for bad in (hello[:-1], b'\x06' + hello[1:], b'\x07' + u32(31) + hello[5:],
-                b'\x07' + u32(127) + hello[5:], hello[:5] + u64(0) + hello[13:]):
-        yield 'hello', [(b'H\x07', b'\0' + bad)]
-    start = [(b'H\x07', b'\0' + hello)]
+    masks = {6: 31, 7: 63, 8: 127}
+
+    def hello(v=version, mask=masks[version], session=2**32, port=256):
+        return struct.pack('<BIQH16x', v, mask, session, port)
+
+    handshake = b'H' + bytes([version])
+    for bad in (hello()[:-1], hello(version-1), hello(version-1, masks[version-1]),
+                hello(session=0), hello(port=0)):
+        yield 'hello', [(handshake, b'\0' + bad)]
+    for mask in (31, 63, 127, 255, masks[version] & ~1):
+        if mask != masks[version]:
+            yield 'hello', [(handshake, b'\0' + hello(mask=mask))]
+    yield 'bad-frame-hello', [(handshake, b'\0' + hello() + b'!')]
+    yield 'rejected', [(handshake, b'\x01BAD_VERSION')]
+    start = [(handshake, b'\0' + hello())]
     plan, cursor = u64(2**32 + 1), u64(2**32 + 2)
     prepare = request(b'P', 1, b'select 1 as n from dual')
     decimal = column(3, 1, 5, 3, 16)
@@ -231,7 +241,9 @@ def exact_cases():
                           (request(b'R', 2, plan), ok(2)), (request(b'C', 3), ok(3))]
     prefix = plan + b'\x01' + u32(4) + b'\x01D\x01T\x01S\x01I' + u32(1) + b'\x01P'
     schema = decimal + date + text + integer
-    for bad in (schema[:-1], schema + b'!', schema[:16],
+    for bad in (ok(2, prefix + schema), ok(1, u64(0) + prefix[8:] + schema)):
+        yield 'bad-frame-plan', start + [(prepare, bad)]
+    for bad in (schema[:-1], schema + b'!', schema[:16], u32(0)*2 + u32(8) + u32(0),
                 column(3, 1, 0, 0, 16) + schema[8:], column(3, 1, 39, 0, 16) + schema[8:],
                 column(3, 1, 5, 6, 16) + schema[8:], column(3, 1, 5, 3, 15) + schema[8:],
                 decimal + column(4, 3, 0, 0, 7) + schema[16:],
@@ -255,7 +267,10 @@ def exact_cases():
                 b'\x03' + (2**127).to_bytes(16, 'little') + bytes(3),
                 b'\x04' + d[1:] + bytes(3), d + bytes(4), row[:-1]):
         yield 'bad-frame', start + [(fetch, ok(3, u32(2) + row + bad))]
-    yield 'valid', start + [(fetch, ok(3, u32(2) + row + d + bytes(3))),
+    rows = row + d + bytes(3)
+    for bad in (ok(2, u32(2) + rows), ok(3, u32(3) + rows), ok(3, u32(2) + rows + b'!')):
+        yield 'bad-frame', start + [(fetch, bad)]
+    yield 'valid', start + [(fetch, ok(3, u32(2) + rows)),
                             (request(b'R', 4, plan), ok(4)), (request(b'C', 5), ok(5))]
 
 
@@ -273,7 +288,7 @@ def serve_shared(listener, name, steps):
         try:
             assert reader.read(1) == b''
         except ConnectionResetError:
-            # A mismatched request ID leaves unread bytes when the client closes.
+            # A mismatched request ID or oversized reply can leave unread bytes.
             if not name.startswith('bad-frame'):
                 raise
 
@@ -305,15 +320,17 @@ def run():
         exe = Path(tmp) / 'client-v7.exe'
         subprocess.run([CC, *FLAGS, SRC/'client-v7.c', SRC/'altora_client.c',
                         '-lws2_32', '-o', exe], check=True)
-        names = [name for name, _ in exact_cases()]
-        with subprocess.Popen(['wine', exe, *names], env=env, cwd=tmp) as child:
-            try:
-                for name, steps in exact_cases():
-                    serve_shared(listener, name, steps)
-                assert child.wait(10) == 0
-            finally:
-                if child.poll() is None:
-                    child.kill()
+        for version in (7, 8):
+            tests = list(exact_cases(version))
+            names = [name for name, _ in tests]
+            with subprocess.Popen(['wine', exe, str(version), *names], env=env, cwd=tmp) as child:
+                try:
+                    for name, steps in tests:
+                        serve_shared(listener, name, steps)
+                    assert child.wait(10) == 0
+                finally:
+                    if child.poll() is None:
+                        child.kill()
 
 
 if __name__ == '__main__':

@@ -1,23 +1,35 @@
-// Loopback v7 cases from test-client.py. No external database or driver.
+// Loopback v7 and v8 cases from test-client.py. No external database or driver.
 #include "altora_client.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
-static void run(const char *test) {
+static void run(int v8,const char *test) {
     AltoraConnection *db=NULL;
-    AltoraReason result=altora_connect_v7(&db,altora_port());
+    AltoraReason result=v8 ? altora_connect_v8(&db,altora_port())
+                           : altora_connect_v7(&db,altora_port());
     if (!strcmp(test,"hello")) {
         assert(result==AR_VERSION && !db);
         return;
     }
+    if (!strcmp(test,"bad-frame-hello")) {
+        assert(result==AR_PROTOCOL && !db);
+        return;
+    }
+    if (!strcmp(test,"rejected")) {
+        assert(result==AR_BAD_VERSION && !db);
+        return;
+    }
     assert(result==AR_OK);
     AltoraClient *plan=NULL;
-    AltoraMeta m={0};
+    AltoraMeta m,original;
+    memset(&m,0x57,sizeof(m));
+    memcpy(&original,&m,sizeof(m));
     static const unsigned char query[]="select 1 as n from dual";
     result=altora_prepare_on(&plan,db,query,sizeof(query)-1,&m);
-    if (!strcmp(test,"meta")) {
-        assert(result==AR_METADATA && !plan && !m.ncols);
+    if (!strcmp(test,"meta") || !strcmp(test,"bad-frame-plan")) {
+        assert(result==(!strcmp(test,"meta") ? AR_METADATA : AR_PROTOCOL));
+        assert(!plan && !memcmp(&original,&m,sizeof(m)));
         assert(altora_disconnect(db)==AR_CLOSED);
         return;
     }
@@ -39,9 +51,12 @@ static void run(const char *test) {
         assert(result==AR_PROTOCOL);
     } else {
         assert(!result);
-        int64_t numbers[8]={-1};
+        int64_t numbers[8],unchanged[8];
+        memset(numbers,0x57,sizeof(numbers));
+        memcpy(unchanged,numbers,sizeof(numbers));
         uint32_t count=99;
-        assert(altora_fetch(plan,2,numbers,&count)==AR_TYPE_MISMATCH && !count && numbers[0]==-1);
+        assert(altora_fetch(plan,2,numbers,&count)==AR_TYPE_MISMATCH && !count);
+        assert(!memcmp(unchanged,numbers,sizeof(numbers)));
         AltoraCell rows[8],before[8];
         memset(rows,0x57,sizeof(rows));
         memcpy(before,rows,sizeof(rows));
@@ -67,7 +82,8 @@ static void run(const char *test) {
 }
 
 int main(int argc,char **argv) {
-    for (int i=1;i<argc;i++) run(argv[i]);
-    puts("PASS v7 TCP client x86");
+    assert(argc>2 && (!strcmp(argv[1],"7") || !strcmp(argv[1],"8")));
+    for (int i=2;i<argc;i++) run(!strcmp(argv[1],"8"),argv[i]);
+    printf("PASS v%s TCP client x86\n",argv[1]);
     return 0;
 }

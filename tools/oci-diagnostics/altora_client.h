@@ -56,7 +56,7 @@ typedef enum {
 } AltoraReason;
 const char *altora_reason(AltoraReason reason);
 // Serialize calls on a connection and its statements, with two exceptions:
-// altora_break_snapshot and altora_break_send run concurrently with v6/v7 E.
+// altora_break_snapshot and altora_break_send run concurrently with v6/v7/v8 E.
 // Call both without taking the main channel lock. Keep the same connection
 // alive from before snapshot until send returns. Do not disconnect it in between.
 // After a successful snapshot, call send once on that connection. It uses a
@@ -78,7 +78,9 @@ AltoraReason altora_connect(AltoraConnection **out,uint16_t port);
 AltoraReason altora_connect_v6(AltoraConnection **out,uint16_t port);
 // v7 adds result descriptors, exact decimals and dates. Input types are unchanged.
 AltoraReason altora_connect_v7(AltoraConnection **out,uint16_t port);
-// v6 and v7. Send one SQL command directly, without a plan. Never retry a lost reply.
+// v8 requires a typed database. Result and input formats are the same as in v7.
+AltoraReason altora_connect_v8(AltoraConnection **out,uint16_t port);
+// v6/v7/v8. Send one SQL command directly, without a plan. Never retry a lost reply.
 AltoraReason altora_ddl(AltoraConnection *connection,const unsigned char *sql,uint32_t bytes);
 AltoraReason altora_transaction(AltoraConnection *connection,const unsigned char *sql,uint32_t bytes);
 AltoraReason altora_prepare_on(AltoraClient **out,AltoraConnection *connection,
@@ -92,10 +94,10 @@ AltoraReason altora_disconnect(AltoraConnection *connection);
 AltoraReason altora_prepare_typed(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_prepare(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_execute(AltoraClient *client,const int64_t *values,uint32_t count);
-// v6/v7 SELECT. Cells follow metadata order, with the same text rules as DML.
+// v6/v7/v8 SELECT. Cells follow metadata order, with the same text rules as DML.
 // Only the target cursor is retired on a count or cell validation error.
 AltoraReason altora_execute_select(AltoraClient *client,const AltoraCell *values,uint32_t count);
-// v6/v7 INSERT/UPDATE/DELETE. Inputs in metadata order, empty text maps to NULL.
+// v6/v7/v8 INSERT/UPDATE/DELETE. Inputs in metadata order, empty text maps to NULL.
 // Text is UTF-8 without NUL, at most 4000 bytes. Only success updates affected.
 AltoraReason altora_execute_dml(AltoraClient *client,const AltoraCell *values,uint32_t count,
                                 uint64_t *affected);
@@ -108,7 +110,7 @@ AltoraReason altora_execute_block(AltoraClient *client,AltoraBind *binds,uint32_
 // Caller supplies space for limit * ncols cells, in row-major order.
 // Text is valid until the next fetch or close of this statement.
 AltoraReason altora_fetch_cells(AltoraClient *client,uint32_t limit,AltoraCell *rows,uint32_t *received);
-// Numeric statements only. A v6/v7 batch with NULL is consumed and returns AR_TYPE_MISMATCH.
+// Numeric statements only. A v6/v7/v8 batch with NULL is consumed and returns AR_TYPE_MISMATCH.
 AltoraReason altora_fetch(AltoraClient *client,uint32_t limit,int64_t *rows,uint32_t *received);
 // Consumes the statement even if remote release fails.
 AltoraReason altora_close(AltoraClient *client);

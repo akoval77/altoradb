@@ -16,8 +16,8 @@ SERVER = SRC.parents[1] / 'server' / 'altorad'
 
 
 @contextmanager
-def listening(command, interrupt=False):
-    with subprocess.Popen([*command, '--port', '0'], stdout=subprocess.PIPE) as child:
+def listening(command, interrupt=False, *, storage=()):
+    with subprocess.Popen([*command, '--port', '0', *storage], stdout=subprocess.PIPE) as child:
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(child.stdout, selectors.EVENT_READ)
@@ -53,6 +53,52 @@ def seed_table(port):
         assert plan[8:] == b'\x02' + u32(0) + u32(0)
         assert call(b'E', 3, plan[:8] + u32(0)) == b'\x02' + u64(1)
         assert call(b'C', 4) == b''
+
+
+def check_typed(command, invoke):
+    with listening(command, storage=('--typed-memory',)) as (port, _):
+        for protocol in (None, '7'):
+            assert invoke(port, 'wrong-profile', test='sql-session', protocol=protocol) == [
+                'PASS SQL shared login x86']
+        with socket.create_connection(('127.0.0.1', int(port)), 10) as conn, conn.makefile('rb') as reader:
+            seq = 0
+
+            def call(op, payload=b''):
+                nonlocal seq
+                seq += 1
+                rid = b'' if op == b'H' else u64(seq - 1)
+                conn.sendall(frame(op + rid + payload))
+                size = int.from_bytes(reader.read(4), 'little')
+                assert 1 <= size <= 128, 'H8 seed frame length'
+                data = reader.read(size)
+                assert len(data) == size and data.startswith(b'\0' + rid), 'H8 seed response'
+                return data[1+len(rid):]
+
+            hello = call(b'H', b'\x08')
+            assert len(hello) == 31 and hello[:5] == b'\x08' + u32(127)
+            assert any(hello[5:13]) and any(hello[13:15])
+            assert call(b'D', b'create table ledger(id number primary key, amount number(5,2), d date)') == b''
+            for i in range(1, 11):
+                cells = ("cast(-12.305 as number(5,2)),to_date('2024-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS')"
+                         if i < 10 else 'null,null')
+                plan = call(b'P', f'insert into ledger values({i},{cells})'.encode('ascii'))
+                assert any(plan[:8]) and plan[8:] == b'\x02' + u32(0) + u32(0)
+                assert call(b'E', plan[:8] + u32(0)) == b'\x02' + u64(1)
+                assert call(b'R', plan[:8]) == b''
+
+            def commit_after_open(child):
+                with selectors.DefaultSelector() as selector:
+                    selector.register(child.stdout, selectors.EVENT_READ)
+                    assert selector.select(45), 'timeout before H8 snapshot'
+                    assert child.stdout.readline() == 'SNAPSHOT\n', 'missing H8 snapshot'
+                assert call(b'T', b'commit') == b''
+                child.stdin.write('C')
+                child.stdin.flush()
+
+            assert invoke(port, 'snapshot', test='sql-v8', protocol='8',
+                          interact=commit_after_open) == ['PASS SQL typed table x86']
+            assert call(b'C') == b''
+        print('PASS v8 OCI x86 ->', command[-1].name, 'typed table, snapshot, metadata, NULL, batches and retry')
 
 
 def validate(lines, count, variant=False):
@@ -144,7 +190,7 @@ def run():
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
         link_probe(work / 'barrier.dll', SRC / 'sql-send-barrier.c')
-        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-v7', 'sql-marker',
+        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-v7', 'sql-v8', 'sql-marker',
                      'sql-blocks', 'sql-diagnostics', 'sql-session', 'sql-trans', 'sql-table']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
@@ -274,7 +320,10 @@ def run():
                     if caller.poll() is None:
                         caller.kill()
         for command in ([server], ['wine', win]):
+            check_typed(command, invoke)
             with listening(command) as (port, _):
+                assert invoke(port, 'wrong-profile', test='sql-session', protocol='8') == [
+                    'PASS SQL shared login x86']
                 seed_table(port)
                 assert invoke(port, test='sql-table', protocol='7') == [
                     'PASS T-007 OCI x86 CP1251', 'PASS T-007 OCI x86 UTF-16']
