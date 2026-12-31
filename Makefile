@@ -37,8 +37,12 @@ check-oci:
 	xvfb-run -a python3 -B tools/oci-diagnostics/test.py
 	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -Release "$(CURDIR)/dist/altoradb-oci-p1-0.15.0-windows-x86"
 
+.PHONY: check-oci-exact
+check-oci-exact:
+	xvfb-run -a python3 -B tools/oci-diagnostics/test-exact.py
+
 .PHONY: check-sql
-check-sql:
+check-sql: check-oci-exact
 	python3 -B tools/oci-diagnostics/test-break-deadline.py
 	cargo build --locked --release --manifest-path server/altorad/Cargo.toml
 	python3 -B tools/oci-diagnostics/build.py
