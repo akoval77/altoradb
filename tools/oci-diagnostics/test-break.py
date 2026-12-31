@@ -25,16 +25,18 @@ def listener():
 
 
 @contextmanager
-def session(main, control, child, number, timer=None):
+def session(main, control, child, number, timer=None, protocol=6):
     identity = u64(2**44 + number)
     secret = b'CONTROL_FIXTURE' + bytes([number])
     port = pack('<H', control.getsockname()[1])
     with main.accept()[0] as conn, conn.makefile('rb') as reader:
         conn.settimeout(7)
-        assert reader.read(6) == frame(b'H\x06')
-        conn.sendall(frame(b'\0\x06' + u32(31) + identity + port + secret))
+        assert reader.read(6) == frame(b'H' + bytes([protocol]))
+        mask = 63 if protocol == 7 else 31
+        conn.sendall(frame(bytes([0, protocol]) + u32(mask) + identity + port + secret))
         peer = Peer(conn, reader)
-        peer.rpc(b'P' + SQL, A + META)
+        meta = META[:-4] + pack('<4BI', 1, 0, 19, 0, 8) if protocol == 7 else META
+        peer.rpc(b'P' + SQL, A + meta)
 
         def execute(delay=0):
             peer.read(b'E' + A + u32(0))
@@ -88,9 +90,9 @@ def send_barrier(work, main, env):
                 child.kill()
 
 
-def exercise(main, child):
+def exercise(main, child, protocol=6):
     with listener() as first, listener() as second:
-        with session(main, first, child, 1) as (peer, execute, interrupt):
+        with session(main, first, child, 1, protocol=protocol) as (peer, execute, interrupt):
             execute()
             with interrupt() as k:
                 k.reply(b'NO_REQUEST', 1)
@@ -118,7 +120,7 @@ def exercise(main, child):
             peer.finish(A)
 
         # Reuse the same service and E numbers with a new port, session and secret.
-        with BreakDeadline() as timer, session(main, second, child, 2, timer) as (peer, execute, interrupt):
+        with BreakDeadline() as timer, session(main, second, child, 2, timer, protocol) as (peer, execute, interrupt):
             execute()
             with interrupt() as k:
                 k.reply()
@@ -136,7 +138,7 @@ def exercise(main, child):
 PASSED = b'PASS SQL addressed break x86'
 
 
-def run(timing=False):
+def run(timing=False, protocol=6):
     with tempfile.TemporaryDirectory(prefix='Altora Break ') as tmp, listener() as main:
         work = Path(tmp)
         dll = 'altora_oci_probe.dll'
@@ -150,14 +152,17 @@ def run(timing=False):
         path = subprocess.check_output(['winepath', '-w', tmp], text=True).strip()
         env = dict(os.environ, ALTORA_OCI_TEST_PORT=str(main.getsockname()[1]),
                    ALTORA_OCI_LOCAL_ATTACH='1', ALTORA_OCI_LOCAL_SESSION='1', ALTORA_OCI_PROBE_DIR=path)
-        send_barrier(work, main, env)
+        env.pop('ALTORA_OCI_PROTOCOL', None)
+        if protocol == 6:
+            send_barrier(work, main, env)
+        env['ALTORA_OCI_PROTOCOL'] = str(protocol)
         with subprocess.Popen(['wine', exe, path+'\\'+dll], cwd=work, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             try:
                 if timing:
-                    measure_client(exercise, main, child, PASSED)
+                    measure_client(lambda m, c: exercise(m, c, protocol), main, child, PASSED)
                 else:
-                    exercise(main, child)
+                    exercise(main, child, protocol)
                     output, _ = child.communicate(timeout=10)
                     assert not child.returncode and output.splitlines() == [PASSED]
             finally:
@@ -175,4 +180,6 @@ def run(timing=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--client-timing', action='store_true')
-    run(parser.parse_args().client_timing)
+    parser.add_argument('--protocol', type=int, choices=(6, 7), default=6)
+    args = parser.parse_args()
+    run(args.client_timing, args.protocol)

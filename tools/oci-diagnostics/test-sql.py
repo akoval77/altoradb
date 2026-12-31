@@ -144,10 +144,11 @@ def run():
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
         link_probe(work / 'barrier.dll', SRC / 'sql-send-barrier.c')
-        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-marker',
+        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-v7', 'sql-marker',
                      'sql-blocks', 'sql-diagnostics', 'sql-session', 'sql-trans', 'sql-table']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
+        assert (work / 'sql-v7.exe').read_bytes() == (OUT / 'sql-v7.exe').read_bytes()
         assert (work / 'sql-text.exe').read_bytes() == (OUT / 'sql-text.exe').read_bytes()
         assert (work / 'sql-check.exe').read_bytes() == (OUT / 'sql-check.exe').read_bytes()
         subprocess.run([CC, *FLAGS, SRC / 'sql-shape.c', SRC / 'sql-shape-test.c', '-o',
@@ -161,9 +162,13 @@ def run():
                         '-lws2_32', '-o', client], check=True)
         path = subprocess.check_output(['winepath', '-w', tmp], text=True).strip()
 
-        def invoke(port, *args, test='sql-check', interact=None):
+        def invoke(port, *args, test='sql-check', interact=None, protocol=None):
             env = dict(os.environ, ALTORA_OCI_TEST_PORT=port, ALTORA_OCI_LOCAL_ATTACH='1',
                        ALTORA_OCI_LOCAL_SESSION='1', ALTORA_OCI_PROBE_DIR=path)
+            if protocol is None:
+                env.pop('ALTORA_OCI_PROTOCOL', None)
+            else:
+                env['ALTORA_OCI_PROTOCOL'] = protocol
             library = 'barrier.dll' if test == 'sql-session' and args == ('send_barrier',) else dll
             with subprocess.Popen(['wine', work / (test+'.exe'), path+'\\'+library, *args],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -271,6 +276,10 @@ def run():
         for command in ([server], ['wine', win]):
             with listening(command) as (port, _):
                 seed_table(port)
+                assert invoke(port, test='sql-v7', protocol='7') == ['PASS SQL exact x86']
+                for test, label in (('sql-text', 'text'), ('sql-number', 'NUMBER'), ('sql-blocks', 'blocks')):
+                    assert invoke(port, test=test, protocol='7') == [f'PASS SQL {label} x86']
+                print('PASS v7 OCI x86 ->', command[-1].name, 'exact, text, integer and blocks')
                 assert invoke(port, test='sql-table') == [
                     'PASS T-007 OCI x86 CP1251', 'PASS T-007 OCI x86 UTF-16']
                 print('PASS T-007 OCI x86 ->', command[-1].name,

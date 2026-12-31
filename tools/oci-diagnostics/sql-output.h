@@ -7,7 +7,7 @@
 
 // Oracle OCI Programmer's Guide, Data Types, tables 5-2 and 5-3.
 enum { SQLT_CHR=1, SQLT_NUM=2, SQLT_INT=3, SQLT_FLT=4, SQLT_STR=5,
-       SQLT_VNU=6, SQLT_UIN=68 };
+       SQLT_VNU=6, SQLT_DAT=12, SQLT_UIN=68 };
 
 typedef struct {
     void *data;

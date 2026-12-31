@@ -26,7 +26,7 @@ package: check
 check-baseline-stages:
 	pwsh -NoProfile -File tools/oci-diagnostics/test-stage-counts.ps1
 	python3 -B tools/oci-diagnostics/build.py
-	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -BaselineStages -Release "$(CURDIR)/dist/altoradb-oci-p1-0.15.0-windows-x86"
+	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -BaselineStages -Release "$(CURDIR)/dist/altoradb-oci-p1-0.16.0-windows-x86"
 
 .PHONY: check-oci
 check-oci:
@@ -35,7 +35,7 @@ check-oci:
 	python3 -B tools/oci-diagnostics/build.py
 	pwsh -NoProfile -File tools/oci-diagnostics/test-isolation.ps1
 	xvfb-run -a python3 -B tools/oci-diagnostics/test.py
-	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -Release "$(CURDIR)/dist/altoradb-oci-p1-0.15.0-windows-x86"
+	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -Release "$(CURDIR)/dist/altoradb-oci-p1-0.16.0-windows-x86"
 
 .PHONY: check-oci-exact
 check-oci-exact:
@@ -68,3 +68,4 @@ check-break-timing:
 	python3 -B tools/oci-diagnostics/test-break-deadline.py
 	python3 -B tools/oci-diagnostics/build.py
 	xvfb-run -a python3 -B tools/oci-diagnostics/test-break.py --client-timing
+	xvfb-run -a python3 -B tools/oci-diagnostics/test-break.py --client-timing --protocol 7

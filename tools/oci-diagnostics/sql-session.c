@@ -140,6 +140,22 @@ static int owners(void) {
 }
 
 // Repeated provisional descriptions, all resolved on the same second login.
+static int metadata7(void) {
+    LoginHandles h={0};
+    EXPECT(!start(&h));
+    LoginHandles second=h;
+    P st=NULL,err=h.error;
+    EXPECT(!a.alloc(h.env,&st,4,0,NULL) && !extra(&second));
+    for (U i=0;i<3;i++) {
+        P param=NULL;
+        EXPECT(!prepare(st,err,"select cast(1 as number(5,2)) as n from dual"));
+        EXPECT(!q.param(st,4,err,&param,1));
+        EXPECT(execute(second,st,0)==-1 && !failure(err,"METADATA"));
+        EXPECT(q.free_desc(param,53)==-2);
+    }
+    return a.drop(h.env,1);
+}
+
 static int metadata(void) {
     LoginHandles h={0};
     EXPECT(!start(&h));
@@ -518,6 +534,7 @@ int wmain(int argc,wchar_t **argv) {
     EXPECT(f);
     memcpy(&rollback,&f,sizeof(f));
     if (!wcscmp(argv[2],L"server")) EXPECT(!plans() && !lifecycle() && !owners());
+    else if (!wcscmp(argv[2],L"metadata7")) EXPECT(!metadata7());
     else if (!wcscmp(argv[2],L"metadata")) EXPECT(!metadata());
     else if (!wcscmp(argv[2],L"blockwire")) EXPECT(!blockwire());
     else if (!wcscmp(argv[2],L"broken")) EXPECT(!broken());
