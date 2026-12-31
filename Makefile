@@ -22,6 +22,12 @@ package: check
 	zip -j dist/$(ZIP) $(DLL) $(EXE) docs/oci/P0.md
 	cd dist && unzip -t $(ZIP) && sha256sum $(ZIP) > $(ZIP).sha256
 
+.PHONY: check-baseline-stages
+check-baseline-stages:
+	pwsh -NoProfile -File tools/oci-diagnostics/test-stage-counts.ps1
+	python3 -B tools/oci-diagnostics/build.py
+	xvfb-run -a pwsh -NoProfile -File tools/oci-diagnostics/exercise.ps1 -BaselineStages -Release "$(CURDIR)/dist/altoradb-oci-p1-0.14.1-windows-x86"
+
 .PHONY: check-oci
 check-oci:
 	pwsh -NoProfile -File tools/oci-diagnostics/test-local-blocks.ps1

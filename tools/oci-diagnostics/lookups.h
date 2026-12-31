@@ -21,6 +21,17 @@ static unsigned requests, failures, incomplete;
 static int trace_on;
 static LPVOID image_base;
 
+// Aggregate counters for the separate synthetic baseline executable only.
+// The watcher dispatches events serially. No new reads of the test child.
+#ifdef ALTORA_BASELINE_STAGES
+static struct {
+    unsigned target, busy, invalid, symbol, registered, completed, emitted, auxiliary;
+} stages;
+#define COUNT_STAGE(field) (++stages.field)
+#else
+#define COUNT_STAGE(field) ((void)0)
+#endif
+
 static int setup_api(void) {
     FARPROC proc = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcAddress");
     HMODULE module;
@@ -112,9 +123,14 @@ static int lookup_event(HANDLE child, DWORD tid) {
             ++incomplete;
         } else if (args[1] && (args[1]==(DWORD)(uintptr_t)bases[0] ||
                                args[1]==(DWORD)(uintptr_t)bases[1])) {
+            COUNT_STAGE(target);
             if (t->resume || !args[0] || !export_name(child,args[2],t->symbol)) {
+                if (t->resume) COUNT_STAGE(busy);
+                else if (!args[0]) COUNT_STAGE(invalid);
+                else COUNT_STAGE(symbol);
                 ++incomplete;
             } else {
+                COUNT_STAGE(registered);
                 MEMORY_BASIC_INFORMATION region;
                 t->from_exe = VirtualQueryEx(child,(const void *)(uintptr_t)args[0],
                                              &region,sizeof(region)) &&
@@ -129,13 +145,16 @@ static int lookup_event(HANDLE child, DWORD tid) {
     } else if (t->resume && ctx.Eip == t->resume && (ctx.Dr6 & 2)) {
         if (ctx.Esp != t->after) { ++incomplete; }
         else {
+            COUNT_STAGE(completed);
             if (t->from_exe) {
                 ++requests;
                 if (!ctx.Eax) ++failures;
             }
-            printf("%s %s %s %s\n",t->from_exe ? "LOOKUP" : "AUX_LOOKUP",
-                   t->target ? "ORACLE" : "ALTORA",
-                   ctx.Eax ? "FOUND" : "NULL", t->symbol);
+            int written = printf("%s %s %s %s\n",t->from_exe ? "LOOKUP" : "AUX_LOOKUP",
+                                 t->target ? "ORACLE" : "ALTORA",
+                                 ctx.Eax ? "FOUND" : "NULL", t->symbol);
+            if (!t->from_exe) COUNT_STAGE(auxiliary);
+            else if (written >= 0) COUNT_STAGE(emitted);
         }
         t->resume=0;
         ctx.Dr1=0;

@@ -144,6 +144,13 @@ int wmain(int argc, wchar_t **argv) {
     for (size_t i=0;i<ARRAYSIZE(threads);i++)
         if (threads[i].tid && threads[i].resume) ++incomplete;
     printf("TRACE requests=%u nulls=%u incomplete=%u\n",requests,failures,incomplete);
+#ifdef ALTORA_BASELINE_STAGES
+    // pending includes abandoned registrations, even after thread exit.
+    printf("STAGES target=%u busy=%u invalid=%u symbol=%u registered=%u "
+           "pending=%u completed=%u emitted=%u auxiliary=%u\n",
+           stages.target, stages.busy, stages.invalid, stages.symbol, stages.registered,
+           stages.registered - stages.completed, stages.completed, stages.emitted, stages.auxiliary);
+#endif
     if (smoke && (exit_code || !loads[0] || !unloads[0] || !requests || incomplete)) return 3;
     return 0;
 }
