@@ -7,7 +7,7 @@ import java.sql.SQLException;
 import java.util.List;
 import java.util.regex.Pattern;
 
-/** Возможности локального клиента v6–v9 и словарь текущей сессии. */
+/** Возможности локального клиента v6–v10 и словарь текущей сессии. */
 final class JdbcMetadata extends JdbcHandle<DatabaseMetaData> {
     private static final Pattern VERSION = Pattern.compile("AltoraDB Database (([0-9]{1,9})\\.([0-9]{1,9})\\.[0-9]+)");
     private final JdbcConnection connection;

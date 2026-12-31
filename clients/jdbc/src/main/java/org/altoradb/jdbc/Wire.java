@@ -21,10 +21,11 @@ import java.util.regex.Pattern;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-/** Кадры v6–v9. Все длины проверяются до выделения памяти и чтения данных. */
+/** Кадры v6–v10. Все длины проверяются до выделения памяти и чтения данных. */
 final class Wire {
     static final int MAX_FRAME = 1 << 20;
     private static final int MAX_TEXT = 4000;
+    private static final BigInteger DECIMAL_LIMIT = BigInteger.TEN.pow(38);
     private static final Pattern COLUMN_NAME = Pattern.compile("[A-Z][A-Z0-9_$]{0,29}");
     private static final Pattern BIND_NAME = Pattern.compile("[A-Z][A-Z0-9_]{0,29}");
     private static final Pattern ERROR = Pattern.compile("[A-Z][A-Z0-9_\\-]{0,39}");
@@ -68,7 +69,14 @@ final class Wire {
         }
     }
 
-    static ByteBuffer execute(long plan, List<?> args, int expected, boolean allowDate) throws SQLDataException {
+    static void checkDecimal(BigDecimal value) throws SQLDataException {
+        if (value.unscaledValue().abs().compareTo(DECIMAL_LIMIT) >= 0) {
+            throw new SQLDataException("Коэффициент NUMBER превышает 38 цифр", "22003");
+        }
+    }
+
+    static ByteBuffer execute(long plan, List<?> args, int expected, boolean allowDate, boolean allowDecimal)
+            throws SQLDataException {
         if (args.size() != expected || expected > 32) {
             throw new SQLDataException("Неверное число привязок");
         }
@@ -83,6 +91,12 @@ final class Wire {
             } else if (value instanceof String text) {
                 ByteBuffer bytes = encode(text, MAX_TEXT);
                 body.put((byte) 2).putInt(bytes.remaining()).put(bytes);
+            } else if (allowDecimal && value instanceof BigDecimal decimal) {
+                checkDecimal(decimal);
+                BigInteger coefficient = decimal.unscaledValue();
+                // Младшая половина i128 идёт первой. Арифметический сдвиг сохраняет знак.
+                body.put((byte) 5).putLong(coefficient.longValue())
+                        .putLong(coefficient.shiftRight(64).longValue()).putInt(decimal.scale());
             } else if (allowDate && value instanceof LocalDateTime date) {
                 checkDate(date);
                 body.put((byte) 4).putShort((short) date.getYear())

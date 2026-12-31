@@ -469,5 +469,6 @@ public final class PeerTest {
         V7PeerTest.run();
         V8PeerTest.run();
         V9PeerTest.run();
+        V10PeerTest.run();
     }
 }
