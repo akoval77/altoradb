@@ -1,5 +1,5 @@
 # Linux test harness for the host script. Native programs run under Wine.
-param([string]$Release,[switch]$BaselineOnly)
+param([string]$Release,[switch]$BaselineOnly,[switch]$BaselineStages)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/test-baseline.ps1"
 $baselineRequests=Get-BaselineRequests "$PSScriptRoot/oracle11g.txt"
@@ -22,6 +22,12 @@ $ini=Join-Path $profileDir 'default.ini'
 $exe=Join-Path $ideDir 'plsqldev.exe'
 & i686-w64-mingw32-gcc -std=c11 -municode -O2 '-Wl,--no-insert-timestamp' -Wall -Wextra -Werror "$PSScriptRoot/fixture.c" -o $exe
 if ($LASTEXITCODE) {throw 'compile failed'}
+if ($BaselineStages) {
+    . "$PSScriptRoot/baseline-stages.ps1"
+    $stageWatcher=Join-Path $tmp 'stage-observer.exe'
+    & i686-w64-mingw32-gcc -std=c11 -municode -Os -Wall -Wextra -Werror -DALTORA_BASELINE_STAGES "$PSScriptRoot/watcher.c" -o $stageWatcher
+    if ($LASTEXITCODE) {throw 'stage observer compile failed'}
+}
 function Get-Item {param($LiteralPath)
  [pscustomobject]@{VersionInfo=@{FileVersion='15.0.3.2059'}}}
 # All fixtures live under /tmp on Wine's Z: drive.
@@ -52,6 +58,10 @@ function Invoke-WineObserver([string]$app,[string]$tag,[string]$client) {
     if ((Get-Content $cloned -Raw) -notlike "*$dir/$img*") {throw 'test profile not changed'}
     try {
         if ($env:TEST_CASE -eq 'baseline') {
+            if ($BaselineStages) {
+                $stageContext.Run=$tag
+                $app=$stageWatcher
+            }
             & wine $app $tag (Convert-TestPath $client) | Tee-Object -FilePath (Join-Path $tmp "$tag/observer.log")
             Move-Item -LiteralPath (Join-Path $ideDir 'fixture.log') -Destination (Join-Path $tmp "$tag/fixture.log")
         } else { & wine $app $tag (Convert-TestPath $client) }
@@ -70,7 +80,7 @@ try { & $script -ProbeOnly } catch { $guarded=$_.Exception.Message.Contains('-Is
 if (!$guarded -or (Test-Path -LiteralPath $reports)) {throw 'Expected refusal before startup'}
 $settings=@{IsolatedTest=$true;ProfileId='AltoraP0000000000001';TemplateLibrary=$old}
 $cases='session','baseline','compare','call','unknown','empty','stop'
-if ($BaselineOnly) { $cases=@('baseline') }
+if ($BaselineOnly -or $BaselineStages) { $cases=@('baseline') }
 foreach ($case in $cases) {
     $env:TEST_CASE=$case
     $enc=if ($case -eq 'call') {'Unicode'} else {'UTF8'}
@@ -79,7 +89,20 @@ foreach ($case in $cases) {
     $env:PATH0=$env:PATH
     $env:ALTORA_OCI_TEST_PORT='previous'
     $env:ALTORA_OCI_LOCAL_ATTACH='previous'
-    if ($case -eq 'compare') { & $script @settings -OracleLibrary $ref }
+    if ($BaselineStages) {
+        $stageContext=@{Run=''}
+        try { & $script @settings -ProbeOnly }
+        catch {
+            # Preserve the primary failure even if the report is incomplete.
+            $primary=$_
+            if ($stageContext.Run) {
+                try { Test-BaselineRun $tmp $stageContext.Run }
+                catch { Write-Host 'Incomplete synthetic baseline after failure' }
+            }
+            throw $primary
+        }
+        Test-BaselineRun $tmp $stageContext.Run
+    } elseif ($case -eq 'compare') { & $script @settings -OracleLibrary $ref }
     else { & $script @settings -ProbeOnly -LocalAttach:($case -eq 'session') }
     if ($env:ALTORA_OCI_TEST_PORT -ne 'previous') {throw 'port leaked'}
     if ($env:ALTORA_OCI_LOCAL_ATTACH -ne 'previous') {throw 'attach flag leaked'}
