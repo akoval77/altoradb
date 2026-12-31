@@ -18,7 +18,7 @@
 
 ## Типизированная база на диске
 
-Для таблиц с `NUMBER(p,s)` и `DATE` вызовите `Database::create_typed(path)`. В дальнейшем используйте `Database::open_typed(path)` или `Database::open_typed_with_diagnostics(path)` для получения позиции ошибки. Эти методы Rust API работают без дополнительных возможностей Cargo. Для работы через [TCP v8](../altorad/README.md#протокол-версии-8), [v9](../altorad/README.md#протокол-версии-9) или [v10](../altorad/README.md#протокол-версии-10) используйте `altorad --port 0 --create-typed DIR` при создании и `altorad --port 0 --open-typed DIR` при повторном открытии. Для передачи числового параметра с исходным масштабом нужна v10.
+Для таблиц с `NUMBER(p,s)` и `DATE` вызовите `Database::create_typed(path)`. В дальнейшем используйте `Database::open_typed(path)` или `Database::open_typed_with_diagnostics(path)` для получения позиции ошибки. Эти методы Rust API работают без дополнительных возможностей Cargo. Для работы через [TCP v8](../altorad/README.md#протокол-версии-8), [v9](../altorad/README.md#протокол-версии-9), [v10](../altorad/README.md#протокол-версии-10) или [v11](../altorad/README.md#протокол-версии-11) используйте `altorad --port 0 --create-typed DIR` при создании и `altorad --port 0 --open-typed DIR` при повторном открытии. Для передачи числового параметра с исходным масштабом нужна v10 или v11. Для сравнения DATE с параметром запросите расширение 0x200 в v11.
 
 Обычное открытие базы v3 и типизированное открытие базы v1 или v2 дают `UNSUPPORTED_DATABASE_FORMAT`. В базе v3 допустим только WAL v4, иначе при корректных заголовках открытие вернёт `UNSUPPORTED_JOURNAL_FORMAT`. Обе версии в снимке должны совпадать с версией WAL. Проверка выполняется до возможного усечения журнала. Перехода между форматами нет.
 

@@ -475,8 +475,13 @@ impl Multi {
     }
 
     fn handshake(server: &Server, version: u8, capabilities: u32) -> Self {
+        Self::negotiate(server, &[b'H', version], capabilities)
+    }
+
+    fn negotiate(server: &Server, request: &[u8], capabilities: u32) -> Self {
+        let version = request[1];
         let mut client = server.connect();
-        let hello = client.call(&[b'H', version]);
+        let hello = client.call(request);
         assert_eq!(hello.len(), 32);
         assert_eq!(&hello[..2], &[0, version]);
         assert_eq!(&hello[2..6], &capabilities.to_le_bytes());
