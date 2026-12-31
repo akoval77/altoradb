@@ -1,0 +1,641 @@
+//! Вызовы через публичные методы ядра. Состояние экземпляра пакета и
+//! DBMS_OUTPUT публикуются вместе, отдельно от транзакции таблиц.
+use altora_core::{
+    BindDirection, Checkpoint, ColumnType, Database, Error, Execution, Instance,
+    OutputBind::{self, In, Out},
+    OutputPlan,
+    PackageStatus::{Invalid, Valid},
+    Privilege::{Metadata, Select},
+    Session, StatementKind,
+    Value::{self, Null, Number, Text},
+};
+use std::{cell::Cell, sync::Arc};
+
+const TABLE: &str = "create table app.t(id number, label varchar2(16))";
+const SPEC: &str = "create or replace package app.counter_pkg as
+    procedure take(p_id in number, p_n out number, p_text out varchar2(16));
+    end counter_pkg;";
+const BODY: &str = "create or replace package body app.counter_pkg as
+    calls number := 0;
+    procedure take(p_id in number, p_n out number, p_text out varchar2(16)) as
+    begin
+        calls := calls + 1;
+        select label into p_text from app.t where id = p_id;
+        p_n := calls;
+        dbms_output.put_line(p_text);
+    end take;
+    end counter_pkg;";
+const CALL: &str = "BEGIN app.counter_pkg.take(:id, :n, :txt); END;";
+const COMPILE: &str = "alter package app.counter_pkg compile body";
+
+#[track_caller]
+fn rejected<T>(result: Result<T, Error>, code: &str) {
+    assert_eq!(result.err().map(|e| e.code()), Some(code));
+}
+
+fn insert(s: &mut Session, id: i64, label: &str) {
+    s.execute_insert(
+        "insert into app.t values (:id,:txt)",
+        &[Number(id), Text(label.into())],
+    )
+    .unwrap();
+}
+
+fn setup() -> (Arc<Instance>, Session, Session) {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let mut a = db.open_session().unwrap();
+    let mut b = db.open_session().unwrap();
+    a.execute_ddl(TABLE).unwrap();
+    insert(&mut a, 1, "ёж");
+    a.execute_package_ddl(SPEC).unwrap();
+    let p = a.execute_package_ddl(BODY).unwrap();
+    assert_eq!(p.body.as_ref().unwrap().status, Valid);
+    a.dbms_output().enable();
+    b.dbms_output().enable();
+    (db, a, b)
+}
+
+fn binds(id: i64) -> [OutputBind; 3] {
+    [In(Number(id)), Out(8), Out(16)]
+}
+
+fn result(n: i64, label: &str) -> [Value; 2] {
+    [Number(n), Text(label.into())]
+}
+
+#[track_caller]
+fn take(s: &mut Session, call: &OutputPlan, id: i64, n: i64, label: &str) {
+    assert_eq!(
+        s.execute_output(call, &binds(id)).unwrap(),
+        result(n, label)
+    );
+}
+
+#[track_caller]
+fn lines(s: &mut Session, expected: &[&str]) {
+    assert_eq!(s.dbms_output().get_lines(100), expected);
+    assert_eq!(s.dbms_output().get_line(), (None, 1));
+}
+
+#[test]
+fn per_session_state_follows_successful_calls_across_rollback_and_release() {
+    let (db, mut a, mut b) = setup();
+    let before = a.package_info("app.counter_pkg").unwrap();
+    #[cfg(feature = "journal-test")]
+    let position = a.journal_position().unwrap();
+    let (stmt, kind) = a.prepare_with_output(CALL).unwrap();
+    assert_eq!(kind, StatementKind::Output);
+    let desc = a.describe(stmt).unwrap();
+    assert!(desc.columns.is_empty());
+    assert_eq!(desc.params, ["ID", "N", "TXT"]);
+    let params = a.output_params(stmt).unwrap().unwrap();
+    assert_eq!(params[0].direction, BindDirection::In);
+    assert_eq!(params[1].direction, BindDirection::Out);
+    assert_eq!(params[2].column_type, ColumnType::Varchar2(32767));
+    assert!(a.prepare_statement(CALL).is_err());
+    rejected(a.execute_prepared(stmt, &[]), "NOT_SQL");
+    rejected(b.execute_output_prepared(stmt, &binds(1)), "NO_STATEMENT");
+    let pb = b.prepare_output(CALL).unwrap();
+    for n in [1, 2] {
+        assert_eq!(
+            a.execute_output_prepared(stmt, &binds(1)).unwrap(),
+            result(n, "ёж")
+        );
+    }
+    take(&mut b, &pb, 1, 1, "ёж");
+    lines(&mut a, &["ёж", "ёж"]);
+    lines(&mut b, &["ёж"]);
+    assert!(a.release_stmt(stmt));
+    let pa = a.prepare_output(CALL).unwrap();
+    {
+        let mut c = db.open_session().unwrap();
+        let pc = c.prepare_output(CALL).unwrap();
+        take(&mut c, &pc, 1, 1, "ёж");
+        lines(&mut c, &[]);
+    }
+    assert_eq!(a.package_info("app.counter_pkg").unwrap(), before);
+    #[cfg(feature = "journal-test")]
+    assert_eq!(a.journal_position().unwrap(), position);
+    let select = a.prepare_additional("select id from app.t").unwrap();
+    let cursor = a.execute(select, &[]).unwrap();
+    a.enable_transactions();
+    insert(&mut a, 2, "два");
+    a.savepoint("S").unwrap();
+    insert(&mut a, 3, "три");
+    take(&mut a, &pa, 3, 3, "три");
+    rejected(b.execute_output(&pb, &binds(3)), "NO_DATA_FOUND");
+    a.rollback_to("S").unwrap();
+    rejected(a.execute_output(&pa, &binds(3)), "NO_DATA_FOUND");
+    take(&mut a, &pa, 2, 4, "два");
+    a.rollback().unwrap();
+    rejected(a.execute_output(&pa, &binds(2)), "NO_DATA_FOUND");
+    lines(&mut a, &["три", "два"]);
+    lines(&mut b, &[]);
+    assert_eq!(a.fetch(cursor, 1).unwrap(), [[Number(1)]]);
+    let mut args = binds(1);
+    args[2] = Out(3);
+    rejected(a.execute_output(&pa, &args), "OUT_CAPACITY");
+    lines(&mut a, &[]);
+    args[2] = Out(4);
+    assert_eq!(a.execute_output(&pa, &args).unwrap(), result(5, "ёж"));
+    take(&mut b, &pb, 1, 2, "ёж");
+    a.commit().unwrap();
+    take(&mut a, &pa, 1, 6, "ёж");
+    lines(&mut a, &["ёж", "ёж"]);
+    lines(&mut b, &["ёж"]);
+}
+
+#[test]
+fn failed_calls_preserve_old_lines_and_partial_text() {
+    let (_, mut a, _) = setup();
+    let body = BODY.replace("end take;", "p_n := calls / p_id; end take;");
+    a.execute_package_ddl(&body).unwrap();
+    insert(&mut a, 0, "ноль");
+    insert(&mut a, 2, "a");
+    insert(&mut a, 2, "b");
+    let p = a.prepare_output(CALL).unwrap();
+    take(&mut a, &p, 1, 1, "ёж");
+    a.dbms_output().put("abc").unwrap();
+    for (id, code) in [
+        (0, "DIVISION_BY_ZERO"),
+        (2, "TOO_MANY_ROWS"),
+        (3, "NO_DATA_FOUND"),
+    ] {
+        rejected(a.execute_output(&p, &binds(id)), code);
+    }
+    a.dbms_output().put_line("def").unwrap();
+    lines(&mut a, &["ёж", "abcdef"]);
+    a.dbms_output().enable_with_size(Some(2000));
+    let old = "a".repeat(1995);
+    a.dbms_output().put_line(&old).unwrap();
+    rejected(a.execute_output(&p, &binds(1)), "ORU-10027");
+    lines(&mut a, &[&old]);
+    take(&mut a, &p, 1, 2, "ёж");
+    insert(&mut a, 3, "три");
+    // При исправлении данных тот же план находит ранее отсутствовавшую строку.
+    take(&mut a, &p, 3, 1, "три");
+    lines(&mut a, &["ёж", "три"]);
+}
+
+#[test]
+fn syntax_slots_argument_types_and_diagnostic_positions() {
+    let (_, mut a, _) = setup();
+    a.set_current_schema("APP").unwrap();
+    for (args, code) in [
+        (":id,:ID,:t", "BIND_DIRECTION"),
+        (":id+1,:n,:Id", "BIND_DIRECTION"),
+        ("1,:n,:N", "BIND_DIRECTION"),
+        ("1,:n", "PARAM_COUNT"),
+        ("1,:n,:t,:x", "PARAM_COUNT"),
+        ("'x',:n,:t", "TYPE_MISMATCH"),
+        ("1,5,:t", "SYNTAX"),
+        ("1,:n+1,:t", "SYNTAX"),
+    ] {
+        rejected(
+            a.prepare_output(&format!("begin counter_pkg.take({args}); end;")),
+            code,
+        );
+    }
+    for sql in [
+        "declare x number; begin counter_pkg.take(1,:n,:t); end;",
+        "begin counter_pkg.take(1,:n,:t); :other:=1; end;",
+        "begin counter_pkg.take(1,:n,:t); exception when no_data_found then :n:=1; end;",
+        "begin counter_pkg.take(counter_pkg.take(),:n,:t); end;",
+        "begin counter_pkg.take(p_id=>1,:n,:t); end;",
+        "begin counter_pkg.take(1,:n,:t); end; select 1 from dual",
+    ] {
+        assert!(a.prepare_with_output(sql).is_err());
+    }
+    let sql = "BEGIN\r\n/*ёж*/ Counter_Pkg /*x*/ . take(:i+:I-1, :n, :t); END;";
+    let p = a.prepare_output(sql).unwrap();
+    assert_eq!(p.params().len(), 3);
+    rejected(a.execute_output(&p, &[]), "BIND_COUNT");
+    rejected(
+        a.execute_output(&p, &[Out(8), Out(8), Out(8)]),
+        "BIND_DIRECTION",
+    );
+    rejected(
+        a.execute_output(&p, &[In(Text("a".into())), Out(8), Out(8)]),
+        "TYPE_MISMATCH",
+    );
+    let e = a
+        .execute_output_with_diagnostics(&p, &binds(2), &Execution::default())
+        .unwrap_err();
+    assert_eq!((e.error.code(), e.line, e.column), ("NO_DATA_FOUND", 2, 8));
+    let e = a
+        .execute_output_with_diagnostics(
+            &p,
+            &[In(Number(1)), Out(8), Out(3)],
+            &Execution::default(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        (e.error.code(), e.line, e.column),
+        (
+            "OUT_CAPACITY",
+            2,
+            sql.lines()
+                .nth(1)
+                .unwrap()
+                .split(":t")
+                .next()
+                .unwrap()
+                .chars()
+                .count()
+                + 1
+        )
+    );
+    take(&mut a, &p, 1, 1, "ёж");
+    for _ in 0..15 {
+        a.prepare_with_output(CALL).unwrap();
+    }
+    let (last, _) = a.prepare_with_output(CALL).unwrap();
+    rejected(a.prepare_with_output(CALL), "STATEMENT_LIMIT");
+    assert!(a.release_stmt(last));
+    a.prepare_with_output(CALL).unwrap();
+}
+
+#[test]
+fn formal_slots_and_locals_are_fresh_and_only_private_values_are_shared() {
+    let (_, mut a, _) = setup();
+    a.execute_package_ddl("create package p as
+        procedure bump();
+        procedure sample(v out number,x in number,y in number,t in varchar2(16),o out varchar2(16),n out number);
+        end;").unwrap();
+    a.execute_package_ddl("create package body p as
+        counter number:=0;
+        procedure sample(v out number,x in number,y in number,t in varchar2(16),o out varchar2(16),n out number) as
+        tmp number:=counter+1;
+        begin
+            counter:=tmp;
+            n:=counter;
+            if x>0 then v:=2147483648; v:=x+y; o:=t; end if;
+        end;
+        procedure bump() as begin counter:=counter+1; end;
+        end;").unwrap();
+    let bump = a.prepare_output("begin p.bump(); end;").unwrap();
+    assert!(a.execute_output(&bump, &[]).unwrap().is_empty());
+    rejected(
+        a.prepare_output("begin p.sample(:v,1+:V,:x,:t,:o,:n); end;"),
+        "BIND_DIRECTION",
+    );
+    let p = a
+        .prepare_output("begin p.sample(:v,:x,:X,:t,:o,:n); end;")
+        .unwrap();
+    let utf8 = "ёж".repeat(4);
+    let mut args = [
+        Out(4),
+        In(Number(1)),
+        In(Text(utf8.clone())),
+        Out(16),
+        Out(4),
+    ];
+    assert_eq!(
+        a.execute_output(&p, &args).unwrap(),
+        [Number(2), Text(utf8.clone()), Number(2)]
+    );
+    args[2] = In(Text(format!("{utf8}a")));
+    rejected(a.execute_output(&p, &args), "STRING_LENGTH");
+    args[2] = In(Null);
+    args[1] = In(Number(1 << 30));
+    rejected(a.execute_output(&p, &args), "OUT_CAPACITY");
+    args[0] = Out(8);
+    assert_eq!(
+        a.execute_output(&p, &args).unwrap(),
+        [Number(1 << 31), Null, Number(3)]
+    );
+    args[1] = In(Null);
+    assert_eq!(
+        a.execute_output(&p, &args).unwrap(),
+        [Null, Null, Number(4)]
+    );
+    let p = a
+        .prepare_output("begin p.sample(:v,1,NULL+1,NULL,:o,:n); end;")
+        .unwrap();
+    assert_eq!(
+        a.execute_output(&p, &[Out(4), Out(0), Out(4)]).unwrap(),
+        [Null, Null, Number(5)]
+    );
+}
+
+#[test]
+fn name_resolution_owner_and_generation_checks() {
+    let (db, mut a, mut b) = setup();
+    db.create_principal("ada").unwrap();
+    let mut ada = db.open_session_as("ada").unwrap();
+    ada.set_current_schema("APP").unwrap();
+    let short = "begin counter_pkg.take(:id,:n,:txt); end;";
+    for sql in [
+        CALL,
+        short,
+        "begin counter_pkg.missing(); end;",
+        "begin missing.p(); end;",
+    ] {
+        rejected(ada.prepare_output(sql), "NO_PACKAGE");
+    }
+    rejected(
+        a.prepare_output("begin app.counter_pkg.missing(); end;"),
+        "UNKNOWN_NAME",
+    );
+    rejected(
+        a.prepare_output("begin missing.counter_pkg.take(); end;"),
+        "NO_PACKAGE",
+    );
+    a.set_current_schema("app").unwrap();
+    let pa = a.prepare_output(short).unwrap();
+    let pb = b.prepare_output(CALL).unwrap();
+    rejected(ada.execute_output(&pa, &binds(1)), "NO_STATEMENT");
+    take(&mut a, &pa, 1, 1, "ёж");
+    take(&mut b, &pb, 1, 1, "ёж");
+    a.set_current_schema("ALTORA").unwrap();
+    a.execute_package_ddl(&SPEC.replace("app.", "")).unwrap();
+    rejected(a.prepare_output(short), "INVALID_PACKAGE");
+    a.execute_package_ddl(
+        &BODY
+            .replace("app.counter_pkg", "counter_pkg")
+            .replace(":= 0", ":= 10"),
+    )
+    .unwrap();
+    let other = a.prepare_output(short).unwrap();
+    take(&mut a, &other, 1, 11, "ёж");
+    take(&mut a, &pa, 1, 2, "ёж");
+    let bad = BODY.replace("p_n out", "p_n in");
+    let p = b.execute_package_ddl(&bad).unwrap();
+    assert_eq!(p.body.as_ref().unwrap().status, Invalid);
+    rejected(a.prepare_output(CALL), "INVALID_PACKAGE");
+    rejected(ada.prepare_output(CALL), "NO_PACKAGE");
+    rejected(b.execute_output(&pb, &binds(1)), "STALE_PACKAGE");
+    b.execute_package_ddl(BODY).unwrap();
+    rejected(a.execute_output(&pa, &binds(1)), "STALE_PACKAGE");
+    lines(&mut a, &["ёж", "ёж", "ёж"]);
+    lines(&mut b, &["ёж"]);
+    for ddl in [
+        BODY,
+        COMPILE,
+        "alter package app.counter_pkg compile specification",
+        SPEC,
+    ] {
+        let pa = a.prepare_output(CALL).unwrap();
+        let pb = b.prepare_output(CALL).unwrap();
+        take(&mut a, &pa, 1, 1, "ёж");
+        take(&mut b, &pb, 1, 1, "ёж");
+        b.execute_package_ddl(ddl).unwrap();
+        rejected(a.execute_output(&pa, &binds(1)), "STALE_PACKAGE");
+        if ddl == SPEC || ddl.ends_with("specification") {
+            rejected(a.prepare_output(CALL), "INVALID_PACKAGE");
+            b.execute_package_ddl(COMPILE).unwrap();
+        }
+        rejected(b.execute_output(&pb, &binds(1)), "STALE_PACKAGE");
+    }
+    let new = a.prepare_output(CALL).unwrap();
+    take(&mut a, &new, 1, 1, "ёж");
+    rejected(a.execute_output(&pa, &binds(1)), "STALE_PACKAGE");
+    take(&mut a, &new, 1, 2, "ёж");
+    take(&mut a, &other, 1, 12, "ёж");
+}
+
+#[test]
+fn dependencies_even_in_skipped_branches_require_explicit_recompile() {
+    let (db, mut admin, _) = setup();
+    db.create_principal("ada").unwrap();
+    let mut ada = db.open_session_as("ada").unwrap();
+    let table = admin.table("app.t").unwrap();
+    admin.grant(&table, "ada", &[Metadata]).unwrap();
+    ada.execute_package_ddl(&SPEC.replace("app.", "")).unwrap();
+    let body = BODY
+        .replace("app.counter_pkg", "counter_pkg")
+        .replace("select label", "if 1=0 then select label")
+        .replace("p_n :=", "else p_text:='ёж'; end if; p_n :=");
+    let call = CALL.replace("app.", "");
+    let compile = COMPILE.replace("app.", "");
+    ada.execute_package_ddl(&body).unwrap();
+    rejected(ada.prepare_output(&call), "INVALID_PACKAGE");
+    admin.grant(&table, "ada", &[Select]).unwrap();
+    ada.execute_package_ddl(&compile).unwrap();
+    let p = ada.prepare_output(&call).unwrap();
+    take(&mut ada, &p, 1, 1, "ёж");
+    admin.revoke(&table, "ada", &[Metadata]).unwrap();
+    admin.execute_ddl("create table u(n number)").unwrap();
+    insert(&mut admin, 2, "abc");
+    take(&mut ada, &p, 1, 2, "ёж");
+    admin.revoke(&table, "ada", &[Select]).unwrap();
+    rejected(ada.execute_output(&p, &binds(1)), "STALE_PACKAGE");
+    admin.grant(&table, "ada", &[Select]).unwrap();
+    rejected(ada.prepare_output(&call), "INVALID_PACKAGE");
+    ada.execute_package_ddl(&compile).unwrap();
+    rejected(ada.execute_output(&p, &binds(1)), "STALE_PACKAGE");
+    let p = ada.prepare_output(&call).unwrap();
+    take(&mut ada, &p, 1, 1, "ёж");
+    admin.execute_ddl("drop table app.t").unwrap();
+    admin.execute_ddl(TABLE).unwrap();
+    let current = admin.table("app.t").unwrap();
+    assert_ne!(current.version, table.version);
+    admin.grant(&current, "ada", &[Select]).unwrap();
+    rejected(ada.prepare_output(&call), "INVALID_PACKAGE");
+    ada.execute_package_ddl(&compile).unwrap();
+    rejected(ada.execute_output(&p, &binds(1)), "STALE_PACKAGE");
+    let p = ada.prepare_output(&call).unwrap();
+    take(&mut ada, &p, 1, 1, "ёж");
+}
+
+#[test]
+fn cancellation_including_last_flag_and_disconnect_preserves_session_resources() {
+    let (_, mut a, _) = setup();
+    // Неравенство исключает точечный поиск по индексу. При p_id=2
+    // после полного просмотра остаётся одна строка с id=1.
+    a.execute_package_ddl(&BODY.replace("id = p_id", "id <> p_id"))
+        .unwrap();
+    a.enable_transactions();
+    for _ in 0..300 {
+        insert(&mut a, 2, "row");
+    }
+    a.savepoint("S").unwrap();
+    let select = a.prepare_additional("select 123 from dual").unwrap();
+    let cursor = a.execute(select, &[]).unwrap();
+    let (p, _) = a.prepare_with_output(CALL).unwrap();
+    assert_eq!(
+        a.execute_output_prepared(p, &binds(2)).unwrap(),
+        result(1, "ёж")
+    );
+    for target in [
+        Checkpoint::Begin,
+        Checkpoint::Output,
+        Checkpoint::Scan,
+        Checkpoint::Publish,
+        Checkpoint::Apply,
+    ] {
+        let seen = Cell::new(false);
+        let cancel = |point| point == target && (point != Checkpoint::Output || seen.replace(true));
+        let execution = Execution::new(&cancel, &|| false);
+        rejected(
+            a.execute_output_prepared_with(p, &binds(2), &execution),
+            "CANCELLED",
+        );
+        a.rollback_to("S").unwrap();
+    }
+    let publish = Cell::new(false);
+    let observe = |point| {
+        publish.set(point == Checkpoint::Publish);
+        false
+    };
+    let disconnected = || publish.get();
+    let execution = Execution::new(&observe, &disconnected);
+    rejected(
+        a.execute_output_prepared_with(p, &binds(2), &execution),
+        "CANCELLED",
+    );
+    lines(&mut a, &["ёж"]);
+    assert_eq!(a.fetch(cursor, 1).unwrap(), [[Number(123)]]);
+    assert_eq!(
+        a.execute_output_prepared(p, &binds(2)).unwrap(),
+        result(2, "ёж")
+    );
+    a.rollback().unwrap();
+}
+
+#[test]
+fn ddl_before_publication_rejects_staged_results() {
+    use std::sync::mpsc::sync_channel;
+    for (action, pause_at) in [
+        ("replace", Checkpoint::Publish),
+        ("drop", Checkpoint::Publish),
+        ("revoke", Checkpoint::Publish),
+        ("drop", Checkpoint::Output),
+        ("revoke", Checkpoint::Output),
+    ] {
+        let (db, mut admin, _) = setup();
+        db.create_principal("ada").unwrap();
+        let table = admin.table("app.t").unwrap();
+        admin.grant(&table, "ada", &[Select]).unwrap();
+        let mut a = db.open_session_as("ada").unwrap();
+        let mut b = db.open_session_as("ada").unwrap();
+        let body = BODY.replace("app.counter_pkg", "counter_pkg");
+        b.execute_package_ddl(&SPEC.replace("app.", "")).unwrap();
+        b.execute_package_ddl(&body).unwrap();
+        let sql = CALL.replace("app.", "");
+        let p = a.prepare_output(&sql).unwrap();
+        a.dbms_output().enable();
+        take(&mut a, &p, 1, 1, "ёж");
+        a.dbms_output().put("start").unwrap();
+        let (pause, paused) = sync_channel(0);
+        let (resume, resumed) = sync_channel(0);
+        std::thread::scope(|scope| {
+            let join = scope.spawn(move || {
+                paused.recv().unwrap();
+                match action {
+                    "replace" => {
+                        b.execute_package_ddl(&body).unwrap();
+                    }
+                    "drop" => admin.execute_ddl("drop table app.t").unwrap(),
+                    _ => admin.revoke(&table, "ada", &[Select]).unwrap(),
+                }
+                resume.send(()).unwrap();
+            });
+            let seen = Cell::new(false);
+            let observe = move |point| {
+                // Вторая граница Output непосредственно перед SELECT INTO.
+                if point == pause_at && (point != Checkpoint::Output || seen.replace(true)) {
+                    pause.send(()).unwrap();
+                    resumed.recv().unwrap();
+                }
+                false
+            };
+            let execution = Execution::new(&observe, &|| false);
+            let error = a
+                .execute_output_with_diagnostics(&p, &binds(1), &execution)
+                .unwrap_err();
+            assert_eq!(error.error.code(), "STALE_PACKAGE");
+            join.join().unwrap();
+        });
+        a.dbms_output().put_line("end").unwrap();
+        lines(&mut a, &["ёж", "startend"]);
+        if action == "replace" {
+            let new = a.prepare_output(&sql).unwrap();
+            take(&mut a, &new, 1, 1, "ёж");
+        } else {
+            rejected(a.prepare_output(&sql), "INVALID_PACKAGE");
+        }
+    }
+}
+
+#[test]
+fn instance_limit_never_evicts_live_state() {
+    let (_, mut a, mut b) = setup();
+    let mut plans = Vec::new();
+    for i in 0..65 {
+        let name = format!("pkg{i}");
+        b.execute_package_ddl(&SPEC.replace("counter_pkg", &name))
+            .unwrap();
+        b.execute_package_ddl(&BODY.replace("counter_pkg", &name))
+            .unwrap();
+        plans.push(
+            a.prepare_output(&CALL.replace("counter_pkg", &name))
+                .unwrap(),
+        );
+    }
+    rejected(a.execute_output(&plans[64], &binds(42)), "NO_DATA_FOUND");
+    for p in &plans[..64] {
+        take(&mut a, p, 1, 1, "ёж");
+    }
+    rejected(
+        a.execute_output(&plans[64], &binds(1)),
+        "PACKAGE_STATE_LIMIT",
+    );
+    for p in &plans[..64] {
+        take(&mut a, p, 1, 2, "ёж");
+    }
+    assert_eq!(a.dbms_output().get_lines(256).len(), 128);
+    b.execute_package_ddl("alter package app.pkg0 compile body")
+        .unwrap();
+    take(&mut a, &plans[64], 1, 1, "ёж");
+    rejected(a.execute_output(&plans[0], &binds(1)), "STALE_PACKAGE");
+    take(&mut a, &plans[1], 1, 3, "ёж");
+}
+
+#[test]
+fn byte_limit_counts_utf8_numbers_and_only_the_replacement_value() {
+    let (_, mut a, mut b) = setup();
+    let vars = (0..32)
+        .map(|i| format!("v{i} varchar2(32767);"))
+        .collect::<String>();
+    let assignments = (0..32).map(|i| format!("v{i}:=x;")).collect::<String>();
+    for pkg in ["p", "q"] {
+        b.execute_package_ddl(&format!(
+            "create package {pkg} as procedure fill(x in varchar2(32767)); end;"
+        ))
+        .unwrap();
+        b.execute_package_ddl(&format!(
+            "create package body {pkg} as {vars}
+            procedure fill(x in varchar2(32767)) as begin {assignments} end; end;"
+        ))
+        .unwrap();
+        let p = a
+            .prepare_output(&format!("begin {pkg}.fill(:x); end;"))
+            .unwrap();
+        a.execute_output(&p, &[In(Text("a".repeat(32767)))])
+            .unwrap();
+    }
+    // 2 МиБ − 64 × 32 767 = 64 байта. Счётчик занимает восемь.
+    b.execute_package_ddl(
+        "create package r as procedure keep(x in varchar2(100), k out number); end;",
+    )
+    .unwrap();
+    b.execute_package_ddl(
+        "create package body r as n number:=0; v varchar2(100); z number;
+        procedure keep(x in varchar2(100), k out number) as
+        begin v:=x; n:=n+1; k:=n; dbms_output.put_line('ok'); end; end;",
+    )
+    .unwrap();
+    let p = a.prepare_output("begin r.keep(:x,:k); end;").unwrap();
+    let exact = "ёж".repeat(14);
+    let set =
+        |s: &mut Session, value: &str| s.execute_output(&p, &[In(Text(value.into())), Out(8)]);
+    assert_eq!(set(&mut a, &exact).unwrap(), [Number(1)]);
+    let over = format!("{exact}x");
+    rejected(set(&mut a, &over), "PACKAGE_STATE_LIMIT");
+    assert_eq!(set(&mut a, &exact).unwrap(), [Number(2)]);
+    lines(&mut a, &["ok", "ok"]);
+    b.execute_package_ddl("alter package q compile body")
+        .unwrap();
+    assert_eq!(set(&mut a, &over).unwrap(), [Number(3)]);
+}

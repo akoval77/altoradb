@@ -205,6 +205,7 @@ impl Instance {
             published: Default::default(),
             prepared: Vec::new(),
             dbms_output: DbmsOutput::default(),
+            packages: Default::default(),
         })
     }
 }
@@ -353,6 +354,7 @@ pub struct Session {
     pub(super) published: std::sync::Mutex<Option<(u64, u64)>>,
     prepared: Vec<Prepared>,
     dbms_output: DbmsOutput,
+    packages: crate::table_catalog::PackageStates,
 }
 
 const NO_STATEMENT: Error = Error("NO_STATEMENT");
@@ -380,6 +382,22 @@ impl Session {
     /// Состояние SYS.DBMS_OUTPUT сохраняется до DISABLE или закрытия сессии.
     pub fn dbms_output(&mut self) -> &mut DbmsOutput {
         &mut self.dbms_output
+    }
+
+    // При установке результата чтение каталога и изменение сессионных
+    // ресурсов должны выполняться одновременно.
+    pub(crate) fn package_resources(
+        &mut self,
+    ) -> (
+        &crate::table_catalog::TableCatalog,
+        &mut crate::table_catalog::PackageStates,
+        &mut DbmsOutput,
+    ) {
+        (
+            &self.instance.database.tables,
+            &mut self.packages,
+            &mut self.dbms_output,
+        )
     }
 
     pub(super) fn writer_lock(&self) -> &std::sync::Mutex<storage::Writer> {

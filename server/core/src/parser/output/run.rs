@@ -35,25 +35,13 @@ impl Session {
         if plan.params.len() != binds.len() {
             return Err(initial(Error("BIND_COUNT")));
         }
-        let mut values = Vec::with_capacity(PARAM_LIMIT + plan.code.local_types.len());
-        for (param, bind) in plan.params.iter().zip(binds) {
-            values.push(bind.initial(param).map_err(initial)?);
-        }
-        values.resize(PARAM_LIMIT + plan.code.local_types.len(), Value::Null);
-        let output = self.dbms_output().clone();
-        let mut frame = Frame {
-            session: self,
-            plan,
-            execution,
-            binds,
-            output,
-            values,
-            lines: Vec::new(),
-            remaining: SESSION_BYTES,
-            offset: 0,
+        let (code, handlers) = match &plan.program {
+            Program::Call(call) => return call.execute(self, plan, binds, execution),
+            Program::Block { code, handlers } => (code, handlers),
         };
-        let result = frame.run(&plan.code.actions).or_else(|error| {
-            let Some((_, steps)) = plan.handlers.iter().find(|h| h.0 == error) else {
+        let mut frame = Frame::new(self, plan, code, binds, execution)?;
+        let result = frame.run(&code.actions).or_else(|error| {
+            let Some((_, steps)) = handlers.iter().find(|h| h.0 == error) else {
                 return Err(error);
             };
             frame.run(steps)
@@ -73,7 +61,7 @@ impl Session {
 
 struct Frame<'a> {
     session: &'a Session,
-    plan: &'a OutputPlan,
+    code: &'a BlockCode,
     execution: &'a Execution<'a>,
     binds: &'a [OutputBind],
     values: Vec<Value>,
@@ -83,7 +71,40 @@ struct Frame<'a> {
     offset: usize,
 }
 
-impl Frame<'_> {
+impl<'a> Frame<'a> {
+    fn new(
+        session: &'a mut Session,
+        plan: &OutputPlan,
+        code: &'a BlockCode,
+        binds: &'a [OutputBind],
+        execution: &'a Execution<'a>,
+    ) -> Result<Self, BlockError> {
+        let size = PARAM_LIMIT + code.local_types.len();
+        let mut values = Vec::with_capacity(size);
+        for (i, (param, bind)) in plan.params.iter().zip(binds).enumerate() {
+            values.push(bind.initial(param).map_err(|error| {
+                let offset = match &plan.program {
+                    Program::Block { .. } => 0,
+                    Program::Call(call) => call.slot_offsets[i],
+                };
+                BlockError::at(&plan.sql, offset, error)
+            })?);
+        }
+        values.resize(size, Value::Null);
+        let output = session.dbms_output().clone();
+        Ok(Self {
+            session,
+            code,
+            execution,
+            binds,
+            output,
+            values,
+            lines: Vec::new(),
+            remaining: SESSION_BYTES,
+            offset: 0,
+        })
+    }
+
     fn charge(&mut self, bytes: usize) -> Result<(), Error> {
         self.remaining = self
             .remaining
@@ -93,18 +114,12 @@ impl Frame<'_> {
     }
 
     fn check(&mut self, target: usize, value: &Value) -> Result<(), Error> {
-        let bytes = match value {
-            Value::Text(text) => text.len(),
-            Value::Number(n) if i32::try_from(*n).is_err() => 8,
-            Value::Number(_) => 4,
-            Value::Null => 0,
-        };
+        let bytes = value_bytes(value);
         if target < PARAM_LIMIT {
             if bytes > self.binds[target].capacity() {
                 return Err(Error("OUT_CAPACITY"));
             }
-        } else if let ColumnType::Varchar2(limit) = self.plan.code.local_types[target - PARAM_LIMIT]
-        {
+        } else if let ColumnType::Varchar2(limit) = self.code.local_types[target - PARAM_LIMIT] {
             if bytes > limit {
                 return Err(Error("STRING_LENGTH"));
             }
@@ -208,5 +223,68 @@ impl Frame<'_> {
             }
         }
         Ok(())
+    }
+}
+
+fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => text.len(),
+        Value::Number(n) if i32::try_from(*n).is_err() => 8,
+        Value::Number(_) => 4,
+        Value::Null => 0,
+    }
+}
+
+impl call::Call {
+    fn execute(
+        &self,
+        session: &mut Session,
+        plan: &OutputPlan,
+        binds: &[OutputBind],
+        execution: &Execution<'_>,
+    ) -> Result<Vec<Value>, BlockError> {
+        use call::Argument;
+        let at = |offset, error| BlockError::at(&plan.sql, offset, error);
+        let at_call = |e| at(self.offset, e);
+        let body = session.package_code(&self.package).map_err(at_call)?;
+        let code = &body.code[self.procedure];
+        let mut private = session.package_values(&self.package, &body.initial);
+        let first = PARAM_LIMIT + private.len();
+        let mut frame = Frame::new(session, plan, code, binds, execution)?;
+        frame.values[PARAM_LIMIT..first].swap_with_slice(&mut private);
+        for (i, (offset, arg)) in self.args.iter().enumerate() {
+            if let Argument::In(expr) = arg {
+                let value = expr.eval(&frame.values).map_err(|e| at(*offset, e))?;
+                frame.check(first + i, &value).map_err(|e| at(*offset, e))?;
+                frame.values[first + i] = value;
+            }
+        }
+        if let Err(error) = frame.run(&code.actions) {
+            // При гонке с DROP/REVOKE запрос мог первым заметить изменение.
+            if matches!(error, Error("STALE_TABLE" | "ACCESS_DENIED")) {
+                session.package_code(&self.package).map_err(at_call)?;
+            }
+            // Смещения шагов относятся к тексту тела, а не вызывающего блока.
+            return Err(at_call(error));
+        }
+        let Frame {
+            mut values, output, ..
+        } = frame;
+        let mut results = Vec::new();
+        // Каждый OUT впервые и единожды встречается в своём аргументе.
+        for (i, (offset, arg)) in self.args.iter().enumerate() {
+            if let Argument::Out(slot) = arg {
+                let value = std::mem::replace(&mut values[first + i], Value::Null);
+                if value_bytes(&value) > binds[*slot].capacity() {
+                    return Err(at(*offset, Error("OUT_CAPACITY")));
+                }
+                results.push(value);
+            }
+        }
+        values[PARAM_LIMIT..first].swap_with_slice(&mut private);
+        session
+            .publish_call(&self.package, private, output, execution)
+            .map_err(at_call)?;
+        Ok(results)
     }
 }

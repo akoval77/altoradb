@@ -13,6 +13,7 @@ use crate::{
 use ColumnType::Number;
 use Token::{Symbol, Word};
 
+mod call;
 mod expression;
 mod into;
 pub(crate) mod package;
@@ -83,8 +84,15 @@ pub struct OutputPlan {
     pub(crate) names: Vec<String>,
     params: Vec<OutputParam>,
     sql: String,
-    code: BlockCode,
-    handlers: Vec<(Error, Vec<Step>)>,
+    program: Program,
+}
+
+enum Program {
+    Block {
+        code: BlockCode,
+        handlers: Vec<(Error, Vec<Step>)>,
+    },
+    Call(call::Call),
 }
 
 // У проверенного кода процедуры нет владельца-сессии и значений переменных.
@@ -241,10 +249,30 @@ impl BlockParser<'_> {
     fn parse(&mut self, session: &Session) -> Result<OutputPlan, Error> {
         self.p.comparisons = true;
         let mut actions = Vec::new();
-        if self.p.consume(Word("DECLARE"))? {
+        let declared = self.p.consume(Word("DECLARE"))?;
+        if declared {
             self.declarations(&mut actions)?;
         }
         self.p.expect(Word("BEGIN"))?;
+        let program = if !declared && self.starts_package_call() {
+            Program::Call(self.package_call(session)?)
+        } else {
+            self.block(actions)?
+        };
+        self.p.expect(Word("END"))?;
+        self.p.expect(Symbol(b';'))?;
+        self.p.expect(Token::End)?;
+        let params = self.finish_params()?;
+        Ok(OutputPlan {
+            owner: session.id(),
+            names: params.iter().map(|p| p.name.clone()).collect(),
+            params,
+            sql: self.sql.to_owned(),
+            program,
+        })
+    }
+
+    fn block(&mut self, mut actions: Vec<Step>) -> Result<Program, Error> {
         actions.extend(self.actions(0)?);
         let mut handlers = Vec::new();
         if self.array.is_none() && self.p.consume(Word("EXCEPTION"))? {
@@ -270,15 +298,7 @@ impl BlockParser<'_> {
                 }
             }
         }
-        self.p.expect(Word("END"))?;
-        self.p.expect(Symbol(b';'))?;
-        self.p.expect(Token::End)?;
-        let params = self.finish_params()?;
-        Ok(OutputPlan {
-            owner: session.id(),
-            names: params.iter().map(|p| p.name.clone()).collect(),
-            params,
-            sql: self.sql.to_owned(),
+        Ok(Program::Block {
             code: self.code(actions),
             handlers,
         })

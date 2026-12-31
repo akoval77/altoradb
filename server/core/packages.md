@@ -84,7 +84,7 @@ assert_eq!(body.dependencies()[0].version, s.table("app.t").unwrap().version);
 `Session::parse_alter_package` разбирает `ALTER PACKAGE [схема.]имя COMPILE SPECIFICATION`
 или `... COMPILE BODY` с необязательной точкой с запятой. Метод возвращает
 схему, имя и часть пакета. Для изменения каталога используйте отдельный
-метод `execute_package_ddl`. Вызов процедур и сетевые команды пока недоступны.
+метод `execute_package_ddl`.
 
 ### Каталог пакетов в памяти
 
@@ -152,6 +152,54 @@ assert_eq!(repaired.body.as_ref().unwrap().specification_generation,
 Планы и данные сессий, значения переменных и очередь DBMS_OUTPUT в файлы
 не попадают. После сбоя во время фиксации откройте базу и проверьте
 поколения через `package_info` до повторной отправки DDL.
+
+### Вызов процедуры в сессии
+
+Владелец схемы может вызвать одну процедуру в блоке
+`BEGIN [схема.]пакет.процедура(аргументы); END;`. Для процедуры без аргументов
+укажите пустые скобки. При подготовке через `prepare_with_output` блок занимает
+одно место в реестре с видом `StatementKind::Output` и без колонок. Для прямого
+вызова используйте `prepare_output` и `execute_output`.
+
+```rust
+use altora_core::{Database, Instance, OutputBind::{In, Out}, Value::Number};
+
+let db = Instance::new(Database::new().unwrap()).unwrap();
+let mut s = db.open_session().unwrap();
+s.execute_package_ddl("create package p as
+    procedure add_n(x in number, total out number); end;").unwrap();
+s.execute_package_ddl("create package body p as
+    n number := 0;
+    procedure add_n(x in number, total out number) as
+    begin n := n + x; total := n; end; end;").unwrap();
+s.enable_transactions();
+let call = s.prepare_output("begin p.add_n(:x, :total); end;").unwrap();
+let args = [In(Number(3)), Out(8)];
+assert_eq!(s.execute_output(&call, &args).unwrap(), [Number(3)]);
+s.rollback().unwrap();
+assert_eq!(s.execute_output(&call, &args).unwrap(), [Number(6)]);
+```
+
+Параметры передаются по позиции. Для IN допустимы выражения и повтор одной
+привязки совместимого типа. Каждый OUT требует отдельной привязки и начинает
+с NULL. Совмещение IN и OUT или повтор OUT даёт `BIND_DIRECTION`. Результат
+содержит только OUT в порядке появления. Ширина VARCHAR2 в описании привязки
+равна 32 767 байтам, а при передаче в процедуру и записи в переменную действует
+объявленная ширина в байтах UTF-8. Для NUMBER нужен буфер от четырёх байт,
+для результата вне диапазона i32 — восемь.
+
+Все процедуры одного пакета в сессии разделяют закрытые переменные. Закрытие
+плана, COMMIT, ROLLBACK и ROLLBACK TO сохраняют их и очередь DBMS_OUTPUT.
+При ошибке или отмене вызова изменения переменных и очереди отбрасываются,
+OUT не выдаются. Сессия хранит до 64 экземпляров и до 2 МиБ значений
+закрытых переменных. В сумму входят восемь байт на NUMBER, байты UTF-8
+для текста и ноль байт для NULL. Превышение даёт `PACKAGE_STATE_LIMIT`.
+
+Имя без схемы разрешается при подготовке. Для отсутствующего и чужого пакета
+возвращается `NO_PACKAGE`, для пакета без действительного тела — `INVALID_PACKAGE`.
+После замены, повторной компиляции или инвалидирования старый план даёт
+`STALE_PACKAGE`. Подготовьте вызов заново после исправления. Новое поколение
+начинает с исходных значений, предыдущий вывод остаётся в очереди.
 
 ### Диагностика и пределы
 
