@@ -73,11 +73,19 @@ impl Scalar {
         index: usize,
         binds: &[Value],
     ) -> Result<Value, Error> {
-        if let Self::Exact(ty, value) = self {
+        // Только присваивание знает тип столбца. Для условий остаётся обычный bind.
+        let assign = |ty: ExactType, cell: &ExactCell| {
             let target = table.columns.get(index).ok_or(Error("COLUMN_COUNT"))?;
-            return ty.assign(value, target.column_type);
+            ty.assign(cell, target.column_type)
+        };
+        match self {
+            Self::Exact(ty, cell) => assign(*ty, cell),
+            Self::Bind(i) => match binds.get(*i) {
+                Some(Value::Date(d)) => assign(ExactType::Date, &ExactCell::Date(*d)),
+                _ => self.bind(binds),
+            },
+            Self::Literal(_) => self.bind(binds),
         }
-        self.bind(binds)
     }
 
     pub(super) fn bind(&self, binds: &[Value]) -> Result<Value, Error> {
