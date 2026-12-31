@@ -6,7 +6,7 @@ use crate::{
 };
 
 // Индексы в обоих срезах совпадают с позициями параметров плана.
-// Только CAST читает исходную строку. Числовые выражения читают numbers.
+// CAST и сравнение DATE читают typed, числовые выражения читают numbers.
 pub(crate) struct Inputs<'a> {
     pub numbers: &'a [i64],
     pub typed: &'a [Value],

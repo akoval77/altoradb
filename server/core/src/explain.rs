@@ -70,7 +70,9 @@ impl Session {
         sql: &str,
         options: crate::JoinOptions,
     ) -> Result<Vec<PlanNode>, Error> {
-        let StatementPlan::Select(Plan::Join(query)) = parser::statement(self, sql, false)? else {
+        let StatementPlan::Select(Plan::Join(query)) =
+            parser::statement(self, sql, parser::PrepareMode::Sql)?
+        else {
             return Err(Error("NO_JOIN"));
         };
         query.explain(self, options)
@@ -82,7 +84,7 @@ impl Session {
         sql: &str,
         access: AccessPath,
     ) -> Result<Vec<PlanNode>, Error> {
-        let plan = parser::statement(self, sql, false)?;
+        let plan = parser::statement(self, sql, parser::PrepareMode::Sql)?;
         access.check(&plan)?;
         Ok(match plan {
             StatementPlan::Insert(table, _) => {

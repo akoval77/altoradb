@@ -2,7 +2,7 @@
 use crate::{
     builtin::Inputs,
     parameter::Binds,
-    parser::{self, StatementPlan},
+    parser::{self, PrepareMode, StatementPlan},
     result::{convert, ResultDescription, ResultRows},
     select::{join::JoinCursor, Plan, TableCursor},
     storage, AccessPath, Checkpoint, ColumnType, DbmsOutput, Error, Execution, JoinOptions,
@@ -510,7 +510,7 @@ impl Session {
 
     /// Добавляет SELECT, INSERT, UPDATE или DELETE, сохраняя прежние планы и курсоры.
     pub fn prepare_statement(&mut self, sql: &str) -> Result<(StatementId, StatementKind), Error> {
-        self.add_plan(|session| parser::statement(session, sql, false))
+        self.add_plan(|session| parser::statement(session, sql, PrepareMode::Sql))
     }
 
     /// Добавляет обычный SQL или анонимный блок в общий реестр.
@@ -518,12 +518,21 @@ impl Session {
         &mut self,
         sql: &str,
     ) -> Result<(StatementId, StatementKind), Error> {
-        self.add_plan(|session| parser::statement(session, sql, true))
+        self.add_plan(|session| parser::statement(session, sql, PrepareMode::WithOutput))
     }
 
     /// Добавляет проекции v7. Для них нужны describe_result, execute_result и fetch_result.
     pub fn prepare_v7(&mut self, sql: &str) -> Result<(StatementId, StatementKind), Error> {
-        self.add_plan(|session| parser::dual::prepare(session, sql))
+        self.add_plan(|session| parser::dual::prepare(session, sql, PrepareMode::WithOutput))
+    }
+
+    /// Как prepare_v7, с параметром справа от сравнения DATE в табличном
+    /// SELECT, UPDATE или DELETE. Режим действует только для этого плана.
+    pub fn prepare_with_date_predicates(
+        &mut self,
+        sql: &str,
+    ) -> Result<(StatementId, StatementKind), Error> {
+        self.add_plan(|session| parser::dual::prepare(session, sql, PrepareMode::DatePredicates))
     }
 
     /// Как prepare, но ограничивает запрос встроенными источниками для TCP v1–3.
@@ -710,14 +719,23 @@ impl Session {
             return Err(TYPE_MISMATCH);
         }
         match &self.prepared[index].plan {
-            StatementPlan::Select(_) => match values {
+            StatementPlan::Select(select) => match values {
                 Binds::Legacy(v) => self.bound_select(index, v, SelectMode::Legacy, execution),
                 Binds::Typed(_) => {
                     if self.describe_result(id)?.params.len() != values.len() {
                         return Err(Error("BIND_COUNT"));
                     }
+                    // Дату проверяем по исходному параметру, до попытки
+                    // привести точное число к целому для выражений.
+                    let date = select.date_parameter();
                     let v = (0..values.len())
-                        .map(|i| values.operand(i).map(|v| v.into_owned()))
+                        .map(|i| {
+                            if date == Some(i) {
+                                values.date(i)
+                            } else {
+                                values.operand(i).map(|v| v.into_owned())
+                            }
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
                     self.bound_select(index, &v, SelectMode::Extended, execution)
                 }
@@ -779,8 +797,13 @@ impl Session {
             Plan::Dual(plan) => &plan.bind_types,
             _ => &[],
         };
+        let date = select.date_parameter();
         let mut numbers = vec![0; values.len()];
         for (i, value) in values.iter().enumerate() {
+            if date == Some(i) {
+                // TablePlan::read проверит границу после проверки прав и версии таблицы.
+                continue;
+            }
             match (types.get(i).copied().unwrap_or(ColumnType::Number), value) {
                 (ColumnType::Number, Value::Number(n)) => numbers[i] = *n,
                 (ColumnType::Varchar2(_), Value::Null) => (),
@@ -1010,7 +1033,7 @@ impl Session {
             Plan::Table(query) => {
                 let (mut plan, snapshot, rhs) = query.read(
                     self,
-                    values,
+                    inputs,
                     analyze.map_or(AccessPath::Auto, |(access, _)| access),
                     execution,
                 )?;
@@ -1122,6 +1145,9 @@ mod fixture {
         }
     }
 }
+
+#[cfg(test)]
+mod date_predicates;
 
 #[cfg(test)]
 mod tests {
@@ -1295,7 +1321,8 @@ mod tests {
         for access in [AccessPath::TableScan, AccessPath::IndexRange] {
             let execute = |n, budget| {
                 let execution = Execution::default();
-                let (mut physical, snapshot, rhs) = plan.read(&s, &[n], access, &execution)?;
+                let (mut physical, snapshot, rhs) =
+                    plan.read(&s, [n].as_slice().into(), access, &execution)?;
                 physical.execute(snapshot, rhs, budget, &execution)
             };
             let (mut empty, reserved) = execute(-1, 0).unwrap();

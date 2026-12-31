@@ -120,6 +120,7 @@ struct Parser<'a> {
     local_refs: Option<Vec<(&'a str, usize)>>,
     rest: &'a str,
     comparisons: bool,
+    date_predicates: bool,
     // Хранимые процедуры получают только формальные параметры.
     allow_binds: bool,
     // Предварительный разбор CREATE PACKAGE ещё не связывает имена.
@@ -145,12 +146,22 @@ pub(crate) enum StatementPlan {
     Output(std::sync::Arc<output::OutputPlan>),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum PrepareMode {
+    Sql,
+    WithOutput,
+    DatePredicates,
+}
+
 pub(crate) fn statement(
     session: &crate::Session,
     sql: &str,
-    enable_v6: bool,
+    mode: PrepareMode,
 ) -> Result<StatementPlan, Error> {
     let mut p = parser(sql)?;
+    let enable_v6 = mode != PrepareMode::Sql;
+    // Вложенный SQL блока и восстановление используют собственный parser().
+    p.date_predicates = mode == PrepareMode::DatePredicates && session.typed_columns();
     if enable_v6 && (p.at(Token::Word("BEGIN")) || p.at(Token::Word("DECLARE"))) {
         Ok(StatementPlan::Output(std::sync::Arc::new(
             session.prepare_output(sql)?,
@@ -168,7 +179,7 @@ pub(crate) fn statement(
         }
         Ok(StatementPlan::Insert(table, insert))
     } else {
-        session.prepare_dml(sql).map(StatementPlan::Change)
+        session.parse_dml(p).map(StatementPlan::Change)
     }
 }
 
@@ -188,6 +199,7 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
         local_refs: None,
         rest,
         comparisons: false,
+        date_predicates: false,
         allow_binds: true,
         unbound_name: None,
         params: Vec::new(),

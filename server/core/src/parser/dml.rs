@@ -59,6 +59,7 @@ fn privilege(update: bool) -> Privilege {
 enum Operand {
     Scalar(Scalar),
     Bound(Value),
+    DateParam(usize),
     Number(Expression),
 }
 
@@ -66,6 +67,7 @@ impl Operand {
     fn bind(&self, values: Binds<'_>) -> Result<Value, Error> {
         match self {
             Self::Bound(value) => Ok(value.clone()),
+            Self::DateParam(i) => values.date(*i),
             Self::Scalar(value) => value.bind(values),
             Self::Number(expr) => {
                 // В SET может быть строковая привязка. Проверяем только параметры
@@ -94,7 +96,10 @@ impl Operand {
 impl Session {
     /// Разбирает UPDATE с одним присваиванием или DELETE. WHERE обязателен.
     pub fn prepare_dml(&self, sql: &str) -> Result<DmlPlan, Error> {
-        let mut p = parser(sql)?;
+        self.parse_dml(parser(sql)?)
+    }
+
+    pub(super) fn parse_dml(&self, mut p: super::Parser<'_>) -> Result<DmlPlan, Error> {
         let update = p.consume(Word("UPDATE"))?;
         if !update {
             p.expect(Word("DELETE"))?;
@@ -114,7 +119,9 @@ impl Session {
         p.expect(Word("WHERE"))?;
         let (column, op) = p.comparison_target(&table.columns)?;
         let target = table.columns[column].column_type;
-        let rhs = if target.is_exact() {
+        let rhs = if let Some(i) = p.date_parameter(target)? {
+            Operand::DateParam(i)
+        } else if target.is_exact() {
             Operand::Bound(p.exact_bound(target)?)
         } else if target == ColumnType::Number
             && !p.at(Word("NULL"))

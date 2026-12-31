@@ -207,7 +207,10 @@ impl<'a> Parser<'a> {
                     })
                 }
                 (ty @ (ColumnType::Date | ColumnType::Decimal(_)), _) => {
-                    Operand::Literal(self.exact_bound(ty)?)
+                    match self.date_parameter(ty)? {
+                        Some(i) => Operand::DateParam(i),
+                        None => Operand::Literal(self.exact_bound(ty)?),
+                    }
                 }
                 (ColumnType::Number, Token::Text(_)) | (ColumnType::Varchar2(_), _) => {
                     return Err(TYPE_MISMATCH)

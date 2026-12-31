@@ -188,7 +188,7 @@ impl DictionaryPlan<'_> {
         execution: &Execution<'_>,
     ) -> Result<(TypedCursor, usize), Error> {
         let view = self.scan.op.table;
-        let rhs = self.scan.op.bind(values)?;
+        let rhs = self.scan.op.bind(values.into())?;
         let mut predicate = self
             .filter
             .as_mut()

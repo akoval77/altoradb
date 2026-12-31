@@ -126,6 +126,17 @@ impl Parser<'_> {
         self.scalar()
     }
 
+    pub(super) fn date_parameter(&mut self, target: ColumnType) -> Result<Option<usize>, Error> {
+        if self.date_predicates && target == ColumnType::Date {
+            if let Token::Bind(name) = self.current {
+                let index = self.typed_param(name, target)?;
+                self.advance()?;
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn exact_bound(&mut self, target: ColumnType) -> Result<Value, Error> {
         if self.consume(Word("NULL"))? {
             return Ok(Value::Null);
