@@ -217,6 +217,9 @@ static void writes(const char *test) {
     assert(altora_execute_dml(plan,values,4,&affected)==AR_STRING_LENGTH);
     values[1].text=NULL;
     assert(altora_execute_dml(plan,values,4,&affected)==AR_TYPE_MISMATCH && affected==17);
+    unsigned char exact[20]={0};
+    values[1]=(AltoraCell){.exact=exact,.bytes=20};
+    assert(altora_execute_dml(plan,values,4,&affected)==AR_TYPE_MISMATCH && affected==17);
     values[1]=saved;
     err=altora_execute_dml(plan,values,4,&affected);
     if (!strcmp(test,"bad-frame-dml") || !strcmp(test,"eof-dml")) {

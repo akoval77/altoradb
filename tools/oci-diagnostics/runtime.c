@@ -10,6 +10,7 @@
 #include "altora_client.h"
 #include "sql-output.h"
 #include "sql-exact.h"
+#include "sql-number-input.h"
 #include "sql-shape.h"
 #include "sql-charset.h"
 #include "local-blocks.h"
@@ -273,17 +274,20 @@ static int environment(const char *fn,void **out,uint32_t mode,bool custom,
     if (user) *user=NULL;
     AcquireSRWLockExclusive(&registry);
     // Pin the protocol for the entire ENV, including temporary descriptions.
-    WCHAR protocol[2];
+    WCHAR protocol[3];
     SetLastError(ERROR_SUCCESS);
     DWORD length=GetEnvironmentVariableW(L"ALTORA_OCI_PROTOCOL",protocol,ARRAYSIZE(protocol));
     bool missing=!length && GetLastError()==ERROR_ENVVAR_NOT_FOUND;
-    bool valid=missing || (length==1 && protocol[0]>=L'6' && protocol[0]<=L'9');
-    int rc=custom || !valid ? ERROR_STATUS : create(NULL,H_ENV,extra,user,out,wide);
+    uint8_t version=0;
+    if (missing) version=6;
+    else if (length==1 && protocol[0]>=L'6' && protocol[0]<=L'9') version=protocol[0]-L'0';
+    else if (length==2 && protocol[0]==L'1' && protocol[1]==L'0') version=10;
+    int rc=custom || !version ? ERROR_STATUS : create(NULL,H_ENV,extra,user,out,wide);
     if (rc==OK) {
         WCHAR flag[2];
         DWORD n=GetEnvironmentVariableW(L"ALTORA_OCI_LOCAL_ATTACH",flag,ARRAYSIZE(flag));
         Handle *env=*out;
-        env->protocol=missing ? 6 : protocol[0]-L'0';
+        env->protocol=version;
         env->local_attach=n==1 && flag[0]==L'1';
         n=GetEnvironmentVariableW(L"ALTORA_OCI_LOCAL_SESSION",flag,ARRAYSIZE(flag));
         env->local_session=env->local_attach && n==1 && flag[0]==L'1';
@@ -865,6 +869,7 @@ static AltoraReason connect_protocol(AltoraConnection **out,uint16_t port,uint8_
     case 7: return altora_connect_v7(out,port);
     case 8: return altora_connect_v8(out,port);
     case 9: return altora_connect_v9(out,port);
+    case 10: return altora_connect_v10(out,port);
     default: return AR_VERSION;
     }
 }
@@ -1138,8 +1143,12 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
             if (tag==ALTORA_DECIMAL && dtype!=SQLT_NUM && dtype!=SQLT_VNU) return AR_TYPE;
             if (!define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
         }
+    } else if (dtype==SQLT_NUM || dtype==SQLT_VNU) {
+        if (stmt->env->protocol!=10 || q->meta.kind==ALTORA_BLOCK) return AR_TYPE;
+        if (dtype==SQLT_NUM && !buffer.length) return AR_DATA;
+        if (bytes<(dtype==SQLT_NUM ? 1 : 2) || bytes>UINT16_MAX) return AR_SIZE;
     } else if (dtype==SQLT_DAT) {
-        if (stmt->env->protocol!=9 ||
+        if (stmt->env->protocol<9 ||
             (q->meta.kind!=ALTORA_INSERT && q->meta.kind!=ALTORA_UPDATE)) return AR_TYPE;
         if (bytes!=7) return AR_SIZE;
     } else {
