@@ -22,7 +22,7 @@ enum { FETCH_NEXT=2, NATIVE_SYNTAX=1, OCI_DESCRIBE_ONLY=16 };
 enum { ATTR_DATA_SIZE=1, ATTR_DATA_TYPE=2, ATTR_NAME=4, ATTR_PRECISION=5,
        ATTR_SCALE=6, ATTR_IS_NULL=7, ATTR_ROW_COUNT=9,
        ATTR_PREFETCH_ROWS=11, ATTR_PREFETCH_MEMORY=13, ATTR_PARAM_COUNT=18,
-       ATTR_STMT_TYPE=24, ATTR_CHARSET_ID=31, ATTR_CHARSET_FORM=32,
+       ATTR_ROWID=19, ATTR_STMT_TYPE=24, ATTR_CHARSET_ID=31, ATTR_CHARSET_FORM=32,
        ATTR_BIND_COUNT=190, ATTR_ROWS_FETCHED=197, ATTR_CHAR_SIZE=286 };
 enum { UTF16_MODE=0x4000, UTF16_CHARSET=1000 };
 enum { ATTR_SERVER=6, ATTR_SESSION=7, ATTR_USERNAME=22, ATTR_PASSWORD=23 };
@@ -499,6 +499,15 @@ static int get_attribute(Handle *h,void *value,uint32_t *size,uint32_t attr,Hand
         if (attr==ATTR_ROW_COUNT) number=q ? q->total : 0;
         else if (attr==ATTR_ROWS_FETCHED) number=q ? q->fetched : 0;
         else if (!q) return fail(err,BAD_STATE);
+        else if (attr==ATTR_ROWID) {
+            // Oracle 11.2 x86 reports the size but no ROWID for ordinary SELECT.
+            // A short final batch still has rows even though Fetch returned 100.
+            Handle *rid=lookup(value,D_ROWID);
+            if (!rid || rid->env!=h->env || q->meta.kind!=ALTORA_SELECT || !q->executed || !q->fetched)
+                return fail(err,UNSUPPORTED);
+            if (size) *size=16;
+            return OCI_NO_DATA;
+        }
         else if (attr==ATTR_PARAM_COUNT) number=q->meta.ncols;
         else if (attr==ATTR_BIND_COUNT) number=q->meta.nparams;
         else if (attr==ATTR_STMT_TYPE) { number=q->stmt_type; bytes=sizeof(q->stmt_type); }

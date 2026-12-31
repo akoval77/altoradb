@@ -190,7 +190,15 @@ DLL использует метаданные, полученные от altorad
 
 - После Prepare оператор принимает через OCIAttrSet [OCI_ATTR_PREFETCH_ROWS (11) и OCI_ATTR_PREFETCH_MEMORY (13)](https://docs.oracle.com/en/database/oracle/oracle-database/21/lnoci/handle-and-descriptor-attributes.html). Нужен указатель на ub4 и размер 0 либо 4 байта. DLL копирует подсказки до следующей подготовки. Атрибуты доступны только для записи. Упреждающей загрузки нет, размер порции задаёт Fetch.
 - Для NUMBER(19,0) адаптер возвращает ноль в [символьных атрибутах колонки](https://docs.oracle.com/en/database/oracle/oracle-database/21/lnoci/describing-schema-metadata.html). OCI_ATTR_CHAR_SIZE (286) и OCI_ATTR_CHARSET_ID (31) занимают по 2 байта, OCI_ATTR_CHARSET_FORM (32) занимает 1 байт. Размер данных OCI_ATTR_DATA_SIZE остаётся равным 22 байтам.
-- OCI_DTYPE_ROWID (54) поддерживает только OCIDescriptorAlloc и OCIDescriptorFree. Дескриптор принадлежит окружению и освобождается вместе с ним, если клиент не освободил его раньше. Получение и преобразование значений ROWID не реализованы.
+- Дескриптор OCI_DTYPE_ROWID (54) создаётся через OCIDescriptorAlloc и принадлежит окружению. Он освобождается вместе с окружением, если клиент раньше не вызвал OCIDescriptorFree.
+
+## ALT-25. Чтение OCI_ATTR_ROWID после SELECT
+
+После непустой порции обычного SELECT вызов `OCIAttrGet(stmt, 4, rid, sizep, 19, err)` возвращает `OCI_NO_DATA` (100). Передай в `rid` сам дескриптор OCI_DTYPE_ROWID из окружения оператора. При ненулевом `sizep` DLL записывает туда 16. Дескриптор остаётся без изменений, а OCIErrorGet не находит записи об ошибке. Отсутствие ROWID не мешает читать следующие строки.
+
+Учитывается число строк последней порции OCIStmtFetch или OCIStmtFetch2. Если Fetch вернул 100 и OCI_ATTR_ROWS_FETCHED больше нуля, это неполная порция, для которой действует то же правило. До первого чтения, после пустой порции и при ошибке Fetch прежний отказ сохранён. Эталон эти случаи не определяет.
+
+Результат согласован с 408 обращениями после выдачи строк на Oracle Client 11.2.0.4 x86 и Oracle Database 11.2.0.4 без FOR UPDATE. [Проверка DLL](sql-metadata.c) охватывает таблицу, выражение над константами из DUAL, UNION ALL, повторное выполнение и ошибочные дескрипторы. [Параллельный тест](sql-session.c) проверяет занятые STMT и ERROR. FOR UPDATE, получение адреса строки и преобразование ROWID не поддерживаются.
 
 ## ALT-15. Выходные буферы
 
