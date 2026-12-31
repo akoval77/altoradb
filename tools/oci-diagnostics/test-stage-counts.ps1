@@ -56,3 +56,33 @@ foreach ($position in 67,159) {
     Assert-Rejected "report $position" -Reported $reportRows[($indices+178..179)]
 }
 Write-Host 'PASS synthetic stage counts and lookup sequences'
+
+# A missing entry in both downstream logs must still fail on the first run.
+function Assert-Boundary([string]$Name,[string[]]$Events,[string[]]$Delivered,[string]$Summary) {
+    $result=@()
+    $failed=$false
+    try {
+        Assert-BaselineStages $sourceRows ($Events+$Summary) $Delivered 6>&1 |
+            ForEach-Object { $result+=$_.ToString() }
+    } catch {
+        if (!$_.Exception.Message.StartsWith('INCOMPLETE baseline')) { throw }
+        $failed=$true
+    }
+    if (!$failed -or $result.Count -ne 2 -or $result[1] -cne "First count mismatch: $Name") {
+        throw "Missing counter boundary $Name"
+    }
+}
+foreach ($position in 117,131,167) {
+    $indices=0..($position-2)+$position..177
+    $short=$reportRows[($indices+178..179)]
+    $short[177]='TRACE requests=177 nulls=1 incomplete=0'
+    $entry=$counts.Replace('=178','=177')
+    Assert-Boundary 'target' $short $short $entry
+    Assert-Boundary 'registration' $short $short ($entry.Replace('target=177','target=178'))
+    Assert-Boundary 'completion' $short $short $pending
+    Assert-Boundary 'output' $short $short ($counts.Replace('emitted=178','emitted=177'))
+    Assert-Boundary 'observer' $short $short $counts
+    Assert-Boundary 'report' $reportRows $short $counts
+    Assert-Boundary 'unavailable' $short $short 'STAGES invalid'
+}
+Write-Host 'PASS synthetic loss boundaries for positions 117, 131 and 167'

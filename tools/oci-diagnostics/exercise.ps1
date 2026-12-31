@@ -1,6 +1,9 @@
 # Linux test harness for the host script. Native programs run under Wine.
-param([string]$Release,[switch]$BaselineOnly,[switch]$BaselineStages)
+param([string]$Release,[switch]$BaselineOnly,[switch]$BaselineStages,[switch]$AfterSession)
 $ErrorActionPreference = 'Stop'
+if ($AfterSession -and (!$BaselineStages -or $BaselineOnly)) {
+    throw 'AfterSession requires BaselineStages and cannot be combined with BaselineOnly'
+}
 . "$PSScriptRoot/test-baseline.ps1"
 $baselineRequests=Get-BaselineRequests "$PSScriptRoot/oracle11g.txt"
 Test-BaselineTrace $baselineRequests
@@ -80,7 +83,8 @@ try { & $script -ProbeOnly } catch { $guarded=$_.Exception.Message.Contains('-Is
 if (!$guarded -or (Test-Path -LiteralPath $reports)) {throw 'Expected refusal before startup'}
 $settings=@{IsolatedTest=$true;ProfileId='AltoraP0000000000001';TemplateLibrary=$old}
 $cases='session','baseline','compare','call','unknown','empty','stop'
-if ($BaselineOnly -or $BaselineStages) { $cases=@('baseline') }
+if ($AfterSession) { $cases=@('session','baseline') }
+elseif ($BaselineOnly -or $BaselineStages) { $cases=@('baseline') }
 foreach ($case in $cases) {
     $env:TEST_CASE=$case
     $enc=if ($case -eq 'call') {'Unicode'} else {'UTF8'}
@@ -89,7 +93,7 @@ foreach ($case in $cases) {
     $env:PATH0=$env:PATH
     $env:ALTORA_OCI_TEST_PORT='previous'
     $env:ALTORA_OCI_LOCAL_ATTACH='previous'
-    if ($BaselineStages) {
+    if ($BaselineStages -and $case -eq 'baseline') {
         $stageContext=@{Run=''}
         try { & $script @settings -ProbeOnly }
         catch {
