@@ -276,6 +276,14 @@ def run():
         for command in ([server], ['wine', win]):
             with listening(command) as (port, _):
                 seed_table(port)
+                assert invoke(port, test='sql-table', protocol='7') == [
+                    'PASS T-007 OCI x86 CP1251', 'PASS T-007 OCI x86 UTF-16']
+                assert invoke(port, test='sql-trans', protocol='7') == ['PASS SQL transactions x86']
+                print('PASS v7 OCI x86 ->', command[-1].name, 'tables, DML, DDL, transactions and savepoints')
+            with listening(command) as (port, _):
+                seed_table(port)
+                assert invoke(port, test='sql-metadata', protocol='7') == ['PASS SQL metadata']
+                print('PASS v7 OCI x86 ->', command[-1].name, 'metadata and ROWID')
                 assert invoke(port, test='sql-v7', protocol='7') == ['PASS SQL exact x86']
                 for test, label in (('sql-text', 'text'), ('sql-number', 'NUMBER'), ('sql-blocks', 'blocks')):
                     assert invoke(port, test=test, protocol='7') == [f'PASS SQL {label} x86']
