@@ -91,8 +91,8 @@ pub struct PackageBody {
     interface: PackageSpecification,
     // После зарезервированных слотов привязок идут закрытые переменные,
     // формальные параметры и локальные переменные конкретной процедуры.
-    initial: Vec<Value>,
-    code: Vec<BlockCode>,
+    pub(super) initial: Vec<Value>,
+    pub(super) code: Vec<BlockCode>,
     dependencies: Vec<PackageDependency>,
 }
 

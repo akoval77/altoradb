@@ -14,6 +14,7 @@ pub(super) struct Slot {
     ty: Option<ColumnType>,
     input: bool,
     output: bool,
+    exclusive_out: bool,
 }
 
 pub(super) enum Expr {
@@ -169,6 +170,9 @@ impl<'a> BlockParser<'a> {
             .iter()
             .position(|s| s.name.eq_ignore_ascii_case(name))
         {
+            if self.slots[i].exclusive_out {
+                return Err(Error("BIND_DIRECTION"));
+            }
             return Ok(i);
         }
         let i = self.slots.len();
@@ -189,6 +193,19 @@ impl<'a> BlockParser<'a> {
         };
         let index = self.slot(name)?;
         self.p.advance()?;
+        Ok(index)
+    }
+
+    // При вызове процедуры OUT должен быть единственным вхождением
+    // привязки. В обычном блоке остаётся прежний вывод IN OUT.
+    pub(super) fn call_out(&mut self, ty: ColumnType) -> Result<usize, Error> {
+        let next = self.slots.len();
+        let index = self.bind()?;
+        if index != next {
+            return Err(Error("BIND_DIRECTION"));
+        }
+        self.slots[index].exclusive_out = true;
+        self.write(index, ty)?;
         Ok(index)
     }
 

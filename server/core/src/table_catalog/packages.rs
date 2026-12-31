@@ -14,6 +14,9 @@ use crate::{
 };
 use std::{fmt, sync::Arc};
 
+mod calls;
+pub(crate) use calls::{PackageRef, PackageStates};
+
 const NO_PACKAGE: Error = Error("NO_PACKAGE");
 const STALE_PACKAGE: Error = Error("STALE_PACKAGE");
 
