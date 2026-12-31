@@ -148,6 +148,36 @@ static void blocks(const char *test) {
     assert(altora_disconnect(db)==AR_CLOSED);
 }
 
+static void text_select(const char *test) {
+    static const unsigned char sql[]="select cast(:s as varchar2(16)) as v,:k as n from dual";
+    AltoraConnection *db;
+    AltoraClient *plan=NULL;
+    AltoraMeta meta;
+    assert(altora_connect_v6(&db,altora_port())==AR_OK);
+    assert(altora_prepare_on(&plan,db,sql,sizeof(sql)-1,&meta)==AR_OK);
+    AltoraCell values[]={{.text=(const unsigned char *)"ёж",.bytes=4},{.number=-4294967297LL}};
+    assert(altora_execute_select(plan,values,1)==AR_BIND_COUNT);
+    AltoraReason err=altora_execute_select(plan,values,2);
+    if (!strcmp(test,"success")) {
+        assert(err==AR_OK);
+        // Rejected locally: X must close the previous cursor, no extra E.
+        values[0].bytes=3;
+        assert(altora_execute_select(plan,values,2)==AR_BAD_ENCODING);
+        values[0].bytes=0;
+        assert(altora_execute_select(plan,values,2)==AR_OK);
+        values[0].is_null=1;
+        values[0].bytes=4001;
+        assert(altora_execute_select(plan,values,2)==AR_OK);
+        assert(altora_close(plan)==AR_OK);
+        assert(altora_disconnect(db)==AR_OK);
+    } else {
+        assert(err==AR_PROTOCOL);
+        assert(altora_execute_select(plan,values,2)==AR_CLOSED);
+        altora_close(plan);
+        assert(altora_disconnect(db)==AR_CLOSED);
+    }
+}
+
 static void writes(const char *test) {
     static const unsigned char ddl[]="create table t(id number, s varchar2(8), a number, b number)";
     static const unsigned char sql[]="insert into t values (:i,:s,:a,:b)";
@@ -219,6 +249,7 @@ int main(int argc,char **argv) {
         if (!strncmp(argv[i],"v3-",3)) shared(argv[i]+3);
         else if (!strncmp(argv[i],"dml-",4)) writes(argv[i]+4);
         else if (!strncmp(argv[i],"v6-",3)) blocks(argv[i]+3);
+        else if (!strncmp(argv[i],"text-",5)) text_select(argv[i]+5);
         else check(argv[i]);
     }
     puts("PASS typed TCP client x86");

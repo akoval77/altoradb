@@ -59,8 +59,8 @@ static int row_counts(Test t,U fetched,U total) {
 
 static int catalog(Test t) {
     const struct { const WCHAR *sql; const char *name,*value; } cases[]={
-        {L"select * from v$version","BANNER","AltoraDB Database 0.14.1"},
-        {L"select banner as product from v$version","PRODUCT","AltoraDB Database 0.14.1"},
+        {L"select * from v$version","BANNER","AltoraDB Database 0.15.0"},
+        {L"select banner as product from v$version","PRODUCT","AltoraDB Database 0.15.0"},
         {L"select user from dual","USER","ALTORA"},
         {L"select user login from sys.dual","LOGIN","ALTORA"}
     };
@@ -183,12 +183,97 @@ static int demo(Test t) {
     double k[2]={0};
     EXPECT(!t.q.define(t.stmt,&def,t.err,4,k,8,4,NULL,NULL,NULL,0));
     EXPECT(t.q.fetch2(t.stmt,t.err,2,2,0,0)==100 && !row_counts(t,1,1));
-    EXPECT(!ascii(t,data[0][0],lengths[0][0],"AltoraDB Database 0.14.1"));
+    EXPECT(!ascii(t,data[0][0],lengths[0][0],"AltoraDB Database 0.15.0"));
     EXPECT(!ascii(t,data[1][0],lengths[1][0],"ALTORA") && k[0]==7 && !k[1]);
     WCHAR decoded[40]={0};
     if (t.unit==2) memcpy(decoded,data[2][0],lengths[2][0]);
     else EXPECT(MultiByteToWideChar(1251,MB_ERR_INVALID_CHARS,(char *)data[2][0],lengths[2][0],decoded,39)>0);
     EXPECT(!wcscmp(decoded,L"Ёжик № 7 — Москва"));
+    return 0;
+}
+
+// The same SELECT exercises scalar text and integer inputs on a live session.
+// Eight Cyrillic letters take 8 or 16 client bytes, always 16 bytes on the wire.
+static int bound_select(Api a,P env,Test t,H type) {
+    static const unsigned char cp[]="\xa8\xe6\xe8\xea\xa8\xe6\xe8\xea";
+    static const WCHAR wide[]=L"ЁжикЁжик";
+    const void *sample=t.unit==2 ? (const void *)wide : (const void *)cp;
+    const void *name=t.unit==2 ? (const void *)L":p" : (const void *)":p";
+    const void *key=t.unit==2 ? (const void *)L":k" : (const void *)":k";
+    unsigned char buf[24]={0},out[32];
+    U bytes=8*t.unit;
+    H len=(H)bytes,received;
+    int16_t ind=0,flag;
+    I k=5,sum=0;
+    P p=NULL,n=NULL,str=NULL,num=NULL;
+    EXPECT(!prepare(t,L"select cast(:p as varchar2(16)) as v, :k+2 as n from dual"));
+    memcpy(buf,sample,bytes);
+    if (type==SQLT_CHR) {
+        EXPECT(!t.q.byname(t.stmt,&p,t.err,name,-1,buf,sizeof(buf),type,&ind,&len,NULL,0,NULL,0));
+        EXPECT(!t.q.bypos(t.stmt,&n,t.err,2,&k,4,SQLT_INT,NULL,NULL,NULL,0,NULL,0));
+    } else {
+        EXPECT(!t.q.bypos(t.stmt,&p,t.err,1,buf,sizeof(buf),type,&ind,&len,NULL,0,NULL,0));
+        EXPECT(!t.q.byname(t.stmt,&n,t.err,key,2*t.unit,&k,4,SQLT_INT,NULL,NULL,NULL,0,NULL,0));
+    }
+    EXPECT(!t.q.define(t.stmt,&str,t.err,1,out,sizeof(out),SQLT_CHR,&flag,&received,NULL,0));
+    EXPECT(!t.q.define(t.stmt,&num,t.err,2,&sum,4,SQLT_INT,NULL,NULL,NULL,0));
+
+    Test neighbor=t;
+    EXPECT(!a.alloc(env,&neighbor.stmt,4,0,NULL));
+    EXPECT(!prepare(neighbor,L"select 23 as v from dual"));
+    I value=0;
+    P def=NULL;
+    EXPECT(!t.q.define(neighbor.stmt,&def,t.err,1,&value,4,SQLT_INT,NULL,NULL,NULL,0));
+    EXPECT(!t.q.execute(t.svc,neighbor.stmt,t.err,0,0,NULL,NULL,0));
+    for (int pass=0;pass<7;pass++) {
+        ++k;
+        memset(buf,0,sizeof(buf));
+        memcpy(buf,sample,bytes);
+        ind=0;
+        len=(H)bytes;
+        if (pass==1) { // The ninth character is ASCII: 17 UTF-8 bytes.
+            buf[bytes]='x';
+            len+=t.unit;
+        } else if (pass==2) {
+            len=sizeof(buf)+1;
+            EXPECT(!t.q.execute(t.svc,t.stmt,t.err,0,0,NULL,NULL,16));
+        } else if (pass==3) {
+            buf[0]=t.unit==2 ? 0 : 0x98;
+            if (t.unit==2) buf[1]=0xd8;
+        } else if (pass==4) {
+            ind=-1;
+            len=UINT16_MAX;
+        } else if (pass==5) {
+            len=0;
+            memset(buf,0,t.unit);
+        }
+        I rc=t.q.execute(t.svc,t.stmt,t.err,0,0,NULL,NULL,0);
+        if (pass>=1 && pass<=3) {
+            I code=0;
+            unsigned char msg[256]={0};
+            EXPECT(rc==-1 && !a.get(t.err,1,NULL,&code,msg,sizeof(msg),2));
+            EXPECT(code==(pass==2 ? 5 : 7));
+            if (pass!=2) {
+                const char *reason=pass==1 ? "ALT-00007: Query failed. STRING_LENGTH" :
+                                              "ALT-00007: Query failed. BAD_ENCODING";
+                EXPECT(!ascii(t,msg,strlen(reason)*t.unit,reason));
+            }
+            continue;
+        }
+        EXPECT(!rc);
+        flag=123;
+        received=99;
+        memset(out,0x55,sizeof(out));
+        EXPECT(!t.q.fetch(t.stmt,t.err,1,2,0) && sum==k+2);
+        if (pass==4 || pass==5) {
+            EXPECT(flag==-1 && received==0 && out[0]==0x55);
+        } else {
+            EXPECT(!flag && received==bytes && !memcmp(out,sample,bytes) && out[bytes]==0x55);
+        }
+        EXPECT(t.q.fetch(t.stmt,t.err,1,2,0)==100);
+    }
+    EXPECT(!t.q.fetch(neighbor.stmt,t.err,1,2,0) && value==23);
+    EXPECT(!a.drop(neighbor.stmt,4));
     return 0;
 }
 
@@ -210,6 +295,7 @@ static int run(Api a,SessionApi s,Sql q,U unit) {
     static const unsigned char bad_narrow[]={0x98};
     static const unsigned char bad_wide[]={0x00,0xd8};
     EXPECT(q.prepare(stmt,err,unit==2 ? bad_wide : bad_narrow,unit,1,0)==-1);
+    EXPECT(!bound_select(a,env,t,SQLT_CHR) && !bound_select(a,env,t,SQLT_STR));
     EXPECT(!catalog(t) && !mixed(t) && !demo(t));
     EXPECT(!prepare(t,L"select '' as empty_text from dual"));
     EXPECT(!q.execute(svc,stmt,err,0,0,NULL,NULL,0));

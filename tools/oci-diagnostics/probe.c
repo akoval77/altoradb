@@ -70,7 +70,7 @@ BOOL WINAPI DllMain(HINSTANCE mod,DWORD reason,LPVOID reserved) {
 void __cdecl OCIClientVersion(int32_t *a,int32_t *b,int32_t *c,int32_t *d,int32_t *e) {
     trace_call("CALL_VERSION OCIClientVersion");
     int32_t *out[]={a,b,c,d,e};
-    for(int i=0;i<5;i++) if(out[i]) *out[i]=(i==1 ? 14 : i==2 ? 1 : 0);
+    for(int i=0;i<5;i++) if(out[i]) *out[i]=(i==1 ? 15 : 0);
 }
 
 // Only x86 caller-cleanup stubs. No incoming arguments are inspected.

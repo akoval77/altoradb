@@ -503,7 +503,7 @@ function Observe-Probe($proc) {
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 60) {
         if ((Test-Path -LiteralPath $log) -and ((Read-LiveLog $log) -cmatch '^ATTACH main\r?\n')) {
             if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
-            Note 'PROBE exact 0.14.1 DLL loaded | process marker verified'
+            Note 'PROBE exact 0.15.0 DLL loaded | process marker verified'
             return
         }
         Start-Sleep -Milliseconds 250
@@ -820,10 +820,10 @@ function Invoke-Suite {
 $phase='preflight'
 $success=$false
 try {
-    if ($Sql) {Note 'ALT-6 | 0.14.1 | local SQL check'}
-    elseif ($Lifecycle) {Note 'ALT-11 | 0.14.1 | local synthetic session'}
-    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.14.1 | synthetic refusal only'}
-    else {Note 'ALT-10 control 3 | 0.14.1 | no login'}
+    if ($Sql) {Note 'ALT-6 | 0.15.0 | local SQL check'}
+    elseif ($Lifecycle) {Note 'ALT-11 | 0.15.0 | local synthetic session'}
+    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.15.0 | synthetic refusal only'}
+    else {Note 'ALT-10 control 3 | 0.15.0 | no login'}
     Write-Host ("Report: "+[IO.Path]::GetFileName($report))
     $phase='preflight paths and session'
     $session=(Get-Process -Id $PID).SessionId
@@ -913,7 +913,7 @@ try {
         'IDE_RUNNING'='PL/SQL Developer is still running in this session. Save and close it first.'
         'override'='Check params.ini for startup overrides.'
         'link'='A settings location is a link or reparse point.'
-        'source'='Expected the packaged 0.14.1 DLL beside this launcher.'
+        'source'='Expected the packaged 0.15.0 DLL beside this launcher.'
         'server startup'='The private local server did not return a valid READY port.'
         'server exit'='The private local server stopped unexpectedly.'
         'sql check'='The SQL x86 client did not complete its check.'
