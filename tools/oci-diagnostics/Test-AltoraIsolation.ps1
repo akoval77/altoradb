@@ -230,9 +230,11 @@ function Shortcut($label) {
 function Set-SessionMode($info,[bool]$enabled,[int]$port=0) {
     [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_BLOCK_MAP')
     [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_TEST_PORT')
+    [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_PROTOCOL')
     if ($port) {
         if (!$enabled -or !$Sql -or $port -lt 1 -or $port -gt 65535) {throw 'invalid port'}
         $info.EnvironmentVariables['ALTORA_OCI_TEST_PORT']=[string]$port
+        $info.EnvironmentVariables['ALTORA_OCI_PROTOCOL']='7'
     }
     foreach ($key in 'ALTORA_OCI_LOCAL_ATTACH','ALTORA_OCI_LOCAL_SESSION') {
         if ($enabled) {$info.EnvironmentVariables[$key]='1'}
@@ -465,7 +467,8 @@ function Wait-Session($proc) {
                 $idle=[regex]::Matches((Read-LiveLog $log),"\n").Count
                 $script:idleLine=$idle
                 Note "IDE idle | through log line=$idle"
-                Write-Host 'Run ALT-7-window.sql and compare the four values with README. Note any SYNTAX [stmt=...] number and stage.'
+                Write-Host 'Run ALT-7-exact.sql twice. Check the number, date, time and two NULLs against README.'
+                Write-Host 'Then run ALT-7-window.sql. Note any error code, [stmt=...] number and stage.'
                 Write-Host 'Optional numeric regression: ALT-6-window.sql as described in README.'
                 Write-Host 'When finished, close the test IDE manually. Waiting for exit...'
                 $proc.WaitForExit()
@@ -503,7 +506,7 @@ function Observe-Probe($proc) {
     while (!$proc.HasExited -and $timer.Elapsed.TotalSeconds -lt 60) {
         if ((Test-Path -LiteralPath $log) -and ((Read-LiveLog $log) -cmatch '^ATTACH main\r?\n')) {
             if ((Get-Client $proc) -ine $target) {throw 'unexpected module path'}
-            Note 'PROBE exact 0.15.0 DLL loaded | process marker verified'
+            Note 'PROBE exact 0.16.0 DLL loaded | process marker verified'
             return
         }
         Start-Sleep -Milliseconds 250
@@ -731,6 +734,8 @@ function Invoke-Case($scenario) {
             if ($server.HasExited) {throw 'server exit'}
             Invoke-SqlCheck $port 'sql-text' '@SQL_TEXT_SHA256@' 'SQL text x86'
             if ($server.HasExited) {throw 'server exit'}
+            Invoke-SqlCheck $port 'sql-v7' '@SQL_V7_SHA256@' 'SQL exact x86'
+            if ($server.HasExited) {throw 'server exit'}
         }
         $script:phase="probe $scenario"
         if ($InspectBlocks) {
@@ -820,10 +825,10 @@ function Invoke-Suite {
 $phase='preflight'
 $success=$false
 try {
-    if ($Sql) {Note 'ALT-6 | 0.15.0 | local SQL check'}
-    elseif ($Lifecycle) {Note 'ALT-11 | 0.15.0 | local synthetic session'}
-    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.15.0 | synthetic refusal only'}
-    else {Note 'ALT-10 control 3 | 0.15.0 | no login'}
+    if ($Sql) {Note 'ALT-6 | 0.16.0 | local SQL check'}
+    elseif ($Lifecycle) {Note 'ALT-11 | 0.16.0 | local synthetic session'}
+    elseif ($Suite) {Note 'ALT-10 suite 1 | 0.16.0 | synthetic refusal only'}
+    else {Note 'ALT-10 control 3 | 0.16.0 | no login'}
     Write-Host ("Report: "+[IO.Path]::GetFileName($report))
     $phase='preflight paths and session'
     $session=(Get-Process -Id $PID).SessionId
@@ -913,7 +918,7 @@ try {
         'IDE_RUNNING'='PL/SQL Developer is still running in this session. Save and close it first.'
         'override'='Check params.ini for startup overrides.'
         'link'='A settings location is a link or reparse point.'
-        'source'='Expected the packaged 0.15.0 DLL beside this launcher.'
+        'source'='Expected the packaged 0.16.0 DLL beside this launcher.'
         'server startup'='The private local server did not return a valid READY port.'
         'server exit'='The private local server stopped unexpectedly.'
         'sql check'='The SQL x86 client did not complete its check.'

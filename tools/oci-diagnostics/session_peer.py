@@ -59,12 +59,12 @@ class Peer:
 
 
 @contextmanager
-def connect(listener, wrong_id=False, control=None, generation=1):
+def connect(listener, wrong_id=False, control=None, generation=1, protocol=6):
     with listener.accept()[0] as conn, conn.makefile('rb') as reader:
         conn.settimeout(5)
-        assert reader.read(6) == frame(b'H\x06')
+        assert reader.read(6) == frame(b'H' + bytes([protocol]))
         port = control.getsockname()[1] if control else 1
-        conn.sendall(frame(b'\0\x06' + u32(31) + u64(generation) + pack('<H', port)
+        conn.sendall(frame(bytes([0, protocol]) + u32(63 if protocol == 7 else 31) + u64(generation) + pack('<H', port)
                            + bytes([generation if control else 0]) * 16))
         yield Peer(conn, reader)
         try:
@@ -85,6 +85,29 @@ def diagnostics(listener, child):
     with connect(listener) as peer:
         peer.read(prepare)
         peer.conn.shutdown(socket.SHUT_WR)
+
+
+def metadata7(listener, child):
+    query = b'Pselect cast(1 as number(5,2)) as n from dual'
+    prefix = b'\x01' + u32(1) + b'\x01N' + u32(0)
+
+    def meta(nullable=1, precision=5, scale=2):
+        return prefix + pack('<4BI', 3, nullable, precision, scale, 16)
+
+    def describe():
+        with connect(listener, protocol=7) as temp:
+            temp.rpc(query, A + meta())
+            temp.finish(A)
+
+    describe()
+    with connect(listener, protocol=7) as peer:
+        for i, changed in enumerate((meta(scale=3), meta(nullable=2), meta(precision=6))):
+            if i:
+                describe()
+            plan = u64(100 + i)
+            peer.rpc(query, plan + changed)
+            peer.rpc(b'R' + plan)
+        peer.rpc(b'C')
 
 
 def metadata(listener, child):
@@ -335,14 +358,14 @@ def send_barrier(listener, child):
 
 
 def probe_peer(invoke):
-    for case in (diagnostics, metadata, broken, parallel, send_barrier, blockwire):
+    for case in (diagnostics, metadata, metadata7, broken, parallel, send_barrier, blockwire):
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0))
             listener.listen()
             listener.settimeout(20)
             test, arg = ('sql-diagnostics', 'peer') if case == diagnostics else ('sql-session', case.__name__)
             lines = invoke(str(listener.getsockname()[1]), arg, test=test,
-                           interact=lambda child: case(listener, child))
+                           interact=lambda child: case(listener, child), protocol='7' if case == metadata7 else None)
             assert not select.select([listener], [], [], 0)[0], 'unexpected connection'
             if test == 'sql-session':
                 assert lines == ['PASS SQL shared login x86']

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include "altora_client.h"
 #include "sql-output.h"
+#include "sql-exact.h"
 #include "sql-shape.h"
 #include "sql-charset.h"
 #include "local-blocks.h"
@@ -42,6 +43,7 @@ typedef struct Login {
     AltoraConnection *connection;
     void *volatile break_source; // Published once, stable until the last drop_login.
     uint16_t port;
+    bool v7;
 } Login;
 
 typedef struct Query {
@@ -69,7 +71,9 @@ typedef struct Handle {
     Login *login; // H_SVC only
     Query *query;
     Buffer buffer;
-    uint32_t id,execution,name_bytes,pending,text_width;
+    uint32_t id,execution,name_bytes,pending;
+    AltoraColumn column;
+    bool v7;
     uint16_t port;
     bool wide, local_attach, local_session, attached, test_user, busy;
     uint8_t error_code;
@@ -268,11 +272,19 @@ static int environment(const char *fn,void **out,uint32_t mode,bool custom,
     if (out) *out=NULL;
     if (user) *user=NULL;
     AcquireSRWLockExclusive(&registry);
-    int rc=custom ? ERROR_STATUS : create(NULL,H_ENV,extra,user,out,wide);
+    // Pin the protocol for the entire ENV, including temporary descriptions.
+    WCHAR protocol[2];
+    SetLastError(ERROR_SUCCESS);
+    DWORD length=GetEnvironmentVariableW(L"ALTORA_OCI_PROTOCOL",protocol,ARRAYSIZE(protocol));
+    bool missing=!length && GetLastError()==ERROR_ENVVAR_NOT_FOUND;
+    bool v7=length==1 && protocol[0]==L'7';
+    bool valid=missing || v7 || (length==1 && protocol[0]==L'6');
+    int rc=custom || !valid ? ERROR_STATUS : create(NULL,H_ENV,extra,user,out,wide);
     if (rc==OK) {
         WCHAR flag[2];
         DWORD n=GetEnvironmentVariableW(L"ALTORA_OCI_LOCAL_ATTACH",flag,ARRAYSIZE(flag));
         Handle *env=*out;
+        env->v7=v7;
         env->local_attach=n==1 && flag[0]==L'1';
         n=GetEnvironmentVariableW(L"ALTORA_OCI_LOCAL_SESSION",flag,ARRAYSIZE(flag));
         env->local_session=env->local_attach && n==1 && flag[0]==L'1';
@@ -516,7 +528,8 @@ static int get_attribute(Handle *h,void *value,uint32_t *size,uint32_t attr,Hand
         if (!h->parent) return fail(err,BAD_STATE);
         // UTF-8 byte width bounds the client character capacity. UTF-16
         // buffers need at most twice this many bytes, including surrogates.
-        uint32_t width=h->text_width;
+        const AltoraColumn *d=&h->column;
+        uint32_t width=d->tag==ALTORA_TEXT ? d->wire_bytes : 0;
         switch (attr) {
         case ATTR_NAME: {
             void *name=h+1;
@@ -524,16 +537,17 @@ static int get_attribute(Handle *h,void *value,uint32_t *size,uint32_t attr,Hand
             if (size) *size=h->name_bytes;
             return OK;
         }
-        case ATTR_DATA_SIZE: number=width ? width*(h->wide ? 2 : 1) : 22; bytes=2; break;
-        case ATTR_DATA_TYPE: number=width ? SQLT_CHR : SQLT_NUM; bytes=2; break;
-        case ATTR_PRECISION: number=width ? 0 : 19; bytes=2; break;
+        case ATTR_DATA_SIZE: number=width ? width*(h->wide ? 2 : 1) : d->tag==ALTORA_DATE ? 7 : 22; bytes=2; break;
+        case ATTR_DATA_TYPE: number=width ? SQLT_CHR : d->tag==ALTORA_DATE ? SQLT_DAT : SQLT_NUM; bytes=2; break;
+        case ATTR_PRECISION: number=d->precision; bytes=2; break;
         case ATTR_CHAR_SIZE: number=width; bytes=2; break;
         case ATTR_CHARSET_ID:
             number=width ? (h->wide ? UTF16_CHARSET : PROFILE_CHARSET) : 0;
             bytes=2;
             break;
-        case ATTR_CHARSET_FORM: case ATTR_IS_NULL: number=width!=0; bytes=1; break;
-        case ATTR_SCALE: number=0; bytes=1; break;
+        case ATTR_IS_NULL: number=d->nullability ? d->nullability==2 : width!=0; bytes=1; break;
+        case ATTR_CHARSET_FORM: number=width!=0; bytes=1; break;
+        case ATTR_SCALE: number=d->scale; bytes=1; break;
         default: return fail(err,UNSUPPORTED);
         }
     } else return fail(err,UNSUPPORTED);
@@ -595,6 +609,7 @@ static int start_login(Handle *svc,Handle *usr,Handle *err) {
         InitializeSRWLock(&login->channel);
         login->refs=1;
         login->port=svc->env->port;
+        login->v7=svc->env->v7;
         svc->login=login;
         invalidate_queries(svc->env,NULL);
     }
@@ -849,7 +864,8 @@ static uint16_t statement_type(const Query *q,const SqlShape *shape) {
 // that later operations fail closed until a new OCISessionBegin.
 static AltoraReason ensure_connection(Login *login) {
     if (!login->connection) {
-        AltoraReason reason=altora_connect_v6(&login->connection,login->port);
+        AltoraReason reason=(login->v7 ? altora_connect_v7 : altora_connect_v6)(
+            &login->connection,login->port);
         if (reason) return reason;
         InterlockedExchangePointer(&login->break_source,login->connection);
     }
@@ -873,9 +889,9 @@ static AltoraReason direct_sql(Login *login,SqlDirect command,const unsigned cha
 
 // No service was supplied and several are active. This temporary session
 // can only describe the statement, never execute it.
-static AltoraReason temporary_description(Query *q,uint16_t port,const unsigned char *sql,uint32_t bytes) {
+static AltoraReason temporary_description(Query *q,const Handle *env,const unsigned char *sql,uint32_t bytes) {
     AltoraConnection *connection;
-    AltoraReason reason=altora_connect_v6(&connection,port);
+    AltoraReason reason=(env->v7 ? altora_connect_v7 : altora_connect_v6)(&connection,env->port);
     if (reason) return reason;
     AltoraClient *client;
     reason=altora_prepare_on(&client,connection,sql,bytes,&q->meta);
@@ -938,7 +954,7 @@ static int prepare_query(Handle *stmt,Handle *err,const unsigned char *sql,
             AcquireSRWLockExclusive(&login->channel);
             reason=prepare_plan(login,&q->client,&q->meta,(unsigned char *)text,length);
             ReleaseSRWLockExclusive(&login->channel);
-        } else reason=temporary_description(q,env->port,(unsigned char *)text,length);
+        } else reason=temporary_description(q,env,(unsigned char *)text,length);
         rc=end_io(stmt,err,reason);
         // Snapshot the ID under the registry lock. The statement may be
         // reused or freed before the caller retrieves this diagnostic.
@@ -1027,7 +1043,7 @@ int __cdecl OCIParamGet(const void *statement,uint32_t type,void *error,void **o
                 Handle *param=*out;
                 param->parent=stmt;
                 param->name_bytes=bytes-unit;
-                param->text_width=q->meta.column_bytes[pos-1];
+                param->column=q->meta.result[pos-1];
                 copy_message(buffer,bytes,stmt->wide,name);
             } else fail(err,OUT_OF_MEMORY);
         }
@@ -1104,9 +1120,16 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
     if (!buffer.data) return AR_DATA;
     if (mode) return AR_MODE;
     if (!bind) {
-        if (!define_type(dtype)) return AR_TYPE;
-        if (q->meta.column_bytes[pos-1] && dtype!=SQLT_CHR && dtype!=SQLT_STR) return AR_TYPE;
-        if (!define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
+        unsigned tag=q->meta.result[pos-1].tag;
+        if (tag==ALTORA_DATE) {
+            if (dtype!=SQLT_DAT) return AR_TYPE;
+            if (bytes!=7) return AR_SIZE;
+        } else {
+            if (!define_type(dtype)) return AR_TYPE;
+            if (tag==ALTORA_TEXT && dtype!=SQLT_CHR && dtype!=SQLT_STR) return AR_TYPE;
+            if (tag==ALTORA_DECIMAL && dtype!=SQLT_NUM && dtype!=SQLT_VNU) return AR_TYPE;
+            if (!define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
+        }
     } else {
         if (q->meta.direction[pos-1]!=ALTORA_IN && !buffer.indicator) return AR_DATA;
         // SELECT and DML describe names only. Their types come from the OCI bind.
@@ -1216,8 +1239,12 @@ int __cdecl OCIDefineByPos(void *stmt,void **out,void *err,uint32_t pos,
 
 static bool same_description(const AltoraMeta *a,const AltoraMeta *b) {
     if (a->kind!=b->kind || a->ncols!=b->ncols || a->nparams!=b->nparams) return false;
-    for (uint32_t i=0;i<a->ncols;i++)
-        if (a->column_bytes[i]!=b->column_bytes[i] || strcmp(a->columns[i],b->columns[i])) return false;
+    for (uint32_t i=0;i<a->ncols;i++) {
+        const AltoraColumn *x=&a->result[i],*y=&b->result[i];
+        if (x->tag!=y->tag || x->nullability!=y->nullability || x->precision!=y->precision ||
+            x->scale!=y->scale || x->wire_bytes!=y->wire_bytes ||
+            strcmp(a->columns[i],b->columns[i])) return false;
+    }
     for (uint32_t i=0;i<a->nparams;i++)
         if (a->direction[i]!=b->direction[i] || a->param_bytes[i]!=b->param_bytes[i] ||
             strcmp(a->params[i],b->params[i])) return false;
@@ -1368,7 +1395,7 @@ static int deliver(Query *q,Handle *err,const AltoraCell *rows,uint32_t count,ui
     // Each text cell is validated by the client and bounded by the frame.
     // Reserve up to two bytes per UTF-8 byte for UTF-16 output.
     size_t capacity=0;
-    for (uint32_t i=0;i<count*cols;i++) capacity+=2*rows[i].bytes;
+    for (uint32_t i=0;i<count*cols;i++) capacity+=rows[i].exact ? 22 : 2*rows[i].bytes;
     size_t size=sizeof(Converted)*count*cols+capacity;
     Converted *out=count ? HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,size) : NULL;
     if (count && !out) return fail(err,OUT_OF_MEMORY);
@@ -1383,6 +1410,15 @@ static int deliver(Query *q,Handle *err,const AltoraCell *rows,uint32_t count,ui
                 scratch+=out[i].bytes;
             } else if (rows[i].is_null) {
                 if (!def->buffer.indicator) goto done;
+            } else if (rows[i].exact) {
+                const AltoraColumn *d=&q->meta.result[c];
+                Buffer b=def->buffer;
+                out[i].text=scratch;
+                out[i].bytes=d->tag==ALTORA_DATE
+                    ? exact_date(scratch,b.stride,rows[i].exact)
+                    : exact_number(scratch,b.stride,rows[i].exact,d->precision,d->scale,b.type==SQLT_VNU);
+                if (!out[i].bytes) goto done;
+                scratch+=22;
             } else if (!fits_output(def->buffer,def->wide,rows[i].number)) goto done;
         }
     }
@@ -1392,7 +1428,7 @@ static int deliver(Query *q,Handle *err,const AltoraCell *rows,uint32_t count,ui
         for (uint32_t r=0;r<count;r++) {
             uint32_t i=r*cols+c;
             uint16_t bytes=0;
-            if (!q->meta.column_bytes[c]) {
+            if (q->meta.result[c].tag==ALTORA_INTEGER) {
                 if (!rows[i].is_null) bytes=write_output(b,def->wide,r,rows[i].number);
             } else {
                 unsigned char *dest=(unsigned char *)b.data+r*b.stride;
@@ -1400,7 +1436,7 @@ static int deliver(Query *q,Handle *err,const AltoraCell *rows,uint32_t count,ui
                     bytes=out[i].bytes;
                     memcpy(dest,out[i].text,bytes);
                 }
-                finish_text(b,def->wide,dest,bytes,rows[i].is_null);
+                if (q->meta.column_bytes[c]) finish_text(b,def->wide,dest,bytes,rows[i].is_null);
             }
             if (b.indicator) b.indicator[r]=rows[i].is_null ? -1 : 0;
             if (b.length) b.length[r]=bytes;

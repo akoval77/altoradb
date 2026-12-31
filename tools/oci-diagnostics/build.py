@@ -8,7 +8,7 @@ import shutil
 import subprocess
 
 SRC = Path(__file__).resolve().parent
-OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.15.0-windows-x86'
+OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.16.0-windows-x86'
 CC = 'i686-w64-mingw32-gcc'
 FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Os', '-s', '-Wl,--no-insert-timestamp',
          f'-ffile-prefix-map={SRC.parents[1]}=.']
@@ -76,6 +76,7 @@ def build():
     shutil.copyfile(SRC/'functions.txt',OUT/'functions.txt')
     print(len(api),'direct exports')
     for dest, source in [('sql-check.exe','sql-check.c'),('sql-text.exe','sql-text.c'),
+                         ('sql-v7.exe','sql-v7.c'),
                          ('diag-check.exe','client.c'),('observe.exe','watcher.c'),('lookup-check.exe','lookup-check.c')]:
         subprocess.run([CC,*FLAGS,'-municode',str(SRC/source),'-o',str(OUT/dest)],check=True)
         bundle.append(OUT/dest)
@@ -92,7 +93,7 @@ def build():
     launcher=launcher.replace('# @LOCAL_BLOCK_VIEW@',(SRC/'local-blocks.ps1').read_text(encoding='ascii'))
     for token,file in [('@DLL_SHA256@',lib),('@CHECK_SHA256@',OUT/'diag-check.exe'),
                        ('@SERVER_SHA256@',OUT/'altorad.exe'),('@SQL_SHA256@',OUT/'sql-check.exe'),
-                       ('@SQL_TEXT_SHA256@',OUT/'sql-text.exe')]:
+                       ('@SQL_TEXT_SHA256@',OUT/'sql-text.exe'),('@SQL_V7_SHA256@',OUT/'sql-v7.exe')]:
         if launcher.count(token)!=1:
             raise ValueError('Missing launcher checksum field')
         launcher=launcher.replace(token,hashlib.sha256(file.read_bytes()).hexdigest())

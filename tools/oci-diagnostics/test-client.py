@@ -209,6 +209,56 @@ def write_cases():
                               (request(b'R', 8, plan), ok(8)), (request(b'C', 9), ok(9))]
 
 
+def exact_cases():
+    def column(tag, nullable, precision, scale, size):
+        return struct.pack('<4BI', tag, nullable, precision, scale, size)
+
+    hello = b'\x07' + u32(63) + u64(1) + b'\x01\0' + bytes(16)
+    for bad in (hello[:-1], b'\x06' + hello[1:], b'\x07' + u32(31) + hello[5:],
+                b'\x07' + u32(127) + hello[5:], hello[:5] + u64(0) + hello[13:]):
+        yield 'hello', [(b'H\x07', b'\0' + bad)]
+    start = [(b'H\x07', b'\0' + hello)]
+    plan, cursor = u64(2**32 + 1), u64(2**32 + 2)
+    prepare = request(b'P', 1, b'select 1 as n from dual')
+    decimal = column(3, 1, 5, 3, 16)
+    date = column(4, 2, 0, 0, 7)
+    text = column(2, 0, 0, 0, 8)
+    integer = column(1, 0, 19, 0, 8)
+    names = u32(32) + b''.join(b'\x1e' + b'N'*28 + f'{i:02}'.encode() for i in range(32))
+    maximum = plan + b'\x01' + names*2 + decimal*32
+    assert len(maximum) == 2257
+    yield 'max', start + [(prepare, ok(1, maximum)),
+                          (request(b'R', 2, plan), ok(2)), (request(b'C', 3), ok(3))]
+    prefix = plan + b'\x01' + u32(4) + b'\x01D\x01T\x01S\x01I' + u32(1) + b'\x01P'
+    schema = decimal + date + text + integer
+    for bad in (schema[:-1], schema + b'!', schema[:16],
+                column(3, 1, 0, 0, 16) + schema[8:], column(3, 1, 39, 0, 16) + schema[8:],
+                column(3, 1, 5, 6, 16) + schema[8:], column(3, 1, 5, 3, 15) + schema[8:],
+                decimal + column(4, 3, 0, 0, 7) + schema[16:],
+                decimal + column(4, 1, 0, 0, 8) + schema[16:],
+                decimal + column(4, 1, 1, 0, 7) + schema[16:],
+                schema[:16] + column(2, 0, 0, 0, 4001) + integer,
+                schema[:24] + column(1, 0, 0, 0, 8), schema[:24] + column(5, 0, 19, 0, 8)):
+        yield 'meta', start + [(prepare, ok(1, prefix + bad))]
+    start.append((prepare, ok(1, prefix + schema)))
+    execute = request(b'E', 2, plan + u32(1) + b'\x02' + u32(1) + b'a')
+    for bad in (b'\x01' + plan, b'\x02' + cursor, b'\x01' + u64(0)):
+        yield 'exec', start + [(execute, ok(2, bad))]
+    start.append((execute, ok(2, b'\x01' + cursor)))
+    fetch = request(b'F', 3, cursor + u32(2))
+    d = b'\x03' + b'\xff'*16
+    t = struct.pack('<BH5B', 4, 2024, 2, 29, 23, 59, 59)
+    row = d + t + b'\x02' + u32(1) + b'a\x01' + struct.pack('<q', -7)
+    for bad in (b'\0'*4, d[:16], d + t[:-1], d + t[:-1] + b'\x3c\0\0',
+                d + struct.pack('<BH5B', 4, 1900, 2, 29, 0, 0, 0) + b'\0\0',
+                b'\x03' + (100000).to_bytes(16, 'little') + bytes(3),
+                b'\x03' + (2**127).to_bytes(16, 'little') + bytes(3),
+                b'\x04' + d[1:] + bytes(3), d + bytes(4), row[:-1]):
+        yield 'bad-frame', start + [(fetch, ok(3, u32(2) + row + bad))]
+    yield 'valid', start + [(fetch, ok(3, u32(2) + row + d + bytes(3))),
+                            (request(b'R', 4, plan), ok(4)), (request(b'C', 5), ok(5))]
+
+
 def serve_shared(listener, name, steps):
     with listener.accept()[0] as conn, conn.makefile('rb') as reader:
         conn.settimeout(5)
@@ -246,6 +296,19 @@ def run():
                 for _, meta, rows in cases():
                     serve(listener, meta, rows)
                 for name, steps in chain(shared_cases(), block_cases(), text_cases(), write_cases()):
+                    serve_shared(listener, name, steps)
+                assert child.wait(10) == 0
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+        exe = Path(tmp) / 'client-v7.exe'
+        subprocess.run([CC, *FLAGS, SRC/'client-v7.c', SRC/'altora_client.c',
+                        '-lws2_32', '-o', exe], check=True)
+        names = [name for name, _ in exact_cases()]
+        with subprocess.Popen(['wine', exe, *names], env=env, cwd=tmp) as child:
+            try:
+                for name, steps in exact_cases():
                     serve_shared(listener, name, steps)
                 assert child.wait(10) == 0
             finally:
