@@ -31,7 +31,7 @@ final class V10PeerTest {
         if (!ok) throw new AssertionError("Нарушение контракта JDBC v10");
     }
 
-    private static void invalid(Action action) throws SQLException {
+    static void invalid(Action action) throws SQLException {
         try {
             action.run();
             throw new AssertionError("Принято недопустимое число");
@@ -51,7 +51,7 @@ final class V10PeerTest {
         send(socket, p);
     }
 
-    private static void number(ByteBuffer e, BigDecimal expected) {
+    static void number(ByteBuffer e, BigDecimal expected) {
         check(e.get() == 5);
         byte[] coefficient = new byte[16];
         for (int i = 15; i >= 0; i--) coefficient[i] = e.get();

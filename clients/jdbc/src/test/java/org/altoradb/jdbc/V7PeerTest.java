@@ -35,8 +35,13 @@ final class V7PeerTest {
     }
 
     static Connection connect(int port, int version) throws SQLException {
+        return connect(port, version, null);
+    }
+
+    static Connection connect(int port, int version, Integer extensions) throws SQLException {
         var options = new Properties();
         options.setProperty("protocolVersion", Integer.toString(version));
+        if (extensions != null) options.setProperty("protocolExtensions", extensions.toString());
         return DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" + port, options);
     }
 
@@ -62,21 +67,38 @@ final class V7PeerTest {
                 for (Object value : List.of("", "5", "12", "011", "11 ", 11, "010", "10 ", 10, "09", "9 ", 9, "07", "7 ", 7, "08", "8 ", 8, "7")) {
                     options.put("protocolVersion", value);
                     if (value.equals("7")) options.setProperty("unknown", "x");
-                    for (var invalid : List.of(options, new Properties(options))) {
-                        try {
-                            driver.connect(url, invalid);
-                            throw new AssertionError("Приняты неверные настройки JDBC");
-                        } catch (SQLFeatureNotSupportedException expected) {
-                            try (var unexpected = listener.accept()) {
-                                check(unexpected == null);
-                            }
-                        }
-                    }
+                    invalidProperties(driver, url, listener, options);
+                }
+                options.clear();
+                options.setProperty("protocolExtensions", "0");
+                invalidProperties(driver, url, listener, options);
+                for (int version = 6; version <= 10; version++) {
+                    options.setProperty("protocolVersion", Integer.toString(version));
+                    invalidProperties(driver, url, listener, options);
+                }
+                options.setProperty("protocolVersion", "11");
+                for (Object value : List.of("", "1", "0512", "512 ", " 1024", "+1024", "0x400", "-1", "2048", 512)) {
+                    options.put("protocolExtensions", value);
+                    invalidProperties(driver, url, listener, options);
                 }
                 return null;
             });
             new Thread(attempts).start();
             attempts.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void invalidProperties(AltoraDriver driver, String url, ServerSocketChannel listener,
+                                          Properties options) throws Exception {
+        for (var invalid : List.of(options, new Properties(options))) {
+            try {
+                driver.connect(url, invalid);
+                throw new AssertionError("Приняты неверные настройки JDBC");
+            } catch (SQLFeatureNotSupportedException expected) {
+                try (var unexpected = listener.accept()) {
+                    check(unexpected == null);
+                }
+            }
         }
     }
 
@@ -98,11 +120,15 @@ final class V7PeerTest {
     }
 
     static void reject(int version, ByteBuffer bad) throws Exception {
-        test(version, socket -> {
+        reject(version, null, bad);
+    }
+
+    static void reject(int version, Integer extensions, ByteBuffer bad) throws Exception {
+        test(version, extensions, socket -> {
             send(socket, bad);
             check(socket.getInputStream().read() == -1);
         }, port -> {
-            try (var connection = connect(port, version)) {
+            try (var connection = connect(port, version, extensions)) {
                 throw new AssertionError("Принят неверный ответ H, closed=" + connection.isClosed());
             } catch (SQLNonTransientConnectionException e) {
                 check(bad.get(0) == 0 && "08001".equals(e.getSQLState()));

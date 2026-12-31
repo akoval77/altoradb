@@ -37,6 +37,10 @@ public final class PeerTest {
     }
 
     static void test(int version, Step<Socket> peer, Step<Integer> client) throws Exception {
+        test(version, null, peer, client);
+    }
+
+    static void test(int version, Integer extensions, Step<Socket> peer, Step<Integer> client) throws Exception {
         try (var channel = ServerSocketChannel.open()) {
             var listener = channel.socket();
             listener.bind(new InetSocketAddress("127.0.0.1", 0), 1);
@@ -47,7 +51,7 @@ public final class PeerTest {
                     socket.setTcpNoDelay(true);
                     ByteBuffer data = read(socket, 'H', 0);
                     check(data.get() == version);
-                    if (version == 11) check(data.getInt() == 0x200);
+                    if (version == 11) check(data.getInt() == (extensions == null ? 0x200 : extensions));
                     check(!data.hasRemaining());
                     peer.run(socket);
                 }

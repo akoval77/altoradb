@@ -21,6 +21,7 @@ import static org.altoradb.jdbc.Wire.require;
 /** Одна локальная сессия v6–v11. Только cancel обходит очередь основного канала. */
 public final class V6Session implements AutoCloseable {
     private static final int DATE_FILTER = 0x200;
+    private static final int NUMBER_FILTER = 0x400;
 
     public enum Kind { SELECT, INSERT, UPDATE, DELETE, OUTPUT }
     public record Column(String name, int width) {}
@@ -74,7 +75,7 @@ public final class V6Session implements AutoCloseable {
         boolean acceptsDate() {
             return switch (kind) {
                 case INSERT, UPDATE -> version >= 9;
-                case SELECT, DELETE -> version >= 11;
+                case SELECT, DELETE -> (extensions & DATE_FILTER) != 0;
                 case OUTPUT -> false;
             };
         }
@@ -117,6 +118,7 @@ public final class V6Session implements AutoCloseable {
     private final Socket socket = new Socket(Proxy.NO_PROXY);
     private final int timeoutMillis;
     private final int version;
+    private final int extensions;
     private final byte[] secret = new byte[16];
     private final long sessionId;
     private final int controlPort;
@@ -128,14 +130,25 @@ public final class V6Session implements AutoCloseable {
         this(port, timeoutMillis, 6);
     }
 
+    static int defaultExtensions(int version) {
+        return version == 11 ? DATE_FILTER : 0;
+    }
+
     V6Session(int port, int timeoutMillis, int version) throws SQLException {
+        this(port, timeoutMillis, version, defaultExtensions(version));
+    }
+
+    V6Session(int port, int timeoutMillis, int version, int extensions) throws SQLException {
+        int allowed = version == 11 ? DATE_FILTER | NUMBER_FILTER : 0;
+        if ((extensions & ~allowed) != 0) throw new SQLDataException("Недопустимые расширения протокола");
+        this.extensions = extensions;
         int mask = switch (version) {
             case 6 -> 31;
             case 7 -> 63;
             case 8 -> 127;
             case 9 -> 255;
             case 10 -> 511;
-            case 11 -> 511 | DATE_FILTER;
+            case 11 -> 511 | extensions;
             default -> throw new SQLDataException("Недопустимая версия протокола");
         };
         this.version = version;
@@ -146,7 +159,7 @@ public final class V6Session implements AutoCloseable {
         try {
             connect(socket, port);
             var request = Wire.buffer(version == 11 ? 6 : 2).put((byte) 'H').put((byte) version);
-            if (version == 11) request.putInt(DATE_FILTER);
+            if (version == 11) request.putInt(extensions);
             Wire.send(socket, request);
             ByteBuffer hello = Wire.receive(socket, 0);
             try {
@@ -186,7 +199,7 @@ public final class V6Session implements AutoCloseable {
         return plan;
     }
 
-    /** Привязки передаются в порядке Plan.parameters() как Long, String, null, LocalDateTime (запись с v9, фильтр с v11) или BigDecimal (с v10). */
+    /** Привязки передаются в порядке Plan.parameters() как Long, String, null, LocalDateTime (запись с v9, фильтр с 0x200) или BigDecimal (с v10). */
     public synchronized Result execute(Plan plan, List<?> args) throws SQLException {
         plan.checkOwner(this);
         var body = Wire.execute(plan.id, args, plan.parameters.size(), plan.acceptsDate(), plan.acceptsDecimal());
