@@ -21,7 +21,7 @@ import java.util.regex.Pattern;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-/** Кадры v6–v8. Все длины проверяются до выделения памяти и чтения данных. */
+/** Кадры v6–v9. Все длины проверяются до выделения памяти и чтения данных. */
 final class Wire {
     static final int MAX_FRAME = 1 << 20;
     private static final int MAX_TEXT = 4000;
@@ -62,7 +62,13 @@ final class Wire {
         }
     }
 
-    static ByteBuffer execute(long plan, List<?> args, int expected) throws SQLDataException {
+    static void checkDate(LocalDateTime date) throws SQLDataException {
+        if (date.getYear() < 1 || date.getYear() > 9999 || date.getNano() != 0) {
+            throw new SQLDataException("DATE требует год от 1 до 9999 и целые секунды", "22007");
+        }
+    }
+
+    static ByteBuffer execute(long plan, List<?> args, int expected, boolean allowDate) throws SQLDataException {
         if (args.size() != expected || expected > 32) {
             throw new SQLDataException("Неверное число привязок");
         }
@@ -77,6 +83,11 @@ final class Wire {
             } else if (value instanceof String text) {
                 ByteBuffer bytes = encode(text, MAX_TEXT);
                 body.put((byte) 2).putInt(bytes.remaining()).put(bytes);
+            } else if (allowDate && value instanceof LocalDateTime date) {
+                checkDate(date);
+                body.put((byte) 4).putShort((short) date.getYear())
+                        .put((byte) date.getMonthValue()).put((byte) date.getDayOfMonth())
+                        .put((byte) date.getHour()).put((byte) date.getMinute()).put((byte) date.getSecond());
             } else {
                 throw new SQLDataException("Неподдерживаемый тип привязки");
             }
