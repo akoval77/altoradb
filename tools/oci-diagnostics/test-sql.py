@@ -183,6 +183,13 @@ def run():
                 'private_fixture', 'select ', 'delta', '127.0.0.1', 'altora_p0', '8359291',
                 ':user', 'sys_context', 'dbms_output', 'get_line', 'block_sentinel',
             ])
+            if test == 'sql-text':
+                # Two ENV profiles and two mixed SELECTs per profile. Only
+                # the call outcome belongs here, never the bind name or data.
+                for kind in ('Name', 'Pos'):
+                    assert len(re.findall(
+                        rf'^CALL OCIBindBy{kind} session=\d+ stmt=\d+ exec=0 rows=0 rc=0$',
+                        trace, re.M)) == 4
             if test == 'sql-blocks':
                 binds = [line for line in trace.splitlines() if line.startswith('CALL OCIBindBy')
                          and ' fields=' in line]
@@ -290,7 +297,7 @@ def run():
                         assert invoke(port, fixture, str(count), delta, test='sql-define') == ['PASS SQL define x86']
                 print('PASS SQL define x86 ->', command[-1].name, 'shared handle variable, 5/201 rows, repeat, ownership')
                 assert invoke(port, test='sql-text') == ['PASS SQL text x86']
-                print('PASS SQL text x86 ->', command[-1].name, 'CP1251, UTF-16, NULL, USER and V$VERSION')
+                print('PASS SQL text x86 ->', command[-1].name, 'CP1251, UTF-16, mixed binds, NULL, USER and V$VERSION')
                 assert invoke(port, test='sql-number') == ['PASS SQL NUMBER x86']
                 print('PASS SQL NUMBER x86 ->', command[-1].name, 'formats, int64 limits, overflow, UTF-16')
                 for variant in (False, True):

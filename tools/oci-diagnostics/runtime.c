@@ -1100,8 +1100,8 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
         if (!define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
     } else {
         if (q->meta.direction[pos-1]!=ALTORA_IN && !buffer.indicator) return AR_DATA;
-        // DML describes names only. Its scalar type comes from the OCI bind.
-        if (q->meta.param_bytes[pos-1] || (is_dml(q->meta.kind) && dtype!=SQLT_INT)) {
+        // SELECT and DML describe names only. Their types come from the OCI bind.
+        if (q->meta.param_bytes[pos-1] || (q->meta.kind!=ALTORA_BLOCK && dtype!=SQLT_INT)) {
             if (dtype!=SQLT_CHR && dtype!=SQLT_STR) return AR_TYPE;
             if (dtype==SQLT_CHR && !buffer.length) return AR_DATA;
             if (bytes<=0 || bytes>UINT16_MAX || (stmt->wide && bytes%2)) return AR_SIZE;
@@ -1215,18 +1215,6 @@ static bool same_description(const AltoraMeta *a,const AltoraMeta *b) {
     return true;
 }
 
-static bool select_inputs(const Query *q,int64_t *values,uint32_t count) {
-    for (uint32_t i=0;i<count;i++) {
-        if (!q->binds[i]) return false;
-        Buffer b=q->binds[i]->buffer;
-        if ((b.indicator && *b.indicator) || (b.length && *b.length!=4)) return false;
-        int32_t value;
-        memcpy(&value,b.data,sizeof(value));
-        values[i]=value;
-    }
-    return true;
-}
-
 static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t iters,uint32_t mode,bool unsupported) {
     Query *q=stmt->query;
     if (!q || stmt->busy || !has_session(svc) || (stmt->owner && stmt->owner!=svc))
@@ -1242,11 +1230,11 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t iters,uin
 
     // Bad arguments must not claim an ambiguous statement. Describe never
     // reads a bind, even if the application has already registered it.
-    int64_t values[32];
     Block *block=NULL;
     uint32_t count=mode==OCI_DESCRIBE_ONLY ? 0 : q->meta.nparams;
     Login *login=svc->login;
-    if (is_block || dml) {
+    bool stage=is_block || dml || (select && count);
+    if (stage) {
         begin_io(stmt,err);
         AltoraReason reason=stage_inputs(q,stmt->wide,&block);
         if (reason) {
@@ -1258,15 +1246,12 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t iters,uin
         }
         // Keep busy and pending set until both the RPC and conversion finish.
         AcquireSRWLockExclusive(&registry);
-    } else if (select && !select_inputs(q,values,count)) {
-        SecureZeroMemory(values,sizeof(values));
-        return fail(err,BAD_BIND);
     }
     if (!q->login) {
         stmt->owner=svc;
         attach_query(q,login);
     }
-    if (is_block || dml) unlock();
+    if (stage) unlock();
     else begin_io(stmt,err);
     AcquireSRWLockExclusive(&login->channel);
     AltoraReason reason=AR_OK;
@@ -1281,7 +1266,7 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t iters,uin
     if (q->direct) {
         reason=direct_sql(login,q->direct,q->pending_sql,q->sql_bytes);
     } else if (!reason && dml) {
-        reason=altora_execute_dml(q->client,block->dml,count,&affected);
+        reason=altora_execute_dml(q->client,block->inputs,count,&affected);
     } else if (!reason && is_block) {
         reason=altora_execute_block(q->client,block->slots,count);
         if (!reason) {
@@ -1291,11 +1276,11 @@ static int execute_query(Handle *svc,Handle *stmt,Handle *err,uint32_t iters,uin
             if (reason) altora_abort(login->connection);
         }
     } else if (!reason) {
-        reason=mode==OCI_DESCRIBE_ONLY ? altora_close_cursor(q->client)
-                                       : altora_execute(q->client,values,count);
+        if (mode==OCI_DESCRIBE_ONLY) reason=altora_close_cursor(q->client);
+        else if (count) reason=altora_execute_select(q->client,block->inputs,count);
+        else reason=altora_execute(q->client,NULL,0);
     }
     ReleaseSRWLockExclusive(&login->channel);
-    SecureZeroMemory(values,sizeof(values));
     int rc=end_io(stmt,err,reason);
     if (invalid_plan) reset_query(stmt);
     // A successful E may already have changed data. Never replay it.

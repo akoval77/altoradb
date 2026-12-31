@@ -82,6 +82,9 @@ AltoraReason altora_disconnect(AltoraConnection *connection);
 AltoraReason altora_prepare_typed(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_prepare(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_execute(AltoraClient *client,const int64_t *values,uint32_t count);
+// v6 SELECT. Cells follow metadata order, with the same text rules as DML.
+// Only the target cursor is retired on a count or cell validation error.
+AltoraReason altora_execute_select(AltoraClient *client,const AltoraCell *values,uint32_t count);
 // v6 INSERT/UPDATE/DELETE. Inputs in metadata order, empty text maps to NULL.
 // Text is UTF-8 without NUL, at most 4000 bytes. Only success updates affected.
 AltoraReason altora_execute_dml(AltoraClient *client,const AltoraCell *values,uint32_t count,

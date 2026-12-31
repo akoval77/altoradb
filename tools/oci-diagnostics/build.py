@@ -8,7 +8,7 @@ import shutil
 import subprocess
 
 SRC = Path(__file__).resolve().parent
-OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.14.1-windows-x86'
+OUT = SRC.parents[1] / 'dist' / 'altoradb-oci-p1-0.15.0-windows-x86'
 CC = 'i686-w64-mingw32-gcc'
 FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Os', '-s', '-Wl,--no-insert-timestamp',
          f'-ffile-prefix-map={SRC.parents[1]}=.']

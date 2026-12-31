@@ -530,27 +530,19 @@ AltoraReason altora_prepare(AltoraClient **out,uint16_t port,const unsigned char
     return AR_OK;
 }
 
-AltoraReason altora_execute(AltoraClient *c,const int64_t *values,uint32_t count) {
-    if (!c || count>32 || (count && !values)) return AR_INPUT;
+// A rejected re-execution must not expose rows from the previous cursor.
+static AltoraReason reject_select(AltoraClient *c,AltoraReason reason) {
+    AltoraReason err=altora_close_cursor(c);
+    return err ? poison(c->connection,err) : reason;
+}
+
+static AltoraReason execute_cursor(AltoraClient *c,const unsigned char *buf,uint32_t size) {
     AltoraConnection *connection=c->connection;
-    if (!connection || connection->socket==INVALID_SOCKET) return AR_CLOSED;
-    if (c->meta.kind!=ALTORA_SELECT) return AR_UNSUPPORTED;
     int typed=connection->version==V6;
-    if (typed && count!=c->meta.nparams) {
-        // A rejected re-execution must not expose rows from the previous cursor.
-        AltoraReason err=altora_close_cursor(c);
-        return err ? poison(connection,err) : AR_BIND_COUNT;
-    }
-    unsigned char buf[4+32*9],reply[9];
-    memcpy(buf,&count,4);
-    unsigned char *p=buf+4;
-    for (uint32_t i=0;i<count;i++) {
-        if (typed) *p++=CELL_NUMBER;
-        memcpy(p,&values[i],8); p+=8;
-    }
+    unsigned char reply[9];
     uint32_t n,expected=typed ? 9 : connection->version==V3 ? 8 : 0;
     uint64_t cursor;
-    AltoraReason err=rpc(connection,'E',c->plan,buf,(uint32_t)(p-buf),reply,expected,&n);
+    AltoraReason err=rpc(connection,'E',c->plan,buf,size,reply,expected,&n);
     if (err || !expected) {
         c->cursor=0;
         return err;
@@ -560,6 +552,25 @@ AltoraReason altora_execute(AltoraClient *c,const int64_t *values,uint32_t count
     if (!valid_id(connection,cursor,1)) return poison(connection,AR_PROTOCOL);
     c->cursor=cursor;
     return AR_OK;
+}
+
+AltoraReason altora_execute(AltoraClient *c,const int64_t *values,uint32_t count) {
+    if (!c || count>32 || (count && !values)) return AR_INPUT;
+    AltoraConnection *connection=c->connection;
+    if (!connection || connection->socket==INVALID_SOCKET) return AR_CLOSED;
+    if (c->meta.kind!=ALTORA_SELECT) return AR_UNSUPPORTED;
+    int typed=connection->version==V6;
+    if (typed && count!=c->meta.nparams) return reject_select(c,AR_BIND_COUNT);
+    unsigned char buf[4+32*9];
+    memcpy(buf,&count,4);
+    unsigned char *p=buf+4;
+    for (uint32_t i=0;i<count;i++) {
+        if (typed) *p++=CELL_NUMBER;
+        memcpy(p,&values[i],8); p+=8;
+    }
+    AltoraReason err=execute_cursor(c,buf,(uint32_t)(p-buf));
+    SecureZeroMemory(buf,sizeof(buf));
+    return err;
 }
 
 static int valid_text(const unsigned char *p,uint32_t n) {
@@ -598,14 +609,8 @@ static unsigned char *write_cell(unsigned char *p,const AltoraCell *v) {
     return p;
 }
 
-AltoraReason altora_execute_dml(AltoraClient *c,const AltoraCell *values,uint32_t count,
-                                uint64_t *affected) {
-    if (!c || !affected || count>32 || (count && !values)) return AR_INPUT;
-    AltoraConnection *connection=c->connection;
-    if (!connection || connection->socket==INVALID_SOCKET) return AR_CLOSED;
-    if (c->meta.kind<ALTORA_INSERT || c->meta.kind>ALTORA_DELETE) return AR_UNSUPPORTED;
-    if (count!=c->meta.nparams) return AR_BIND_COUNT;
-
+static AltoraReason encode_inputs(const AltoraCell *values,uint32_t count,
+                                  unsigned char **data,uint32_t *bytes) {
     // P supplies names only. Validate the wire representation before sending E.
     // At most 32 cells of 4005 bytes each fit comfortably in one frame.
     uint32_t size=4;
@@ -622,19 +627,55 @@ AltoraReason altora_execute_dml(AltoraClient *c,const AltoraCell *values,uint32_
             size+=4+v->bytes;
         }
     }
-    unsigned char *buf=malloc(size),reply[9];
+    unsigned char *buf=malloc(size);
     if (!buf) return AR_MEMORY;
     memcpy(buf,&count,4);
     unsigned char *p=buf+4;
     for (uint32_t i=0;i<count;i++) p=write_cell(p,&values[i]);
-    uint32_t n;
-    AltoraReason err=rpc(connection,'E',c->plan,buf,size,reply,sizeof(reply),&n);
+    *data=buf;
+    *bytes=size;
+    return AR_OK;
+}
+
+// SELECT and DML use the same v6 inputs but different reply kinds.
+static AltoraReason execute_inputs(AltoraClient *c,const AltoraCell *values,uint32_t count,
+                                   uint64_t *affected) {
+    if (!c || count>32 || (count && !values)) return AR_INPUT;
+    AltoraConnection *connection=c->connection;
+    if (!connection || connection->socket==INVALID_SOCKET) return AR_CLOSED;
+    if (connection->version!=V6) return AR_UNSUPPORTED;
+    if (affected) {
+        if (c->meta.kind<ALTORA_INSERT || c->meta.kind>ALTORA_DELETE) return AR_UNSUPPORTED;
+    } else if (c->meta.kind!=ALTORA_SELECT) return AR_UNSUPPORTED;
+
+    unsigned char *buf;
+    uint32_t size;
+    AltoraReason err=count!=c->meta.nparams ? AR_BIND_COUNT : encode_inputs(values,count,&buf,&size);
+    if (err) return affected ? err : reject_select(c,err);
+    if (!affected) {
+        err=execute_cursor(c,buf,size);
+    } else {
+        unsigned char reply[9];
+        uint32_t n;
+        err=rpc(connection,'E',c->plan,buf,size,reply,sizeof(reply),&n);
+        if (!err) {
+            if (n!=sizeof(reply) || reply[0]!=RESULT_COUNT) err=poison(connection,AR_PROTOCOL);
+            else memcpy(affected,reply+1,8);
+        }
+    }
     SecureZeroMemory(buf,size);
     free(buf);
-    if (err) return err;
-    if (n!=sizeof(reply) || reply[0]!=RESULT_COUNT) return poison(connection,AR_PROTOCOL);
-    memcpy(affected,reply+1,8);
-    return AR_OK;
+    return err;
+}
+
+AltoraReason altora_execute_select(AltoraClient *c,const AltoraCell *values,uint32_t count) {
+    return execute_inputs(c,values,count,NULL);
+}
+
+AltoraReason altora_execute_dml(AltoraClient *c,const AltoraCell *values,uint32_t count,
+                                uint64_t *affected) {
+    if (!affected) return AR_INPUT;
+    return execute_inputs(c,values,count,affected);
 }
 
 static int read_cell(const unsigned char **src,const unsigned char *end,uint32_t width,

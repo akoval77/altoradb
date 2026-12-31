@@ -1,14 +1,14 @@
 #ifndef ALTORA_SQL_BLOCK_H
 #define ALTORA_SQL_BLOCK_H
 
-// Staged block or DML binds exist for just one Execute. Pin the Query (including all bind
+// Staged scalar binds exist for just one Execute. Pin the Query (including all bind
 // descriptors) while working outside the registry. Never keep application
 // values or converted output in the Query across calls.
 enum { LINE_UTF8=32767 };
 typedef struct {
     union {
         AltoraBind slots[32];
-        AltoraCell dml[32];
+        AltoraCell inputs[32];
     };
     Converted output[32];
     size_t size;
@@ -111,8 +111,8 @@ static AltoraReason stage_inputs(const Query *q,bool wide,Block **out) {
     BindRange ranges[4*32];
     unsigned count=0;
     bool text=false,reverse=false;
-    bool dml=m->kind!=ALTORA_BLOCK;
-    unsigned max_bytes=dml ? TEXT_MAX_UTF8 : LINE_UTF8;
+    bool input_only=m->kind!=ALTORA_BLOCK;
+    unsigned max_bytes=input_only ? TEXT_MAX_UTF8 : LINE_UTF8;
     // At most 32 inputs of LINE_UTF8 bytes and 32 outputs of UINT16_MAX
     // bytes, plus one UTF-16 scratch area and one optional lookup table.
     _Static_assert(sizeof(Block)+32ull*(LINE_UTF8+UINT16_MAX)+
@@ -151,14 +151,16 @@ static AltoraReason stage_inputs(const Query *q,bool wide,Block **out) {
     for (uint32_t i=0;i<m->nparams;i++) {
         Buffer b=q->binds[i]->buffer;
         AltoraBind *slot=&block->slots[i];
-        if (!dml) slot->direction=m->direction[i];
+        if (!input_only) slot->direction=m->direction[i];
         if (m->direction[i]!=ALTORA_OUT) {
-            AltoraCell *cell=dml ? &block->dml[i] : &slot->value;
+            AltoraCell *cell=input_only ? &block->inputs[i] : &slot->value;
             AltoraReason reason=read_input(b,wide,block->scratch,next,max_bytes,cell);
             if (reason) return reason;
+            // Integer SELECT binds still reject NULL before choosing a login.
+            if (m->kind==ALTORA_SELECT && b.type==SQLT_INT && cell->is_null) return AR_INPUT;
             if (b.type!=SQLT_INT) next+=max_bytes;
         }
-        if (dml || slot->direction==ALTORA_IN) continue;
+        if (input_only || slot->direction==ALTORA_IN) continue;
         slot->capacity=4;
         if (m->param_bytes[i]) {
             // The server checks UTF-8 capacity before committing the read.
@@ -169,7 +171,7 @@ static AltoraReason stage_inputs(const Query *q,bool wide,Block **out) {
             next+=b.stride;
         }
     }
-    return dml ? AR_OK : altora_check_block(m,block->slots,m->nparams);
+    return input_only ? AR_OK : altora_check_block(m,block->slots,m->nparams);
 }
 
 // The client has checked the frame, types, UTF-8 and individual capacities.
