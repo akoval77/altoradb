@@ -82,7 +82,12 @@ def check_typed(command, invoke):
         assert invoke(port, test='sql-v9', protocol='9') == ['PASS SQL DATE binds x86']
         for protocol in ('8', '9'):
             assert invoke(port, 'legacy', test='sql-v10', protocol=protocol) == ['PASS SQL decimal binds x86']
-        assert invoke(port, test='sql-v10', protocol='10') == ['PASS SQL decimal binds x86']
+        for protocol in ('10', '11'):
+            assert invoke(port, test='sql-v10', protocol=protocol) == ['PASS SQL decimal binds x86']
+        for protocol in ('8', '9', '10'):
+            assert invoke(port, 'legacy', test='sql-v11', protocol=protocol) == ['PASS SQL DATE predicates x86']
+        assert invoke(port, test='sql-v11', protocol='11') == ['PASS SQL DATE predicates x86']
+        print('PASS v11 OCI x86 ->', command[-1].name, 'DATE filters, NULL, retry, snapshot and rollback')
         print('PASS v10 OCI x86 ->', command[-1].name, 'decimal binds, NULL, retry and prior profiles')
         print('PASS v9 OCI x86 ->', command[-1].name, 'DATE binds, NULL, retry, rollback and v8 isolation')
         print('PASS v8 OCI x86 ->', command[-1].name, 'typed table, snapshot, metadata, NULL, batches and retry')
@@ -204,7 +209,7 @@ def run():
         shutil.copyfile(OUT / dll, work / dll)
         link_probe(work / 'barrier.dll', SRC / 'sql-send-barrier.c')
         for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-v7', 'sql-v8',
-                     'sql-v9', 'sql-v10', 'sql-marker', 'sql-blocks', 'sql-diagnostics', 'sql-session', 'sql-trans', 'sql-table']:
+                     'sql-v9', 'sql-v10', 'sql-v11', 'sql-marker', 'sql-blocks', 'sql-diagnostics', 'sql-session', 'sql-trans', 'sql-table']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
         assert (work / 'sql-v7.exe').read_bytes() == (OUT / 'sql-v7.exe').read_bytes()
@@ -247,6 +252,10 @@ def run():
                 'private_fixture', 'select ', 'delta', '127.0.0.1', 'altora_p0', '8359291',
                 ':user', 'sys_context', 'dbms_output', 'get_line', 'block_sentinel',
             ])
+            if test == 'sql-v11':
+                assert not any(token in trace.lower() for token in (
+                    'ticks', 'cutoff', 'stamp', 'insert into', 'update ', 'delete from',
+                    '2000-02-29', '2000-03-01', '23:59:59', '00:00:00', '00:00:01'))
             if test == 'sql-v10':
                 assert not any(token in trace.lower() for token in (
                     'num_inputs', 'gross', 'cents', 'tenths', 'stamp', 'insert into', 'update '))
@@ -342,7 +351,7 @@ def run():
         for command in ([server], ['wine', win]):
             check_typed(command, invoke)
             with listening(command) as (port, _):
-                for protocol in ('8', '9', '10'):
+                for protocol in ('8', '9', '10', '11'):
                     assert invoke(port, 'wrong-profile', test='sql-session', protocol=protocol) == [
                         'PASS SQL shared login x86']
                 seed_table(port)

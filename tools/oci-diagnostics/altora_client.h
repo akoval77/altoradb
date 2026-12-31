@@ -56,7 +56,7 @@ typedef enum {
 } AltoraReason;
 const char *altora_reason(AltoraReason reason);
 // Serialize calls on a connection and its statements, with two exceptions:
-// altora_break_snapshot and altora_break_send run concurrently with v6-v10 E.
+// altora_break_snapshot and altora_break_send run concurrently with v6-v11 E.
 // Call both without taking the main channel lock. Keep the same connection
 // alive from before snapshot until send returns. Do not disconnect it in between.
 // After a successful snapshot, call send once on that connection. It uses a
@@ -84,7 +84,14 @@ AltoraReason altora_connect_v8(AltoraConnection **out,uint16_t port);
 AltoraReason altora_connect_v9(AltoraConnection **out,uint16_t port);
 // v10 adds exact NUMBER inputs on scalar plans in a typed database.
 AltoraReason altora_connect_v10(AltoraConnection **out,uint16_t port);
-// v6-v10. Send one SQL command directly, without a plan. Never retry a lost reply.
+// v11 always requests DATE comparisons and requires the full extended reply.
+AltoraReason altora_connect_v11(AltoraConnection **out,uint16_t port);
+// Scalar input metadata carries names only. The server checks each target type.
+static inline int altora_date_input(uint8_t version,uint32_t kind) {
+    if (kind==ALTORA_INSERT || kind==ALTORA_UPDATE) return version>=9;
+    return version==11 && (kind==ALTORA_SELECT || kind==ALTORA_DELETE);
+}
+// v6-v11. Send one SQL command directly, without a plan. Never retry a lost reply.
 AltoraReason altora_ddl(AltoraConnection *connection,const unsigned char *sql,uint32_t bytes);
 AltoraReason altora_transaction(AltoraConnection *connection,const unsigned char *sql,uint32_t bytes);
 AltoraReason altora_prepare_on(AltoraClient **out,AltoraConnection *connection,
@@ -98,14 +105,15 @@ AltoraReason altora_disconnect(AltoraConnection *connection);
 AltoraReason altora_prepare_typed(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_prepare(AltoraClient **out,uint16_t port,const unsigned char *sql,uint32_t bytes,AltoraMeta *meta);
 AltoraReason altora_execute(AltoraClient *client,const int64_t *values,uint32_t count);
-// v6-v10 SELECT. Cells follow metadata order, with the same text rules as DML.
-// For a v10 NUMBER on SELECT or DML set exact to 20 bytes (signed LE i128
+// v6-v11 SELECT. Cells follow metadata order, with the same text rules as DML.
+// For a v10/v11 NUMBER on SELECT or DML set exact to 20 bytes (signed LE i128
 // coefficient, at most 38 digits, then signed LE i32 scale) and bytes to 20.
+// v11 accepts DATE in filters, with the same encoding as DML.
 // Only the target cursor is retired on a count or cell validation error.
 AltoraReason altora_execute_select(AltoraClient *client,const AltoraCell *values,uint32_t count);
-// v6-v10 INSERT/UPDATE/DELETE. Inputs in metadata order, empty text maps to NULL.
+// v6-v11 INSERT/UPDATE/DELETE. Inputs in metadata order, empty text maps to NULL.
 // Text is UTF-8 without NUL, at most 4000 bytes. Only success updates affected.
-// For a v9/v10 DATE set exact to seven wire bytes (LE year, month, day, hour,
+// For a v9-v11 DATE set exact to seven wire bytes (LE year, month, day, hour,
 // minute, second) and bytes to 7. For NULL set is_null. Zero unused fields.
 AltoraReason altora_execute_dml(AltoraClient *client,const AltoraCell *values,uint32_t count,
                                 uint64_t *affected);
@@ -118,7 +126,7 @@ AltoraReason altora_execute_block(AltoraClient *client,AltoraBind *binds,uint32_
 // Caller supplies space for limit * ncols cells, in row-major order.
 // Text and exact values are valid until the next fetch or close of this statement.
 AltoraReason altora_fetch_cells(AltoraClient *client,uint32_t limit,AltoraCell *rows,uint32_t *received);
-// Numeric statements only. A v6-v10 batch with NULL is consumed and returns AR_TYPE_MISMATCH.
+// Numeric statements only. A v6-v11 batch with NULL is consumed and returns AR_TYPE_MISMATCH.
 AltoraReason altora_fetch(AltoraClient *client,uint32_t limit,int64_t *rows,uint32_t *received);
 // Consumes the statement even if remote release fails.
 AltoraReason altora_close(AltoraClient *client);
