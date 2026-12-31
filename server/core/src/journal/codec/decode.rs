@@ -1,7 +1,11 @@
 use super::*;
 mod package;
-pub(crate) use package::PackageImage;
+#[cfg(any(test, feature = "typed-codec"))]
+mod typed;
+pub use package::PackageImage;
 use std::{io::Read, sync::Arc};
+#[cfg(any(test, feature = "typed-codec"))]
+pub(super) use typed::read_group;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scan {
@@ -37,7 +41,7 @@ pub(crate) enum Check<'a> {
     Delete(u64, usize),
 }
 
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     data: &'a [u8],
     left: usize,
 }
@@ -138,6 +142,7 @@ impl<'a> Reader<'a> {
         &mut self,
         more: usize,
         prior: &[TableColumn],
+        typed: bool,
         check: &mut impl FnMut(Check<'_>) -> Result<(), Error>,
     ) -> Result<TableColumn, Error> {
         let name = self.name((4 + more * 6, 4 + more * (5 + MAX_NAME)))?;
@@ -146,22 +151,36 @@ impl<'a> Reader<'a> {
             return Err(INVALID);
         }
         let tag = self.byte()?;
-        if !matches!(tag, 1 | 2) {
+        if !(matches!(tag, 1 | 2) || typed && matches!(tag, 3 | 4)) {
             return Err(INVALID);
         }
         let flags = self.byte()?;
-        if flags > 2 || (flags == 2 && prior.iter().any(|c| c.primary_key)) {
+        if flags > 2 || flags == 2 && (tag >= 3 || prior.iter().any(|c| c.primary_key)) {
             return Err(INVALID);
         }
-        let column_type = if tag == 1 {
-            self.expect(&[0; 2])?;
-            ColumnType::Number
-        } else {
-            let width = usize::from(u16::from_le_bytes(self.fixed()?));
-            if !(1..=MAX_TEXT).contains(&width) {
-                return Err(INVALID);
+        let column_type = match tag {
+            1 | 4 => {
+                self.expect(&[0; 2])?;
+                if tag == 1 {
+                    ColumnType::Number
+                } else {
+                    ColumnType::Date
+                }
             }
-            ColumnType::Varchar2(width)
+            2 => {
+                let width = usize::from(u16::from_le_bytes(self.fixed()?));
+                if !(1..=MAX_TEXT).contains(&width) {
+                    return Err(INVALID);
+                }
+                ColumnType::Varchar2(width)
+            }
+            3 => {
+                let [p, s] = self.fixed()?;
+                ColumnType::Decimal(
+                    crate::DecimalType::new(p.into(), s.into()).map_err(|_| INVALID)?,
+                )
+            }
+            _ => return Err(INVALID),
         };
         Ok(TableColumn {
             name,
@@ -207,7 +226,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn values(&mut self, columns: Option<&[TableColumn]>) -> Result<Vec<Value>, Error> {
+    pub(super) fn values(&mut self, columns: Option<&[TableColumn]>) -> Result<Vec<Value>, Error> {
         let bounds = |i: usize| -> Result<_, Error> {
             Ok(match columns.map(|c| &c[i]) {
                 Some(c) => {
@@ -289,12 +308,12 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn change(
+    fn change<V: Cell>(
         mut self,
         kind: u8,
         columns: Option<&[TableColumn]>,
         mut check: impl FnMut(Check<'_>) -> Result<(), Error>,
-    ) -> Result<Change, Error> {
+    ) -> Result<Change<V>, Error> {
         if kind == PACKAGE {
             let image = PackageImage::read(self.data, self.left)?;
             return Ok(Change::Package(image));
@@ -341,7 +360,7 @@ impl<'a> Reader<'a> {
                 let n = self.count(6, 5 + MAX_NAME)?;
                 let mut columns = Vec::with_capacity(n);
                 for more in (0..n).rev() {
-                    let column = self.column(more, &columns, &mut check)?;
+                    let column = self.column(more, &columns, V::TYPED, &mut check)?;
                     columns.push(column);
                 }
                 Change::Create {
@@ -363,7 +382,7 @@ impl<'a> Reader<'a> {
                 object_id,
                 row_no: self.row_no()?,
                 change: self.u64()?,
-                values: self.values(columns)?,
+                values: V::read(&mut self, columns)?,
             },
             DELETE => Change::Delete {
                 object_id,

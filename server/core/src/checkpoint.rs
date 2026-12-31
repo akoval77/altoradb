@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 
-mod codec;
+pub(crate) mod codec;
 
 const NAME: &str = "altora.ckp";
 pub(crate) const INVALID: Error = Error("INVALID_CHECKPOINT");

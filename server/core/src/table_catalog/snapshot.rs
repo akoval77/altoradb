@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 // Канонический порядок по постоянному номеру, выдачи по паре номеров.
 // Номера пользователей и схем непрерывны, поэтому их границы равны длинам списков.
-#[derive(Default, PartialEq, Eq)]
-pub(crate) struct Rights {
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Rights {
     pub principals: Vec<(u64, String)>,
     pub schemas: Vec<(u64, String, u64)>,
     pub bindings: Vec<(u64, u64)>,
