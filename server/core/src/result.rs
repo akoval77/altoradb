@@ -62,6 +62,8 @@ impl From<ColumnType> for Descriptor {
         Self {
             data_type: match ty {
                 ColumnType::Number => ResultType::Number,
+                ColumnType::Decimal(ty) => crate::exact::ExactType::Decimal(ty).into(),
+                ColumnType::Date => ResultType::Date,
                 ColumnType::Varchar2(width) => ResultType::Varchar2(width),
             },
             nullability: Nullability::Unknown,

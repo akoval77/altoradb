@@ -80,7 +80,7 @@ impl View {
         }
     }
 
-    fn row(self, table: &Table, index: usize) -> Vec<Value> {
+    fn row(self, table: &Table, index: usize) -> Result<Vec<Value>, Error> {
         use Value::{Null, Number, Text};
         let mut row = vec![Text(table.schema.clone()), Text(table.name.clone())];
         match self.kind {
@@ -89,6 +89,11 @@ impl View {
             Kind::Columns => {
                 let column = &table.columns[index];
                 let (ty, length) = match column.column_type {
+                    // До появления DATA_PRECISION и DATA_SCALE старый словарь
+                    // не должен описывать дробное число как целое.
+                    ColumnType::Date | ColumnType::Decimal(_) => {
+                        return Err(Error("UNSUPPORTED_COLUMN_TYPE"))
+                    }
                     ColumnType::Number => ("NUMBER", Null),
                     ColumnType::Varchar2(width) => ("VARCHAR2", Number(width as i64)),
                 };
@@ -103,7 +108,7 @@ impl View {
                 ]);
             }
         }
-        row
+        Ok(row)
     }
 }
 
@@ -181,7 +186,7 @@ impl DictionaryPlan<'_> {
                 if scan.reads > 0 && scan.reads % BATCH == 0 {
                     execution.check(Checkpoint::Scan)?;
                 }
-                let row = view.row(table, index);
+                let row = view.row(table, index)?;
                 scan.reads += 1;
                 scan.rows += 1;
                 if let Some((filter, rhs, stats)) = &mut predicate {

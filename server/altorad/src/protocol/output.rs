@@ -10,15 +10,17 @@ fn direction(tag: BindDirection) -> u8 {
     }
 }
 
-pub(super) fn describe(reply: &mut Vec<u8>, params: &[OutputParam]) {
+pub(super) fn describe(reply: &mut Vec<u8>, params: &[OutputParam]) -> Reply<()> {
     for param in params {
         reply.push(direction(param.direction));
         let width = match param.column_type {
             ColumnType::Number => 0,
             ColumnType::Varchar2(n) => n as u32,
+            ColumnType::Decimal(_) | ColumnType::Date => return Err("TYPE_MISMATCH"),
         };
         reply.extend_from_slice(&width.to_le_bytes());
     }
+    Ok(())
 }
 
 // Проверяем верхнюю границу ответа до исполнения: GET_LINE извлекает строку.
@@ -54,6 +56,7 @@ pub(super) fn decode(
         let capacity = read_u32(&mut bytes)?;
         let size = match param.column_type {
             ColumnType::Number => 1 + 8,
+            ColumnType::Decimal(_) | ColumnType::Date => return Err("TYPE_MISMATCH"),
             ColumnType::Varchar2(width) => {
                 capacity.min(width).checked_add(1 + 4).ok_or("FRAME_SIZE")?
             }

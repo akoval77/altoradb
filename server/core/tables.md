@@ -24,6 +24,28 @@ assert_eq!(b.check_table(t.id, t.version).unwrap_err().code(), "STALE_TABLE");
 
 `table` возвращает ссылку на неизменяемое описание. После DROP старые ссылки остаются читаемыми. Для проверки актуальности вызови `check_table` с ID и версией описания. Проверка относится к моменту чтения, она не блокирует будущий DROP. ID уникален в процессе. Версия берётся из счётчика успешных изменений текущего каталога. Изменения других таблиц сохраняют версию существующего определения. После повторного CREATE у таблицы новые ID и версия.
 
+## Точные типы в отдельной базе в памяти
+
+`Database::new_typed()` выбирает один профиль каталога для всех сессий экземпляра. В нём можно определить колонку `NUMBER(p,s)` или `DATE` и получить её описание через `Session::table` ещё до вставки строк. Обычный `NUMBER` сохраняет прежний диапазон i64, в том числе рядом с `NUMBER(19,0)`. Слово DATE остаётся допустимым именем таблицы или колонки.
+
+```rust
+use altora_core::{Database, Instance, ResultType, Nullability};
+
+let db = Instance::new(Database::new_typed()?)?;
+let mut owner = db.open_session()?;
+let reader = db.open_session()?;
+owner.execute_ddl("create table ledger(id number primary key, amount number(5,2), posted date)")?;
+let t = reader.table("ledger")?;
+assert_eq!(t.columns[0].descriptor().nullability, Nullability::NotNull);
+assert_eq!(t.columns[1].descriptor().data_type, ResultType::Decimal { precision: 5, scale: 2 });
+assert_eq!(t.columns[2].descriptor().data_type, ResultType::Date);
+# Ok::<(), altora_core::Error>(())
+```
+
+Оба параметра NUMBER обязательны при наличии скобок. Ошибка точности вне 1–38 (`DECIMAL_PRECISION`) или масштаба вне 0–p (`DECIMAL_SCALE`) возникает до неявного COMMIT. Для первичного ключа допустимы только NUMBER без параметров и VARCHAR2. Ключ типа DATE или NUMBER(p,s) вызывает `UNSUPPORTED_KEY_TYPE` после предварительного COMMIT. Таблица при ошибке не появляется в каталоге.
+
+Этот этап охватывает только определения. Чтение и изменение строк такой таблицы возвращают `UNSUPPORTED_COLUMN_TYPE`. Тот же отказ возвращает сканирование USER_TAB_COLUMNS или ALL_TAB_COLUMNS при наличии видимой таблицы с точными типами, до фильтрации строк. Таблицы с обычными колонками продолжают работать. В `Database::new()` и дисковых базах новые объявления дают `SYNTAX`. Форматы журнала, контрольных точек и сетевого обмена остаются прежними.
+
 ## Владелец схемы и права на таблицу
 
 Только владелец схемы может создавать и удалять в ней таблицы, выдавать и отзывать права. В чужой схеме CREATE и DROP возвращают `ACCESS_DENIED` до поиска таблицы, в том числе после смены текущей схемы. Граница предварительного COMMIT у [DDL](transactions.md) сохранена. Схемами ALTORA и APP владеет ALTORA.

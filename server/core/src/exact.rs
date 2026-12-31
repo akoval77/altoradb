@@ -3,13 +3,14 @@
 use crate::{Date, Error, ResultType, ResultValue, OVERFLOW};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DecimalType {
+/// Тип NUMBER(p,s) с проверенными точностью 1..=38 и масштабом 0..=p.
+pub struct DecimalType {
     precision: u8,
     scale: u8,
 }
 
 impl DecimalType {
-    pub(crate) fn new(precision: i16, scale: i16) -> Result<Self, Error> {
+    pub fn new(precision: i16, scale: i16) -> Result<Self, Error> {
         if !(1..=38).contains(&precision) {
             return Err(Error("DECIMAL_PRECISION"));
         }
@@ -22,7 +23,11 @@ impl DecimalType {
         })
     }
 
-    pub(crate) fn scale(self) -> u8 {
+    pub fn precision(self) -> u8 {
+        self.precision
+    }
+
+    pub fn scale(self) -> u8 {
         self.scale
     }
 

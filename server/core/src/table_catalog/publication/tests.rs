@@ -19,7 +19,7 @@ fn ddl(s: &Session, sql: &str) -> Publication {
         .0
         .write()
         .unwrap()
-        .prepare_ddl(s, ddl::parse(sql).unwrap())
+        .prepare_ddl(s, ddl::parse(sql, false).unwrap())
         .unwrap()
 }
 
@@ -419,7 +419,7 @@ fn mismatched_position_before_or_after_append_disables_the_writer() {
                 let mut writer = s.writer(Access::Write).unwrap();
                 let mut catalog = writer.catalog().unwrap();
                 let mut p = catalog
-                    .prepare_ddl(&s, ddl::parse(CREATE).unwrap())
+                    .prepare_ddl(&s, ddl::parse(CREATE, false).unwrap())
                     .unwrap();
                 if after_append {
                     p.end.lsn += 1;

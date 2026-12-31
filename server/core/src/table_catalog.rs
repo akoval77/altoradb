@@ -150,7 +150,34 @@ impl TableCatalog {
     }
 }
 
+impl TableColumn {
+    /// Тип и допустимость NULL определяются даже для пустой таблицы.
+    pub fn descriptor(&self) -> crate::Descriptor {
+        crate::Descriptor {
+            data_type: crate::Descriptor::from(self.column_type).data_type,
+            nullability: if self.nullable {
+                crate::Nullability::Nullable
+            } else {
+                crate::Nullability::NotNull
+            },
+        }
+    }
+}
+
 impl Table {
+    fn has_exact_columns(&self) -> bool {
+        self.columns.iter().any(|c| c.column_type.is_exact())
+    }
+
+    // Пока Value не поддерживает точные типы, даже вставка одних NULL
+    // или запрос только ключа не должны попадать в старый исполнитель.
+    fn require_support(&self, action: Privilege) -> Result<(), Error> {
+        if action != Privilege::Metadata && self.has_exact_columns() {
+            return Err(Error("UNSUPPORTED_COLUMN_TYPE"));
+        }
+        Ok(())
+    }
+
     fn allocate(name: &Name, version: u64, columns: Vec<TableColumn>) -> Result<Arc<Self>, Error> {
         Ok(Arc::new(Self {
             id: TableId(crate::session::next_id(&LAST_TABLE_ID)?),
@@ -196,6 +223,7 @@ impl Catalog {
     ) -> Result<&Arc<Table>, Error> {
         let table = self.tables.get(name).ok_or(NO_TABLE)?;
         if self.permits(table, actor, action)? {
+            table.require_support(action)?;
             Ok(table)
         } else {
             Err(NO_TABLE)
@@ -211,6 +239,7 @@ impl Catalog {
     ) -> Result<&Arc<Table>, Error> {
         let current = self.current(table)?;
         if self.permits(current, actor, action)? {
+            current.require_support(action)?;
             Ok(current)
         } else {
             Err(Error("ACCESS_DENIED"))
@@ -221,7 +250,7 @@ impl Catalog {
 impl Session {
     /// Разбирает один CREATE TABLE или DROP TABLE без изменения открытого курсора.
     pub fn execute_ddl(&mut self, sql: &str) -> Result<(), Error> {
-        let operation = ddl::parse(sql)?;
+        let operation = ddl::parse(sql, self.typed_columns())?;
         let mut writer = self.writer(coordinator::Access::Write)?;
         writer.commit(coordinator::Boundary::BeforeDdl)?;
         let mut catalog = writer.catalog()?;
@@ -277,6 +306,12 @@ fn check_columns(columns: &mut [TableColumn], key: Option<String>) -> Result<(),
             .ok_or(Error("UNKNOWN_NAME"))?;
         column.primary_key = true;
         column.nullable = false;
+    }
+    if columns
+        .iter()
+        .any(|c| c.primary_key && c.column_type.is_exact())
+    {
+        return Err(Error("UNSUPPORTED_KEY_TYPE"));
     }
     Ok(())
 }

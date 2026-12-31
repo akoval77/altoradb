@@ -344,3 +344,43 @@ fn disk_writes_and_recovers_reference_groups_without_rewriting_wal() {
     }
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
+
+#[test]
+fn exact_columns_are_rejected_on_disk_before_implicit_commit() {
+    for packages in [false, true] {
+        let dir = Sandbox::new();
+        let db = if packages {
+            Database::create_with_packages(dir.db())
+        } else {
+            Database::create(dir.db())
+        };
+        {
+            let mut s = Instance::new(db.unwrap()).unwrap().open_session().unwrap();
+            s.enable_transactions();
+            s.execute_ddl("create table guard(id number primary key)")
+                .unwrap();
+            s.execute_insert("insert into guard values(1)", &[])
+                .unwrap();
+            s.savepoint("p").unwrap();
+            for kind in ["date", "number(5,2)"] {
+                assert_eq!(
+                    s.execute_ddl(&format!("create table t(n {kind})"))
+                        .unwrap_err()
+                        .code(),
+                    "SYNTAX"
+                );
+                s.rollback_to("p").unwrap();
+            }
+            s.rollback().unwrap();
+        }
+        let s = Instance::new(Database::open(dir.db()).unwrap())
+            .unwrap()
+            .open_session()
+            .unwrap();
+        assert_eq!(s.table("t").unwrap_err().code(), "NO_TABLE");
+        assert!(s
+            .row_by_key(&s.table("guard").unwrap(), &altora_core::Value::Number(1))
+            .unwrap()
+            .is_none());
+    }
+}

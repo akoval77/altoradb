@@ -26,7 +26,7 @@ impl Publication {
     pub(super) fn disk_group(&self) -> Result<&Group, Error> {
         match &self.body {
             Body::Logged(group, _) => Ok(group),
-            Body::Metadata(_) => Err(Error("UNSUPPORTED_JOURNAL_METADATA")),
+            Body::Metadata(_) | Body::TypedTable(..) => Err(Error("UNSUPPORTED_JOURNAL_METADATA")),
         }
     }
 }
@@ -36,6 +36,7 @@ enum Body {
     // Нет записей для этих изменений. Дисковый путь обязан
     // отклонить такой пакет до записи и установки.
     Metadata(Metadata),
+    TypedTable(Name, Arc<Table>),
 }
 
 pub(super) enum Metadata {
@@ -191,7 +192,7 @@ impl Catalog {
             return Err(Error("WRITE_BUSY"));
         }
         let tx = next(self.last_tx)?;
-        next(self.position.seq)?;
+        let seq = next(self.position.seq)?;
         let version = self
             .position
             .schema_version
@@ -211,6 +212,23 @@ impl Catalog {
                 let table = Table::allocate(&name, version, columns)?;
                 self.rows.reserve(1);
                 self.tables.reserve(1);
+                if table.has_exact_columns() {
+                    // У старых форматов нет представления этих типов. Как и для
+                    // временных пакетов, меняем каталог без синтетической записи WAL.
+                    if self.wal.is_some() || !session.typed_columns() {
+                        return Err(Error("UNSUPPORTED_COLUMN_TYPE"));
+                    }
+                    return Ok(Publication {
+                        start: self.position,
+                        end: Position {
+                            last_tx: tx,
+                            seq,
+                            schema_version: version,
+                            ..self.position
+                        },
+                        body: Body::TypedTable(name, table),
+                    });
+                }
                 let change = Change::Create {
                     object_id: table.version,
                     schema: table.schema.clone(),
@@ -287,6 +305,7 @@ impl Catalog {
                 }
             }
             Body::Metadata(change) => self.install_metadata(change),
+            Body::TypedTable(name, table) => self.install_table(name, table),
         }
         self.last_tx = publication.end.last_tx;
         self.position = publication.end;

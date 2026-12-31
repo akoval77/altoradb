@@ -36,7 +36,7 @@ fn records(
             return Err(INVALID);
         };
         buf.clear();
-        codec::encode_create(&mut buf, *object_id, schema, name, columns);
+        codec::encode_create(&mut buf, *object_id, schema, name, columns).map_err(|_| INVALID)?;
         buf.extend_from_slice(&(table.next as u64).to_le_bytes());
         buf.extend_from_slice(&(table.rows.len() as u64).to_le_bytes());
         emit(&buf)?;

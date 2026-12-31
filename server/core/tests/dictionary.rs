@@ -79,6 +79,9 @@ fn compare(s: &mut Session, expected: &[&str]) {
                 let (ty, len) = match column.column_type {
                     Num => (text("NUMBER"), Null),
                     Varchar2(n) => (text("VARCHAR2"), Number(n as i64)),
+                    altora_core::ColumnType::Decimal(_) | altora_core::ColumnType::Date => {
+                        panic!("typed column in v6")
+                    }
                 };
                 row.extend([
                     text(&column.name),
