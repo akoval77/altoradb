@@ -17,10 +17,11 @@ import org.altoradb.jdbc.JdbcColumns.Field;
 
 /** Для таблиц один EXECUTE словаря на снимок. Описание типов локальное. Имена и шаблоны пользователя не входят в SQL. */
 final class JdbcDictionary {
+    private static final int MAX_PRECISION = 38;
     private static final int VARCHAR2_LIMIT = 4000;
     private static final String TABLE_SQL = "select owner, table_name from sys.all_tables";
-    private static final String COLUMN_SQL = "select owner, table_name, column_name, column_id, "
-            + "data_type, data_length, nullable, primary_key from sys.all_tab_columns";
+    private static final String COLUMN_FIELDS = "select owner, table_name, column_name, column_id, "
+            + "data_type, data_length, nullable, primary_key";
 
     private static Field text(String name) { return new Field(name, JDBCType.VARCHAR, 30, columnNoNulls); }
     private static Field optional(String name) { return new Field(name, JDBCType.VARCHAR, 30, columnNullable); }
@@ -61,8 +62,14 @@ final class JdbcDictionary {
     private static final Comparator<List<Object>> BY_TABLE = Comparator
             .comparing((List<Object> row) -> (String) row.get(1)).thenComparing(row -> (String) row.get(2));
     private final JdbcConnection connection;
+    private final boolean typed;
+    private final String columnSql;
 
-    JdbcDictionary(JdbcConnection connection) { this.connection = connection; }
+    JdbcDictionary(JdbcConnection connection) {
+        this.connection = connection;
+        typed = connection.session.typedTables();
+        columnSql = COLUMN_FIELDS + (typed ? ", data_precision, data_scale" : "") + " from sys.all_tab_columns";
+    }
 
     // Идентификаторы ALT-54 состоят из ASCII. При несовпадении только последний
     // процент может захватить ещё один символ. Регулярные выражения не нужны.
@@ -111,14 +118,20 @@ final class JdbcDictionary {
     }
 
     ResultSet typeInfo() {
-        // Порядок по DATA_TYPE. WHERE поддерживает сравнения без LIKE для обоих типов.
+        // Порядок по DATA_TYPE. WHERE поддерживает сравнения без LIKE.
         short nullable = DatabaseMetaData.typeNullable;
         short searchable = DatabaseMetaData.typePredBasic;
-        return connection.snapshot(TYPE_INFO, List.of(
-                Arrays.asList("NUMBER", Types.NUMERIC, JdbcColumns.NUMBER_PRECISION, null, null, null,
-                        nullable, false, searchable, false, false, false, null, (short) 0, (short) 0, null, null, 10),
-                Arrays.asList("VARCHAR2", Types.VARCHAR, VARCHAR2_LIMIT, "'", "'", "length",
-                        nullable, true, searchable, false, false, false, null, null, null, null, null, null)));
+        List<List<Object>> data = new ArrayList<>();
+        data.add(Arrays.asList("NUMBER", Types.NUMERIC, typed ? MAX_PRECISION : JdbcColumns.NUMBER_PRECISION,
+                null, null, typed ? "precision,scale" : null, nullable, false, searchable, false, false, false,
+                null, (short) 0, (short) (typed ? MAX_PRECISION : 0), null, null, 10));
+        data.add(Arrays.asList("VARCHAR2", Types.VARCHAR, VARCHAR2_LIMIT, "'", "'", "length",
+                nullable, true, searchable, false, false, false, null, null, null, null, null, null));
+        if (typed) {
+            data.add(Arrays.asList("DATE", Types.TIMESTAMP, JdbcColumns.DATE_PRECISION, null, null, null,
+                    nullable, false, searchable, false, false, false, null, null, null, null, null, null));
+        }
+        return connection.snapshot(TYPE_INFO, data);
     }
 
     ResultSet schemas(String catalog, String schemaPattern) throws SQLException {
@@ -144,28 +157,56 @@ final class JdbcDictionary {
         return connection.snapshot(TABLES, data);
     }
 
+    private static Integer optionalInt(ResultSet row, int index) throws SQLException {
+        int value = row.getInt(index);
+        return row.wasNull() ? null : value;
+    }
+
+    private record Column(String name, int ordinal, boolean nullable, boolean key,
+                          String type, int jdbcType, int size, Integer digits) {}
+
+    // Проверяем весь снимок до фильтрации. У обычного NUMBER обе части пары равны NULL.
+    private Column column(ResultSet row) throws SQLException {
+        String name = required(row, 3);
+        Integer ordinal = optionalInt(row, 4);
+        if (ordinal == null || ordinal < 1 || ordinal > 32) throw new SQLException("Недопустимая позиция в словаре");
+        String type = row.getString(5);
+        Integer length = optionalInt(row, 6);
+        boolean nullable = flag(row, 7);
+        boolean key = flag(row, 8);
+        Integer precision = typed ? optionalInt(row, 9) : null;
+        Integer scale = typed ? optionalInt(row, 10) : null;
+        if (key && nullable) throw new SQLException("Первичный ключ допускает NULL в словаре");
+        if ("NUMBER".equals(type) && length == null) {
+            if (precision == null && scale == null) {
+                return new Column(name, ordinal, nullable, key, type, Types.NUMERIC, JdbcColumns.NUMBER_PRECISION, 0);
+            }
+            if (!key && precision != null && scale != null && precision >= 1 && precision <= MAX_PRECISION
+                    && scale >= 0 && scale <= precision) {
+                return new Column(name, ordinal, nullable, false, type, Types.NUMERIC, precision, scale);
+            }
+        } else if ("VARCHAR2".equals(type) && length != null && length >= 1 && length <= VARCHAR2_LIMIT
+                && precision == null && scale == null) {
+            return new Column(name, ordinal, nullable, key, type, Types.VARCHAR, length, null);
+        } else if (typed && "DATE".equals(type) && !key && length == null && precision == null && scale == null) {
+            return new Column(name, ordinal, nullable, false, type, Types.TIMESTAMP, JdbcColumns.DATE_PRECISION, 0);
+        }
+        throw new SQLException("Недопустимое описание типа в словаре");
+    }
+
     ResultSet columns(String catalog, String schemaPattern, String tablePattern, String columnPattern)
             throws SQLException {
         List<List<Object>> data = new ArrayList<>();
-        scan(catalog, COLUMN_SQL, (row, owner, table) -> {
-            String name = required(row, 3);
-            if (!matches(schemaPattern, owner) || !matches(tablePattern, table) || !matches(columnPattern, name)) {
+        scan(catalog, columnSql, (row, owner, table) -> {
+            Column c = column(row);
+            if (!matches(schemaPattern, owner) || !matches(tablePattern, table) || !matches(columnPattern, c.name)) {
                 return;
             }
-            int ordinal = row.getInt(4);
-            String type = row.getString(5);
-            boolean number = "NUMBER".equals(type);
-            if (!number && !"VARCHAR2".equals(type)) throw new SQLException("Неизвестный тип в словаре");
-            int size = number ? JdbcColumns.NUMBER_PRECISION : row.getInt(6);
-            if (ordinal < 1 || ordinal > 32 || size < 1 || size > VARCHAR2_LIMIT) {
-                throw new SQLException("Недопустимая позиция или ширина в словаре");
-            }
-            boolean nullable = flag(row, 7);
-            data.add(Arrays.asList(null, owner, table, name, number ? Types.NUMERIC : Types.VARCHAR, type,
-                    size, null, number ? 0 : null, number ? 10 : null,
-                    nullable ? DatabaseMetaData.columnNullable : DatabaseMetaData.columnNoNulls,
-                    null, null, null, null, number ? null : size, ordinal, nullable ? "YES" : "NO",
-                    null, null, null, null, "NO", "NO"));
+            data.add(Arrays.asList(null, owner, table, c.name, c.jdbcType, c.type, c.size, null, c.digits,
+                    c.jdbcType == Types.NUMERIC ? 10 : null,
+                    c.nullable ? DatabaseMetaData.columnNullable : DatabaseMetaData.columnNoNulls,
+                    null, null, null, null, c.jdbcType == Types.VARCHAR ? c.size : null, c.ordinal,
+                    c.nullable ? "YES" : "NO", null, null, null, null, "NO", "NO"));
         });
         data.sort(BY_TABLE.thenComparingInt(row -> (int) row.get(16)));
         return connection.snapshot(COLUMNS, data);
@@ -186,10 +227,11 @@ final class JdbcDictionary {
 
     ResultSet keys(String catalog, String schema, String name) throws SQLException {
         List<List<Object>> data = new ArrayList<>();
-        scan(catalog, COLUMN_SQL, (row, owner, table) -> {
-            if ((schema == null || schema.equals(owner)) && table.equals(name) && flag(row, 8)) {
+        scan(catalog, columnSql, (row, owner, table) -> {
+            Column c = column(row);
+            if ((schema == null || schema.equals(owner)) && table.equals(name) && c.key) {
                 // Ядро поддерживает только одно поле ключа. Имя ограничения отсутствует.
-                data.add(Arrays.asList(null, owner, table, required(row, 3), (short) 1, null));
+                data.add(Arrays.asList(null, owner, table, c.name, (short) 1, null));
             }
         });
         data.sort(Comparator.comparing((List<Object> row) -> (String) row.get(3)).thenComparing(BY_TABLE));

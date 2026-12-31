@@ -11,6 +11,7 @@ import java.util.List;
 /** Описание плана P или локального снимка. Доступно после закрытия курсора. */
 record JdbcColumns(List<Field> columns) implements ResultSetMetaData {
     static final int NUMBER_PRECISION = 19;
+    static final int DATE_PRECISION = 19;
 
     record Field(String name, JDBCType type, int precision, int scale, int nullable) {
         Field(String name, JDBCType type, int precision, int nullable) {
@@ -33,7 +34,7 @@ record JdbcColumns(List<Field> columns) implements ResultSetMetaData {
             case 1 -> new Field(c.name(), JDBCType.NUMERIC, NUMBER_PRECISION, nullable);
             case 2 -> new Field(c.name(), JDBCType.VARCHAR, c.width(), nullable);
             case 3 -> new Field(c.name(), JDBCType.NUMERIC, c.precision(), c.scale(), nullable);
-            case 4 -> new Field(c.name(), JDBCType.TIMESTAMP, 19, nullable);
+            case 4 -> new Field(c.name(), JDBCType.TIMESTAMP, DATE_PRECISION, nullable);
             default -> throw new AssertionError(c.tag());
         };
     }

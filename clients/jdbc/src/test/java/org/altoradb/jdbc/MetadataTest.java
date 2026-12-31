@@ -68,7 +68,7 @@ final class MetadataTest {
         }
     }
 
-    private static void row(ResultSet result, Object... values) throws SQLException {
+    static void row(ResultSet result, Object... values) throws SQLException {
         check(result.next() && result.getMetaData().getColumnCount() == values.length);
         for (int i = 0; i < values.length; i++) {
             String label = result.getMetaData().getColumnLabel(i + 1);

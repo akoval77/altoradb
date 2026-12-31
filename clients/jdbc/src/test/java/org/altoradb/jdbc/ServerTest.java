@@ -124,8 +124,10 @@ public final class ServerTest {
         }
     }
 
-    public static void main(String[] args) throws Exception {
-        Process server = new ProcessBuilder(args[0], "--port", "0").start();
+    private static void serve(String executable, boolean typed) throws Exception {
+        var command = new ProcessBuilder(executable, "--port", "0");
+        if (typed) command.command().add("--typed-memory");
+        Process server = command.start();
         try {
             var output = new BufferedReader(new InputStreamReader(server.getInputStream()));
             FutureTask<String> ready = new FutureTask<>(output::readLine);
@@ -133,6 +135,11 @@ public final class ServerTest {
             String line = ready.get(10, TimeUnit.SECONDS);
             check(line != null && line.matches("READY [0-9]{1,5}"));
             int port = Integer.parseInt(line.substring(6));
+            if (typed) {
+                V8ServerTest.run(port);
+                return;
+            }
+            V8ServerTest.reject(port, "8");
             run(port);
             MetadataTest.run(port);
             JdbcTest.run(port);
@@ -140,6 +147,11 @@ public final class ServerTest {
         } finally {
             server.destroyForcibly().waitFor();
         }
+    }
+
+    public static void main(String[] args) throws Exception {
+        serve(args[0], false);
         System.out.println("OK altorad v6, две сессии, транзакции и отмена");
+        serve(args[0], true);
     }
 }
