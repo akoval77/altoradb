@@ -90,13 +90,13 @@ impl RowSnapshot {
 impl Session {
     /// Вставляет одну строку, не меняя подготовленные планы и курсоры.
     pub fn execute_insert(&mut self, sql: &str, binds: &[Value]) -> Result<RowId, Error> {
-        let (name, insert) = insert::parse_values(sql)?;
+        let (name, insert) = insert::parse_values(sql, self.typed_columns())?;
         let name = name.resolve(self);
         self.write_rows(
             crate::table_catalog::Target::Name(&name),
             crate::Privilege::Insert,
             &Execution::default(),
-            |table, rows, _, next| rows.insert(table, &insert.bind(binds)?, next),
+            |table, rows, _, next| rows.insert(table, &insert.bind(table, binds)?, next),
         )
     }
 
@@ -186,6 +186,7 @@ pub(super) struct Changes {
 // что строку нужно брать из текущего опубликованного состояния.
 pub(super) struct Delta {
     pub object_id: u64,
+    pub exact: bool,
     key: Option<usize>,
     by_id: BTreeMap<usize, Version>,
 }
@@ -196,6 +197,7 @@ impl Delta {
     pub(super) fn new(table: &Table) -> Self {
         Self {
             object_id: table.version,
+            exact: table.has_exact_columns(),
             key: table.columns.iter().position(|c| c.primary_key),
             by_id: BTreeMap::new(),
         }
@@ -521,7 +523,8 @@ fn validate(column: &TableColumn, value: &Value) -> Result<(), Error> {
     match (column.column_type, value) {
         (_, Value::Null) if column.nullable => Ok(()),
         (_, Value::Null) => Err(Error("NOT_NULL")),
-        (ColumnType::Number, Value::Number(_)) => Ok(()),
+        (ColumnType::Number, Value::Number(_)) | (ColumnType::Date, Value::Date(_)) => Ok(()),
+        (ColumnType::Decimal(ty), Value::Decimal(n)) => ty.check(n.into()),
         (ColumnType::Varchar2(width), Value::Text(text)) if text.len() > width => {
             Err(Error("STRING_LENGTH"))
         }

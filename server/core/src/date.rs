@@ -6,7 +6,7 @@ const INVALID_DATE: Error = Error("INVALID_DATE");
 
 /// DATE с точностью до секунды по пролептическому григорианскому календарю.
 /// Все шесть полей хранятся без смещения и часового пояса.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Date {
     year: u16,
     month: u8,

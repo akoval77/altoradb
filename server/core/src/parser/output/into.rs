@@ -80,6 +80,10 @@ impl<'a> BlockParser<'a> {
         query.local_refs = self.procedure.as_ref().map(|_| Vec::new());
         let plan = super::super::select::prepare_context(self.context, &mut query)
             .inspect_err(|_| self.error_offset = Some(start + sql.len() - query.start.len()))?;
+        if matches!(&plan, Plan::Table(t) if t.table.has_exact_columns()) {
+            self.error_offset = Some(source);
+            return Err(Error("UNSUPPORTED_COLUMN_TYPE"));
+        }
         let refs = query.local_refs.unwrap_or_default();
         let offset_of = |remaining| start + sql.len() - remaining;
         if let Some(scope) = &mut self.procedure {

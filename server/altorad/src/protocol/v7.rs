@@ -88,7 +88,7 @@ pub(super) fn fetch(
     let result = session.describe_cursor_result(id).map_err(|e| e.code())?;
     check_limit(result.descriptors, limit, max)?;
     let rows = session.fetch_result(id, limit).map_err(|e| e.code())?;
-    encode_rows(reply, rows);
+    encode_rows(reply, rows)?;
     if reply.len() > max {
         session.close_cursor(id);
         return Err("FRAME_SIZE");
@@ -96,13 +96,13 @@ pub(super) fn fetch(
     Ok(())
 }
 
-fn encode_rows(reply: &mut Vec<u8>, rows: Vec<Vec<ResultValue>>) {
+fn encode_rows(reply: &mut Vec<u8>, rows: Vec<Vec<ResultValue>>) -> Reply<()> {
     reply.extend_from_slice(&(rows.len() as u32).to_le_bytes());
     for value in rows.into_iter().flatten() {
         match value {
-            ResultValue::Null => encode_cell(reply, Value::Null),
-            ResultValue::Number(n) => encode_cell(reply, Value::Number(n)),
-            ResultValue::Text(s) => encode_cell(reply, Value::Text(s)),
+            ResultValue::Null => encode_cell(reply, Value::Null)?,
+            ResultValue::Number(n) => encode_cell(reply, Value::Number(n))?,
+            ResultValue::Text(s) => encode_cell(reply, Value::Text(s))?,
             ResultValue::Decimal(n) => {
                 reply.push(CELL_DECIMAL);
                 reply.extend_from_slice(&n.to_le_bytes());
@@ -120,6 +120,7 @@ fn encode_rows(reply: &mut Vec<u8>, rows: Vec<Vec<ResultValue>>) {
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -185,7 +186,7 @@ mod tests {
             let mut fetch = |n| {
                 check_limit(&columns, n, MAX_FRAME)?;
                 let mut body = vec![0, 3, 0, 0, 0, 0, 0, 0, 0];
-                encode_rows(&mut body, rows.by_ref().take(n).collect());
+                encode_rows(&mut body, rows.by_ref().take(n).collect()).unwrap();
                 Ok::<_, &'static str>(body)
             };
             for bad in [0, limit + 1] {

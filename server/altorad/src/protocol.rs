@@ -295,7 +295,7 @@ impl<'a> Connection<'a> {
                         reply.push(3);
                         reply.extend_from_slice(&(values.len() as u32).to_le_bytes());
                         for value in values {
-                            encode_cell(reply, value);
+                            encode_cell(reply, value)?;
                         }
                         return Ok(());
                     }
@@ -451,7 +451,7 @@ impl<'a> Connection<'a> {
         for value in rows.into_iter().flatten() {
             match value {
                 Value::Number(n) if self.version == V1 => reply.extend_from_slice(&n.to_le_bytes()),
-                _ => encode_cell(reply, value),
+                _ => encode_cell(reply, value)?,
             }
             if reply.len() > max {
                 self.session.close_cursor(id);
@@ -508,8 +508,9 @@ fn typed_binds(payload: &[u8]) -> Reply<Vec<Value>> {
     Ok(values)
 }
 
-fn encode_cell(reply: &mut Vec<u8>, value: Value) {
+fn encode_cell(reply: &mut Vec<u8>, value: Value) -> Reply<()> {
     match value {
+        Value::Date(_) | Value::Decimal(_) => return Err("TYPE_MISMATCH"),
         Value::Null => reply.push(CELL_NULL),
         Value::Number(n) => {
             reply.push(CELL_NUMBER);
@@ -521,6 +522,7 @@ fn encode_cell(reply: &mut Vec<u8>, value: Value) {
             reply.extend_from_slice(text.as_bytes());
         }
     }
+    Ok(())
 }
 
 fn read_u32(bytes: &mut &[u8]) -> Reply<usize> {

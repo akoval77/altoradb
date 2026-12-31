@@ -51,10 +51,11 @@ pub(super) fn create(
     Ok(())
 }
 
-pub(crate) fn encode_values(buf: &mut Vec<u8>, values: &[Value]) {
+pub(crate) fn encode_values(buf: &mut Vec<u8>, values: &[Value]) -> Result<(), Error> {
     buf.push(values.len() as u8);
     for v in values {
         match v {
+            Value::Decimal(_) | Value::Date(_) => return Err(INVALID),
             Value::Null => buf.push(0),
             Value::Number(n) => {
                 buf.push(1);
@@ -67,6 +68,7 @@ pub(crate) fn encode_values(buf: &mut Vec<u8>, values: &[Value]) {
             }
         }
     }
+    Ok(())
 }
 
 // После Group::validate длины имён, текста, списков и ширины помещаются

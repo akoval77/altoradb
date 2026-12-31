@@ -7,6 +7,10 @@ use Token::{Symbol, Word};
 
 pub(crate) fn prepare(session: &Session, sql: &str) -> Result<StatementPlan, Error> {
     let mut p = parser(sql)?;
+    if session.typed_columns() && ["INSERT", "UPDATE", "DELETE"].iter().any(|w| p.at(Word(w))) {
+        // DML разбирает типизированные константы в контексте целевой колонки.
+        return statement(session, sql, true);
+    }
     if !p.at(Word("SELECT")) {
         // За именем CAST может стоять вызов обычной пакетной процедуры.
         return statement(session, sql, true).map_err(|error| {
@@ -17,7 +21,7 @@ pub(crate) fn prepare(session: &Session, sql: &str) -> Result<StatementPlan, Err
             }
         });
     }
-    if !extended(&mut p)? {
+    if !extended(&mut p, session.typed_columns())? {
         return statement(session, sql, true);
     }
     let mut p = parser(sql)?;
@@ -83,7 +87,7 @@ fn forbidden_constant(p: &mut Parser<'_>) -> bool {
 
 // Первый проход отличает функцию от одноимённых идентификаторов и проверяет
 // область применения до разрешения имён таблиц, переменных и процедур.
-fn extended(p: &mut Parser<'_>) -> Result<bool, Error> {
+fn extended(p: &mut Parser<'_>, typed: bool) -> Result<bool, Error> {
     p.comparisons = true;
     let mut allowed = p.at(Word("SELECT"));
     let mut source = false;
@@ -113,6 +117,10 @@ fn extended(p: &mut Parser<'_>) -> Result<bool, Error> {
                 allowed = false;
             }
             if !p.at(Word("DUAL")) {
+                if typed && !found {
+                    // Фильтр пользовательской таблицы проверяет масштаб сам.
+                    return Ok(false);
+                }
                 allowed = false;
             }
             if found && !allowed {
@@ -137,7 +145,7 @@ fn extended(p: &mut Parser<'_>) -> Result<bool, Error> {
 }
 
 impl Parser<'_> {
-    fn constant(&mut self) -> Result<Option<Item>, Error> {
+    pub(super) fn constant(&mut self) -> Result<Option<Item>, Error> {
         if self.at(Word("TO_DATE")) {
             let cursor = (self.current, self.start, self.rest);
             self.advance()?;

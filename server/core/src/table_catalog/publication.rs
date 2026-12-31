@@ -26,7 +26,7 @@ impl Publication {
     pub(super) fn disk_group(&self) -> Result<&Group, Error> {
         match &self.body {
             Body::Logged(group, _) => Ok(group),
-            Body::Metadata(_) | Body::TypedTable(..) => Err(Error("UNSUPPORTED_JOURNAL_METADATA")),
+            Body::Memory(_) => Err(Error("UNSUPPORTED_JOURNAL_METADATA")),
         }
     }
 }
@@ -35,8 +35,7 @@ enum Body {
     Logged(Group, Install),
     // Нет записей для этих изменений. Дисковый путь обязан
     // отклонить такой пакет до записи и установки.
-    Metadata(Metadata),
-    TypedTable(Name, Arc<Table>),
+    Memory(Install),
 }
 
 pub(super) enum Metadata {
@@ -102,7 +101,33 @@ impl Catalog {
                 seq: next(self.position.seq)?,
                 ..self.position
             },
-            body: Body::Metadata(change),
+            body: Body::Memory(Install::Metadata(change)),
+        })
+    }
+
+    // Нельзя измерять группу с точными значениями кодеком WAL старого
+    // формата. В смешанной транзакции публикуем сразу все таблицы.
+    fn prepare_row_group(
+        &self,
+        tx: u64,
+        exact: bool,
+        changes: Vec<Change>,
+        install: Install,
+    ) -> Result<Publication, Error> {
+        if !exact {
+            return self.prepare_group(tx, changes, install);
+        }
+        if self.wal.is_some() {
+            return Err(Error("UNSUPPORTED_COLUMN_TYPE"));
+        }
+        Ok(Publication {
+            start: self.position,
+            end: Position {
+                last_tx: self.last_tx.max(tx),
+                seq: next(self.position.seq)?,
+                ..self.position
+            },
+            body: Body::Memory(install),
         })
     }
 
@@ -132,8 +157,9 @@ impl Catalog {
                 object_id: table.version,
                 next_row,
             };
-            return self.prepare_group(
+            return self.prepare_row_group(
                 author,
+                table.has_exact_columns(),
                 vec![state, put],
                 Install::Insert {
                     table: table.id,
@@ -157,6 +183,7 @@ impl Catalog {
         tables.sort_unstable_by_key(|(_, delta, _)| delta.object_id);
         let mut changes = Vec::new();
         let mut replacements = Vec::with_capacity(tables.len());
+        let exact = tables.iter().any(|(_, delta, _)| delta.exact);
         for (id, delta, next) in tables {
             let stored = self.rows.get(&id).ok_or(UNAVAILABLE)?;
             let committed = stored
@@ -171,8 +198,9 @@ impl Catalog {
                 },
             ));
         }
-        self.prepare_group(
+        self.prepare_row_group(
             tx,
+            exact,
             changes,
             Install::Rows {
                 replacements,
@@ -226,7 +254,7 @@ impl Catalog {
                             schema_version: version,
                             ..self.position
                         },
-                        body: Body::TypedTable(name, table),
+                        body: Body::Memory(Install::Create(name, table)),
                     });
                 }
                 let change = Change::Create {
@@ -277,35 +305,35 @@ impl Catalog {
     pub(super) fn publish(&mut self, publication: Publication) {
         debug_assert_eq!(self.position, publication.start);
         let mut finished = None;
-        match publication.body {
+        let install = match publication.body {
             Body::Logged(group, install) => {
                 debug_assert_eq!(group.last_tx, publication.end.last_tx);
-                match install {
-                    Install::Metadata(change) => self.install_metadata(change),
-                    Install::Insert { table, row, next } => {
-                        let stored = self.rows.get_mut(&table).unwrap();
-                        stored.committed.install_insert(row);
-                        stored.next = next;
-                        stored.committed_next = next;
-                    }
-                    Install::Rows {
-                        replacements,
-                        finish,
-                    } => {
-                        for (id, stored) in replacements {
-                            *self.rows.get_mut(&id).unwrap() = stored;
-                        }
-                        finished = finish;
-                    }
-                    Install::Create(name, table) => self.install_table(name, table),
-                    Install::Drop(name, table, invalidations) => {
-                        self.remove_table(&name, &table);
-                        self.install_invalidations(invalidations);
-                    }
-                }
+                install
             }
-            Body::Metadata(change) => self.install_metadata(change),
-            Body::TypedTable(name, table) => self.install_table(name, table),
+            Body::Memory(install) => install,
+        };
+        match install {
+            Install::Metadata(change) => self.install_metadata(change),
+            Install::Insert { table, row, next } => {
+                let stored = self.rows.get_mut(&table).unwrap();
+                stored.committed.install_insert(row);
+                stored.next = next;
+                stored.committed_next = next;
+            }
+            Install::Rows {
+                replacements,
+                finish,
+            } => {
+                for (id, stored) in replacements {
+                    *self.rows.get_mut(&id).unwrap() = stored;
+                }
+                finished = finish;
+            }
+            Install::Create(name, table) => self.install_table(name, table),
+            Install::Drop(name, table, invalidations) => {
+                self.remove_table(&name, &table);
+                self.install_invalidations(invalidations);
+            }
         }
         self.last_tx = publication.end.last_tx;
         self.position = publication.end;

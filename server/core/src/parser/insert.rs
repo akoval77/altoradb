@@ -1,6 +1,10 @@
 //! INSERT INTO [схема.]таблица VALUES (...) для одной полной строки.
 use super::{ddl::TableName, parser, Parser, Token, SYNTAX};
-use crate::{Error, Value, OVERFLOW};
+use crate::{
+    exact::{ExactCell, ExactType},
+    result::dual::Item,
+    ColumnType, Error, Table, Value, OVERFLOW, TYPE_MISMATCH,
+};
 use Token::{Symbol, Word};
 
 const BIND_COUNT: Error = Error("BIND_COUNT");
@@ -15,27 +19,33 @@ impl Insert {
         self.row.len()
     }
 
-    pub fn bind(&self, binds: &[Value]) -> Result<Vec<Value>, Error> {
+    pub fn bind(&self, table: &Table, binds: &[Value]) -> Result<Vec<Value>, Error> {
         if self.params.len() != binds.len() {
             return Err(BIND_COUNT);
         }
-        self.row.iter().map(|item| item.bind(binds)).collect()
+        // У прямого INSERT ошибки привязок предшествуют проверке ширины
+        // в Rows::validate_values. Не отбрасываем лишние значения через zip.
+        self.row
+            .iter()
+            .enumerate()
+            .map(|(i, item)| item.assign(table, i, binds))
+            .collect()
     }
 }
 
-pub(crate) fn parse_values(sql: &str) -> Result<(TableName, Insert), Error> {
+pub(crate) fn parse_values(sql: &str, typed: bool) -> Result<(TableName, Insert), Error> {
     let mut p = parser(sql)?;
     p.expect(Word("INSERT"))?;
     p.expect(Word("INTO"))?;
     let name = p.table_name()?.writable()?;
     p.expect(Word("VALUES"))?;
     p.expect(Symbol(b'('))?;
-    let mut row = vec![p.scalar()?];
+    let mut row = vec![p.assignment(typed)?];
     while p.consume(Symbol(b','))? {
         if row.len() == 32 {
             return Err(Error("COLUMN_LIMIT"));
         }
-        row.push(p.scalar()?);
+        row.push(p.assignment(typed)?);
     }
     p.expect(Symbol(b')'))?;
     p.consume(Symbol(b';'))?;
@@ -52,16 +62,32 @@ pub(crate) fn parse_values(sql: &str) -> Result<(TableName, Insert), Error> {
 #[derive(Debug)]
 pub(super) enum Scalar {
     Literal(Value),
+    Exact(ExactType, ExactCell),
     Bind(usize),
 }
 
 impl Scalar {
+    pub(super) fn assign(
+        &self,
+        table: &Table,
+        index: usize,
+        binds: &[Value],
+    ) -> Result<Value, Error> {
+        if let Self::Exact(ty, value) = self {
+            let target = table.columns.get(index).ok_or(Error("COLUMN_COUNT"))?;
+            return ty.assign(value, target.column_type);
+        }
+        self.bind(binds)
+    }
+
     pub(super) fn bind(&self, binds: &[Value]) -> Result<Value, Error> {
         let value = match self {
+            Self::Exact(..) => return Err(TYPE_MISMATCH),
             Self::Literal(value) => value,
             Self::Bind(index) => binds.get(*index).ok_or(BIND_COUNT)?,
         };
         match value {
+            Value::Decimal(_) | Value::Date(_) => Err(TYPE_MISMATCH),
             Value::Text(s) if s.len() > 4000 => Err(Error("STRING_LENGTH")),
             Value::Text(s) if s.is_empty() => Ok(Value::Null),
             value => Ok(value.clone()),
@@ -70,6 +96,25 @@ impl Scalar {
 }
 
 impl Parser<'_> {
+    pub(super) fn assignment(&mut self, typed: bool) -> Result<Scalar, Error> {
+        if typed {
+            if let Some(Item::Exact(ty, value)) = self.constant()? {
+                return Ok(Scalar::Exact(ty, value));
+            }
+        }
+        self.scalar()
+    }
+
+    pub(super) fn exact_bound(&mut self, target: ColumnType) -> Result<Value, Error> {
+        if self.consume(Word("NULL"))? {
+            return Ok(Value::Null);
+        }
+        let Some(Item::Exact(ty, value)) = self.constant()? else {
+            return Err(TYPE_MISMATCH);
+        };
+        ty.bound(value, target)
+    }
+
     pub(super) fn scalar(&mut self) -> Result<Scalar, Error> {
         let value = match self.current {
             Token::Bind(name) => {

@@ -38,8 +38,6 @@ pub(crate) fn prepare(session: &Session, sql: &str) -> Result<Plan, Error> {
 // Поиск выполняется от имени владельца в ещё не опубликованном каталоге.
 #[derive(Clone, Copy)]
 pub(crate) enum Context<'a> {
-    // Только самостоятельный SELECT допускает подготовку без чтения строк.
-    Projection(&'a Session),
     Session(&'a Session),
     Recovery(&'a dyn Fn(super::ddl::TableName) -> Result<std::sync::Arc<crate::Table>, Error>),
 }
@@ -47,14 +45,14 @@ pub(crate) enum Context<'a> {
 impl<'a> Context<'a> {
     fn session(self) -> Result<&'a Session, Error> {
         match self {
-            Self::Projection(session) | Self::Session(session) => Ok(session),
+            Self::Session(session) => Ok(session),
             Self::Recovery(_) => Err(SYNTAX),
         }
     }
 }
 
 pub(super) fn prepare_parser(session: &Session, p: &mut Parser<'_>) -> Result<Plan, Error> {
-    prepare_context(Context::Projection(session), p)
+    prepare_context(Context::Session(session), p)
 }
 
 pub(super) fn prepare_context(context: Context<'_>, p: &mut Parser<'_>) -> Result<Plan, Error> {
@@ -169,10 +167,7 @@ impl<'a> Parser<'a> {
                 .map(Plan::Dictionary);
         }
         let table = match context {
-            Context::Projection(session) if typed => session.lookup_projection(name),
-            Context::Projection(session) | Context::Session(session) => {
-                session.lookup_table(name, crate::Privilege::Select)
-            }
+            Context::Session(session) => session.lookup_table(name, crate::Privilege::Select),
             Context::Recovery(lookup) => lookup(name),
         }
         .inspect_err(|_| self.start = source)?;
@@ -211,8 +206,10 @@ impl<'a> Parser<'a> {
                         Value::Text(text)
                     })
                 }
-                (ColumnType::Number, Token::Text(_))
-                | (ColumnType::Varchar2(_) | ColumnType::Date | ColumnType::Decimal(_), _) => {
+                (ty @ (ColumnType::Date | ColumnType::Decimal(_)), _) => {
+                    Operand::Literal(self.exact_bound(ty)?)
+                }
+                (ColumnType::Number, Token::Text(_)) | (ColumnType::Varchar2(_), _) => {
                     return Err(TYPE_MISMATCH)
                 }
                 (ColumnType::Number, _) => {
