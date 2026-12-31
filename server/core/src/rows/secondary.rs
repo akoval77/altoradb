@@ -15,9 +15,7 @@ pub(super) struct Secondary {
 impl Secondary {
     pub(super) fn new(table: &Table) -> Option<Self> {
         let column = table.columns.iter().position(|c| !c.primary_key)?;
-        // Для точной первой колонки доступен только полный обход.
-        // Не переносим автоматический индекс на следующую колонку.
-        (!table.columns[column].column_type.is_exact()).then(|| Self {
+        Some(Self {
             column,
             groups: BTreeMap::new(),
         })
@@ -49,7 +47,11 @@ fn null_bound(ty: ColumnType, bound: Bound<&Value>) -> Result<bool, Error> {
     };
     match (ty, value) {
         (_, Value::Null) => Ok(true),
-        (ColumnType::Number, Value::Number(_)) => Ok(false),
+        // В SQL exact_bound уже сверил масштаб CAST с колонкой. Точность
+        // границы может превышать точность хранимых значений.
+        (ColumnType::Number, Value::Number(_))
+        | (ColumnType::Date, Value::Date(_))
+        | (ColumnType::Decimal(_), Value::Decimal(_)) => Ok(false),
         (ColumnType::Varchar2(_), Value::Text(s)) => Ok(s.is_empty()),
         _ => Err(TYPE_MISMATCH),
     }
@@ -116,6 +118,7 @@ impl Rows {
 impl Session {
     /// Снимок диапазона вторичного индекса в порядке номеров строк.
     /// Нумерация столбцов начинается с нуля. NULL в индекс не попадает.
+    /// У Value::Decimal нет масштаба. Для такой границы нужен CAST в SQL.
     pub fn index_range(
         &self,
         table: &Table,
@@ -126,6 +129,16 @@ impl Session {
         let mut snapshot = self
             .tables()
             .read_rows(self, table, |current, rows, view| {
+                if rows.secondary_column() == Some(column)
+                    && [lower, upper].into_iter().any(|bound| {
+                        matches!(
+                            bound,
+                            Included(Value::Decimal(_)) | Excluded(Value::Decimal(_))
+                        )
+                    })
+                {
+                    return Err(TYPE_MISMATCH);
+                }
                 rows.pin_range(current, view, column, (lower, upper), &Execution::default())
             })?;
         // Восстанавливаем порядок полного обхода уже без блокировки каталога.

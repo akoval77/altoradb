@@ -270,3 +270,54 @@ fn reopen_twice_ignores_a_torn_tail_then_rebuilds_for_a_recreated_table() {
     drop(s);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn date_bounds_are_self_contained_but_bare_coefficients_have_no_scale() {
+    let db = Instance::new(Database::new_typed().unwrap()).unwrap();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table times (d date)").unwrap();
+    let times = s.table("times").unwrap();
+    let dates = ["2024-02-29 23:59:59", "2024-03-01 00:00:00"];
+    let mask = "YYYY-MM-DD HH24:MI:SS";
+    for date in dates {
+        s.execute_insert(
+            &format!("insert into times values (to_date('{date}','{mask}'))"),
+            &[],
+        )
+        .unwrap();
+    }
+    compare(
+        &s,
+        &times,
+        0,
+        &dates.map(|d| Date(altora_core::Date::parse(d, mask).unwrap())),
+    );
+
+    s.execute_ddl("create table amounts (v number(5,2))")
+        .unwrap();
+    s.execute_insert(
+        "insert into amounts values (cast(1.20 as number(5,2)))",
+        &[],
+    )
+    .unwrap();
+    let table = s.table("amounts").unwrap();
+    assert_eq!(
+        s.index_range(&table, 0, Unbounded, Unbounded)
+            .unwrap()
+            .scan()
+            .len(),
+        1
+    );
+    let raw = Decimal(
+        altora_core::DecimalType::new(5, 1)
+            .unwrap()
+            .coefficient(120)
+            .unwrap(),
+    );
+    for (lower, upper) in [(Included(&raw), Unbounded), (Unbounded, Excluded(&raw))] {
+        assert_eq!(
+            s.index_range(&table, 0, lower, upper).unwrap_err().code(),
+            "TYPE_MISMATCH"
+        );
+    }
+}
