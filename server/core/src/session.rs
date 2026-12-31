@@ -429,7 +429,8 @@ impl Session {
         Some(probe.attempt(tx, seq).for_request(self.request))
     }
 
-    pub(super) fn typed_columns(&self) -> bool {
+    /// Поддерживает ли база этой сессии колонки NUMBER(p,s) и DATE.
+    pub fn typed_columns(&self) -> bool {
         self.instance.database.typed
     }
 
