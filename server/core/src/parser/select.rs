@@ -207,8 +207,8 @@ impl<'a> Parser<'a> {
                     })
                 }
                 (ty @ (ColumnType::Date | ColumnType::Decimal(_)), _) => {
-                    match self.date_parameter(ty)? {
-                        Some(i) => Operand::DateParam(i),
+                    match self.exact_parameter(ty)? {
+                        Some(param) => Operand::ExactParam(param),
                         None => Operand::Literal(self.exact_bound(ty)?),
                     }
                 }

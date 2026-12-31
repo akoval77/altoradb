@@ -1,22 +1,23 @@
 //! Физические операции над встроенными источниками. COUNT(*) имеет
 //! прямой доступ к числу строк, UNION ALL дописывает ветви в общий буфер.
 use crate::{
-    catalog::Relation, evaluate, execution::BATCH, explain::Node, Branch, Checkpoint, Error,
-    Execution, Operation, Order, PlanNode, Projection, Statement, TypedCursor, Value,
+    catalog::Relation, evaluate, execution::BATCH, explain::Node, parameter::Binds, Branch,
+    Checkpoint, Error, Execution, Operation, Order, PlanNode, Projection, Statement, TypedCursor,
+    Value,
 };
 
 // Индексы в обоих срезах совпадают с позициями параметров плана.
-// CAST и сравнение DATE читают typed, числовые выражения читают numbers.
+// CAST и сравнения точных типов читают typed, числовые выражения читают numbers.
 pub(crate) struct Inputs<'a> {
     pub numbers: &'a [i64],
-    pub typed: &'a [Value],
+    pub typed: Binds<'a>,
 }
 
 impl<'a> From<&'a [i64]> for Inputs<'a> {
     fn from(numbers: &'a [i64]) -> Self {
         Self {
             numbers,
-            typed: &[],
+            typed: Binds::Legacy(&[]),
         }
     }
 }
@@ -168,10 +169,10 @@ impl Inputs<'_> {
     ) -> Result<Value, Error> {
         Ok(match item {
             Projection::Number(expr) => Value::Number(evaluate(expr, self.numbers, stack)?),
-            Projection::TextParam(slot, _) => match self.typed.get(*slot) {
-                Some(Value::Null) => Value::Null,
-                Some(Value::Text(s)) if s.is_empty() => Value::Null,
-                Some(Value::Text(s)) => {
+            Projection::TextParam(slot, _) => match self.typed.value(*slot)? {
+                Value::Null => Value::Null,
+                Value::Text(s) if s.is_empty() => Value::Null,
+                Value::Text(s) => {
                     // UNION ALL может многократно копировать один вход.
                     *remaining = remaining
                         .checked_sub(s.len())

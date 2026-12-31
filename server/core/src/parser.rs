@@ -120,7 +120,7 @@ struct Parser<'a> {
     local_refs: Option<Vec<(&'a str, usize)>>,
     rest: &'a str,
     comparisons: bool,
-    date_predicates: bool,
+    predicates: PredicateOptions,
     // Хранимые процедуры получают только формальные параметры.
     allow_binds: bool,
     // Предварительный разбор CREATE PACKAGE ещё не связывает имена.
@@ -146,11 +146,20 @@ pub(crate) enum StatementPlan {
     Output(std::sync::Arc<output::OutputPlan>),
 }
 
+/// Разрешения для параметров сравнений при подготовке одного оператора.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PredicateOptions {
+    /// Сравнения по DATE.
+    pub date: bool,
+    /// Сравнения по NUMBER(p,s).
+    pub number: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum PrepareMode {
     Sql,
     WithOutput,
-    DatePredicates,
+    Predicates(PredicateOptions),
 }
 
 pub(crate) fn statement(
@@ -161,7 +170,11 @@ pub(crate) fn statement(
     let mut p = parser(sql)?;
     let enable_v6 = mode != PrepareMode::Sql;
     // Вложенный SQL блока и восстановление используют собственный parser().
-    p.date_predicates = mode == PrepareMode::DatePredicates && session.typed_columns();
+    if let PrepareMode::Predicates(options) = mode {
+        if session.typed_columns() {
+            p.predicates = options;
+        }
+    }
     if enable_v6 && (p.at(Token::Word("BEGIN")) || p.at(Token::Word("DECLARE"))) {
         Ok(StatementPlan::Output(std::sync::Arc::new(
             session.prepare_output(sql)?,
@@ -199,7 +212,7 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
         local_refs: None,
         rest,
         comparisons: false,
-        date_predicates: false,
+        predicates: PredicateOptions::default(),
         allow_binds: true,
         unbound_name: None,
         params: Vec::new(),

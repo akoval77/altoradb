@@ -1,7 +1,7 @@
 //! Распределение вторичного ключа и оценка двух способов чтения.
 //! Сравниваются относительные затраты до общего фильтра и проекции.
 pub(crate) mod join;
-use crate::{parser::select::Comparison, AccessPath, Value};
+use crate::{parser::select::Comparison, select::Predicate, AccessPath, Value};
 
 /// Число строк, различных ненулевых ключей и строк с NULL в момент сбора.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,13 +89,20 @@ pub(crate) fn choose(
     rows: usize,
     stats: Option<&Distribution>,
     op: Comparison,
-    rhs: Option<&Value>,
+    rhs: Option<&Predicate>,
     access: AccessPath,
 ) -> (AccessPath, AccessDecision) {
     let (candidates, reason) = match (stats, rhs) {
         (None, _) => (rows.div_ceil(2), AccessReason::NoStatistics),
         (Some(_), None) => (rows.div_ceil(2), AccessReason::UnknownBound),
-        (Some(stats), Some(value)) => (stats.estimate(op, value), AccessReason::Cost),
+        (Some(stats), Some(predicate)) => {
+            let count = match predicate {
+                Predicate::Empty => 0,
+                Predicate::NonNull => stats.prefix.last().map_or(0, |&(_, count)| count),
+                Predicate::Compare(kind, key) => stats.estimate(*kind, key),
+            };
+            (count, AccessReason::Cost)
+        }
     };
     // Поиск ключа, обход группы и обращение к строке. Для диапазона
     // добавляем восстановление порядка номеров строк до ORDER BY.

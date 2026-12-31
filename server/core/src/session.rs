@@ -6,8 +6,8 @@ use crate::{
     result::{convert, ResultDescription, ResultRows},
     select::{join::JoinCursor, Plan, TableCursor},
     storage, AccessPath, Checkpoint, ColumnType, DbmsOutput, Error, Execution, JoinOptions,
-    OutputBind, OutputParam, Parameter, PrincipalId, Privilege, ResultValue, SchemaId, TypedCursor,
-    Value, TYPE_MISMATCH,
+    OutputBind, OutputParam, Parameter, PredicateOptions, PrincipalId, Privilege, ResultValue,
+    SchemaId, TypedCursor, Value, TYPE_MISMATCH,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -532,7 +532,25 @@ impl Session {
         &mut self,
         sql: &str,
     ) -> Result<(StatementId, StatementKind), Error> {
-        self.add_plan(|session| parser::dual::prepare(session, sql, PrepareMode::DatePredicates))
+        self.prepare_with_predicates(
+            sql,
+            PredicateOptions {
+                date: true,
+                number: false,
+            },
+        )
+    }
+
+    /// Как prepare_v7, с независимым разрешением параметров сравнения
+    /// по DATE и NUMBER(p,s). Для NUMBER(p,s) вызывайте execute_parameters.
+    pub fn prepare_with_predicates(
+        &mut self,
+        sql: &str,
+        options: PredicateOptions,
+    ) -> Result<(StatementId, StatementKind), Error> {
+        self.add_plan(|session| {
+            parser::dual::prepare(session, sql, PrepareMode::Predicates(options))
+        })
     }
 
     /// Как prepare, но ограничивает запрос встроенными источниками для TCP v1–3.
@@ -719,28 +737,14 @@ impl Session {
             return Err(TYPE_MISMATCH);
         }
         match &self.prepared[index].plan {
-            StatementPlan::Select(select) => match values {
-                Binds::Legacy(v) => self.bound_select(index, v, SelectMode::Legacy, execution),
-                Binds::Typed(_) => {
-                    if self.describe_result(id)?.params.len() != values.len() {
-                        return Err(Error("BIND_COUNT"));
-                    }
-                    // Дату проверяем по исходному параметру, до попытки
-                    // привести точное число к целому для выражений.
-                    let date = select.date_parameter();
-                    let v = (0..values.len())
-                        .map(|i| {
-                            if date == Some(i) {
-                                values.date(i)
-                            } else {
-                                values.operand(i).map(|v| v.into_owned())
-                            }
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    self.bound_select(index, &v, SelectMode::Extended, execution)
-                }
+            StatementPlan::Select(_) => {
+                let mode = match values {
+                    Binds::Legacy(_) => SelectMode::Legacy,
+                    Binds::Typed(_) => SelectMode::Extended,
+                };
+                self.bound_select(index, values, mode, execution)
+                    .map(Outcome::Cursor)
             }
-            .map(Outcome::Cursor),
             StatementPlan::Insert(table, insert) => {
                 self.write_rows(
                     crate::table_catalog::Target::Plan(table),
@@ -771,13 +775,18 @@ impl Session {
     ) -> Result<CursorId, Error> {
         let index = self.begin_execute(id)?;
         execution.check(Checkpoint::Begin)?;
-        self.bound_select(index, values, SelectMode::Extended, execution)
+        self.bound_select(
+            index,
+            Binds::Legacy(values),
+            SelectMode::Extended,
+            execution,
+        )
     }
 
     fn bound_select(
         &mut self,
         index: usize,
-        values: &[Value],
+        values: Binds<'_>,
         mode: SelectMode,
         execution: &Execution<'_>,
     ) -> Result<CursorId, Error> {
@@ -797,15 +806,18 @@ impl Session {
             Plan::Dual(plan) => &plan.bind_types,
             _ => &[],
         };
-        let date = select.date_parameter();
+        let exact = select.exact_parameter();
         let mut numbers = vec![0; values.len()];
-        for (i, value) in values.iter().enumerate() {
-            if date == Some(i) {
+        for (i, number) in numbers.iter_mut().enumerate() {
+            if exact == Some(i) {
                 // TablePlan::read проверит границу после проверки прав и версии таблицы.
                 continue;
             }
-            match (types.get(i).copied().unwrap_or(ColumnType::Number), value) {
-                (ColumnType::Number, Value::Number(n)) => numbers[i] = *n,
+            match (
+                types.get(i).copied().unwrap_or(ColumnType::Number),
+                values.operand(i)?.as_ref(),
+            ) {
+                (ColumnType::Number, Value::Number(n)) => *number = *n,
                 (ColumnType::Varchar2(_), Value::Null) => (),
                 (ColumnType::Varchar2(width), Value::Text(s)) => {
                     if s.len() > width {
@@ -991,7 +1003,7 @@ impl Session {
         let mut report = Vec::new();
         let (cursor, bytes) = match select {
             Plan::Builtin(statement) => {
-                if inputs.typed.is_empty()
+                if inputs.typed.len() == 0
                     && statement
                         .bind_types
                         .iter()
@@ -1148,6 +1160,8 @@ mod fixture {
 
 #[cfg(test)]
 mod date_predicates;
+#[cfg(test)]
+mod number_predicates;
 
 #[cfg(test)]
 mod tests {

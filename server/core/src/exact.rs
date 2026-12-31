@@ -1,7 +1,9 @@
 //! Масштаб хранимых значений принадлежит колонке даже для NULL.
 //! Представление в памяти не задаёт формат диска или сетевого протокола.
 mod input;
+mod predicate;
 pub use input::DecimalInput;
+pub(crate) use predicate::ExactParam;
 
 use crate::{ColumnType, Date, Error, ResultType, ResultValue, Value, OVERFLOW, TYPE_MISMATCH};
 

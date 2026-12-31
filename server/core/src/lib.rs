@@ -45,7 +45,7 @@ pub use parser::output::package::{
 pub use parser::{
     dml::DmlPlan,
     output::{BindDirection, BlockError, OutputBind, OutputParam, OutputPlan},
-    prepare,
+    prepare, PredicateOptions,
 };
 pub use result::{Descriptor, Nullability, ResultDescription, ResultType, ResultValue};
 pub use rows::{RowId, RowSnapshot};
