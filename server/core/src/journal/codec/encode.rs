@@ -17,16 +17,6 @@ pub(crate) fn encode_create(
     schema: &str,
     table: &str,
     columns: &[TableColumn],
-) -> Result<(), Error> {
-    create(buf, object_id, schema, table, columns, false)
-}
-
-pub(super) fn create(
-    buf: &mut Vec<u8>,
-    object_id: u64,
-    schema: &str,
-    table: &str,
-    columns: &[TableColumn],
     typed: bool,
 ) -> Result<(), Error> {
     buf.extend_from_slice(&object_id.to_le_bytes());
@@ -51,10 +41,23 @@ pub(super) fn create(
     Ok(())
 }
 
-pub(crate) fn encode_values(buf: &mut Vec<u8>, values: &[Value]) -> Result<(), Error> {
+pub(super) fn decimal(buf: &mut Vec<u8>, n: i128) {
+    buf.push(3);
+    buf.extend_from_slice(&n.to_le_bytes());
+}
+
+pub(super) fn date(buf: &mut Vec<u8>, d: crate::Date) {
+    buf.push(4);
+    buf.extend_from_slice(&d.year().to_le_bytes());
+    buf.extend_from_slice(&[d.month(), d.day(), d.hour(), d.minute(), d.second()]);
+}
+
+pub(crate) fn encode_values(buf: &mut Vec<u8>, values: &[Value], typed: bool) -> Result<(), Error> {
     buf.push(values.len() as u8);
     for v in values {
         match v {
+            Value::Decimal(n) if typed => decimal(buf, n.into()),
+            Value::Date(d) if typed => date(buf, *d),
             Value::Decimal(_) | Value::Date(_) => return Err(INVALID),
             Value::Null => buf.push(0),
             Value::Number(n) => {
@@ -73,7 +76,7 @@ pub(crate) fn encode_values(buf: &mut Vec<u8>, values: &[Value]) -> Result<(), E
 
 // После Group::validate длины имён, текста, списков и ширины помещаются
 // в соответствующие поля. Буфер переиспользуется для всех записей.
-fn body<V: Cell>(buf: &mut Vec<u8>, edit: &Change<V>) -> Result<u8, Error> {
+fn body<V: Cell>(buf: &mut Vec<u8>, edit: &Change<V>, typed: bool) -> Result<u8, Error> {
     buf.clear();
     buf.resize(PREFIX, 0);
     let kind = match edit {
@@ -120,7 +123,7 @@ fn body<V: Cell>(buf: &mut Vec<u8>, edit: &Change<V>) -> Result<u8, Error> {
             table,
             columns,
         } => {
-            create(buf, *object_id, schema, table, columns, V::TYPED)?;
+            encode_create(buf, *object_id, schema, table, columns, typed)?;
             CREATE
         }
         Change::Drop { object_id } => {
@@ -150,7 +153,7 @@ fn body<V: Cell>(buf: &mut Vec<u8>, edit: &Change<V>) -> Result<u8, Error> {
             number(buf, *row_no)?;
             buf.extend_from_slice(&change.to_le_bytes());
             if let Change::Put { values, .. } = edit {
-                V::put(buf, values)?;
+                V::put(buf, values, typed)?;
                 PUT
             } else {
                 DELETE
@@ -194,7 +197,7 @@ impl<V> Batch<V> {
         u64::try_from(self.changes.len()).map_err(|_| OVERFLOW)?;
         let mut end = start.lsn;
         for edit in &self.changes {
-            body(buf, edit)?;
+            body(buf, edit, wal.typed())?;
             if buf.len() > MAX_RECORD {
                 return Err(OVERFLOW);
             }
@@ -234,7 +237,7 @@ pub(super) fn encode_batch<V: Cell>(
     let mut lsn = start.lsn;
     let mut crc = crc32fast::Hasher::new();
     for edit in &group.changes {
-        let kind = body(&mut buf, edit)?;
+        let kind = body(&mut buf, edit, wal.typed())?;
         emit(out, &mut buf, lsn, group.tx, kind)?;
         crc.update(&buf);
         lsn += buf.len() as u64;

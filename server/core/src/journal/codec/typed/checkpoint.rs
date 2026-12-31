@@ -61,7 +61,7 @@ fn next_record<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], Error> {
 
 fn definition(id: u64, table: &Definition) -> Result<Vec<u8>, Error> {
     let mut buf = Vec::new();
-    encode::create(
+    encode::encode_create(
         &mut buf,
         id,
         &table.schema,
@@ -172,7 +172,7 @@ impl Journal {
                 for n in [row.number as u64, row.author, row.change, row.commit] {
                     body.extend_from_slice(&n.to_le_bytes());
                 }
-                V::put(&mut body, &row.values)?;
+                V::put(&mut body, &row.values, true)?;
                 record(&mut bytes, &body)?;
             }
         }

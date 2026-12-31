@@ -175,7 +175,11 @@ impl<'a> Reader<'a> {
                 ColumnType::Varchar2(width)
             }
             3 => {
-                let [p, s] = self.fixed()?;
+                let p = self.byte()?;
+                if !(1..=38).contains(&p) {
+                    return Err(INVALID);
+                }
+                let s = self.byte()?;
                 ColumnType::Decimal(
                     crate::DecimalType::new(p.into(), s.into()).map_err(|_| INVALID)?,
                 )
@@ -205,6 +209,22 @@ impl<'a> Reader<'a> {
                 self.reserve_suffix(8, suffix)?;
                 Ok(Value::Number(i64::from_le_bytes(self.fixed()?)))
             }
+            3 => {
+                let Some(ColumnType::Decimal(ty)) = column.map(|c| c.column_type) else {
+                    return Err(INVALID);
+                };
+                self.reserve_suffix(16, suffix)?;
+                let n = i128::from_le_bytes(self.fixed()?);
+                Ok(Value::Decimal(ty.coefficient(n).map_err(|_| INVALID)?))
+            }
+            4 if column.is_some_and(|c| c.column_type == ColumnType::Date) => {
+                self.reserve_suffix(7, suffix)?;
+                let year = u16::from_le_bytes(self.fixed()?);
+                let [m, d, h, min, s] = self.fixed()?;
+                Ok(Value::Date(
+                    crate::Date::new(year, m, d, h, min, s).map_err(|_| INVALID)?,
+                ))
+            }
             2 => {
                 let width = match column.map(|c| c.column_type) {
                     Some(ColumnType::Number | ColumnType::Date | ColumnType::Decimal(_)) => {
@@ -227,18 +247,12 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn values(&mut self, columns: Option<&[TableColumn]>) -> Result<Vec<Value>, Error> {
-        let bounds = |i: usize| -> Result<_, Error> {
-            Ok(match columns.map(|c| &c[i]) {
-                Some(c) => {
-                    let (min, max) = match c.column_type {
-                        ColumnType::Decimal(_) | ColumnType::Date => return Err(INVALID),
-                        ColumnType::Number => (9, 9),
-                        ColumnType::Varchar2(width) => (6, 5 + width),
-                    };
-                    (if c.nullable { 1 } else { min }, max)
-                }
-                None => (1, 5 + MAX_TEXT),
-            })
+        let bounds = |i: usize| match columns.map(|c| &c[i]) {
+            Some(c) => {
+                let (min, max) = value_size(c.column_type);
+                (if c.nullable { 1 } else { min }, max)
+            }
+            None => (1, 5 + MAX_TEXT),
         };
         if let Some(cols) = columns {
             if self
@@ -251,7 +265,7 @@ impl<'a> Reader<'a> {
             // Учитываем размер счётчика, даже если обрыв произошёл перед ним.
             let mut size = (1, 1);
             for i in 0..cols.len() {
-                let (min, max) = bounds(i)?;
+                let (min, max) = bounds(i);
                 size.0 += min;
                 size.1 += max;
             }
@@ -260,13 +274,13 @@ impl<'a> Reader<'a> {
         let count = self.count(1, 5 + MAX_TEXT)?;
         let mut after = (0, 0);
         for i in 0..count {
-            let (min, max) = bounds(i)?;
+            let (min, max) = bounds(i);
             after.0 += min;
             after.1 += max;
         }
         let mut values = Vec::with_capacity(count);
         for i in 0..count {
-            let (min, max) = bounds(i)?;
+            let (min, max) = bounds(i);
             after.0 -= min;
             after.1 -= max;
             let (prefix, left) = (self.data, self.left);
@@ -312,6 +326,7 @@ impl<'a> Reader<'a> {
         mut self,
         kind: u8,
         columns: Option<&[TableColumn]>,
+        typed: bool,
         mut check: impl FnMut(Check<'_>) -> Result<(), Error>,
     ) -> Result<Change<V>, Error> {
         if kind == PACKAGE {
@@ -360,7 +375,7 @@ impl<'a> Reader<'a> {
                 let n = self.count(6, 5 + MAX_NAME)?;
                 let mut columns = Vec::with_capacity(n);
                 for more in (0..n).rev() {
-                    let column = self.column(more, &columns, V::TYPED, &mut check)?;
+                    let column = self.column(more, &columns, typed, &mut check)?;
                     columns.push(column);
                 }
                 Change::Create {
@@ -382,7 +397,12 @@ impl<'a> Reader<'a> {
                 object_id,
                 row_no: self.row_no()?,
                 change: self.u64()?,
-                values: V::read(&mut self, columns)?,
+                values: {
+                    if typed && columns.is_none() {
+                        return Err(INVALID);
+                    }
+                    V::read(&mut self, columns)?
+                },
             },
             DELETE => Change::Delete {
                 object_id,
@@ -402,15 +422,22 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub(crate) fn decode_create(data: &[u8]) -> Result<Change, Error> {
+pub(crate) fn decode_create(data: &[u8], typed: bool) -> Result<Change, Error> {
     Reader {
         data,
         left: data.len(),
     }
-    .change(CREATE, None, |_| Ok(()))
+    .change(CREATE, None, typed, |_| Ok(()))
 }
 
-pub(crate) fn decode_values(data: &[u8], columns: &[TableColumn]) -> Result<Vec<Value>, Error> {
+pub(crate) fn decode_values(
+    data: &[u8],
+    columns: &[TableColumn],
+    typed: bool,
+) -> Result<Vec<Value>, Error> {
+    if !typed && columns.iter().any(|c| c.column_type.is_exact()) {
+        return Err(INVALID);
+    }
     let mut reader = Reader {
         data,
         left: data.len(),
@@ -519,6 +546,15 @@ fn possible_len(kind: u8, bytes: &[u8], torn_table: Option<&crate::Table>) -> bo
     )
 }
 
+fn value_size(ty: ColumnType) -> (usize, usize) {
+    match ty {
+        ColumnType::Decimal(_) => (17, 17),
+        ColumnType::Date => (8, 8),
+        ColumnType::Number => (9, 9),
+        ColumnType::Varchar2(width) => (6, 5 + width),
+    }
+}
+
 // Вызывается только на последней неполной записи. У nullable NUMBER
 // есть два размера (1 и 9), промежуточные значения недопустимы.
 // После объединения соседних интервалов число разрывов ограничено
@@ -526,11 +562,7 @@ fn possible_len(kind: u8, bytes: &[u8], torn_table: Option<&crate::Table>) -> bo
 fn value_sizes(columns: &[TableColumn], base: usize) -> Vec<(usize, usize)> {
     let mut sizes = vec![(base, base)];
     for c in columns {
-        let (min, max) = match c.column_type {
-            ColumnType::Decimal(_) | ColumnType::Date => return Vec::new(),
-            ColumnType::Number => (9, 9),
-            ColumnType::Varchar2(width) => (6, 5 + width),
-        };
+        let (min, max) = value_size(c.column_type);
         let mut next = Vec::with_capacity(2 * sizes.len());
         for (a, b) in sizes.drain(..) {
             next.push((a + min, b + max));
@@ -562,8 +594,13 @@ fn possible_values(prefix: &[u8], left: usize, columns: &[TableColumn]) -> bool 
             .any(|(a, b)| (a..=b).contains(&left));
     };
     let width = match (tag, columns[0].column_type) {
-        (1, ColumnType::Number) => {
-            return value_sizes(&columns[1..], 9)
+        (1, ColumnType::Number) | (3, ColumnType::Decimal(_)) | (4, ColumnType::Date) => {
+            let ty = columns[0].column_type;
+            if !possible_fixed(bytes, ty) {
+                return false;
+            }
+            let size = value_size(ty).0;
+            return value_sizes(&columns[1..], size)
                 .into_iter()
                 .any(|(a, b)| (a..=b).contains(&left));
         }
@@ -576,6 +613,29 @@ fn possible_values(prefix: &[u8], left: usize, columns: &[TableColumn]) -> bool 
         let max = left.saturating_sub(a).min(width);
         min <= max && fits(len, min as u64, max as u64)
     })
+}
+
+// При обрыве внутри фиксированного поля прочитанные байты должны
+// допускать хотя бы одно корректное завершение в типе колонки.
+fn possible_fixed(bytes: &[u8], ty: ColumnType) -> bool {
+    match ty {
+        ColumnType::Decimal(ty) => {
+            // Знаковое расширение даёт ближайший к нулю коэффициент
+            // с заданными младшими байтами, в том числе для отрицательных.
+            let negative = bytes.last().is_some_and(|byte| *byte >= 128);
+            let mut n = [if negative { 0xff } else { 0 }; 16];
+            n[..bytes.len()].copy_from_slice(bytes);
+            ty.check(i128::from_le_bytes(n)).is_ok()
+        }
+        ColumnType::Date => {
+            // Для одного байта года старший байт 1 всегда даёт допустимый год.
+            let mut date = [0, 1, 1, 1, 0, 0, 0];
+            date[..bytes.len()].copy_from_slice(bytes);
+            let [lo, hi, m, d, h, min, s] = date;
+            crate::Date::new(u16::from_le_bytes([lo, hi]), m, d, h, min, s).is_ok()
+        }
+        _ => true,
+    }
 }
 
 fn possible_put(bytes: &[u8], columns: &[TableColumn]) -> bool {
@@ -655,6 +715,7 @@ fn prefix(
 /// Читает одну группу с текущей позиции до абсолютного limit.
 /// visit получает проверенные изменения до проверки COMMIT, в том числе
 /// при обрыве. Публиковать их можно только после Complete.
+#[cfg(test)]
 pub(crate) fn scan(
     wal: WalVersion,
     reader: &mut impl Read,
@@ -817,6 +878,7 @@ pub(crate) fn scan_checked(
         let edit = match body.change(
             rec.kind,
             table.as_ref().map(|t| t.columns.as_slice()),
+            wal.typed(),
             |part| {
                 if torn {
                     visit(part)?;

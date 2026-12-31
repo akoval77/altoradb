@@ -86,7 +86,7 @@ impl Catalog {
             let changes = match &change {
                 Metadata::Schema(schema) => schema.changes(),
                 Metadata::Privileges(event, _) => vec![event.change()],
-                Metadata::Package(key, definition) if wal == WalVersion::V3 => {
+                Metadata::Package(key, definition) if wal.packages() => {
                     vec![Change::Package(definition.image(key.0)?)]
                 }
                 Metadata::Package(..) => return Err(Error("UNSUPPORTED_JOURNAL_METADATA")),
@@ -114,7 +114,7 @@ impl Catalog {
         changes: Vec<Change>,
         install: Install,
     ) -> Result<Publication, Error> {
-        if !exact {
+        if !exact || self.wal.is_some_and(WalVersion::typed) {
             return self.prepare_group(tx, changes, install);
         }
         if self.wal.is_some() {
@@ -240,7 +240,7 @@ impl Catalog {
                 let table = Table::allocate(&name, version, columns)?;
                 self.rows.reserve(1);
                 self.tables.reserve(1);
-                if table.has_exact_columns() {
+                if table.has_exact_columns() && !self.wal.is_some_and(WalVersion::typed) {
                     // У старых форматов нет представления этих типов. Как и для
                     // временных пакетов, меняем каталог без синтетической записи WAL.
                     if self.wal.is_some() || !session.typed_columns() {
@@ -277,7 +277,10 @@ impl Catalog {
             }
         };
         let mut changes = vec![change];
-        if matches!(self.wal, Some(WalVersion::V2 | WalVersion::V3)) {
+        if matches!(
+            self.wal,
+            Some(WalVersion::V2 | WalVersion::V3 | WalVersion::V4)
+        ) {
             if let Install::Create(_, table) = &install {
                 changes.push(Change::BindSchema {
                     object_id: table.version,
