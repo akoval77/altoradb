@@ -3,10 +3,10 @@ use super::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-struct Sandbox(PathBuf);
+pub(crate) struct Sandbox(PathBuf);
 
 impl Sandbox {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let root = std::env::temp_dir().join(format!("altora-{:016x}", getrandom::u64().unwrap()));
         fs::create_dir(&root).unwrap();
         Self(root)
@@ -22,7 +22,7 @@ impl Sandbox {
         cmd
     }
 
-    fn start(&self, mode: &str) -> Server {
+    pub(crate) fn start(&self, mode: &str) -> Server {
         Server::launch(self.command().arg(mode).arg(self.dir()))
     }
 }
@@ -134,7 +134,7 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[test]
-fn v8_requires_typed_memory_and_never_opens_files() {
+fn v8_rejects_plain_disk_and_mixed_memory_flags() {
     let db = Sandbox::new();
     let flag = "--typed-memory";
     for extra in [flag, "extra"] {
@@ -151,6 +151,45 @@ fn v8_requires_typed_memory_and_never_opens_files() {
         assert_eq!(c.call(b"H\x08"), b"\x01BAD_VERSION");
         assert_eq!(c.call(b"H\x01"), [0, 1]);
         c.close();
+        Multi::handshake(&server, 7, 63).close();
+    }
+}
+
+#[test]
+fn v8_disk_rejects_invalid_options_before_creating_files() {
+    let db = Sandbox::new();
+    for mode in ["--create-typed", "--open-typed"] {
+        for flags in [
+            &[mode][..],
+            &[mode, ""],
+            &[mode, "-db"],
+            &[mode, "db", "extra"],
+            &[mode, "db", mode, "db"],
+            &[mode, "db", "--typed-memory"],
+            &["--typed-memory", mode, "db"],
+            &[mode, "db", "--open", "db"],
+            &["--create", "db", mode, "db"],
+            &[mode, "db", "--open-typed", "other"],
+        ] {
+            let usage = rejected(db.command().args(flags), 2);
+            assert!(usage.contains("--create-typed DIR"));
+            assert!(usage.contains("--open-typed DIR"));
+        }
+    }
+    assert_eq!(fs::read_dir(&db.0).unwrap().count(), 0);
+}
+
+#[test]
+fn v8_disk_requires_matching_profile_even_before_ddl() {
+    for (mode, wrong) in [("--create", "--open-typed"), ("--create-typed", "--open")] {
+        let db = Sandbox::new();
+        drop(db.start(mode));
+        let before = files(&db.dir());
+        assert_eq!(
+            rejected(db.command().arg(wrong).arg(db.dir()), 1),
+            "altorad: UNSUPPORTED_DATABASE_FORMAT\n"
+        );
+        assert_eq!(files(&db.dir()), before);
     }
 }
 
@@ -166,9 +205,11 @@ fn errors_leave_the_directory_intact() {
         );
         assert_eq!(dir.exists().then(|| files(&dir)), before);
     };
+    failure("--open-typed", "DATABASE_NOT_FOUND");
     failure("--open", "DATABASE_NOT_FOUND");
     fs::create_dir(&dir).unwrap();
     failure("--create", "DATABASE_EXISTS");
+    failure("--create-typed", "DATABASE_EXISTS");
     fs::remove_dir(&dir).unwrap();
     let server = db.start("--create");
     let mut a = Multi::open_v5(&server);
