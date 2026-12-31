@@ -9,8 +9,8 @@ import socket
 from struct import pack
 import subprocess
 import tempfile
-from time import monotonic
 
+from break_deadline import BreakDeadline
 from build import CC, FLAGS, OUT, SRC
 from session_peer import A, FIRST, META, Peer, SECOND, SQL, cursor, frame, u32, u64
 
@@ -24,7 +24,7 @@ def listener():
 
 
 @contextmanager
-def session(main, control, child, number):
+def session(main, control, child, number, timer=None):
     identity = u64(2**44 + number)
     secret = b'CONTROL_FIXTURE' + bytes([number])
     port = pack('<H', control.getsockname()[1])
@@ -38,7 +38,10 @@ def session(main, control, child, number):
         def execute(delay=0):
             peer.read(b'E' + A + u32(0))
             if delay:
-                assert not select.select([conn], [], [], delay)[0], 'early E timeout'
+                timer.mark('e_read')
+                ready = bool(select.select([conn], [], [], delay)[0])
+                timer.mark('delay_done', ready)
+                assert not ready, 'early E timeout'
             child.stdin.write(b'!')
             child.stdin.flush()
 
@@ -57,7 +60,10 @@ def session(main, control, child, number):
                     pass  # An invalid K reply may be discarded unread.
 
         yield peer, execute, interrupt
-        assert reader.read(1) == b'', 'unexpected replay or disconnect traffic'
+        if timer is None:
+            assert reader.read(1) == b'', 'unexpected replay or disconnect traffic'
+        else:
+            timer.check_eof(reader)
 
 
 def send_barrier(work, main, env):
@@ -111,24 +117,18 @@ def exercise(main, child):
             peer.finish(A)
 
         # Reuse the same service and E numbers with a new port, session and secret.
-        with session(main, second, child, 2) as (peer, execute, interrupt):
+        with BreakDeadline() as timer, session(main, second, child, 2, timer) as (peer, execute, interrupt):
             execute()
             with interrupt() as k:
                 k.reply()
             peer.reply(b'CANCELLED', 1)
             peer.rpc(b'E' + A + u32(0), cursor(FIRST))
-            start = monotonic()
+            timer.start()
             execute(delay=6)
             with interrupt() as k:
                 k.reply()
-            # A per-recv timeout would be reset by each fragment. Require the
-            # same deadline across partial headers, status, echo and payload.
-            data = frame(b'\0' + u64(peer.number) + cursor(SECOND))
-            for fragment in (data[:2], data[2:5], data[5:10], data[10:14]):
-                peer.conn.sendall(fragment)
-                if select.select([peer.conn], [], [], 7)[0]:
-                    break
-            assert 28 <= monotonic()-start <= 34.5 and select.select([peer.conn], [], [], 0)[0]
+            timer.mark('k_done')
+            timer.fragments(peer.conn, frame(b'\0' + u64(peer.number) + cursor(SECOND)))
         assert not select.select([main, first, second], [], [], 0)[0], 'unexpected connection'
 
 
