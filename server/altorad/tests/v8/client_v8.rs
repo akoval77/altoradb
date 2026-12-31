@@ -2,6 +2,8 @@
 use super::*;
 #[path = "../v10/client_v10.rs"]
 mod client_v10;
+#[path = "../v11/client_v11.rs"]
+mod client_v11;
 #[path = "../v9/client_v9.rs"]
 mod client_v9;
 

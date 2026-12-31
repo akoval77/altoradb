@@ -20,6 +20,7 @@ const V7: u8 = 7;
 const V8: u8 = 8;
 const V9: u8 = 9;
 const V10: u8 = 10;
+const V11: u8 = 11;
 const MULTI_STATEMENT: u32 = 1;
 const CANCEL_SIGNAL: u32 = 2;
 const USER_TABLES: u32 = 4;
@@ -29,6 +30,7 @@ const RESULT_DESCRIPTORS: u32 = 32;
 const TYPED_COLUMNS: u32 = 64;
 const DATE_BINDS: u32 = 128;
 const DECIMAL_BINDS: u32 = 256;
+const DATE_PREDICATES: u32 = 512;
 const CELL_NULL: u8 = 0;
 const CELL_NUMBER: u8 = 1;
 const CELL_TEXT: u8 = 2;
@@ -221,6 +223,7 @@ struct Connection<'a> {
     observe: &'a dyn Fn(Progress),
     session: Session,
     version: u8,
+    extensions: u32,
     legacy: Option<StatementId>,
     last_request: u64,
     secret: Secret,
@@ -232,6 +235,7 @@ impl<'a> Connection<'a> {
             observe,
             session,
             version: 0,
+            extensions: 0,
             legacy: None,
             last_request: 0,
             secret: [0; 16],
@@ -249,15 +253,22 @@ impl<'a> Connection<'a> {
         match op {
             b'H' if self.version != 0 => return Err("ALREADY_OPEN"),
             b'H' => {
-                let version = match (self.session.typed_columns(), payload) {
-                    (false, [v @ V1..=V7]) => *v,
-                    (true, [v @ V8..=V10]) => *v,
+                let (version, extensions) = match (self.session.typed_columns(), payload) {
+                    (false, [v @ V1..=V7]) => (*v, 0),
+                    (true, [v @ V8..=V10]) => (*v, 0),
+                    (true, [V11, a, b, c, d]) => {
+                        let requested = u32::from_le_bytes([*a, *b, *c, *d]);
+                        if requested & !DATE_PREDICATES != 0 {
+                            return Err("BAD_VERSION");
+                        }
+                        (V11, requested)
+                    }
                     _ => return Err("BAD_VERSION"),
                 };
                 reply.push(version);
                 if version >= V3 {
                     getrandom::fill(&mut self.secret).map_err(|_| "NO_ENTROPY")?;
-                    let mut capabilities = MULTI_STATEMENT | CANCEL_SIGNAL;
+                    let mut capabilities = MULTI_STATEMENT | CANCEL_SIGNAL | extensions;
                     if version >= V4 {
                         capabilities |= USER_TABLES;
                     }
@@ -286,6 +297,7 @@ impl<'a> Connection<'a> {
                     reply.extend_from_slice(&self.secret);
                 }
                 self.version = version;
+                self.extensions = extensions;
             }
             _ if self.version == 0 => return Err("HANDSHAKE_REQUIRED"),
             b'D' if self.version >= V4 => {
@@ -327,10 +339,13 @@ impl<'a> Connection<'a> {
                 }
                 if self.version >= V4 {
                     let allow_date = self.version >= V9
-                        && matches!(
-                            self.session.statement_kind(id).map_err(|e| e.code())?,
-                            StatementKind::Insert | StatementKind::Update
-                        );
+                        && match self.session.statement_kind(id).map_err(|e| e.code())? {
+                            StatementKind::Insert | StatementKind::Update => true,
+                            StatementKind::Select | StatementKind::Delete => {
+                                self.extensions & DATE_PREDICATES != 0
+                            }
+                            _ => false,
+                        };
                     let outcome = if self.version >= V10 {
                         let values = read_binds(args, |bytes| decode_parameter(bytes, allow_date))?;
                         self.session.execute_parameters_with(id, &values, execution)
@@ -395,7 +410,9 @@ impl<'a> Connection<'a> {
         }
         let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
         let id = if self.version >= V4 {
-            let (id, kind) = if self.version >= V7 {
+            let (id, kind) = if self.extensions & DATE_PREDICATES != 0 {
+                self.session.prepare_with_date_predicates(sql)
+            } else if self.version >= V7 {
                 self.session.prepare_v7(sql)
             } else if self.version >= V6 {
                 self.session.prepare_with_output(sql)
@@ -547,7 +564,7 @@ fn decode_scalar(bytes: &mut &[u8], allow_date: bool) -> Reply<Value> {
     Ok(Value::Date(date))
 }
 
-// Only scalar E in v10 carries the source scale. Blocks keep their own decoder.
+// Only scalar E in v10 and later carries the source scale. Blocks keep their own decoder.
 fn decode_parameter(bytes: &mut &[u8], allow_date: bool) -> Reply<Parameter> {
     if bytes.first() != Some(&CELL_DECIMAL_INPUT) {
         return decode_scalar(bytes, allow_date).map(Parameter::Value);
