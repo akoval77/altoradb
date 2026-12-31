@@ -277,7 +277,7 @@ static int environment(const char *fn,void **out,uint32_t mode,bool custom,
     SetLastError(ERROR_SUCCESS);
     DWORD length=GetEnvironmentVariableW(L"ALTORA_OCI_PROTOCOL",protocol,ARRAYSIZE(protocol));
     bool missing=!length && GetLastError()==ERROR_ENVVAR_NOT_FOUND;
-    bool valid=missing || (length==1 && protocol[0]>=L'6' && protocol[0]<=L'8');
+    bool valid=missing || (length==1 && protocol[0]>=L'6' && protocol[0]<=L'9');
     int rc=custom || !valid ? ERROR_STATUS : create(NULL,H_ENV,extra,user,out,wide);
     if (rc==OK) {
         WCHAR flag[2];
@@ -864,6 +864,7 @@ static AltoraReason connect_protocol(AltoraConnection **out,uint16_t port,uint8_
     case 6: return altora_connect_v6(out,port);
     case 7: return altora_connect_v7(out,port);
     case 8: return altora_connect_v8(out,port);
+    case 9: return altora_connect_v9(out,port);
     default: return AR_VERSION;
     }
 }
@@ -1137,6 +1138,10 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
             if (tag==ALTORA_DECIMAL && dtype!=SQLT_NUM && dtype!=SQLT_VNU) return AR_TYPE;
             if (!define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
         }
+    } else if (dtype==SQLT_DAT) {
+        if (stmt->env->protocol!=9 ||
+            (q->meta.kind!=ALTORA_INSERT && q->meta.kind!=ALTORA_UPDATE)) return AR_TYPE;
+        if (bytes!=7) return AR_SIZE;
     } else {
         if (q->meta.direction[pos-1]!=ALTORA_IN && !buffer.indicator) return AR_DATA;
         // SELECT and DML describe names only. Their types come from the OCI bind.

@@ -55,7 +55,7 @@ static bool reverse_cp1251(Block *block) {
     return true;
 }
 
-static AltoraReason read_input(Buffer b,bool wide,WCHAR *scratch,unsigned char *utf8,int max_bytes,
+static AltoraReason read_input(Buffer b,bool wide,WCHAR *scratch,unsigned char *storage,int max_bytes,
                                AltoraCell *cell) {
     int16_t indicator=0;
     if (b.indicator) memcpy(&indicator,b.indicator,sizeof(indicator));
@@ -66,6 +66,12 @@ static AltoraReason read_input(Buffer b,bool wide,WCHAR *scratch,unsigned char *
     if (indicator) return AR_INPUT;
     uint16_t bytes=b.stride;
     if (b.length) memcpy(&bytes,b.length,sizeof(bytes));
+    if (b.type==SQLT_DAT) {
+        if (bytes!=7 || !date_to_wire(storage,b.data)) return AR_INPUT;
+        cell->exact=storage;
+        cell->bytes=7;
+        return AR_OK;
+    }
     if (b.type==SQLT_INT) {
         if (bytes!=4) return AR_INPUT;
         int32_t number;
@@ -98,10 +104,10 @@ static AltoraReason read_input(Buffer b,bool wide,WCHAR *scratch,unsigned char *
              MultiByteToWideChar(PROFILE_CP,MB_ERR_INVALID_CHARS,(const char *)data,bytes,
                                  scratch,units)!=units) return AR_BAD_ENCODING;
     int len=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,scratch,units,
-                                (char *)utf8,max_bytes,NULL,NULL);
+                                (char *)storage,max_bytes,NULL,NULL);
     if (!len) return GetLastError()==ERROR_INSUFFICIENT_BUFFER ? AR_STRING_LENGTH : AR_BAD_ENCODING;
-    if (memchr(utf8,0,len)) return AR_BAD_ENCODING;
-    cell->text=utf8;
+    if (memchr(storage,0,len)) return AR_BAD_ENCODING;
+    cell->text=storage;
     cell->bytes=len;
     return AR_OK;
 }
@@ -127,7 +133,9 @@ static AltoraReason stage_inputs(const Query *q,bool wide,Block **out) {
             !add_range(ranges,&count,b.indicator,2,write) ||
             !add_range(ranges,&count,b.length,2,write) ||
             !add_range(ranges,&count,b.rcode,2,true)) return AR_INPUT;
-        if (b.type!=SQLT_INT) {
+        if (b.type==SQLT_DAT) {
+            size+=7;
+        } else if (b.type!=SQLT_INT) {
             text=true;
             if (m->direction[i]!=ALTORA_OUT) size+=max_bytes;
             if (write) {
@@ -158,7 +166,8 @@ static AltoraReason stage_inputs(const Query *q,bool wide,Block **out) {
             if (reason) return reason;
             // Integer SELECT binds still reject NULL before choosing a login.
             if (m->kind==ALTORA_SELECT && b.type==SQLT_INT && cell->is_null) return AR_INPUT;
-            if (b.type!=SQLT_INT) next+=max_bytes;
+            if (b.type==SQLT_DAT) next+=7;
+            else if (b.type!=SQLT_INT) next+=max_bytes;
         }
         if (input_only || slot->direction==ALTORA_IN) continue;
         slot->capacity=4;

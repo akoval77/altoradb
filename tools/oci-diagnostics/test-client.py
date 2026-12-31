@@ -213,7 +213,7 @@ def exact_cases(version):
     def column(tag, nullable, precision, scale, size):
         return struct.pack('<4BI', tag, nullable, precision, scale, size)
 
-    masks = {6: 31, 7: 63, 8: 127}
+    masks = {6: 31, 7: 63, 8: 127, 9: 255}
 
     def hello(v=version, mask=masks[version], session=2**32, port=256):
         return struct.pack('<BIQH16x', v, mask, session, port)
@@ -229,6 +229,16 @@ def exact_cases(version):
     yield 'rejected', [(handshake, b'\x01BAD_VERSION')]
     start = [(handshake, b'\0' + hello())]
     plan, cursor = u64(2**32 + 1), u64(2**32 + 2)
+    insert = request(b'P', 1, b'insert into t values (:d)')
+    meta = plan + b'\x02' + u32(0) + u32(1) + b'\x01D'
+    steps = start + [(insert, ok(1, meta))]
+    if version == 9:
+        date = struct.pack('<BH5B', 4, 2024, 2, 29, 23, 59, 59)
+        for i, cell in enumerate((date, b'\0'), 2):
+            steps.append((request(b'E', i, plan + u32(1) + cell), ok(i, b'\x02' + u64(1))))
+    release = len(steps)
+    yield 'date-input', steps + [(request(b'R', release, plan), ok(release)),
+                                 (request(b'C', release + 1), ok(release + 1))]
     prepare = request(b'P', 1, b'select 1 as n from dual')
     decimal = column(3, 1, 5, 3, 16)
     date = column(4, 2, 0, 0, 7)
@@ -320,7 +330,7 @@ def run():
         exe = Path(tmp) / 'client-v7.exe'
         subprocess.run([CC, *FLAGS, SRC/'client-v7.c', SRC/'altora_client.c',
                         '-lws2_32', '-o', exe], check=True)
-        for version in (7, 8):
+        for version in (7, 8, 9):
             tests = list(exact_cases(version))
             names = [name for name, _ in tests]
             with subprocess.Popen(['wine', exe, str(version), *names], env=env, cwd=tmp) as child:

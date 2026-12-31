@@ -10,7 +10,7 @@ import tempfile
 
 from build import SRC, OUT, CC, FLAGS, link_probe
 from sql_server import listening
-from session_peer import connect, frame, number, probe_peer, u32, u64
+from session_peer import Peer, connect, frame, number, probe_peer, u32, u64
 
 SERVER = SRC.parents[1] / 'server' / 'altorad'
 
@@ -78,6 +78,9 @@ def check_typed(command, invoke):
             assert invoke(port, 'snapshot', test='sql-v8', protocol='8',
                           interact=commit_after_open) == ['PASS SQL typed table x86']
             assert call(b'C') == b''
+        assert invoke(port, 'legacy', test='sql-v9', protocol='8') == ['PASS SQL DATE binds x86']
+        assert invoke(port, test='sql-v9', protocol='9') == ['PASS SQL DATE binds x86']
+        print('PASS v9 OCI x86 ->', command[-1].name, 'DATE binds, NULL, retry, rollback and v8 isolation')
         print('PASS v8 OCI x86 ->', command[-1].name, 'typed table, snapshot, metadata, NULL, batches and retry')
 
 
@@ -142,6 +145,32 @@ def check_diagnostics(trace, case):
     assert calls == expected, 'unsafe or incomplete diagnostics'
 
 
+def check_date_binds(invoke):
+    # The DLL must reject malformed OCI buffers before issuing E. Only the
+    # corrected value may arrive, on the same plan and with no request gap.
+    def dates(child):
+        with listener.accept()[0] as conn, conn.makefile('rb') as reader:
+            conn.settimeout(5)
+            assert reader.read(6) == frame(b'H\x09')
+            conn.sendall(frame(b'\0\x09' + u32(255) + u64(1) + b'\x01\0' + bytes(16)))
+            peer = Peer(conn, reader)
+            plan = u64(47)
+            prepare = b'Pinsert into events values (:id,:stamp)'
+            description = plan + b'\x02' + u32(0) + u32(2) + b'\x02ID\x05STAMP'
+            peer.rpc(prepare, description)
+            stamp = bytes([4, 0xd0, 7, 2, 29, 12, 34, 56])
+            execute = b'E' + plan + u32(2) + number(1) + stamp
+            peer.rpc(execute, b'\x02' + u64(1))
+            peer.finish(plan)
+
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(20)
+        assert invoke(str(listener.getsockname()[1]), 'peer', test='sql-v9', protocol='9',
+                      interact=dates) == ['PASS SQL DATE binds x86']
+
+
 def check_affected(invoke):
     def overflow(child):
         plan = u64(47)
@@ -170,8 +199,8 @@ def run():
         dll = 'altora_oci_probe.dll'
         shutil.copyfile(OUT / dll, work / dll)
         link_probe(work / 'barrier.dll', SRC / 'sql-send-barrier.c')
-        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-v7', 'sql-v8', 'sql-marker',
-                     'sql-blocks', 'sql-diagnostics', 'sql-session', 'sql-trans', 'sql-table']:
+        for test in ['sql-check', 'sql-boundary', 'sql-metadata', 'sql-define', 'sql-number', 'sql-text', 'sql-v7', 'sql-v8',
+                     'sql-v9', 'sql-marker', 'sql-blocks', 'sql-diagnostics', 'sql-session', 'sql-trans', 'sql-table']:
             subprocess.run([CC, *FLAGS, '-municode', SRC / (test+'.c'), '-o',
                             work / (test+'.exe')], check=True)
         assert (work / 'sql-v7.exe').read_bytes() == (OUT / 'sql-v7.exe').read_bytes()
@@ -214,6 +243,9 @@ def run():
                 'private_fixture', 'select ', 'delta', '127.0.0.1', 'altora_p0', '8359291',
                 ':user', 'sys_context', 'dbms_output', 'get_line', 'block_sentinel',
             ])
+            if test == 'sql-v9':
+                assert not any(token in trace.lower() for token in (
+                    'events', 'stamp', 'insert into', 'update ', '2000-02-29', '12:34:56', '9999-12-31'))
             if test == 'sql-text':
                 # Two ENV profiles and two mixed SELECTs per profile. Only
                 # the call outcome belongs here, never the bind name or data.
@@ -263,6 +295,7 @@ def run():
             return output.splitlines()
 
         invoke('', 'local', test='sql-diagnostics')
+        check_date_binds(invoke)
         check_affected(invoke)
         probe_peer(invoke)
         print('PASS SQL x86 D/T/K barriers, UPDATE send and lost COMMIT replies')
@@ -302,8 +335,9 @@ def run():
         for command in ([server], ['wine', win]):
             check_typed(command, invoke)
             with listening(command) as (port, _):
-                assert invoke(port, 'wrong-profile', test='sql-session', protocol='8') == [
-                    'PASS SQL shared login x86']
+                for protocol in ('8', '9'):
+                    assert invoke(port, 'wrong-profile', test='sql-session', protocol=protocol) == [
+                        'PASS SQL shared login x86']
                 seed_table(port)
                 assert invoke(port, test='sql-table', protocol='7') == [
                     'PASS T-007 OCI x86 CP1251', 'PASS T-007 OCI x86 UTF-16']

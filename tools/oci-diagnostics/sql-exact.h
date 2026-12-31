@@ -80,4 +80,16 @@ static inline uint16_t exact_date(unsigned char *out,size_t capacity,const unsig
     return 7;
 }
 
+// Convert a seven-byte SQLT_DAT input to the v9 wire format. Each year
+// component must be canonical before combining the century and year.
+static inline bool date_to_wire(unsigned char *wire,const unsigned char *date) {
+    if (date[0]<100 || date[0]>199 || date[1]<100 || date[1]>199) return false;
+    unsigned year=100u*(date[0]-100)+(date[1]-100);
+    unsigned char value[7]={year&255,year>>8,date[2],date[3],
+                            date[4]-1,date[5]-1,date[6]-1};
+    if (!exact_date(NULL,7,value)) return false;
+    memcpy(wire,value,7);
+    return true;
+}
+
 #endif
