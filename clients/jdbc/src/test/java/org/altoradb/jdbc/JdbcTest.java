@@ -299,6 +299,12 @@ final class JdbcTest {
                 check(tables.next() && tables.getString("TABLE_SCHEM").equals(c.getSchema()));
                 end(tables);
             }
+            try (var cols = c.getMetaData().getColumns(null, c.getSchema(), "PROBE", "%")) {
+                check(cols.next() && cols.getInt("DATA_TYPE") == Types.NUMERIC);
+                check(cols.next() && cols.getInt("DATA_TYPE") == Types.VARCHAR && cols.getInt("COLUMN_SIZE") == 1);
+                check(cols.next() && cols.getString("COLUMN_NAME").equals("B") && cols.getInt("COLUMN_SIZE") == 4000);
+                end(cols);
+            }
             s.execute("drop table probe");
         }
     }
@@ -391,6 +397,17 @@ final class JdbcTest {
         }
     }
 
+    static void scenarios(Connection a, Connection b) throws Exception {
+        check(a.getAutoCommit() && b.getAutoCommit());
+        schemaAndTypes(a);
+        a.setAutoCommit(false);
+        b.setAutoCommit(false);
+        numericTargets(a);
+        lifecycle(a, b);
+        snapshots(a, b);
+        additional(a, b);
+    }
+
     static void run(int port) throws Exception {
         String url = URL + port;
         var driver = DriverManager.getDriver(url);
@@ -401,14 +418,7 @@ final class JdbcTest {
         }
         error("0A000", () -> DriverManager.getConnection(url, "OTHER", ""));
         try (var a = DriverManager.getConnection(url); var b = DriverManager.getConnection(url, "ALTORA", "")) {
-            check(a.getAutoCommit() && b.getAutoCommit());
-            schemaAndTypes(a);
-            a.setAutoCommit(false);
-            b.setAutoCommit(false);
-            numericTargets(a);
-            lifecycle(a, b);
-            snapshots(a, b);
-            additional(a, b);
+            scenarios(a, b);
         }
         System.out.println("OK JDBC T-007, два соединения, снимки, автофиксация, закрытие и отмена");
     }

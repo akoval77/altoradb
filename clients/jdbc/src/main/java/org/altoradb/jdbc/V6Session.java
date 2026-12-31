@@ -18,10 +18,16 @@ import java.util.List;
 
 import static org.altoradb.jdbc.Wire.require;
 
-/** Одна локальная сессия v6. Только cancel обходит очередь основного канала. */
+/** Одна локальная сессия v6 или v7. Только cancel обходит очередь основного канала. */
 public final class V6Session implements AutoCloseable {
     public enum Kind { SELECT, INSERT, UPDATE, DELETE, OUTPUT }
     public record Column(String name, int width) {}
+
+    // width — максимальный размер данных без тега ячейки и префикса длины текста.
+    record Descriptor(String name, int tag, int nullable, int precision, int scale, int width) {
+        int maxBytes() { return width + (tag == 2 ? 5 : 1); }
+    }
+
     public sealed interface Result permits Cursor, Count {}
     public record Count(BigInteger rows) implements Result {}
 
@@ -38,7 +44,7 @@ public final class V6Session implements AutoCloseable {
     public final class Plan {
         private final long id;
         private final Kind kind;
-        private final List<Column> columns;
+        private final List<Descriptor> descriptors;
         private final List<String> parameters;
 
         private Plan(ByteBuffer in) throws IOException {
@@ -50,13 +56,9 @@ public final class V6Session implements AutoCloseable {
             require((kind == Kind.SELECT) == !names.isEmpty());
             parameters = Wire.bindNames(in);
             require(new HashSet<>(parameters).size() == parameters.size());
-            List<Column> description = new ArrayList<>();
-            for (String name : names) {
-                int width = in.getInt();
-                require(width >= 0 && width <= 4000);
-                description.add(new Column(name, width));
-            }
-            columns = List.copyOf(description);
+            List<Descriptor> description = new ArrayList<>();
+            for (String name : names) description.add(Wire.descriptor(in, name, version));
+            descriptors = List.copyOf(description);
             if (kind == Kind.OUTPUT) {
                 for (int i = 0; i < parameters.size(); i++) {
                     int direction = in.get();
@@ -67,7 +69,20 @@ public final class V6Session implements AutoCloseable {
         }
 
         public Kind kind() { return kind; }
-        public List<Column> columns() { return columns; }
+        // Совместимость с открытым API v6, где 0 означает целое число.
+        public List<Column> columns() {
+            return descriptors.stream()
+                    .map(d -> new Column(d.name(), d.tag() == 2 ? d.width() : 0)).toList();
+        }
+
+        List<Descriptor> descriptors() { return descriptors; }
+
+        int maxBatch() {
+            // В ответе F перед строками идут статус, request_id и число строк.
+            int rowSize = descriptors.stream().mapToInt(Descriptor::maxBytes).sum();
+            return rowSize == 0 ? 0 : Math.min(1024, (Wire.MAX_FRAME - 13) / rowSize);
+        }
+
         public List<String> parameters() { return parameters; }
 
         private void checkOwner(V6Session owner) throws SQLException {
@@ -89,6 +104,7 @@ public final class V6Session implements AutoCloseable {
 
     private final Socket socket = new Socket(Proxy.NO_PROXY);
     private final int timeoutMillis;
+    private final int version;
     private final byte[] secret = new byte[16];
     private final long sessionId;
     private final int controlPort;
@@ -97,16 +113,23 @@ public final class V6Session implements AutoCloseable {
     private Running running;
 
     public V6Session(int port, int timeoutMillis) throws SQLException {
+        this(port, timeoutMillis, 6);
+    }
+
+    V6Session(int port, int timeoutMillis, int version) throws SQLException {
+        if (version != 6 && version != 7) throw new SQLDataException("Недопустимая версия протокола");
+        this.version = version;
         if (port < 1 || port > 65535 || timeoutMillis < 1) {
             throw new SQLDataException("Недопустимый порт или тайм-аут");
         }
         this.timeoutMillis = timeoutMillis;
         try {
             connect(socket, port);
-            Wire.send(socket, Wire.buffer(2).put((byte) 'H').put((byte) 6));
+            Wire.send(socket, Wire.buffer(2).put((byte) 'H').put((byte) version));
             ByteBuffer hello = Wire.receive(socket, 0);
             try {
-                require(hello.limit() == 32 && hello.get() == 6 && hello.getInt() == 31);
+                int mask = version == 7 ? 63 : 31;
+                require(hello.limit() == 32 && hello.get() == version && hello.getInt() == mask);
                 sessionId = Wire.id(hello);
                 controlPort = Short.toUnsignedInt(hello.getShort());
                 require(controlPort != 0);
@@ -119,7 +142,7 @@ public final class V6Session implements AutoCloseable {
             throw e;
         } catch (IOException | BufferUnderflowException e) {
             disconnect();
-            throw new SQLNonTransientConnectionException("Ошибка согласования v6", "08001", e);
+            throw new SQLNonTransientConnectionException("Ошибка согласования v" + version, "08001", e);
         }
     }
 
@@ -159,7 +182,7 @@ public final class V6Session implements AutoCloseable {
         cursor.plan.checkOwner(this);
         if (limit < 1 || limit > 1024) throw new SQLDataException("Недопустимый размер порции");
         return exchange(Wire.request('F', 12).putLong(cursor.id).putInt(limit), null,
-                in -> Wire.rows(in, cursor.plan.columns, limit));
+                in -> Wire.rows(in, cursor.plan.descriptors, limit));
     }
 
     public synchronized void closeCursor(Cursor cursor) throws SQLException {
@@ -216,7 +239,8 @@ public final class V6Session implements AutoCloseable {
             return result;
         } catch (IOException | BufferUnderflowException e) {
             disconnect();
-            throw new SQLNonTransientConnectionException("Ошибка обмена v6, результат неизвестен", "08006", e);
+            throw new SQLNonTransientConnectionException("Ошибка обмена v" + version
+                    + ", результат неизвестен", "08006", e);
         } finally {
             if (executing != null) {
                 synchronized (cancelLock) {

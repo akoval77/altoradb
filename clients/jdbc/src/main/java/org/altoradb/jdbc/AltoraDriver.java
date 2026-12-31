@@ -15,6 +15,7 @@ public final class AltoraDriver implements Driver {
     static final int MAJOR = 0;
     static final int MINOR = 1;
     private static final Pattern URL = Pattern.compile("jdbc:altoradb://127\\.0\\.0\\.1:([0-9]{1,5})");
+    private static final String PROTOCOL = "protocolVersion";
     private static final int TIMEOUT_MS = 60000;
 
     static {
@@ -40,19 +41,45 @@ public final class AltoraDriver implements Driver {
     @Override public Connection connect(String url, Properties info) throws SQLException {
         int port = port(url);
         if (port == 0) return null;
-        if (info != null) {
-            for (String key : info.stringPropertyNames()) {
-                String value = info.getProperty(key);
-                if (key.equals("user") && ("ALTORA".equalsIgnoreCase(value) || value.isEmpty())) continue;
-                if (key.equals("password") && value.isEmpty()) continue;
+        int version = protocolVersion(info);
+        return new JdbcConnection(new V6Session(port, TIMEOUT_MS, version), url).jdbc;
+    }
+
+    private static int protocolVersion(Properties info) throws SQLException {
+        if (info == null) return 6;
+        // stringPropertyNames() пропускает нестроковые значения, в том числе в defaults.
+        java.util.Enumeration<?> keys;
+        try {
+            keys = info.propertyNames();
+        } catch (ClassCastException e) {
+            throw new SQLFeatureNotSupportedException("Имена параметров должны быть строками");
+        }
+        int version = 6;
+        while (keys.hasMoreElements()) {
+            String key = (String) keys.nextElement();
+            String value = info.getProperty(key);
+            if (value == null || (info.containsKey(key) && !(info.get(key) instanceof String)))
+                throw new SQLFeatureNotSupportedException("Параметры подключения должны быть строками");
+            if (key.equals(PROTOCOL)) {
+                version = switch (value) {
+                    case "6" -> 6;
+                    case "7" -> 7;
+                    default -> throw new SQLFeatureNotSupportedException("Допустимы protocolVersion 6 или 7");
+                };
+            } else if (key.equals("user") && ("ALTORA".equalsIgnoreCase(value) || value.isEmpty())) {
+                continue;
+            } else if (!key.equals("password") || !value.isEmpty()) {
                 throw new SQLFeatureNotSupportedException("Параметры подключения и вход под другим именем недоступны");
             }
         }
-        return new JdbcConnection(new V6Session(port, TIMEOUT_MS), url).jdbc;
+        return version;
     }
 
     @Override public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
-        return new DriverPropertyInfo[0];
+        var protocol = new DriverPropertyInfo(PROTOCOL, info == null ? "6" : info.getProperty(PROTOCOL, "6"));
+        protocol.choices = new String[]{"6", "7"};
+        protocol.description = "Версия протокола AltoraDB. Версия 7 добавляет точные NUMBER и DATE в DUAL.";
+        return new DriverPropertyInfo[]{protocol};
     }
 
     @Override public int getMajorVersion() { return MAJOR; }

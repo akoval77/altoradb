@@ -5,18 +5,37 @@ import java.sql.JDBCType;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.time.LocalDateTime;
 import java.util.List;
 
 /** Описание плана P или локального снимка. Доступно после закрытия курсора. */
 record JdbcColumns(List<Field> columns) implements ResultSetMetaData {
     static final int NUMBER_PRECISION = 19;
 
-    record Field(String name, JDBCType type, int precision, int nullable) {}
+    record Field(String name, JDBCType type, int precision, int scale, int nullable) {
+        Field(String name, JDBCType type, int precision, int nullable) {
+            this(name, type, precision, 0, nullable);
+        }
+    }
 
-    static JdbcColumns plan(List<V6Session.Column> description) {
-        return new JdbcColumns(description.stream().map(c -> c.width() == 0
-                ? new Field(c.name(), JDBCType.NUMERIC, NUMBER_PRECISION, columnNullableUnknown)
-                : new Field(c.name(), JDBCType.VARCHAR, c.width(), columnNullableUnknown)).toList());
+    static JdbcColumns plan(List<V6Session.Descriptor> description) {
+        return new JdbcColumns(description.stream().map(JdbcColumns::field).toList());
+    }
+
+    private static Field field(V6Session.Descriptor c) {
+        int nullable = switch (c.nullable()) {
+            case 0 -> columnNullableUnknown;
+            case 1 -> columnNoNulls;
+            case 2 -> columnNullable;
+            default -> throw new AssertionError(c.nullable());
+        };
+        return switch (c.tag()) {
+            case 1 -> new Field(c.name(), JDBCType.NUMERIC, NUMBER_PRECISION, nullable);
+            case 2 -> new Field(c.name(), JDBCType.VARCHAR, c.width(), nullable);
+            case 3 -> new Field(c.name(), JDBCType.NUMERIC, c.precision(), c.scale(), nullable);
+            case 4 -> new Field(c.name(), JDBCType.TIMESTAMP, 19, nullable);
+            default -> throw new AssertionError(c.tag());
+        };
     }
 
     Field column(int index) throws SQLException {
@@ -43,6 +62,7 @@ record JdbcColumns(List<Field> columns) implements ResultSetMetaData {
         return switch (column(i).type()) {
             case NUMERIC -> "NUMBER";
             case VARCHAR -> "VARCHAR2";
+            case TIMESTAMP -> "DATE";
             default -> column(i).type().getName();
         };
     }
@@ -53,15 +73,20 @@ record JdbcColumns(List<Field> columns) implements ResultSetMetaData {
             case SMALLINT -> Short.class.getName();
             case BOOLEAN -> Boolean.class.getName();
             case VARCHAR -> String.class.getName();
+            case TIMESTAMP -> LocalDateTime.class.getName();
             default -> throw JdbcHandle.unsupported("Тип столбца");
         };
     }
 
     @Override public int getPrecision(int i) throws SQLException { return column(i).precision(); }
-    @Override public int getScale(int i) throws SQLException { column(i); return 0; }
+    @Override public int getScale(int i) throws SQLException { return column(i).scale(); }
     @Override public int getColumnDisplaySize(int i) throws SQLException {
         if (getColumnType(i) == Types.BOOLEAN) return 5; // false
-        return getPrecision(i) + (isSigned(i) ? 1 : 0);
+        int precision = getPrecision(i);
+        int scale = getScale(i);
+        // Знак, при дробном масштабе точка, а для NUMBER(p,p) ещё и ведущий ноль.
+        if (scale > 0) return precision + (precision == scale ? 3 : 2);
+        return precision + (isSigned(i) ? 1 : 0);
     }
     @Override public int isNullable(int i) throws SQLException { return column(i).nullable(); }
     @Override public String getSchemaName(int i) throws SQLException { column(i); return ""; }

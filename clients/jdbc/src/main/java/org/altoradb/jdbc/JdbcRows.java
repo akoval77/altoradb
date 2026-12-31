@@ -4,11 +4,15 @@ import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.sql.SQLDataException;
 import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.Collections;
+import java.util.Locale;
 import java.util.Iterator;
 import java.util.List;
 
 final class JdbcRows extends JdbcHandle<ResultSet> {
+    private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", Locale.ROOT);
     private final JdbcConnection snapshotOwner;
     private final JdbcStatement statement;
     private final V6Session.Cursor cursor;
@@ -21,17 +25,14 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
     private boolean eof;
     private Boolean wasNull;
 
-    JdbcRows(JdbcStatement statement, V6Session.Cursor cursor, List<V6Session.Column> description, int size) {
+    JdbcRows(JdbcStatement statement, V6Session.Cursor cursor, V6Session.Plan plan, int size) {
         super(statement.session, ResultSet.class);
         snapshotOwner = null;
         this.statement = statement;
         this.cursor = cursor;
-        columns = JdbcColumns.plan(description);
+        columns = JdbcColumns.plan(plan.descriptors());
         fetchSize = size;
-        // Не переполняем кадр даже при максимальной длине всех значений.
-        int width = 0;
-        for (var column : description) width += column.width() == 0 ? 9 : 5 + column.width();
-        maxBatch = ((1 << 20) - 13) / width;
+        maxBatch = plan.maxBatch();
     }
 
     JdbcRows(JdbcConnection connection, JdbcColumns columns, List<List<Object>> data) {
@@ -99,9 +100,14 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
             if (args.length == 1 || args[1] == Object.class) {
                 return raw instanceof Long n ? BigDecimal.valueOf(n) : raw;
             }
+            if (args[1] == LocalDateTime.class) {
+                if (raw == null || raw instanceof LocalDateTime) return raw;
+                throw unsupported(method);
+            }
             if (args[1] == String.class) method = "getString";
             else if (args[1] == Boolean.class) method = "getBoolean";
             else if (args[1] == Long.class) method = "getLong";
+            else if (args[1] == Byte.class) method = "getByte";
             else if (args[1] == Short.class) method = "getShort";
             else if (args[1] == Integer.class) method = "getInt";
             else if (args[1] == BigDecimal.class) method = "getBigDecimal";
@@ -110,7 +116,12 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
         } else if (args.length > 1) {
             throw unsupported(method);
         }
-        if (method.equals("getString")) return raw == null ? null : raw.toString();
+        if (method.equals("getString")) {
+            if (raw instanceof BigDecimal decimal) return decimal.toPlainString();
+            if (raw instanceof LocalDateTime date) return DATE.format(date);
+            return raw == null ? null : raw.toString();
+        }
+        if (raw instanceof LocalDateTime) throw unsupported(method);
         if (method.equals("getBoolean")) {
             if (raw == null) return false;
             if (raw instanceof Boolean flag) return flag;
@@ -120,6 +131,7 @@ final class JdbcRows extends JdbcHandle<ResultSet> {
         if (method.equals("getBigDecimal") && raw == null) return null;
         try {
             BigDecimal number = raw == null ? BigDecimal.ZERO
+                    : raw instanceof BigDecimal decimal ? decimal
                     : raw instanceof Number n ? BigDecimal.valueOf(n.longValue()) : new BigDecimal((String) raw);
             return switch (method) {
                 case "getBigDecimal" -> number;
