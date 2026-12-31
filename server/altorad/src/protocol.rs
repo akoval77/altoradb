@@ -1,7 +1,7 @@
 use crate::control::{Control, Secret};
 use altora_core::{
-    Checkpoint, ColumnType, DecimalInput, Execution, Outcome, Parameter, Session, StatementId,
-    StatementKind, Value,
+    Checkpoint, ColumnType, DecimalInput, Execution, Outcome, Parameter, PredicateOptions, Session,
+    StatementId, StatementKind, Value,
 };
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -31,6 +31,7 @@ const TYPED_COLUMNS: u32 = 64;
 const DATE_BINDS: u32 = 128;
 const DECIMAL_BINDS: u32 = 256;
 const DATE_PREDICATES: u32 = 512;
+const NUMBER_PREDICATES: u32 = 1024;
 const CELL_NULL: u8 = 0;
 const CELL_NUMBER: u8 = 1;
 const CELL_TEXT: u8 = 2;
@@ -258,7 +259,7 @@ impl<'a> Connection<'a> {
                     (true, [v @ V8..=V10]) => (*v, 0),
                     (true, [V11, a, b, c, d]) => {
                         let requested = u32::from_le_bytes([*a, *b, *c, *d]);
-                        if requested & !DATE_PREDICATES != 0 {
+                        if requested & !(DATE_PREDICATES | NUMBER_PREDICATES) != 0 {
                             return Err("BAD_VERSION");
                         }
                         (V11, requested)
@@ -410,8 +411,14 @@ impl<'a> Connection<'a> {
         }
         let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
         let id = if self.version >= V4 {
-            let (id, kind) = if self.extensions & DATE_PREDICATES != 0 {
-                self.session.prepare_with_date_predicates(sql)
+            let (id, kind) = if self.extensions != 0 {
+                self.session.prepare_with_predicates(
+                    sql,
+                    PredicateOptions {
+                        date: self.extensions & DATE_PREDICATES != 0,
+                        number: self.extensions & NUMBER_PREDICATES != 0,
+                    },
+                )
             } else if self.version >= V7 {
                 self.session.prepare_v7(sql)
             } else if self.version >= V6 {

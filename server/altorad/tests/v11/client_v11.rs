@@ -1,4 +1,6 @@
-//! Согласование расширений и привязки DATE на двух соединениях с одним сервером.
+//! Согласование расширений и привязки на отдельных соединениях с одним сервером.
+#[path = "number.rs"]
+mod number;
 use super::*;
 
 const EXT: &[u8] = b"H\x0b\0\x02\0\0";
@@ -38,23 +40,23 @@ fn args(plan: u64, field: &[u8]) -> Vec<u8> {
     [&plan.to_le_bytes()[..], &1u32.to_le_bytes(), field].concat()
 }
 
-fn cursor(c: &mut Multi, plan: u64, date: &[u8]) -> u64 {
-    let result = c.call(b'E', &args(plan, date));
+fn cursor(c: &mut Multi, plan: u64, field: &[u8]) -> u64 {
+    let result = c.call(b'E', &args(plan, field));
     assert!(result.starts_with(&[0, 1]));
     u64::from_le_bytes(result[2..].try_into().unwrap())
 }
 
-fn expect(c: &mut Multi, plan: u64, date: &[u8], keys: &[i64]) {
-    let id = cursor(c, plan, date);
+fn expect(c: &mut Multi, plan: u64, field: &[u8], keys: &[i64]) {
+    let id = cursor(c, plan, field);
     let rows: Vec<_> = keys.iter().map(|v| [Number(*v)]).collect();
     c.fetch_typed(id, 10, &rows);
     assert!(fetch(c, id, 1) == [0; 5]);
 }
 
-fn affect(c: &mut Multi, plan: u64, date: &[u8], count: u64) {
+fn affect(c: &mut Multi, plan: u64, field: &[u8], count: u64) {
     let mut expected = vec![0, 2];
     expected.extend_from_slice(&count.to_le_bytes());
-    assert!(c.call(b'E', &args(plan, date)) == expected);
+    assert!(c.call(b'E', &args(plan, field)) == expected);
 }
 
 #[test]
@@ -76,7 +78,7 @@ fn v11_requires_an_exact_extension_mask_and_typed_database() {
         b"H\x0b\0\x02\0\0\0",
         b"H\x0b\x01\x02\0\0",
         b"H\x0b\0\x02\0\x80",
-        b"H\x0b\0\x04\0\0",
+        b"H\x0b\0\x08\0\0",
         b"H\x0a\0\x02\0\0",
     ] {
         assert!(raw.call(bad) == b"\x01BAD_VERSION");
