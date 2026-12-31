@@ -14,9 +14,9 @@ FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-Os', '-s', '-Wl,--no-inser
          f'-ffile-prefix-map={SRC.parents[1]}=.']
 
 
-def link_probe(lib, client):
+def link_probe(lib, client, *, extra_flags=()):
     tmp = SRC.parents[1] / 'target' / 'diagnostics'
-    subprocess.run([CC,*FLAGS,'-shared','-static-libgcc','-I',str(tmp),str(SRC/'probe.c'),str(SRC/'runtime.c'),
+    subprocess.run([CC,*FLAGS,*extra_flags,'-shared','-static-libgcc','-I',str(tmp),str(SRC/'probe.c'),str(SRC/'runtime.c'),
                     str(client),str(SRC/'sql-shape.c'),str(tmp/'probe.def'),'-lws2_32','-o',str(lib)],check=True)
 
 

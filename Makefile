@@ -58,3 +58,9 @@ check-alt6:
 	$(MAKE) check-oci
 	$(MAKE) check-sql
 	python3 -B tools/oci-diagnostics/package.py
+
+.PHONY: check-break-timing
+check-break-timing:
+	python3 -B tools/oci-diagnostics/test-break-deadline.py
+	python3 -B tools/oci-diagnostics/build.py
+	xvfb-run -a python3 -B tools/oci-diagnostics/test-break.py --client-timing

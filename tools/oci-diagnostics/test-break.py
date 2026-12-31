@@ -1,4 +1,5 @@
 """Addressed cancellation through the x86 DLL. Synthetic loopback peers only."""
+import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -10,8 +11,8 @@ from struct import pack
 import subprocess
 import tempfile
 
-from break_deadline import BreakDeadline
-from build import CC, FLAGS, OUT, SRC
+from break_deadline import BreakDeadline, measure_client
+from build import CC, FLAGS, OUT, SRC, link_probe
 from session_peer import A, FIRST, META, Peer, SECOND, SQL, cursor, frame, u32, u64
 
 
@@ -132,11 +133,18 @@ def exercise(main, child):
         assert not select.select([main, first, second], [], [], 0)[0], 'unexpected connection'
 
 
-def run():
+PASSED = b'PASS SQL addressed break x86'
+
+
+def run(timing=False):
     with tempfile.TemporaryDirectory(prefix='Altora Break ') as tmp, listener() as main:
         work = Path(tmp)
         dll = 'altora_oci_probe.dll'
-        shutil.copyfile(OUT / dll, work / dll)
+        if timing:
+            # MinGW thread-local storage can otherwise import libwinpthread-1.dll.
+            link_probe(work / dll, SRC / 'client-timing.c', extra_flags=('-static',))
+        else:
+            shutil.copyfile(OUT / dll, work / dll)
         exe = work / 'sql-break.exe'
         subprocess.run([CC, *FLAGS, '-municode', SRC / 'sql-break.c', '-o', exe], check=True)
         path = subprocess.check_output(['winepath', '-w', tmp], text=True).strip()
@@ -146,9 +154,12 @@ def run():
         with subprocess.Popen(['wine', exe, path+'\\'+dll], cwd=work, env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             try:
-                exercise(main, child)
-                output, _ = child.communicate(timeout=10)
-                assert not child.returncode and output.splitlines() == [b'PASS SQL addressed break x86']
+                if timing:
+                    measure_client(exercise, main, child, PASSED)
+                else:
+                    exercise(main, child)
+                    output, _ = child.communicate(timeout=10)
+                    assert not child.returncode and output.splitlines() == [PASSED]
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -158,8 +169,10 @@ def run():
         assert calls and all(re.fullmatch(r'CALL OCIBreak rc=(?:0|-1|-2)', line) for line in calls)
         assert 'CONTROL_FIXTURE' not in trace and '127.0.0.1' not in trace
         assert all(str(2**44 + n) not in trace for n in (1, 2))
-        print(output.decode().strip())
+        print(PASSED.decode('ascii'))
 
 
 if __name__ == '__main__':
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--client-timing', action='store_true')
+    run(parser.parse_args().client_timing)

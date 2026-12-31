@@ -2,13 +2,43 @@
 from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 from math import inf, nextafter
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
-from break_deadline import BreakDeadline
+from break_deadline import BreakDeadline, client_timing, measure_client
 
 
 class DeadlineTest(unittest.TestCase):
+    def test_client_sample(self):
+        sample = b'Break client (ms) stage=payload reason=timeout read=30003 close=30004 result=ok'
+        self.assertEqual(client_timing(sample + b'\r\nPASS\r\n'), sample)
+        for record in (b'', sample + b'\n' + sample, sample + b' private',
+                       sample.replace(b'payload', b'untrusted'), sample.replace(b'timeout', b'bad'),
+                       sample.replace(b'30004', b'30002'), sample.replace(b'30004', b'18446744073709551616')):
+            self.assertIsNone(client_timing(record))
+
+    def test_client_keeps_first_failure(self):
+        sample = b'Break client (ms) stage=echo reason=expired read=30012 close=30013 result=ok'
+        child = Mock(returncode=0)
+        child.communicate.side_effect = subprocess.TimeoutExpired('test', 10, output=sample + b'\nprivate')
+        log = StringIO()
+        with redirect_stdout(log), self.assertRaisesRegex(AssertionError, 'peer failure'):
+            measure_client(Mock(side_effect=AssertionError('peer failure')), None, child, b'PASS')
+        self.assertEqual(log.getvalue().strip(), sample.decode())
+
+    def test_client_verdict(self):
+        sample = b'Break client (ms) stage=payload reason=timeout read=30000 close=30001 result=ok'
+        child = Mock(returncode=0)
+        for record in (sample, sample.replace(b'timeout', b'eof'), sample.replace(b'ok', b'error'),
+                       sample + b' private', sample + b'\nprivate'):
+            child.communicate.return_value = (record + b'\nPASS\n', None)
+            log = StringIO()
+            expected = nullcontext() if record == sample else self.assertRaises(AssertionError)
+            with redirect_stdout(log), expected:
+                measure_client(Mock(), None, child, b'PASS')
+            self.assertNotIn('private', log.getvalue())
+
     def check_trace(self, elapsed, outcome, ready, *, eof=b'', fragments=4):
         conn = Mock()
         reader = Mock()
