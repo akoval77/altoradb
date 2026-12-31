@@ -8,6 +8,7 @@ import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
+import java.time.LocalDateTime;
 import java.util.Arrays;
 
 final class JdbcStatement extends JdbcHandle<Statement> {
@@ -101,6 +102,11 @@ final class JdbcStatement extends JdbcHandle<Statement> {
                 case Types.VARCHAR:
                     if (value != null && !(value instanceof String)) throw unsupported(method);
                     break;
+                case Types.TIMESTAMP:
+                    if (!plan.acceptsDate() || (value != null && !(value instanceof LocalDateTime))) {
+                        throw unsupported(method);
+                    }
+                    break;
                 case Types.NULL:
                     if (value != null) throw unsupported(method);
                     break;
@@ -112,6 +118,9 @@ final class JdbcStatement extends JdbcHandle<Statement> {
             else if (value instanceof BigInteger n) value = n.longValueExact();
             else if (value instanceof Integer || value instanceof Short || value instanceof Byte) {
                 value = ((Number) value).longValue();
+            } else if (value instanceof LocalDateTime date) {
+                if (!plan.acceptsDate()) throw unsupported(method);
+                Wire.checkDate(date);
             } else if (value != null && !(value instanceof Long || value instanceof String)) {
                 throw unsupported(method);
             }

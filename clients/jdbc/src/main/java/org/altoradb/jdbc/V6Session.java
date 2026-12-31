@@ -18,7 +18,7 @@ import java.util.List;
 
 import static org.altoradb.jdbc.Wire.require;
 
-/** Одна локальная сессия v6–v8. Только cancel обходит очередь основного канала. */
+/** Одна локальная сессия v6–v9. Только cancel обходит очередь основного канала. */
 public final class V6Session implements AutoCloseable {
     public enum Kind { SELECT, INSERT, UPDATE, DELETE, OUTPUT }
     public record Column(String name, int width) {}
@@ -69,6 +69,8 @@ public final class V6Session implements AutoCloseable {
         }
 
         public Kind kind() { return kind; }
+        boolean acceptsDate() { return version == 9 && (kind == Kind.INSERT || kind == Kind.UPDATE); }
+
         // Совместимость с открытым API v6, где 0 означает целое число.
         public List<Column> columns() {
             return descriptors.stream()
@@ -121,6 +123,7 @@ public final class V6Session implements AutoCloseable {
             case 6 -> 31;
             case 7 -> 63;
             case 8 -> 127;
+            case 9 -> 255;
             default -> throw new SQLDataException("Недопустимая версия протокола");
         };
         this.version = version;
@@ -156,7 +159,7 @@ public final class V6Session implements AutoCloseable {
         channel.setTcpNoDelay(true);
     }
 
-    boolean typedTables() { return version == 8; }
+    boolean typedTables() { return version >= 8; }
     public long sessionId() { return sessionId; }
     public boolean isClosed() { return socket.isClosed(); }
 
@@ -169,10 +172,10 @@ public final class V6Session implements AutoCloseable {
         return plan;
     }
 
-    /** Привязки передаются в порядке Plan.parameters() как Long, String или null. */
+    /** Привязки передаются в порядке Plan.parameters() как Long, String, null или LocalDateTime (v9, INSERT и UPDATE). */
     public synchronized Result execute(Plan plan, List<?> args) throws SQLException {
         plan.checkOwner(this);
-        return exchange(Wire.execute(plan.id, args, plan.parameters.size()), plan, in -> {
+        return exchange(Wire.execute(plan.id, args, plan.parameters.size(), plan.acceptsDate()), plan, in -> {
             int tag = in.get();
             if (plan.kind == Kind.SELECT) {
                 require(tag == 1);

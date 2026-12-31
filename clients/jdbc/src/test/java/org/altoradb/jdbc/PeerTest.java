@@ -468,5 +468,6 @@ public final class PeerTest {
         System.out.println("OK проверка кадров, обрывов и значений v6");
         V7PeerTest.run();
         V8PeerTest.run();
+        V9PeerTest.run();
     }
 }

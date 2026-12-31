@@ -137,9 +137,11 @@ public final class ServerTest {
             int port = Integer.parseInt(line.substring(6));
             if (typed) {
                 V8ServerTest.run(port);
+                V9ServerTest.run(port);
                 return;
             }
             V8ServerTest.reject(port, "8");
+            V8ServerTest.reject(port, "9");
             run(port);
             MetadataTest.run(port);
             JdbcTest.run(port);

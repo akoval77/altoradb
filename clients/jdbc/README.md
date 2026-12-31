@@ -1,6 +1,6 @@
 # JDBC для AltoraDB
 
-Модуль Java 17 реализует клиентскую часть [локального протокола v6–v8](../../server/altorad/README.md). Для работы нужны только стандартные библиотеки Java. Драйвер 0.1 поддерживает часть JDBC для двух и более независимых соединений. Типы данных, схемы, таблицы, столбцы и первичные ключи доступны через DatabaseMetaData. Проверка DBeaver остаётся отдельной задачей.
+Модуль Java 17 реализует клиентскую часть [локального протокола v6–v9](../../server/altorad/README.md). Для работы нужны только стандартные библиотеки Java. Драйвер 0.1 поддерживает часть JDBC для двух и более независимых соединений. Типы данных, схемы, таблицы, столбцы и первичные ключи доступны через DatabaseMetaData. Проверка DBeaver остаётся отдельной задачей.
 
 Используйте только изолированный стенд с искусственными данными. В сервере пока нет аутентификации и шифрования. Клиент соединяется напрямую с 127.0.0.1. Не записывайте в журналы содержимое кадров, SQL, значения привязок, результаты или секрет отмены.
 
@@ -46,7 +46,7 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 
 ### Точные числа и даты в таблицах
 
-Запустите отдельный процесс [altorad для типизированной базы](../../server/altorad/README.md#протокол-версии-8). Временная база запускается с `--typed-memory`. Для дисковой базы добавьте после номера порта `--create-typed DIR` при создании и `--open-typed DIR` при следующем запуске. Все соединения этого профиля требуют явного выбора `protocolVersion=8`. Согласование H проверяет маску 127. Без свойства или с v6 и v7 сервер вернёт `BAD_VERSION`. Обычные базы в памяти и на диске возвращают `BAD_VERSION` при выборе v8. В режиме `--typed-memory` остановка процесса удаляет данные даже после COMMIT.
+Запустите отдельный процесс [altorad для типизированной базы](../../server/altorad/README.md#протокол-версии-8). Временная база запускается с `--typed-memory`. Для дисковой базы добавьте после номера порта `--create-typed DIR` при создании и `--open-typed DIR` при следующем запуске. Укажите `protocolVersion=8` или `protocolVersion=9`. Согласование H проверяет маску 127 для v8 и 255 для v9. Оба клиента могут работать с одной базой одновременно. Без свойства или с v6 и v7 сервер вернёт `BAD_VERSION`. Обычные базы в памяти и на диске возвращают `BAD_VERSION` при выборе v8 или v9. В режиме `--typed-memory` остановка процесса удаляет данные даже после COMMIT.
 
 ```java
 var options = new java.util.Properties();
@@ -65,7 +65,28 @@ try (var c = java.sql.DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" +
 }
 ```
 
-Для записи точных значений используйте константы SQL с `CAST`, `TO_DATE` или `NULL`. Во всех версиях входные привязки E ограничены NULL, целым i64 и текстом. [Сквозной тест](src/test/java/org/altoradb/jdbc/V8ServerTest.java) проверяет словарь пустой таблицы, видимость записи до и после COMMIT и повторную выборку с `fetchSize=1` во втором соединении.
+Для записи точных значений используйте константы SQL с `CAST`, `TO_DATE` или `NULL`. В v6–v8 входные привязки E ограничены NULL, целым i64 и текстом. [Сквозной тест](src/test/java/org/altoradb/jdbc/V8ServerTest.java) проверяет словарь пустой таблицы, видимость записи до и после COMMIT и повторную выборку с `fetchSize=1` во втором соединении.
+
+### Параметр DATE в v9
+
+Для записи в столбец DATE в `INSERT … VALUES` или `UPDATE … SET` выберите [протокол v9](../../server/altorad/README.md#протокол-версии-9). В примере используется таблица из предыдущего раздела. Передайте `java.time.LocalDateTime` через `setObject(i, date)` или `setObject(i, date, java.sql.Types.TIMESTAMP)`. Для NULL доступны `setNull(i, java.sql.Types.TIMESTAMP)` и `setObject(i, null, java.sql.Types.TIMESTAMP)`.
+
+```java
+var options = new java.util.Properties();
+options.setProperty("protocolVersion", "9");
+try (var c = java.sql.DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" + port, options);
+     var change = c.prepareStatement("update app.ledger set d = ? where id = ?")) {
+    change.setObject(1, java.time.LocalDateTime.of(2024, 2, 29, 12, 34, 56));
+    change.setInt(2, 1);
+    change.executeUpdate();
+    change.setNull(1, java.sql.Types.TIMESTAMP);
+    change.executeUpdate();
+}
+```
+
+Драйвер передаёт поля календаря без преобразования часового пояса. Допустимы годы 1–9999 и целые секунды. При выходе за диапазон или ненулевых наносекундах `setObject` выдаёт SQLDataException с SQLState 22007 до отправки запроса. Прежняя привязка сохраняется. Значения с часовым поясом или смещением, `java.sql.Timestamp` и метод `setTimestamp` не поддерживаются. Дробные числа по-прежнему нельзя передавать параметром.
+
+Драйвер отклоняет привязку даты к SELECT и DELETE локально. В UPDATE сервер проверяет назначение параметров и возвращает `TYPE_MISMATCH` для даты в WHERE или при несовместимом типе столбца. Для чтения используйте `getObject(i, java.time.LocalDateTime.class)` и `wasNull()`. [Тест с подставным сервером](src/test/java/org/altoradb/jdbc/V9PeerTest.java) сверяет кадры и отсутствие отправки после локальных ошибок. [Тест с altorad](src/test/java/org/altoradb/jdbc/V9ServerTest.java) проверяет повторное выполнение и видимость из второй сессии.
 
 ### Таблица и транзакция
 
@@ -108,15 +129,15 @@ try (Connection c = DriverManager.getConnection(url);
 
 `Connection.getMetaData()` возвращает сведения о драйвере, сервере, URL и возможностях соединения. Целевой интерфейс — JDBC 4.3 из Java 17. Полная совместимость не заявлена. Версию сервера драйвер получает из `SYS.V$VERSION`, имя пользователя из `SYS.DUAL`. Уровень изоляции — READ COMMITTED, выборки читаются только вперёд, курсоры сохраняются после COMMIT и ROLLBACK.
 
-В TCP v6–v8 сервер открывает сессию через [open_session()](../../server/core/select-tables.md#поддерживаемые-запросы). Схема для имён без префикса всегда ALTORA. `Connection.getSchema()` возвращает её даже при пустом каталоге и при работе с таблицами APP. Смена схемы через `setSchema()` недоступна.
+В TCP v6–v9 сервер открывает сессию через [open_session()](../../server/core/select-tables.md#поддерживаемые-запросы). Схема для имён без префикса всегда ALTORA. `Connection.getSchema()` возвращает её даже при пустом каталоге и при работе с таблицами APP. Смена схемы через `setSchema()` недоступна.
 
-[DatabaseMetaData.getTypeInfo()](https://docs.oracle.com/en/java/javase/17/docs/api/java.sql/java/sql/DatabaseMetaData.html#getTypeInfo()) возвращает локальный снимок из 18 столбцов в порядке DATA_TYPE. В v6 и v7 две строки, в v8 три. Вызовы `getSchema()` и `getTypeInfo()` не отправляют SQL и не меняют транзакцию.
+[DatabaseMetaData.getTypeInfo()](https://docs.oracle.com/en/java/javase/17/docs/api/java.sql/java/sql/DatabaseMetaData.html#getTypeInfo()) возвращает локальный снимок из 18 столбцов в порядке DATA_TYPE. В v6 и v7 две строки, в v8 и v9 три. Вызовы `getSchema()` и `getTypeInfo()` не отправляют SQL и не меняют транзакцию.
 
 | Тип | JDBC | Параметры и ограничения |
 |---|---|---|
-| NUMBER | NUMERIC | Основание 10. В v6 и v7 точность 19, масштаб 0, CREATE_PARAMS содержит NULL. В v8 точность до 38, масштаб от 0 до 38, CREATE_PARAMS равен `precision,scale`. NUMBER без параметров во всех версиях хранит целое i64 |
+| NUMBER | NUMERIC | Основание 10. В v6 и v7 точность 19, масштаб 0, CREATE_PARAMS содержит NULL. В v8 и v9 точность до 38, масштаб от 0 до 38, CREATE_PARAMS равен `precision,scale`. NUMBER без параметров во всех версиях хранит целое i64 |
 | VARCHAR2(n) | VARCHAR | CREATE_PARAMS содержит `length`. Обязательная длина от 1 до 4000 байт UTF-8. PRECISION равна 4000 для однобайтовых символов. Литерал ограничен одинарными кавычками, регистр учитывается. Масштаб и основание содержат NULL |
-| DATE (v8) | TIMESTAMP | Точность 19, время до секунды. Параметры создания, границы масштаба и основание содержат NULL |
+| DATE (v8 и v9) | TIMESTAMP | Точность 19, время до секунды. Параметры создания, границы масштаба и основание содержат NULL |
 
 Все типы допускают NULL и поддерживают сравнения в WHERE без LIKE (`typePredBasic`). Автонумерации нет. Логические признаки можно читать через `getBoolean()`. BOOLEAN используется только в метаданных.
 
@@ -129,7 +150,7 @@ try (Connection c = DriverManager.getConnection(url);
 | `getColumns(catalog, schemaPattern, tablePattern, columnPattern)` | ALL_TAB_COLUMNS по схеме, таблице и позиции COLUMN_ID с единицы. Для NUMBER возвращается NUMERIC с точностью 19, масштабом 0 и основанием 10. Для NUMBER(p,s) значения COLUMN_SIZE и DECIMAL_DIGITS равны p и s, для DATE — 19 и 0. Для VARCHAR2 возвращается VARCHAR. CHAR_OCTET_LENGTH задаёт предел в байтах UTF-8. COLUMN_SIZE равен максимальному числу однобайтовых символов. Многобайтовых символов поместится меньше |
 | `getPrimaryKeys(catalog, schema, table)` | Только строки ALL_TAB_COLUMNS с PRIMARY_KEY = Y, по имени столбца. Ключ одноколоночный, KEY_SEQ равен 1. Имя ограничения неизвестно, PK_NAME содержит NULL |
 
-В v8 драйвер запрашивает десять полей [словаря](../../server/core/dictionary.md#точные-типы) одним запросом. У NUMBER без параметров DATA_PRECISION и DATA_SCALE равны NULL, у NUMBER(19,0) равны 19 и 0. Результаты `getColumns()` у этих типов совпадают. Для восстановления объявления используйте прямой SELECT из ALL_TAB_COLUMNS. Неполная пара, нарушение условий 1 ≤ p ≤ 38 и 0 ≤ s ≤ p или несовместимые с типом поля приводят к ошибке чтения всего снимка.
+В v8 и v9 драйвер запрашивает десять полей [словаря](../../server/core/dictionary.md#точные-типы) одним запросом. У NUMBER без параметров DATA_PRECISION и DATA_SCALE равны NULL, у NUMBER(19,0) равны 19 и 0. Результаты `getColumns()` у этих типов совпадают. Для восстановления объявления используйте прямой SELECT из ALL_TAB_COLUMNS. Неполная пара, нарушение условий 1 ≤ p ≤ 38 и 0 ≤ s ≤ p или несовместимые с типом поля приводят к ошибке чтения всего снимка.
 
 Каталогов нет. `getCatalogs()` пуст, в фильтре каталога допустимы null и пустая строка. Непустое имя каталога не совпадает ни с одним объектом. Сравнение имён учитывает регистр словаря, верхний для имён ALT-54. В шаблонах null снимает ограничение, пустая строка не совпадает с именем, `%` заменяет любую последовательность, `_` заменяет один символ. Для буквального подчёркивания используйте `getSearchStringEscape()`, который возвращает обратную косую черту. Для `getPrimaryKeys` укажите точное имя таблицы, в том числе символы `_` без экранирования. Схема null разрешает все видимые схемы, пустая строка не совпадает ни с одной.
 

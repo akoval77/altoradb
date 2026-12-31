@@ -34,7 +34,7 @@ final class V8ServerTest {
         }
     }
 
-    private static void types(DatabaseMetaData md) throws SQLException {
+    static void types(DatabaseMetaData md) throws SQLException {
         short nullable = DatabaseMetaData.typeNullable;
         short searchable = DatabaseMetaData.typePredBasic;
         try (var types = md.getTypeInfo()) {
