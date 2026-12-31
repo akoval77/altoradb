@@ -1,4 +1,4 @@
-//! Клиент протокола v1–v9. Все проверки идут через TCP и отдельный процесс altorad.
+//! Клиент протокола v1–v10. Все проверки идут через TCP и отдельный процесс altorad.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::process::{Child, Command, Stdio};
