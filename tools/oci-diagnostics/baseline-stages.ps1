@@ -10,6 +10,25 @@ function Assert-BaselineStages([string[]]$Fixture,[string[]]$Observer,[string[]]
     # Print only validated counters, even when an input file is incomplete.
     Write-Host "Synthetic baseline fixture=$($Fixture.Count) observer=$observed report=$reported | $summary"
 
+    # A count mismatch locates the first differing total, not its cause.
+    # Do not print unvalidated input, even on a broken or missing summary.
+    $where=if ($Fixture.Count -ne 178) { 'fixture' }
+    elseif (!$valid) { 'unavailable' }
+    else {
+        $stage=@{}
+        foreach ($pair in ($summary.Split(' ') | Select-Object -Skip 1)) {
+            $key,$value=$pair.Split('=')
+            $stage[$key]=[long]$value
+        }
+        if ($stage.target -ne 178) { 'target' }
+        elseif ($stage.registered -ne 178 -or $stage.busy -or $stage.invalid -or $stage.symbol) { 'registration' }
+        elseif ($stage.completed -ne 178 -or $stage.pending) { 'completion' }
+        elseif ($stage.emitted -ne 178 -or $stage.auxiliary) { 'output' }
+        elseif ($observed -ne 178) { 'observer' }
+        elseif ($reported -ne 178) { 'report' }
+    }
+    if ($where) { Write-Host "First count mismatch: $where" }
+
     $expected=@(Get-BaselineRequests "$PSScriptRoot/oracle11g.txt")
     Assert-BaselineTrace fixture $expected $Fixture
     Assert-BaselineTrace observer $expected $Observer
