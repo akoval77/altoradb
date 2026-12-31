@@ -1,4 +1,4 @@
-//! Временная база с типизированными колонками. Кадры SELECT имеют формат v7.
+//! Временная и дисковая базы с типизированными колонками. Кадры SELECT имеют формат v7.
 use super::*;
 
 fn typed_server() -> Server {
@@ -45,6 +45,49 @@ fn v8_handshake_depends_on_database_even_before_ddl() {
     c.affected(insert, &[], 1);
     assert_eq!(c.call(b'T', b"commit"), [0]);
     reject_legacy(&server);
+    c.close();
+}
+
+#[test]
+fn v8_disk_reopens_committed_decimal_and_date() {
+    use super::super::client_v5::disk::Sandbox;
+
+    let db = Sandbox::new();
+    let server = db.start("--create-typed");
+    reject_legacy(&server);
+    let mut c = Multi::handshake(&server, 8, 127);
+    let ddl = b"create table ledger(amount number(5,2), d date)";
+    assert_eq!(c.call(b'D', ddl), [0]);
+    let insert = c.plan(
+        "insert into ledger values (cast(-12.305 as number(5,2)),
+         to_date('2024-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS'))",
+        2,
+        &[],
+        &[],
+    );
+    c.affected(insert, &[], 1);
+    assert_eq!(c.call(b'T', b"commit"), [0]);
+    let pending = c.plan("insert into ledger values (null, null)", 2, &[], &[]);
+    c.affected(pending, &[], 1);
+    c.close();
+    drop(server);
+
+    let server = db.start("--open-typed");
+    reject_legacy(&server);
+    let mut c = Multi::handshake(&server, 8, 127);
+    let plan = select(
+        &mut c,
+        "select amount, d from ledger",
+        &["AMOUNT", "D"],
+        &[],
+        &[[3, 2, 5, 2, 16, 0, 0, 0], [4, 2, 0, 0, 7, 0, 0, 0]],
+    );
+    let cursor = c.cursor(plan, &[]);
+    let mut row = vec![0, 1, 0, 0, 0, 3];
+    row.extend_from_slice(&(-1231i128).to_le_bytes());
+    row.extend_from_slice(&[4, 0xe8, 7, 2, 29, 23, 59, 59]);
+    assert_eq!(fetch(&mut c, cursor, 2), row);
+    assert_eq!(fetch(&mut c, cursor, 2), [0; 5]);
     c.close();
 }
 

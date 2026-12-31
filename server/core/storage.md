@@ -18,7 +18,7 @@
 
 ## Типизированная база на диске
 
-Для таблиц с `NUMBER(p,s)` и `DATE` вызовите `Database::create_typed(path)`. В дальнейшем используйте `Database::open_typed(path)` или `Database::open_typed_with_diagnostics(path)` для получения позиции ошибки. Эти методы Rust API работают без дополнительных возможностей Cargo. Подключение через TCP к такой базе пока недоступно.
+Для таблиц с `NUMBER(p,s)` и `DATE` вызовите `Database::create_typed(path)`. В дальнейшем используйте `Database::open_typed(path)` или `Database::open_typed_with_diagnostics(path)` для получения позиции ошибки. Эти методы Rust API работают без дополнительных возможностей Cargo. Для работы через [TCP v8](../altorad/README.md#протокол-версии-8) используйте `altorad --port 0 --create-typed DIR` при создании и `altorad --port 0 --open-typed DIR` при повторном открытии.
 
 Обычное открытие базы v3 и типизированное открытие базы v1 или v2 дают `UNSUPPORTED_DATABASE_FORMAT`. В базе v3 допустим только WAL v4, иначе при корректных заголовках открытие вернёт `UNSUPPORTED_JOURNAL_FORMAT`. Обе версии в снимке должны совпадать с версией WAL. Проверка выполняется до возможного усечения журнала. Перехода между форматами нет.
 

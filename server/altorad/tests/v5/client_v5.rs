@@ -1,7 +1,7 @@
 //! Транзакции через TCP. Используем те же проверки кадров P/E/F, что и в v4.
 use super::*;
 
-mod disk;
+pub(super) mod disk;
 
 impl Multi {
     fn open_v5(server: &Server) -> Self {

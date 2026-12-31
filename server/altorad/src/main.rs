@@ -21,6 +21,8 @@ enum Storage {
     TypedMemory,
     Create(PathBuf),
     Open(PathBuf),
+    CreateTyped(PathBuf),
+    OpenTyped(PathBuf),
 }
 
 fn options() -> Option<(u16, Storage)> {
@@ -49,6 +51,8 @@ fn options() -> Option<(u16, Storage)> {
     let storage = match mode.to_str()? {
         "--create" => Storage::Create(dir.into()),
         "--open" => Storage::Open(dir.into()),
+        "--create-typed" => Storage::CreateTyped(dir.into()),
+        "--open-typed" => Storage::OpenTyped(dir.into()),
         _ => return None,
     };
     Some((port, storage))
@@ -60,6 +64,8 @@ fn run(port: u16, storage: Storage) -> io::Result<()> {
         Storage::TypedMemory => Database::new_typed(),
         Storage::Create(dir) => Database::create(dir),
         Storage::Open(dir) => Database::open(dir),
+        Storage::CreateTyped(dir) => Database::create_typed(dir),
+        Storage::OpenTyped(dir) => Database::open_typed(dir),
     };
     let instance = database
         .and_then(Instance::new)
@@ -131,7 +137,10 @@ fn accept(
 
 fn main() -> ExitCode {
     let Some((port, storage)) = options() else {
-        eprintln!("usage: altorad --port <0..65535> [--typed-memory | --create DIR | --open DIR]");
+        eprintln!(
+            "usage: altorad --port <0..65535> [--typed-memory | --create DIR | --open DIR | \
+             --create-typed DIR | --open-typed DIR]"
+        );
         return ExitCode::from(2);
     };
     match run(port, storage) {
