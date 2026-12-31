@@ -7,6 +7,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 mod output;
+mod v7;
 
 const V1: u8 = 1;
 const V2: u8 = 2;
@@ -14,11 +15,13 @@ const V3: u8 = 3;
 const V4: u8 = 4;
 const V5: u8 = 5;
 const V6: u8 = 6;
+const V7: u8 = 7;
 const MULTI_STATEMENT: u32 = 1;
 const CANCEL_SIGNAL: u32 = 2;
 const USER_TABLES: u32 = 4;
 const TRANSACTIONS: u32 = 8;
 const OUTPUT_BLOCKS: u32 = 16;
+const RESULT_DESCRIPTORS: u32 = 32;
 const CELL_NULL: u8 = 0;
 const CELL_NUMBER: u8 = 1;
 const CELL_TEXT: u8 = 2;
@@ -236,7 +239,7 @@ impl<'a> Connection<'a> {
     ) -> Reply<()> {
         match op {
             b'H' if self.version != 0 => return Err("ALREADY_OPEN"),
-            b'H' if matches!(payload, [V1 | V2 | V3 | V4 | V5 | V6]) => {
+            b'H' if matches!(payload, [V1 | V2 | V3 | V4 | V5 | V6 | V7]) => {
                 reply.push(payload[0]);
                 if payload[0] >= V3 {
                     getrandom::fill(&mut self.secret).map_err(|_| "NO_ENTROPY")?;
@@ -250,6 +253,9 @@ impl<'a> Connection<'a> {
                     }
                     if payload[0] >= V6 {
                         capabilities |= OUTPUT_BLOCKS;
+                    }
+                    if payload[0] >= V7 {
+                        capabilities |= RESULT_DESCRIPTORS;
                     }
                     reply.extend_from_slice(&capabilities.to_le_bytes());
                     reply.extend_from_slice(&self.session.id().number().to_le_bytes());
@@ -299,10 +305,14 @@ impl<'a> Connection<'a> {
                 }
                 if self.version >= V4 {
                     let values = typed_binds(args)?;
-                    let outcome = self
-                        .session
-                        .execute_prepared_with(id, &values, execution)
-                        .map_err(|e| e.code())?;
+                    let outcome = if self.v7_select(id)? {
+                        self.session
+                            .execute_result_with(id, &values, execution)
+                            .map(Outcome::Cursor)
+                    } else {
+                        self.session.execute_prepared_with(id, &values, execution)
+                    }
+                    .map_err(|e| e.code())?;
                     let (tag, value) = match outcome {
                         Outcome::Cursor(cursor) => (1, cursor.number()),
                         Outcome::Affected(rows) => (2, rows),
@@ -342,13 +352,20 @@ impl<'a> Connection<'a> {
         Ok(())
     }
 
+    fn v7_select(&self, id: StatementId) -> Reply<bool> {
+        Ok(self.version >= V7
+            && self.session.statement_kind(id).map_err(|e| e.code())? == StatementKind::Select)
+    }
+
     fn prepare(&mut self, payload: &[u8], reply: &mut Vec<u8>) -> Reply<()> {
         if let Some(id) = self.legacy.take() {
             self.session.release_stmt(id);
         }
         let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
         let id = if self.version >= V4 {
-            let (id, kind) = if self.version >= V6 {
+            let (id, kind) = if self.version >= V7 {
+                self.session.prepare_v7(sql)
+            } else if self.version >= V6 {
                 self.session.prepare_with_output(sql)
             } else {
                 self.session.prepare_statement(sql)
@@ -374,22 +391,28 @@ impl<'a> Connection<'a> {
             self.session.prepare_builtin(sql).map_err(|e| e.code())?
         };
         (self.observe)(Progress::Prepared);
-        let description = match self.session.describe(id) {
-            Ok(description) => description,
-            Err(error) => {
-                self.session.release_stmt(id);
-                return Err(error.code());
-            }
-        };
+        if let Err(code) = self.describe(id, reply) {
+            self.session.release_stmt(id);
+            return Err(code);
+        }
+        if self.version < V3 {
+            self.legacy = Some(id);
+        }
+        Ok(())
+    }
+
+    fn describe(&self, id: StatementId, reply: &mut Vec<u8>) -> Reply<()> {
+        if self.v7_select(id)? {
+            let result = self.session.describe_result(id).map_err(|e| e.code())?;
+            return v7::describe(reply, result);
+        }
+        let description = self.session.describe(id).map_err(|e| e.code())?;
         names(reply, description.columns);
         names(reply, description.params);
         for ty in description.column_types {
             let width = match ty {
                 ColumnType::Number => 0,
-                ColumnType::Varchar2(_) if self.version == V1 => {
-                    self.session.release_stmt(id);
-                    return Err("TYPE_MISMATCH");
-                }
+                ColumnType::Varchar2(_) if self.version == V1 => return Err("TYPE_MISMATCH"),
                 ColumnType::Varchar2(n) => *n as u32,
             };
             if self.version >= V2 {
@@ -400,9 +423,6 @@ impl<'a> Connection<'a> {
             if let Some(params) = self.session.output_params(id).map_err(|e| e.code())? {
                 output::describe(reply, params);
             }
-        }
-        if self.version < V3 {
-            self.legacy = Some(id);
         }
         Ok(())
     }
@@ -419,6 +439,9 @@ impl<'a> Connection<'a> {
             (cursor, payload)
         };
         let limit = u32::from_le_bytes(args.try_into().map_err(|_| "BAD_REQUEST")?);
+        if self.version >= V7 {
+            return v7::fetch(&mut self.session, id, limit as usize, reply, max);
+        }
         let rows = self
             .session
             .fetch(id, limit as usize)

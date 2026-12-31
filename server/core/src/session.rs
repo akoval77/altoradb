@@ -558,6 +558,11 @@ impl Session {
             .ok_or(NO_STATEMENT)
     }
 
+    /// Вид зарегистрированного плана без повторной подготовки SQL.
+    pub fn statement_kind(&self, id: StatementId) -> Result<StatementKind, Error> {
+        Ok(self.registered_plan(id)?.kind())
+    }
+
     pub fn describe(&self, id: StatementId) -> Result<Description<'_>, Error> {
         let plan = self.registered_plan(id)?;
         let (table, action) = match plan {
@@ -958,6 +963,16 @@ impl Session {
             return Err(TYPE_MISMATCH);
         };
         cursor.fetch(&plan.describe()?, limit)
+    }
+
+    /// Описание открытого результата, включая EOF. Как и fetch_result, использует
+    /// план снимка, даже если после открытия таблицу удалили.
+    pub fn describe_cursor_result(&mut self, id: CursorId) -> Result<ResultDescription<'_>, Error> {
+        let (plan, cursor) = self.active_cursor(id)?;
+        if matches!(cursor, RunCursor::Legacy(_)) {
+            return Err(TYPE_MISMATCH);
+        }
+        plan.describe_result()
     }
 
     /// Читает только запуски execute_result. Ошибка не сдвигает курсор.
