@@ -17,6 +17,7 @@ const V5: u8 = 5;
 const V6: u8 = 6;
 const V7: u8 = 7;
 const V8: u8 = 8;
+const V9: u8 = 9;
 const MULTI_STATEMENT: u32 = 1;
 const CANCEL_SIGNAL: u32 = 2;
 const USER_TABLES: u32 = 4;
@@ -24,9 +25,11 @@ const TRANSACTIONS: u32 = 8;
 const OUTPUT_BLOCKS: u32 = 16;
 const RESULT_DESCRIPTORS: u32 = 32;
 const TYPED_COLUMNS: u32 = 64;
+const DATE_BINDS: u32 = 128;
 const CELL_NULL: u8 = 0;
 const CELL_NUMBER: u8 = 1;
 const CELL_TEXT: u8 = 2;
+const CELL_DATE: u8 = 4;
 const MAX_FRAME: usize = 1 << 20;
 const MAX_BINDS: usize = 32;
 struct ReadTimeouts {
@@ -244,7 +247,7 @@ impl<'a> Connection<'a> {
             b'H' => {
                 let version = match (self.session.typed_columns(), payload) {
                     (false, [v @ V1..=V7]) => *v,
-                    (true, [V8]) => V8,
+                    (true, [v @ V8..=V9]) => *v,
                     _ => return Err("BAD_VERSION"),
                 };
                 reply.push(version);
@@ -264,8 +267,11 @@ impl<'a> Connection<'a> {
                     if version >= V7 {
                         capabilities |= RESULT_DESCRIPTORS;
                     }
-                    if version == V8 {
+                    if version >= V8 {
                         capabilities |= TYPED_COLUMNS;
+                    }
+                    if version >= V9 {
+                        capabilities |= DATE_BINDS;
                     }
                     reply.extend_from_slice(&capabilities.to_le_bytes());
                     reply.extend_from_slice(&self.session.id().number().to_le_bytes());
@@ -313,7 +319,12 @@ impl<'a> Connection<'a> {
                     self.session.close_cursor(cursor);
                 }
                 if self.version >= V4 {
-                    let values = typed_binds(args)?;
+                    let allow_date = self.version >= V9
+                        && matches!(
+                            self.session.statement_kind(id).map_err(|e| e.code())?,
+                            StatementKind::Insert | StatementKind::Update
+                        );
+                    let values = typed_binds(args, allow_date)?;
                     let outcome = if self.v7_select(id)? {
                         self.session
                             .execute_result_with(id, &values, execution)
@@ -501,7 +512,7 @@ fn binds(payload: &[u8]) -> Result<Vec<i64>, &'static str> {
 }
 
 // Весь пакет проверяем до входа в ядро, включая хвост за последней привязкой.
-fn typed_binds(payload: &[u8]) -> Reply<Vec<Value>> {
+fn typed_binds(payload: &[u8], allow_date: bool) -> Reply<Vec<Value>> {
     let (count, mut bytes) = payload.split_first_chunk::<4>().ok_or("BAD_REQUEST")?;
     let count = u32::from_le_bytes(*count) as usize;
     if count > MAX_BINDS {
@@ -509,7 +520,23 @@ fn typed_binds(payload: &[u8]) -> Reply<Vec<Value>> {
     }
     let mut values = Vec::with_capacity(count);
     for _ in 0..count {
-        values.push(decode_cell(&mut bytes, 4000)?);
+        if allow_date && bytes.first() == Some(&CELL_DATE) {
+            let ([_, lo, hi, month, day, hour, minute, second], rest) =
+                bytes.split_first_chunk::<8>().ok_or("BAD_REQUEST")?;
+            let date = altora_core::Date::new(
+                u16::from_le_bytes([*lo, *hi]),
+                *month,
+                *day,
+                *hour,
+                *minute,
+                *second,
+            )
+            .map_err(|_| "BAD_REQUEST")?;
+            values.push(Value::Date(date));
+            bytes = rest;
+        } else {
+            values.push(decode_cell(&mut bytes, 4000)?);
+        }
     }
     if !bytes.is_empty() {
         return Err("BAD_REQUEST");

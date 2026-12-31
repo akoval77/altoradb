@@ -42,7 +42,7 @@ fn execution(statement: u64, binds: &[Cell<'_>]) -> Vec<u8> {
 impl Multi {
     fn plan(&mut self, sql: &str, kind: u8, columns: &[(&str, u32)], params: &[&str]) -> u64 {
         let reply = self.call(b'P', sql.as_bytes());
-        assert_eq!(reply[0], 0, "{sql}: {reply:?}");
+        assert_eq!(reply[0], 0, "{reply:?}");
         let mut expected = vec![kind];
         expected.extend_from_slice(&(columns.len() as u32).to_le_bytes());
         for (name, _) in columns {
@@ -57,7 +57,7 @@ impl Multi {
         for (_, width) in columns {
             expected.extend_from_slice(&width.to_le_bytes());
         }
-        assert_eq!(&reply[9..], expected, "{sql}");
+        assert_eq!(&reply[9..], expected);
         let statement = u64::from_le_bytes(reply[1..9].try_into().unwrap());
         assert_ne!(statement, 0);
         statement
