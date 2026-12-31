@@ -25,7 +25,7 @@ fn legacy_profile_never_enables_new_types() {
 fn typed_columns_keep_precision_and_time() {
     let db = Instance::new(Database::new_typed().unwrap()).unwrap();
     let mut a = db.open_session().unwrap();
-    let b = db.open_session().unwrap();
+    let mut b = db.open_session().unwrap();
     a.execute_ddl(LEDGER).unwrap();
     let t = b.table("ledger").unwrap();
     assert_eq!(a.table("ledger").unwrap(), t);
@@ -51,6 +51,12 @@ fn typed_columns_keep_precision_and_time() {
         "CHECKPOINT_UNSUPPORTED"
     );
 
+    let dictionary = b
+        .prepare(
+            "select data_precision, data_scale from user_tab_columns
+         where table_name = 'DATE' order by column_id",
+        )
+        .unwrap();
     let mut count = 0;
     for p in 1..=38 {
         for s in 0..=p {
@@ -69,6 +75,21 @@ fn typed_columns_keep_precision_and_time() {
                 }
             );
             assert!(date.columns[2].primary_key && !date.columns[2].nullable);
+            let plan = b.prepare_additional("select n from date").unwrap();
+            assert_eq!(
+                b.describe_result(plan).unwrap().descriptors,
+                [date.columns[1].descriptor()]
+            );
+            assert!(b.release_stmt(plan));
+            let cursor = b.execute(dictionary, &[]).unwrap();
+            assert_eq!(
+                b.fetch(cursor, 4).unwrap(),
+                [
+                    [Value::Null, Value::Null],
+                    [Value::Number(p.into()), Value::Number(s.into())],
+                    [Value::Null, Value::Null],
+                ]
+            );
             a.execute_ddl("drop table date").unwrap();
             count += 1;
         }
@@ -196,9 +217,17 @@ fn replacement_invalidates_plans_and_does_not_enable_legacy_access() {
             .code(),
         UNSUPPORTED
     );
+    for sql in ["select * from ledger", "select id from ledger"] {
+        let (plan, _) = b.prepare_v7(sql).unwrap();
+        assert_eq!(b.execute(plan, &[]).unwrap_err().code(), UNSUPPORTED);
+        assert_eq!(b.execute_result(plan, &[]).unwrap_err().code(), UNSUPPORTED);
+        assert_eq!(b.current_cursor(plan), None);
+        assert_eq!(b.explain(sql).unwrap_err().code(), UNSUPPORTED);
+    }
+    a.execute_ddl("create table other(id number)").unwrap();
     for sql in [
-        "select * from ledger",
-        "select id from ledger",
+        "select ledger.id from ledger join other on ledger.id = other.id",
+        "begin select id into :x from ledger; end;",
         "insert into ledger values(1,null,null)",
         "update ledger set id = 1 where id = 2",
         "delete from ledger where id = 2",
@@ -211,12 +240,13 @@ fn replacement_invalidates_plans_and_does_not_enable_legacy_access() {
     a.grant(&t, "reader", &[Privilege::Metadata, Privilege::Select])
         .unwrap();
     assert_eq!(other.table("altora.ledger").unwrap(), t);
-    assert_eq!(other.prepare(select).unwrap_err().code(), UNSUPPORTED);
-    let (dictionary, _) = b.prepare_v7("select * from user_tab_columns").unwrap();
-    assert_eq!(
-        b.execute_result(dictionary, &[]).unwrap_err().code(),
-        UNSUPPORTED
-    );
+    let plan = other.prepare(select).unwrap();
+    assert_eq!(other.execute(plan, &[]).unwrap_err().code(), UNSUPPORTED);
+    let (dictionary, _) = b
+        .prepare_v7("select * from user_tab_columns where table_name='LEDGER'")
+        .unwrap();
+    let cursor = b.execute_result(dictionary, &[]).unwrap();
+    assert_eq!(b.fetch_result(cursor, 32).unwrap().len(), 3);
     a.execute_ddl("drop table ledger").unwrap();
     a.execute_ddl("create table ledger(id number)").unwrap();
     assert_eq!(

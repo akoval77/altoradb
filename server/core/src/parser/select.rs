@@ -38,6 +38,8 @@ pub(crate) fn prepare(session: &Session, sql: &str) -> Result<Plan, Error> {
 // Поиск выполняется от имени владельца в ещё не опубликованном каталоге.
 #[derive(Clone, Copy)]
 pub(crate) enum Context<'a> {
+    // Только самостоятельный SELECT допускает подготовку без чтения строк.
+    Projection(&'a Session),
     Session(&'a Session),
     Recovery(&'a dyn Fn(super::ddl::TableName) -> Result<std::sync::Arc<crate::Table>, Error>),
 }
@@ -45,14 +47,14 @@ pub(crate) enum Context<'a> {
 impl<'a> Context<'a> {
     fn session(self) -> Result<&'a Session, Error> {
         match self {
-            Self::Session(session) => Ok(session),
+            Self::Projection(session) | Self::Session(session) => Ok(session),
             Self::Recovery(_) => Err(SYNTAX),
         }
     }
 }
 
 pub(super) fn prepare_parser(session: &Session, p: &mut Parser<'_>) -> Result<Plan, Error> {
-    prepare_context(Context::Session(session), p)
+    prepare_context(Context::Projection(session), p)
 }
 
 pub(super) fn prepare_context(context: Context<'_>, p: &mut Parser<'_>) -> Result<Plan, Error> {
@@ -159,17 +161,22 @@ impl<'a> Parser<'a> {
             .into_iter()
             .map(|(start, _, name)| (start, name))
             .collect();
+        let typed = context.session().is_ok_and(Session::typed_columns);
         if let Some(view) = name.dictionary() {
+            let view = view.for_profile(typed);
             return self
-                .select_columns(view, &view.columns(), columns)
+                .select_columns(view, &view.columns(), columns, typed)
                 .map(Plan::Dictionary);
         }
         let table = match context {
-            Context::Session(session) => session.lookup_table(name, crate::Privilege::Select),
+            Context::Projection(session) if typed => session.lookup_projection(name),
+            Context::Projection(session) | Context::Session(session) => {
+                session.lookup_table(name, crate::Privilege::Select)
+            }
             Context::Recovery(lookup) => lookup(name),
         }
         .inspect_err(|_| self.start = source)?;
-        self.select_columns(table.clone(), &table.columns, columns)
+        self.select_columns(table.clone(), &table.columns, columns, typed)
             .map(Plan::Table)
     }
 
@@ -178,23 +185,16 @@ impl<'a> Parser<'a> {
         table: T,
         fields: &[TableColumn],
         columns: Vec<(&'a str, String)>,
+        typed: bool,
     ) -> Result<TablePlan<T>, Error> {
-        let (columns, projection): (Vec<_>, Vec<_>) = if columns.is_empty() {
-            fields
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (c.name.clone(), i))
-                .unzip()
+        let projection: Vec<usize> = if columns.is_empty() {
+            (0..fields.len()).collect()
         } else {
             columns
                 .into_iter()
-                .map(|(start, name)| {
-                    let i = resolve(fields, &name).inspect_err(|_| self.start = start)?;
-                    Ok((name, i))
-                })
+                .map(|(start, name)| resolve(fields, &name).inspect_err(|_| self.start = start))
                 .collect::<Result<_, Error>>()?
         };
-        let column_types = projection.iter().map(|&i| fields[i].column_type).collect();
 
         let filter = if self.consume(Word("WHERE"))? {
             let (column, op) = self.comparison_target(fields)?;
@@ -247,7 +247,10 @@ impl<'a> Parser<'a> {
         self.expect(Token::End)?;
         Ok(TablePlan {
             table,
-            result: crate::result::ResultColumns::new(columns, column_types),
+            result: crate::result::ResultColumns::projection(
+                projection.iter().map(|&i| &fields[i]),
+                typed,
+            ),
             projection,
             params: std::mem::take(&mut self.params),
             filter,
