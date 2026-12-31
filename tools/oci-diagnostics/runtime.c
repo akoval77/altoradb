@@ -281,7 +281,8 @@ static int environment(const char *fn,void **out,uint32_t mode,bool custom,
     uint8_t version=0;
     if (missing) version=6;
     else if (length==1 && protocol[0]>=L'6' && protocol[0]<=L'9') version=protocol[0]-L'0';
-    else if (length==2 && protocol[0]==L'1' && protocol[1]==L'0') version=10;
+    else if (length==2 && protocol[0]==L'1' && (protocol[1]==L'0' || protocol[1]==L'1'))
+        version=10+(protocol[1]-L'0');
     int rc=custom || !version ? ERROR_STATUS : create(NULL,H_ENV,extra,user,out,wide);
     if (rc==OK) {
         WCHAR flag[2];
@@ -870,6 +871,7 @@ static AltoraReason connect_protocol(AltoraConnection **out,uint16_t port,uint8_
     case 8: return altora_connect_v8(out,port);
     case 9: return altora_connect_v9(out,port);
     case 10: return altora_connect_v10(out,port);
+    case 11: return altora_connect_v11(out,port);
     default: return AR_VERSION;
     }
 }
@@ -1144,12 +1146,11 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
             if (!define_size(dtype,bytes,stmt->wide)) return AR_SIZE;
         }
     } else if (dtype==SQLT_NUM || dtype==SQLT_VNU) {
-        if (stmt->env->protocol!=10 || q->meta.kind==ALTORA_BLOCK) return AR_TYPE;
+        if (stmt->env->protocol<10 || q->meta.kind==ALTORA_BLOCK) return AR_TYPE;
         if (dtype==SQLT_NUM && !buffer.length) return AR_DATA;
         if (bytes<(dtype==SQLT_NUM ? 1 : 2) || bytes>UINT16_MAX) return AR_SIZE;
     } else if (dtype==SQLT_DAT) {
-        if (stmt->env->protocol<9 ||
-            (q->meta.kind!=ALTORA_INSERT && q->meta.kind!=ALTORA_UPDATE)) return AR_TYPE;
+        if (!altora_date_input(stmt->env->protocol,q->meta.kind)) return AR_TYPE;
         if (bytes!=7) return AR_SIZE;
     } else {
         if (q->meta.direction[pos-1]!=ALTORA_IN && !buffer.indicator) return AR_DATA;

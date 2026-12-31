@@ -16,7 +16,8 @@
 #error The pilot encodes little-endian Win32 integers.
 #endif
 
-enum { V2=2, V3=3, V6=6, V7=7, V8=8, V9=9, V10=10, MAX_FRAME=1<<20, MAX_TEXT=4000, MAX_BLOCK_TEXT=32767,
+enum { V2=2, V3=3, V6=6, V7=7, V8=8, V9=9, V10=10, V11=11, DATE_FILTER=0x200,
+       MAX_FRAME=1<<20, MAX_TEXT=4000, MAX_BLOCK_TEXT=32767,
        IO_TIMEOUT=5000, EXECUTE_TIMEOUT=30000,
        CELL_NULL=0, CELL_NUMBER=1, CELL_TEXT=2, CELL_DECIMAL_INPUT=5,
        RESULT_CURSOR=1, RESULT_COUNT=2, RESULT_BLOCK=3 };
@@ -397,6 +398,7 @@ static int valid_features(unsigned char version,uint32_t features) {
     case V8: return features==127;
     case V9: return features==255;
     case V10: return features==511;
+    case V11: return features==(511 | DATE_FILTER);
     default: return 0;
     }
 }
@@ -417,7 +419,10 @@ static AltoraReason open_connection(AltoraConnection **out,uint16_t port,unsigne
     unsigned char hello[31]={0};
     uint32_t n;
     uint32_t expected=version>=V3 ? sizeof(hello) : 1;
-    err=rpc(c,'H',0,&version,1,hello,expected,&n);
+    unsigned char request[5]={version};
+    uint32_t extensions=DATE_FILTER;
+    if (version==V11) memcpy(request+1,&extensions,sizeof(extensions));
+    err=rpc(c,'H',0,request,version==V11 ? sizeof(request) : 1,hello,expected,&n);
     if (!err && (n!=expected || hello[0]!=version)) err=AR_VERSION;
     if (!err && version>=V3) {
         uint32_t features;
@@ -460,6 +465,10 @@ AltoraReason altora_connect_v9(AltoraConnection **out,uint16_t port) {
 
 AltoraReason altora_connect_v10(AltoraConnection **out,uint16_t port) {
     return open_connection(out,port,V10);
+}
+
+AltoraReason altora_connect_v11(AltoraConnection **out,uint16_t port) {
+    return open_connection(out,port,V11);
 }
 
 static int valid_id(const AltoraConnection *connection,uint64_t id,int cursor) {
@@ -722,10 +731,9 @@ static AltoraReason execute_inputs(AltoraClient *c,const AltoraCell *values,uint
 
     unsigned char *buf;
     uint32_t size;
-    bool allow_date=connection->version>=V9 &&
-                    (c->meta.kind==ALTORA_INSERT || c->meta.kind==ALTORA_UPDATE);
+    bool allow_date=altora_date_input(connection->version,c->meta.kind);
     AltoraReason err=count!=c->meta.nparams ? AR_BIND_COUNT :
-                     encode_inputs(values,count,allow_date,connection->version==V10,&buf,&size);
+                     encode_inputs(values,count,allow_date,connection->version>=V10,&buf,&size);
     if (err) return affected ? err : reject_select(c,err);
     if (!affected) {
         err=execute_cursor(c,buf,size);

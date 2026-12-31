@@ -1,4 +1,4 @@
-// Loopback v7 through v10 cases from test-client.py. No external database or driver.
+// Loopback v7 through v11 cases from test-client.py. No external database or driver.
 #include "altora_client.h"
 #include <assert.h>
 #include <stdio.h>
@@ -10,7 +10,7 @@ static const uint32_t high[]={0xffffffff,0x098a223f,0x5a86c47a,0x4b3b4ca8,0x8000
 static const uint32_t low[]={0x00000001,0xf675ddc0,0xa5793b85,0xb4c4b357,0x7fffffff};
 static const unsigned char day[]={0xe8,7,2,29,23,59,59};
 
-static void numbers(AltoraConnection *db) {
+static void numbers(AltoraConnection *db,int version) {
     static const unsigned char sql[]="update t set a=:a,b=:b,d=:d,c=:c where k=:k";
     AltoraClient *plan=NULL;
     AltoraMeta m;
@@ -44,7 +44,8 @@ static void numbers(AltoraConnection *db) {
 
     static const unsigned char del[]="delete from t where k=:k";
     assert(altora_prepare_on(&plan,db,del,sizeof(del)-1,&m)==AR_OK);
-    assert(altora_execute_dml(plan,&input[2],1,&changed)==AR_TYPE_MISMATCH && changed==1);
+    if (version<11)
+        assert(altora_execute_dml(plan,&input[2],1,&changed)==AR_TYPE_MISMATCH && changed==1);
     unsigned char key[20]={1};
     input[0]=(AltoraCell){.exact=key,.bytes=20};
     assert(altora_execute_dml(plan,input,1,&changed)==AR_OK && !changed);
@@ -90,7 +91,8 @@ static void dates(AltoraConnection *db,int version) {
 
 static void run(int version,const char *test) {
     AltoraConnection *db=NULL;
-    AltoraReason result=version==10 ? altora_connect_v10(&db,altora_port())
+    AltoraReason result=version==11 ? altora_connect_v11(&db,altora_port())
+                        : version==10 ? altora_connect_v10(&db,altora_port())
                         : version==9 ? altora_connect_v9(&db,altora_port())
                         : version==8 ? altora_connect_v8(&db,altora_port())
                         : altora_connect_v7(&db,altora_port());
@@ -108,7 +110,7 @@ static void run(int version,const char *test) {
     }
     assert(result==AR_OK);
     if (!strcmp(test,"number-input")) {
-        numbers(db);
+        numbers(db,version);
         return;
     }
     if (!strcmp(test,"date-input")) {
@@ -134,7 +136,7 @@ static void run(int version,const char *test) {
         for (unsigned i=0;i<32;i++)
             cells[i]=(AltoraCell){.exact=(const unsigned char *)(i%2 ? low : high),.bytes=20};
         assert(altora_execute_select(plan,cells,33)==AR_INPUT);
-        assert(altora_execute_select(plan,cells,32)==(version==10 ? AR_OK : AR_TYPE_MISMATCH));
+        assert(altora_execute_select(plan,cells,32)==(version>=10 ? AR_OK : AR_TYPE_MISMATCH));
         assert(altora_close(plan)==AR_OK && altora_disconnect(db)==AR_OK);
         return;
     }
@@ -143,7 +145,7 @@ static void run(int version,const char *test) {
     assert(m.result[1].tag==ALTORA_DATE && m.result[1].nullability==2);
     assert(m.column_bytes[2]==8 && m.column_bytes[3]==0);
     AltoraCell input={.exact=day,.bytes=7};
-    assert(altora_execute_select(plan,&input,1)==AR_TYPE_MISMATCH);
+    if (version<11) assert(altora_execute_select(plan,&input,1)==AR_TYPE_MISMATCH);
     input=(AltoraCell){.bytes=1,.text=(const unsigned char *)"a"};
     result=altora_execute_select(plan,&input,1);
     if (!strcmp(test,"exec")) {
@@ -183,7 +185,7 @@ static void run(int version,const char *test) {
 int main(int argc,char **argv) {
     assert(argc>2);
     int version=atoi(argv[1]);
-    assert(version>=7 && version<=10);
+    assert(version>=7 && version<=11);
     for (int i=2;i<argc;i++) run(version,argv[i]);
     printf("PASS v%s TCP client x86\n",argv[1]);
     return 0;

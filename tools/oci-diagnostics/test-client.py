@@ -213,16 +213,16 @@ def exact_cases(version):
     def column(tag, nullable, precision, scale, size):
         return struct.pack('<4BI', tag, nullable, precision, scale, size)
 
-    masks = {6: 31, 7: 63, 8: 127, 9: 255, 10: 511}
+    masks = {6: 31, 7: 63, 8: 127, 9: 255, 10: 511, 11: 1023}
 
     def hello(v=version, mask=masks[version], session=2**32, port=256):
         return struct.pack('<BIQH16x', v, mask, session, port)
 
-    handshake = b'H' + bytes([version])
+    handshake = b'H' + bytes([version]) + (u32(0x200) if version == 11 else b'')
     for bad in (hello()[:-1], hello(version-1), hello(version-1, masks[version-1]),
                 hello(session=0), hello(port=0)):
         yield 'hello', [(handshake, b'\0' + bad)]
-    for mask in (*masks.values(), masks[version] & ~1, masks[version] | 512):
+    for mask in (*masks.values(), masks[version] & ~1, masks[version] | 512, masks[version] | 1024):
         if mask != masks[version]:
             yield 'hello', [(handshake, b'\0' + hello(mask=mask))]
     yield 'bad-frame-hello', [(handshake, b'\0' + hello() + b'!')]
@@ -239,7 +239,7 @@ def exact_cases(version):
     release = len(steps)
     yield 'date-input', steps + [(request(b'R', release, plan), ok(release)),
                                  (request(b'C', release + 1), ok(release + 1))]
-    if version == 10:
+    if version >= 10:
         def number(coefficient, scale):
             return b'\x05' + coefficient.to_bytes(16, 'little', signed=True) + struct.pack('<i', scale)
 
@@ -266,7 +266,7 @@ def exact_cases(version):
     maximum = plan + b'\x01' + names*2 + decimal*32
     assert len(maximum) == 2257
     steps = start + [(prepare, ok(1, maximum))]
-    if version == 10:
+    if version >= 10:
         execute = request(b'E', 2, plan + u32(32) + (high + low)*16)
         assert len(execute) == 693
         steps.append((execute, ok(2, b'\x01' + cursor)))
@@ -354,7 +354,7 @@ def run():
         exe = Path(tmp) / 'client-v7.exe'
         subprocess.run([CC, *FLAGS, SRC/'client-v7.c', SRC/'altora_client.c',
                         '-lws2_32', '-o', exe], check=True)
-        for version in (7, 8, 9, 10):
+        for version in (7, 8, 9, 10, 11):
             tests = list(exact_cases(version))
             names = [name for name, _ in tests]
             with subprocess.Popen(['wine', exe, str(version), *names], env=env, cwd=tmp) as child:
