@@ -2,6 +2,7 @@ package org.altoradb.jdbc;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.sql.JDBCType;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLDataException;
@@ -91,11 +92,12 @@ final class JdbcStatement extends JdbcHandle<Statement> {
         Object value = isNull ? null : args[1];
         int target = Types.NUMERIC;
         if (isNull || args.length > 2) {
-            if (args.length != (isNull ? 2 : 3) || !(args[args.length - 1] instanceof Integer type)) {
-                throw unsupported(method);
-            }
-            target = type;
-            switch (type) {
+            if (args.length != (isNull ? 2 : 3)) throw unsupported(method);
+            Object type = args[args.length - 1];
+            if (type instanceof Integer code) target = code;
+            else if (type instanceof JDBCType jdbcType && plan.acceptsDecimal()) target = jdbcType.getVendorTypeNumber();
+            else throw unsupported(method);
+            switch (target) {
                 case Types.NUMERIC, Types.DECIMAL, Types.INTEGER, Types.BIGINT, Types.SMALLINT, Types.TINYINT:
                     if (value != null && !(value instanceof Number)) throw unsupported(method);
                     break;
@@ -114,8 +116,13 @@ final class JdbcStatement extends JdbcHandle<Statement> {
             }
         }
         try {
-            if (value instanceof BigDecimal n) value = n.longValueExact();
-            else if (value instanceof BigInteger n) value = n.longValueExact();
+            if (value instanceof BigDecimal n) {
+                if (plan.acceptsDecimal() && (target == Types.NUMERIC || target == Types.DECIMAL)) {
+                    Wire.checkDecimal(n);
+                } else {
+                    value = exactLong(n);
+                }
+            } else if (value instanceof BigInteger n) value = n.longValueExact();
             else if (value instanceof Integer || value instanceof Short || value instanceof Byte) {
                 value = ((Number) value).longValue();
             } else if (value instanceof LocalDateTime date) {
@@ -138,6 +145,14 @@ final class JdbcStatement extends JdbcHandle<Statement> {
             throw new SQLDataException("Значение не представимо в целевом целом типе", "22003", e);
         }
         values[index - 1] = value;
+    }
+
+    private static long exactLong(BigDecimal n) {
+        if (n.signum() == 0) return 0;
+        // Не строим степень десяти для заведомо неподходящих крайних масштабов.
+        long digits = (long) n.precision() - n.scale();
+        if (digits < 1 || digits > 19) throw new ArithmeticException();
+        return n.longValueExact();
     }
 
     private Object run(String method, Object[] args) throws SQLException {

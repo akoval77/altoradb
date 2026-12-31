@@ -46,7 +46,7 @@ final class V9PeerTest {
         }
     }
 
-    private static ByteBuffer hello(int version, int mask) {
+    static ByteBuffer hello(int version, int mask) {
         return buffer().put((byte) 0).put((byte) version).putInt(mask).putLong(9)
                 .putShort((short) 65535).put(new byte[16]);
     }
@@ -70,7 +70,7 @@ final class V9PeerTest {
         send(socket, ok(request).put((byte) 2).putLong(1));
     }
 
-    private static void finish(Socket socket, int request) throws Exception {
+    static void finish(Socket socket, int request) throws Exception {
         check(read(socket, 'R', request).getLong() == 1);
         send(socket, ok(request++));
         read(socket, 'C', request);
