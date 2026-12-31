@@ -1,13 +1,13 @@
-//! Журнал v1–v3 и изолированный кодек v4. Работа с байтами без файлов и блокировок.
+//! Журнал v1–v4. Работа с байтами без файлов и блокировок.
 use crate::{ColumnType, Error, TableColumn, Value};
 
 mod decode;
 pub use decode::PackageImage;
 mod encode;
-#[cfg(test)]
-pub(crate) use decode::decode_group;
 pub(crate) use decode::{decode_create, decode_values};
-pub(crate) use decode::{scan, scan_checked, Check, Scan};
+#[cfg(test)]
+pub(crate) use decode::{decode_group, scan};
+pub(crate) use decode::{scan_checked, Check, Scan};
 pub(crate) use encode::{encode_create, encode_group, encode_values};
 #[cfg(test)]
 mod tests;
@@ -22,6 +22,17 @@ pub(crate) enum WalVersion {
     V1 = 1,
     V2 = 2,
     V3 = 3,
+    V4 = 4,
+}
+
+impl WalVersion {
+    pub(crate) fn typed(self) -> bool {
+        self == Self::V4
+    }
+
+    pub(crate) fn packages(self) -> bool {
+        matches!(self, Self::V3 | Self::V4)
+    }
 }
 const PREFIX: usize = 32;
 pub(crate) const MAX_RECORD: usize = 1 << 20;
@@ -58,7 +69,7 @@ pub(crate) fn encode_header(wal: WalVersion, id: [u8; 16]) -> [u8; HEADER_LEN] {
     bytes
 }
 
-pub(crate) fn check_header(bytes: &[u8], id: [u8; 16]) -> Result<WalVersion, Error> {
+pub(crate) fn check_header(bytes: &[u8], id: [u8; 16], typed: bool) -> Result<WalVersion, Error> {
     if bytes.len() != HEADER_LEN
         || &bytes[..8] != MAGIC
         || bytes[10..12] != (HEADER_LEN as u16).to_le_bytes()
@@ -67,9 +78,10 @@ pub(crate) fn check_header(bytes: &[u8], id: [u8; 16]) -> Result<WalVersion, Err
         return Err(Error("INVALID_JOURNAL_HEADER"));
     }
     let wal = match u16::from_le_bytes([bytes[8], bytes[9]]) {
-        1 => WalVersion::V1,
-        2 => WalVersion::V2,
-        3 => WalVersion::V3,
+        1 if !typed => WalVersion::V1,
+        2 if !typed => WalVersion::V2,
+        3 if !typed => WalVersion::V3,
+        4 if typed => WalVersion::V4,
         _ => return Err(Error("UNSUPPORTED_JOURNAL_FORMAT")),
     };
     if bytes[12..28] != id {
@@ -166,12 +178,11 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'$'))
 }
 
-// В рабочем пути тип ячейки всегда Value. Второй формат требует
-// одновременного выбора нового описания колонки и нового кодека PUT.
+// Файлы работают с Value, автономный кодек — с ResultValue.
+// Допустимые теги CREATE и PUT определяет версия WAL.
 pub(crate) trait Cell: Sized {
-    const TYPED: bool;
     fn valid(&self) -> bool;
-    fn put(buf: &mut Vec<u8>, values: &[Self]) -> Result<(), Error>;
+    fn put(buf: &mut Vec<u8>, values: &[Self], typed: bool) -> Result<(), Error>;
     fn read(
         reader: &mut decode::Reader<'_>,
         columns: Option<&[TableColumn]>,
@@ -179,16 +190,14 @@ pub(crate) trait Cell: Sized {
 }
 
 impl Cell for Value {
-    const TYPED: bool = false;
     fn valid(&self) -> bool {
         match self {
-            Value::Decimal(_) | Value::Date(_) => false,
             Value::Text(s) => (1..=MAX_TEXT).contains(&s.len()),
             _ => true,
         }
     }
-    fn put(buf: &mut Vec<u8>, values: &[Self]) -> Result<(), Error> {
-        encode_values(buf, values)
+    fn put(buf: &mut Vec<u8>, values: &[Self], typed: bool) -> Result<(), Error> {
+        encode_values(buf, values, typed)
     }
     fn read(
         reader: &mut decode::Reader<'_>,
@@ -243,13 +252,15 @@ impl Order {
 
     fn objects(&self, kind: u8, version: u64) -> Result<(u64, u64), Error> {
         match (self, kind) {
-            (Self::First(WalVersion::V2 | WalVersion::V3), PRINCIPAL | SCHEMA)
+            (Self::First(WalVersion::V2 | WalVersion::V3 | WalVersion::V4), PRINCIPAL | SCHEMA)
             | (Self::NeedSchema { .. }, SCHEMA) => Ok((1, u64::MAX)),
-            (Self::First(WalVersion::V2 | WalVersion::V3), SET_PRIVILEGES) if version > 0 => {
+            (Self::First(WalVersion::V2 | WalVersion::V3 | WalVersion::V4), SET_PRIVILEGES)
+                if version > 0 =>
+            {
                 Ok((1, version))
             }
             (Self::NeedBinding(id), BIND_SCHEMA) => Ok((*id, *id)),
-            (Self::First(WalVersion::V3), PACKAGE) => Ok((1, u64::MAX)),
+            (Self::First(WalVersion::V3 | WalVersion::V4), PACKAGE) => Ok((1, u64::MAX)),
             (Self::First(_), CREATE) => {
                 let id = version.checked_add(1).ok_or(OVERFLOW)?;
                 Ok((id, id))
@@ -336,10 +347,16 @@ impl Order {
                 columns,
                 ..
             } => {
-                if !valid_name(schema) || !valid_name(table) || !valid_columns(columns, V::TYPED) {
+                if !valid_name(schema)
+                    || !valid_name(table)
+                    || !valid_columns(columns, matches!(self, Self::First(WalVersion::V4)))
+                {
                     return Err(INVALID);
                 }
-                *self = if matches!(self, Self::First(WalVersion::V2 | WalVersion::V3)) {
+                *self = if matches!(
+                    self,
+                    Self::First(WalVersion::V2 | WalVersion::V3 | WalVersion::V4)
+                ) {
                     Self::NeedBinding(id)
                 } else {
                     Self::Ddl

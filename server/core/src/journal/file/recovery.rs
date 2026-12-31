@@ -5,7 +5,7 @@ use crate::{
     checkpoint::{self, Loaded},
     journal::{
         checksum::Checked,
-        codec::{scan, scan_checked, Change, Position, Scan, WalVersion},
+        codec::{scan_checked, Change, Check, Position, Scan, WalVersion},
     },
     table_catalog::{Pass, Replay, TableCatalog},
     Error, OpenError,
@@ -81,15 +81,18 @@ fn prefix(
     let version = loaded.snapshot.version;
     while position.lsn < boundary.lsn {
         let mut package = None;
-        let group = scan(version, &mut checked, *position, boundary.lsn, |edit| {
+        let group = scan_checked(version, &mut checked, *position, boundary.lsn, |check| {
+            let Check::Complete(edit) = check else {
+                return Err(INVALID);
+            };
             // Каталог пока доступен только потоку открытия. Пакет устанавливаем
             // после COMMIT с фактическим номером публикации.
             if matches!(edit, Change::Put { .. } | Change::Delete { .. }) {
-                return Ok(());
+                return Ok(None);
             }
             if matches!(edit, Change::Package(_)) {
                 package = Some(edit);
-                return Ok(());
+                return Ok(None);
             }
             catalog.visit(Pass::Install { tx: 0, seq: 0 }, edit)
         })?;
@@ -164,7 +167,10 @@ fn rebuild(
                 continue;
             }
             reader.seek(SeekFrom::Start(position.lsn)).map_err(|_| IO)?;
-            let again = scan(version, &mut reader, *position, end.lsn, |change| {
+            let again = scan_checked(version, &mut reader, *position, end.lsn, |check| {
+                let Check::Complete(change) = check else {
+                    return Err(INVALID);
+                };
                 replay.visit(pass, change)
             })?;
             if again != first {

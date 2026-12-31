@@ -9,6 +9,7 @@ use std::sync::Mutex;
 const HEADER: &str = "altora.db";
 const MAGIC: &[u8; 8] = b"AltoraDB";
 const VERSION: u16 = 2;
+const TYPED_VERSION: u16 = 3;
 const SIZE: usize = 32;
 const INVALID: Error = Error("INVALID_DATABASE_HEADER");
 const IO: Error = Error("STORAGE_IO");
@@ -19,10 +20,10 @@ pub(super) fn random_id() -> Result<[u8; 16], Error> {
     Ok(id)
 }
 
-fn encode(id: [u8; 16]) -> [u8; SIZE] {
+fn encode(id: [u8; 16], version: u16) -> [u8; SIZE] {
     let mut bytes = [0; SIZE];
     bytes[..8].copy_from_slice(MAGIC);
-    bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
+    bytes[8..10].copy_from_slice(&version.to_le_bytes());
     bytes[10..12].copy_from_slice(&(SIZE as u16).to_le_bytes());
     bytes[12..28].copy_from_slice(&id);
     let crc = crc32fast::hash(&bytes[..28]);
@@ -30,7 +31,7 @@ fn encode(id: [u8; 16]) -> [u8; SIZE] {
     bytes
 }
 
-fn decode(bytes: &[u8; SIZE]) -> Result<([u8; 16], u16), Error> {
+fn decode(bytes: &[u8; SIZE], typed: bool) -> Result<([u8; 16], u16), Error> {
     if &bytes[..8] != MAGIC
         || bytes[10..12] != (SIZE as u16).to_le_bytes()
         || bytes[28..] != crc32fast::hash(&bytes[..28]).to_le_bytes()
@@ -38,7 +39,10 @@ fn decode(bytes: &[u8; SIZE]) -> Result<([u8; 16], u16), Error> {
         return Err(INVALID);
     }
     let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
-    if !matches!(version, 1 | VERSION) {
+    if !matches!(
+        (typed, version),
+        (false, 1 | VERSION) | (true, TYPED_VERSION)
+    ) {
         return Err(Error("UNSUPPORTED_DATABASE_FORMAT"));
     }
     Ok((bytes[12..28].try_into().unwrap(), version))
@@ -130,7 +134,12 @@ impl Storage {
         #[cfg(unix)]
         sync_dir(dir)?;
         let mut file = &header.0;
-        file.write_all(&encode(id)).map_err(|_| IO)?;
+        let db_version = if version.typed() {
+            TYPED_VERSION
+        } else {
+            VERSION
+        };
+        file.write_all(&encode(id, db_version)).map_err(|_| IO)?;
         file.sync_all().map_err(|_| IO)?;
         fs::rename(pending, dir.join(HEADER)).map_err(|_| IO)?;
         #[cfg(unix)]
@@ -148,6 +157,14 @@ impl Storage {
     }
 
     pub(super) fn open(dir: &Path) -> Result<(Self, TableCatalog), OpenError> {
+        Self::open_profile(dir, false)
+    }
+
+    pub(super) fn open_typed(dir: &Path) -> Result<(Self, TableCatalog), OpenError> {
+        Self::open_profile(dir, true)
+    }
+
+    fn open_profile(dir: &Path, typed: bool) -> Result<(Self, TableCatalog), OpenError> {
         let target = std::path::absolute(dir).map_err(|_| IO)?;
         let absolute = fs::canonicalize(target).map_err(|err| match err.kind() {
             ErrorKind::NotFound => Error("DATABASE_NOT_FOUND"),
@@ -169,8 +186,8 @@ impl Storage {
         }
         let mut bytes = [0; SIZE];
         file.read_exact(&mut bytes).map_err(|_| IO)?;
-        let (id, version) = decode(&bytes)?;
-        let mut journal = Journal::open(&absolute, id, version == 1)?;
+        let (id, version) = decode(&bytes, typed)?;
+        let mut journal = Journal::open(&absolute, id, version == 1, typed)?;
         let snapshot = crate::checkpoint::load(&absolute, id)?;
         let tables = crate::session::initial_catalog(id);
         let tables = match &mut journal {

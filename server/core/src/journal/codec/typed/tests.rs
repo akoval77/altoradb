@@ -120,7 +120,7 @@ fn only_the_new_header_pair_is_valid_and_old_readers_stay_closed() {
     let (db, wal) = headers(ID);
     assert!(Journal::open(&db, &wal).is_ok());
     assert_eq!(
-        super::super::check_header(&wal, ID),
+        super::super::check_header(&wal, ID, false),
         Err(Error("UNSUPPORTED_JOURNAL_FORMAT"))
     );
     for (d, w) in [(2, 4), (3, 3), (3, 2), (3, 1), (4, 4), (3, 5)] {

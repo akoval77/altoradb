@@ -94,6 +94,25 @@ impl Database {
         )?))
     }
 
+    /// Создаёт новую БД v3 с WAL v4 для NUMBER(p,s), DATE, прав и пакетов.
+    pub fn create_typed(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Ok(Self::from_storage(storage::Storage::create_version(
+            path.as_ref(),
+            crate::journal::codec::WalVersion::V4,
+        )?))
+    }
+
+    /// Открывает только БД v3. Автоматической миграции нет.
+    pub fn open_typed(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_typed_with_diagnostics(path).map_err(|e| e.error)
+    }
+
+    /// Как open_with_diagnostics, для БД v3 с журналом v4.
+    pub fn open_typed_with_diagnostics(path: impl AsRef<Path>) -> Result<Self, OpenError> {
+        let (storage, tables) = storage::Storage::open_typed(path.as_ref())?;
+        Ok(Self::with_tables(storage, tables))
+    }
+
     /// Открывает существующую базу с исключительной блокировкой.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_with_diagnostics(path).map_err(|e| e.error)
@@ -115,10 +134,12 @@ impl Database {
         mut storage: storage::Storage,
         mut tables: crate::table_catalog::TableCatalog,
     ) -> Self {
+        let mut typed = false;
         if let crate::journal::file::Journal::Disk(file) =
             &storage.writer.get_mut().unwrap().journal
         {
             tables.set_wal(file.version);
+            typed = file.version.typed();
         }
         #[cfg(any(test, feature = "journal-test"))]
         let probe = match &storage.writer.lock().unwrap().journal {
@@ -130,7 +151,7 @@ impl Database {
             probe,
             tables,
             storage,
-            typed: false,
+            typed,
             #[cfg(test)]
             catalog: fixture::Catalog::default(),
         }

@@ -41,7 +41,7 @@ pub(crate) struct Row<V> {
 impl TableCatalog {
     pub(crate) fn snapshot(&self, version: WalVersion) -> Result<Snapshot<Arc<[Value]>>, Error> {
         let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
-        if version != WalVersion::V3 && !catalog.packages.is_empty() {
+        if !version.packages() && !catalog.packages.is_empty() {
             return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
         }
         let mut rights = match version {
@@ -51,7 +51,7 @@ impl TableCatalog {
                 }
                 None
             }
-            WalVersion::V2 | WalVersion::V3 => {
+            WalVersion::V2 | WalVersion::V3 | WalVersion::V4 => {
                 let mut rights = Rights::default();
                 catalog.identities.snapshot(&mut rights);
                 rights.grants = catalog.privileges.snapshot();

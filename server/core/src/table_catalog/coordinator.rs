@@ -108,7 +108,7 @@ impl<'a> WriteGuard<'a> {
     pub(super) fn require_package_support(&self) -> Result<(), Error> {
         match &self.writer.journal {
             Journal::Temporary => Ok(()),
-            Journal::Disk(file) if file.version == crate::journal::codec::WalVersion::V3 => Ok(()),
+            Journal::Disk(file) if file.version.packages() => Ok(()),
             _ => Err(Error("UNSUPPORTED_JOURNAL_METADATA")),
         }
     }

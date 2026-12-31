@@ -105,9 +105,7 @@ impl Journal {
     pub fn encode_group(&mut self, group: &Group) -> Result<Vec<u8>, Error> {
         self.check(group)?;
         let mut bytes = Vec::new();
-        // Состав и порядок записей те же, что в v3. Кодек полей
-        // определяется типом Group, номер в заголовке WAL всегда 4.
-        let end = encode_batch(super::WalVersion::V3, self.position, group, &mut bytes)?;
+        let end = encode_batch(super::WalVersion::V4, self.position, group, &mut bytes)?;
         self.advance(group, end, &bytes);
         Ok(bytes)
     }

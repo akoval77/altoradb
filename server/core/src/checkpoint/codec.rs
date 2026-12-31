@@ -36,7 +36,15 @@ fn records(
             return Err(INVALID);
         };
         buf.clear();
-        codec::encode_create(&mut buf, *object_id, schema, name, columns).map_err(|_| INVALID)?;
+        codec::encode_create(
+            &mut buf,
+            *object_id,
+            schema,
+            name,
+            columns,
+            snapshot.version.typed(),
+        )
+        .map_err(|_| INVALID)?;
         buf.extend_from_slice(&(table.next as u64).to_le_bytes());
         buf.extend_from_slice(&(table.rows.len() as u64).to_le_bytes());
         emit(&buf)?;
@@ -50,7 +58,8 @@ fn records(
             ] {
                 buf.extend_from_slice(&n.to_le_bytes());
             }
-            codec::encode_values(&mut buf, &row.values).map_err(|_| INVALID)?;
+            codec::encode_values(&mut buf, &row.values, snapshot.version.typed())
+                .map_err(|_| INVALID)?;
             emit(&buf)?;
         }
     }
@@ -77,7 +86,7 @@ pub(super) fn encode(
         size = size.checked_add(4 + bytes.len() as u64).ok_or(INVALID)?;
         Ok(())
     })?;
-    if snapshot.version == WalVersion::V3 {
+    if snapshot.version.packages() {
         size = size.checked_add(8).ok_or(INVALID)?;
         for image in &snapshot.packages {
             size = size
@@ -110,7 +119,7 @@ pub(super) fn encode(
         write(&(bytes.len() as u32).to_le_bytes())?;
         write(bytes)
     })?;
-    if snapshot.version == WalVersion::V3 {
+    if snapshot.version.packages() {
         write(&(snapshot.packages.len() as u64).to_le_bytes())?;
         for image in &snapshot.packages {
             write(&(image.bytes().len() as u32).to_le_bytes())?;
@@ -166,6 +175,7 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
         1 => WalVersion::V1,
         2 => WalVersion::V2,
         3 => WalVersion::V3,
+        4 => WalVersion::V4,
         _ => return Err(INVALID),
     };
     if read(&mut checked)? != (version as u16).to_le_bytes() || read(&mut checked)? != id {
@@ -189,7 +199,9 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
     let mut input = checked.by_ref().take(size);
     let rights = match version {
         WalVersion::V1 => None,
-        WalVersion::V2 | WalVersion::V3 => Some(rights::decode(&mut input, count)?),
+        WalVersion::V2 | WalVersion::V3 | WalVersion::V4 => {
+            Some(rights::decode(&mut input, count)?)
+        }
     };
     let mut buf = Vec::new();
     let mut tables = Vec::new();
@@ -199,7 +211,7 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
         let (data, mut counters) = bytes.split_at(bytes.len() - 16);
         let next = usize::try_from(number(&mut counters)?).map_err(|_| INVALID)?;
         let row_count = number(&mut counters)?;
-        let create = codec::decode_create(data).map_err(|_| INVALID)?;
+        let create = codec::decode_create(data, version.typed()).map_err(|_| INVALID)?;
         let Change::Create {
             object_id,
             ref columns,
@@ -232,7 +244,8 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
                 return Err(INVALID);
             }
             previous_row = Some(row_no);
-            let values = codec::decode_values(data, columns).map_err(|_| INVALID)?;
+            let values =
+                codec::decode_values(data, columns, version.typed()).map_err(|_| INVALID)?;
             rows.push(Row {
                 number: row_no,
                 stamp: Stamp {
@@ -246,7 +259,7 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
         tables.push(TableImage { create, next, rows });
     }
     let mut packages: Vec<PackageImage> = Vec::new();
-    if version == WalVersion::V3 {
+    if version.packages() {
         if input.limit() < 8 {
             return Err(INVALID);
         }

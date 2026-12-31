@@ -73,7 +73,7 @@ const TYPE_MISMATCH: Error = Error("TYPE_MISMATCH");
 pub enum ColumnType {
     Number,
     Varchar2(usize),
-    /// Точные типы таблиц доступны только в Database::new_typed.
+    /// Точные типы таблиц доступны в типизированных базах в памяти и на диске.
     Decimal(DecimalType),
     Date,
 }

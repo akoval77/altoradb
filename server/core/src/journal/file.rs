@@ -47,7 +47,7 @@ impl Journal {
         Ok(Self::disk(file, version, Some(Position::START)))
     }
 
-    pub(crate) fn open(dir: &Path, id: [u8; 16], legacy: bool) -> Result<Self, Error> {
+    pub(crate) fn open(dir: &Path, id: [u8; 16], legacy: bool, typed: bool) -> Result<Self, Error> {
         let path = dir.join(NAME);
         let info = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound && legacy => return Ok(Self::Legacy),
@@ -76,7 +76,7 @@ impl Journal {
         }
         let mut header = [0; HEADER_LEN];
         file.read_exact(&mut header).map_err(|_| IO)?;
-        let version = codec::check_header(&header, id)?;
+        let version = codec::check_header(&header, id, typed)?;
         // До успешной проверки групп и синхронизации добавление запрещено.
         Ok(Self::disk(file, version, None))
     }
