@@ -348,3 +348,111 @@ fn narrow_probe_skips_full_pin_and_wide_range_is_cancellable() {
         .enumerate()
         .all(|(i, r)| r == &[Number(i as i64)]));
 }
+
+#[test]
+fn amount_index_orders_negative_coefficients_and_duplicates() {
+    compare_exact(
+        "number(38,2)",
+        "cast(-184467440737095516.17 as number(38,2))",
+        "cast(-0.01 as number(4,2))",
+        "cast(0 as number(2,2))",
+    );
+}
+
+#[test]
+fn date_index_orders_seconds_across_leap_day_midnight() {
+    compare_exact(
+        "date",
+        "to_date('2024-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS')",
+        "to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+        "to_date('2024-03-01 00:00:01','YYYY-MM-DD HH24:MI:SS')",
+    );
+}
+
+fn compare_exact(ty: &str, low: &str, mid: &str, high: &str) {
+    let db = Instance::new(Database::new_typed().unwrap()).unwrap();
+    let mut a = db.open_session().unwrap();
+    let mut b = db.open_session().unwrap();
+    a.execute_ddl(&format!(
+        "create table t (id number primary key, v {ty}, tail number)"
+    ))
+    .unwrap();
+    for (id, key) in [
+        (4, mid),
+        (1, "null"),
+        (3, high),
+        (2, mid),
+        (6, low),
+        (5, "null"),
+    ] {
+        a.execute_insert(&format!("insert into t values ({id},{key},1)"), &[])
+            .unwrap();
+    }
+
+    // У строк с одинаковыми ключами сохраняется порядок вставки.
+    for (predicate, ids) in [
+        (format!("= {mid}"), &[4, 2][..]),
+        (format!("< {mid}"), &[6]),
+        (format!("<= {mid} order by v"), &[6, 4, 2]),
+        (format!("> {mid}"), &[3]),
+        (format!(">= {mid}"), &[4, 3, 2]),
+        (format!(">= {low} order by v desc"), &[3, 4, 2, 6]),
+        (format!("< {low}"), &[]),
+        ("= null".into(), &[]),
+    ] {
+        compare(
+            &mut a,
+            &format!("select id from t where v {predicate}"),
+            &[],
+            6,
+            ids,
+        );
+    }
+    for (order, ids) in [("asc", [6, 4, 2, 3, 1, 5]), ("desc", [1, 5, 3, 4, 2, 6])] {
+        let stmt = a
+            .prepare(&format!("select id from t order by v {order}"))
+            .unwrap();
+        let cursor = a.execute(stmt, &[]).unwrap();
+        assert_eq!(fetch(&mut a, cursor), ids.map(|id| [Number(id)]));
+    }
+    assert_eq!(
+        a.explain_with_access("select id from t where tail=1", IndexRange)
+            .unwrap_err()
+            .code(),
+        "NO_INDEX_RANGE"
+    );
+
+    let query = format!("select id from t where v = {mid}");
+    let check = |s: &mut Session, ids: &[i64]| compare(s, &query, &[], 6, ids);
+    a.enable_transactions();
+    change(&mut a, &format!("update t set v={mid} where id=6"));
+    a.savepoint("moved").unwrap();
+    change(&mut a, "update t set v=null where id=4");
+    change(&mut a, &format!("update t set v={mid} where id=1"));
+    check(&mut a, &[1, 2, 6]);
+    check(&mut b, &[4, 2]);
+    a.rollback_to("moved").unwrap();
+    check(&mut a, &[4, 2, 6]);
+    a.rollback().unwrap();
+    check(&mut a, &[4, 2]);
+
+    // При шести строках цена равенства 3 + 2K. Для одного совпадения
+    // выбирается индекс, для двух — полный обход.
+    let table = a.table("t").unwrap();
+    let stats = a.collect_stats(&table).unwrap();
+    assert_eq!((stats.rows, stats.distinct, stats.nulls), (6, 3, 2));
+    let stmt = b.prepare(&query).unwrap();
+    let (cursor, plan) = b.analyze(stmt, &[]).unwrap();
+    assert!(matches!(plan[0].operation, Operation::TableScan(_)));
+    assert_eq!(plan[0].access.unwrap().candidates, 2);
+    assert_eq!(fetch(&mut b, cursor), [[Number(4)], [Number(2)]]);
+    change(&mut a, &format!("update t set v={high} where id=4"));
+    a.commit().unwrap();
+    check(&mut a, &[2]);
+    a.collect_stats(&table).unwrap();
+    let (cursor, plan) = b.analyze(stmt, &[]).unwrap();
+    assert!(matches!(plan[0].operation, Operation::IndexRange { .. }));
+    assert_eq!(plan[0].access.unwrap().candidates, 1);
+    assert_eq!(plan[0].actual.unwrap().reads, 1);
+    assert_eq!(fetch(&mut b, cursor), [[Number(2)]]);
+}

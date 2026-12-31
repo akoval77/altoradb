@@ -154,7 +154,7 @@ fn failed_assignments_leave_rows_and_savepoint_intact() {
 }
 
 #[test]
-fn exact_filters_scan_without_secondary_index() {
+fn decimal_bounds_check_scale_before_planning() {
     let (mut s, _) = sessions();
     s.execute_insert(
         "insert into ledger values (1,cast(-1.005 as number(5,2)),null)",
@@ -164,21 +164,35 @@ fn exact_filters_scan_without_secondary_index() {
     let sql = "select id from ledger where amount < cast(-1 as number(4,2))";
     let (id, _) = s.prepare_v7(sql).unwrap();
     let (cursor, nodes) = s.analyze(id, &[]).unwrap();
-    assert!(matches!(nodes[0].operation, Operation::TableScan(_)));
-    assert!(nodes[0].access.is_none());
-    assert_eq!(s.fetch(cursor, 1).unwrap().len(), 1);
-    assert_eq!(
-        s.analyze_with_access(id, &[], AccessPath::IndexRange)
-            .unwrap_err()
-            .code(),
-        "NO_INDEX_RANGE"
-    );
-    assert_eq!(
-        s.prepare("select id from ledger where amount < cast(-1 as number(4,3))")
-            .unwrap_err()
-            .code(),
-        "TYPE_MISMATCH"
-    );
+    assert!(matches!(nodes[0].operation, Operation::IndexRange { .. }));
+    assert_eq!(s.fetch(cursor, 1).unwrap(), [[Value::Number(1)]]);
+    // Допустимая точность границы может превышать точность колонки.
+    let sql = "select id from ledger where amount < cast(1000 as number(6,2))";
+    let id = s.prepare(sql).unwrap();
+    let (cursor, _) = s
+        .analyze_with_access(id, &[], AccessPath::IndexRange)
+        .unwrap();
+    assert_eq!(s.fetch(cursor, 1).unwrap(), [[Value::Number(1)]]);
+    for bound in ["cast(-1 as number(4,3))", "cast(null as number(5,1))"] {
+        let sql = format!("select id from ledger where amount < {bound}");
+        assert_eq!(s.prepare(&sql).unwrap_err().code(), "TYPE_MISMATCH");
+        for path in [
+            AccessPath::Auto,
+            AccessPath::TableScan,
+            AccessPath::IndexRange,
+        ] {
+            assert_eq!(
+                s.explain_with_access(&sql, path).unwrap_err().code(),
+                "TYPE_MISMATCH"
+            );
+        }
+        assert_eq!(
+            s.prepare_dml(&format!("delete from ledger where amount < {bound}"))
+                .unwrap_err()
+                .code(),
+            "TYPE_MISMATCH"
+        );
+    }
     assert_eq!(
         change(
             &mut s,
@@ -288,8 +302,8 @@ fn mixed_transaction_preserves_extremes_and_midnight() {
     let sql = format!("select * from extremes where d>={midnight}");
     let id = s.prepare(&sql).unwrap();
     let (cursor, plan) = s.analyze(id, &[]).unwrap();
-    assert!(matches!(plan[0].operation, Operation::TableScan(_)));
-    assert_eq!(plan[0].actual.unwrap().reads, 2);
+    assert!(matches!(plan[0].operation, Operation::IndexRange { .. }));
+    assert_eq!(plan[0].actual.unwrap().reads, 1);
     let rows = s.fetch(cursor, 10).unwrap();
     assert_eq!(rows.len(), 1);
     assert!(matches!(&rows[0][0],Value::Date(d) if *d==Date::new(2024,3,1,0,0,0).unwrap()));
@@ -298,12 +312,12 @@ fn mixed_transaction_preserves_extremes_and_midnight() {
     assert!(snapshot
         .scan()
         .all(|row| matches!(row[0],Value::Date(d) if d.day()==29)));
-    assert_eq!(
-        s.explain_with_access(&sql, AccessPath::IndexRange)
-            .unwrap_err()
-            .code(),
-        "NO_INDEX_RANGE"
-    );
+    let (scan, plan) = s
+        .analyze_with_access(id, &[], AccessPath::TableScan)
+        .unwrap();
+    assert!(matches!(plan[0].operation, Operation::TableScan(_)));
+    assert_eq!(plan[0].actual.unwrap().reads, 2);
+    assert_eq!(s.fetch(scan, 10).unwrap(), rows);
 }
 
 #[test]
