@@ -139,11 +139,13 @@ public final class ServerTest {
                 V8ServerTest.run(port);
                 V9ServerTest.run(port);
                 V10ServerTest.run(port);
+                V11ServerTest.run(port);
                 return;
             }
             V8ServerTest.reject(port, "8");
             V8ServerTest.reject(port, "9");
             V8ServerTest.reject(port, "10");
+            V8ServerTest.reject(port, "11");
             run(port);
             MetadataTest.run(port);
             JdbcTest.run(port);
