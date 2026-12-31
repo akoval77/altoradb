@@ -1,5 +1,4 @@
 """End-to-end ALT-6 over real TCP. Synthetic fixtures only. Linux + Wine x86."""
-from contextlib import contextmanager
 from pathlib import Path
 import os
 import re
@@ -10,29 +9,10 @@ import subprocess
 import tempfile
 
 from build import SRC, OUT, CC, FLAGS, link_probe
+from sql_server import listening
 from session_peer import connect, frame, number, probe_peer, u32, u64
 
 SERVER = SRC.parents[1] / 'server' / 'altorad'
-
-
-@contextmanager
-def listening(command, interrupt=False, *, storage=()):
-    with subprocess.Popen([*command, '--port', '0', *storage], stdout=subprocess.PIPE) as child:
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(child.stdout, selectors.EVENT_READ)
-                if not selector.select(45):
-                    raise RuntimeError('server startup timed out')
-                match = re.fullmatch(rb'READY ([0-9]+)\r?\n', child.stdout.readline())
-                assert match and 0 < int(match[1]) <= 65535, 'invalid listener'
-                yield match[1].decode(), child
-                assert interrupt or child.poll() is None, 'server exited unexpectedly'
-        finally:
-            child.terminate()
-            try:
-                child.wait(10)
-            except subprocess.TimeoutExpired:
-                child.kill()
 
 
 def seed_table(port):
