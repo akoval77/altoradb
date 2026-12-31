@@ -1,5 +1,7 @@
 //! Временная и дисковая базы с типизированными колонками. Кадры SELECT имеют формат v7.
 use super::*;
+#[path = "../v10/client_v10.rs"]
+mod client_v10;
 #[path = "../v9/client_v9.rs"]
 mod client_v9;
 
@@ -20,7 +22,13 @@ fn reject_legacy(server: &Server) {
             assert_eq!(client.call(sql), b"\x01HANDSHAKE_REQUIRED");
         }
     }
-    for bad in [b"H".as_slice(), b"H\x08\0", b"H\x09\0", b"H\x0a"] {
+    for bad in [
+        b"H".as_slice(),
+        b"H\x08\0",
+        b"H\x09\0",
+        b"H\x0a\0",
+        b"H\x0b",
+    ] {
         assert_eq!(client.call(bad), b"\x01BAD_VERSION");
     }
     let hello = client.call(b"H\x08");
