@@ -639,3 +639,26 @@ fn byte_limit_counts_utf8_numbers_and_only_the_replacement_value() {
         .unwrap();
     assert_eq!(set(&mut a, &over).unwrap(), [Number(3)]);
 }
+
+#[test]
+fn explicit_schemas_do_not_hide_packages_or_builtin_calls() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let mut s = db.open_session().unwrap();
+    for schema in ["IF", "DBMS_OUTPUT"] {
+        db.create_schema(schema, "ALTORA").unwrap();
+        s.execute_package_ddl(&format!(
+            "create package {schema}.p as procedure f(n out number); end;"
+        ))
+        .unwrap();
+        s.execute_package_ddl(&format!("create package body {schema}.p as procedure f(n out number) as begin n := 42; end; end;")).unwrap();
+        let call = s
+            .prepare_output(&format!("begin {schema} /* schema */ . p . f(:n); end;"))
+            .unwrap();
+        assert_eq!(s.execute_output(&call, &[Out(8)]).unwrap(), [Number(42)]);
+    }
+    let builtins = s
+        .prepare_output("begin dbms_output.enable(null); sys.dbms_output.put_line('ok'); end;")
+        .unwrap();
+    s.execute_output(&builtins, &[]).unwrap();
+    lines(&mut s, &["ok"]);
+}

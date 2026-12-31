@@ -18,12 +18,24 @@ pub(super) enum Argument {
 
 impl BlockParser<'_> {
     pub(super) fn starts_package_call(&self) -> bool {
-        let mut rest = self.p.rest;
-        matches!(self.p.current, Word(_))
-            && !["SYS", "DBMS_OUTPUT", "SELECT", "IF"]
-                .iter()
-                .any(|w| self.p.at(Word(w)))
-            && matches!(crate::parser::scan(&mut rest, true), Ok((Symbol(b'.'), _)))
+        use crate::parser::scan;
+        if !matches!(self.p.current, Word(_)) || self.p.at(Word("SYS")) || self.p.at(Word("SELECT"))
+        {
+            return false;
+        }
+        let mut input = self.p.rest;
+        let Ok((Symbol(b'.'), mut rest)) = scan(&mut input, true) else {
+            return false;
+        };
+        // IF и DBMS_OUTPUT могут быть именами схем. У встроенной
+        // команды DBMS_OUTPUT после второго имени нет точки.
+        if self.p.at(Word("IF")) || self.p.at(Word("DBMS_OUTPUT")) {
+            let Ok((Word(_), mut tail)) = scan(&mut rest, true) else {
+                return false;
+            };
+            return matches!(scan(&mut tail, true), Ok((Symbol(b'.'), _)));
+        }
+        true
     }
 
     pub(super) fn package_call(&mut self, session: &Session) -> Result<Call, Error> {
