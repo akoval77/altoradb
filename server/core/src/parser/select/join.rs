@@ -54,19 +54,20 @@ impl Parser<'_> {
             .column_type
             .merge(tables[1].columns[keys[1]].column_type)?;
 
-        let mut columns = Vec::new();
-        let mut column_types = Vec::new();
         let mut projection = Vec::new();
         for (qualifier, field) in fields {
-            let (side, column) = locate(&qualifier.ok_or(SYNTAX)?, &field)?;
-            columns.push(field);
-            column_types.push(tables[side].columns[column].column_type);
-            projection.push((side, column));
+            projection.push(locate(&qualifier.ok_or(SYNTAX)?, &field)?);
         }
+        let result = crate::result::ResultColumns::projection(
+            projection
+                .iter()
+                .map(|&(side, column)| &tables[side].columns[column]),
+            session.typed_columns(),
+        );
         Ok(Plan::Join(JoinPlan {
             tables,
             keys,
-            result: crate::result::ResultColumns::new(columns, column_types),
+            result,
             projection,
         }))
     }

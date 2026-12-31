@@ -221,9 +221,19 @@ impl Catalog {
         actor: PrincipalId,
         action: Privilege,
     ) -> Result<&Arc<Table>, Error> {
+        let table = self.lookup_definition(name, actor, action)?;
+        table.require_support(action)?;
+        Ok(table)
+    }
+
+    fn lookup_definition(
+        &self,
+        name: &Name,
+        actor: PrincipalId,
+        action: Privilege,
+    ) -> Result<&Arc<Table>, Error> {
         let table = self.tables.get(name).ok_or(NO_TABLE)?;
         if self.permits(table, actor, action)? {
-            table.require_support(action)?;
             Ok(table)
         } else {
             Err(NO_TABLE)
@@ -261,6 +271,16 @@ impl Session {
     /// Возвращает описание на момент чтения. После DROP оно может устареть.
     pub fn table(&self, name: &str) -> Result<Arc<Table>, Error> {
         self.lookup_table(ddl::name(name)?, Privilege::Metadata)
+    }
+
+    // Для описания SELECT достаточно определения. При исполнении read_rows
+    // заново проверяет версию, право Select и поддержку чтения строк.
+    pub(crate) fn lookup_projection(&self, name: ddl::TableName) -> Result<Arc<Table>, Error> {
+        let name = name.resolve(self);
+        let catalog = self.tables().0.read().map_err(|_| UNAVAILABLE)?;
+        catalog
+            .lookup_definition(&name, self.principal_id(), Privilege::Select)
+            .cloned()
     }
 
     pub(crate) fn lookup_table(

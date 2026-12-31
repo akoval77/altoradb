@@ -33,18 +33,23 @@ use altora_core::{Database, Instance, ResultType, Nullability};
 
 let db = Instance::new(Database::new_typed()?)?;
 let mut owner = db.open_session()?;
-let reader = db.open_session()?;
+let mut reader = db.open_session()?;
 owner.execute_ddl("create table ledger(id number primary key, amount number(5,2), posted date)")?;
 let t = reader.table("ledger")?;
 assert_eq!(t.columns[0].descriptor().nullability, Nullability::NotNull);
 assert_eq!(t.columns[1].descriptor().data_type, ResultType::Decimal { precision: 5, scale: 2 });
 assert_eq!(t.columns[2].descriptor().data_type, ResultType::Date);
+let plan = reader.prepare("select posted, amount from ledger")?;
+assert_eq!(reader.describe_result(plan)?.descriptors,
+           [t.columns[2].descriptor(), t.columns[1].descriptor()]);
 # Ok::<(), altora_core::Error>(())
 ```
 
 Оба параметра NUMBER обязательны при наличии скобок. Ошибка точности вне 1–38 (`DECIMAL_PRECISION`) или масштаба вне 0–p (`DECIMAL_SCALE`) возникает до неявного COMMIT. Для первичного ключа допустимы только NUMBER без параметров и VARCHAR2. Ключ типа DATE или NUMBER(p,s) вызывает `UNSUPPORTED_KEY_TYPE` после предварительного COMMIT. Таблица при ошибке не появляется в каталоге.
 
-Этот этап охватывает только определения. Чтение и изменение строк такой таблицы возвращают `UNSUPPORTED_COLUMN_TYPE`. Тот же отказ возвращает сканирование USER_TAB_COLUMNS или ALL_TAB_COLUMNS при наличии видимой таблицы с точными типами, до фильтрации строк. Таблицы с обычными колонками продолжают работать. В `Database::new()` и дисковых базах новые объявления дают `SYNTAX`. Форматы журнала, контрольных точек и сетевого обмена остаются прежними.
+В этом профиле `describe` и `describe_result` возвращают тип и допустимость NULL каждой выбранной колонки в порядке проекции. Для описания SELECT из таблицы нужно право `Select`. Видимость чужих таблиц в [словаре](dictionary.md#точные-типы) зависит от права `Metadata`.
+
+Чтение и изменение строк таблицы с точными типами пока возвращают `UNSUPPORTED_COLUMN_TYPE`, даже если запрос выбирает только ключ. Для такой таблицы JOIN и SELECT INTO отклоняются при подготовке. Таблицы с обычными колонками продолжают работать. В `Database::new()` и дисковых базах новые объявления дают `SYNTAX`. Форматы журнала, контрольных точек и сетевого обмена остаются прежними.
 
 ## Владелец схемы и права на таблицу
 

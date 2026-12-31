@@ -109,6 +109,27 @@ impl ResultColumns {
         }
     }
 
+    pub(crate) fn projection<'a>(
+        fields: impl Iterator<Item = &'a crate::TableColumn>,
+        typed: bool,
+    ) -> Self {
+        let (names, types, descriptors) = fields
+            .map(|field| {
+                let descriptor = if typed {
+                    field.descriptor()
+                } else {
+                    Descriptor::from(field.column_type)
+                };
+                (field.name.clone(), field.column_type, descriptor)
+            })
+            .collect();
+        Self {
+            names,
+            types,
+            descriptors,
+        }
+    }
+
     pub(crate) fn describe<'a>(&'a self, params: &'a [String]) -> Result<Description<'a>, Error> {
         let description = Description {
             columns: &self.names,
@@ -117,8 +138,9 @@ impl ResultColumns {
             params,
         };
         description.check_width(self.names.len())?;
+        // ColumnType не задаёт допустимость NULL. Её задаёт определение столбца.
         for (&ty, &desc) in self.types.iter().zip(&self.descriptors) {
-            if Descriptor::from(ty) != desc {
+            if Descriptor::from(ty).data_type != desc.data_type {
                 return Err(INVALID_PLAN);
             }
         }

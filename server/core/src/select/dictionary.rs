@@ -19,6 +19,7 @@ pub(crate) struct View {
     name: &'static str,
     owned_only: bool,
     kind: Kind,
+    typed: bool,
 }
 
 impl View {
@@ -36,7 +37,12 @@ impl View {
             name,
             owned_only,
             kind,
+            typed: false,
         })
+    }
+
+    pub(crate) fn for_profile(self, typed: bool) -> Self {
+        Self { typed, ..self }
     }
 
     pub(crate) fn columns(self) -> Vec<TableColumn> {
@@ -62,12 +68,15 @@ impl View {
                 ("PRIMARY_KEY", Varchar2(1)),
             ]),
         }
+        if self.typed && matches!(self.kind, Kind::Columns) {
+            fields.extend([("DATA_PRECISION", Number), ("DATA_SCALE", Number)]);
+        }
         fields
             .into_iter()
             .map(|(name, column_type)| TableColumn {
                 name: name.into(),
                 column_type,
-                nullable: name == "DATA_LENGTH",
+                nullable: matches!(name, "DATA_LENGTH" | "DATA_PRECISION" | "DATA_SCALE"),
                 primary_key: false,
             })
             .collect()
@@ -88,14 +97,19 @@ impl View {
             Kind::Objects => row.push(Text("TABLE".into())),
             Kind::Columns => {
                 let column = &table.columns[index];
-                let (ty, length) = match column.column_type {
-                    // До появления DATA_PRECISION и DATA_SCALE старый словарь
-                    // не должен описывать дробное число как целое.
+                let (ty, length, precision, scale) = match column.column_type {
+                    ColumnType::Number => ("NUMBER", Null, Null, Null),
+                    ColumnType::Varchar2(width) => ("VARCHAR2", Number(width as i64), Null, Null),
+                    ColumnType::Decimal(d) if self.typed => (
+                        "NUMBER",
+                        Null,
+                        Number(d.precision().into()),
+                        Number(d.scale().into()),
+                    ),
+                    ColumnType::Date if self.typed => ("DATE", Null, Null, Null),
                     ColumnType::Date | ColumnType::Decimal(_) => {
                         return Err(Error("UNSUPPORTED_COLUMN_TYPE"))
                     }
-                    ColumnType::Number => ("NUMBER", Null),
-                    ColumnType::Varchar2(width) => ("VARCHAR2", Number(width as i64)),
                 };
                 let flag = |yes| Text(if yes { "Y" } else { "N" }.into());
                 row.extend([
@@ -106,6 +120,9 @@ impl View {
                     flag(column.nullable),
                     flag(column.primary_key),
                 ]);
+                if self.typed {
+                    row.extend([precision, scale]);
+                }
             }
         }
         Ok(row)

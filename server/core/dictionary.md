@@ -25,7 +25,19 @@
 | `NULLABLE` | `VARCHAR2(1)` | `Y` при допустимом NULL, иначе `N` |
 | `PRIMARY_KEY` | `VARCHAR2(1)` | Расширение AltoraDB по `TableColumn.primary_key`. Для первичного ключа `Y`, иначе `N` |
 
-`Session::describe` возвращает те же типы и ширины для пустого результата. Единственное поле, которое может содержать NULL, — `DATA_LENGTH`.
+`Session::describe` возвращает те же типы и ширины для пустого результата. В обычном профиле только `DATA_LENGTH` допускает NULL.
+
+## Точные типы
+
+В `Database::new_typed()` представления `USER_TAB_COLUMNS` и `ALL_TAB_COLUMNS`, в том числе с префиксом `SYS.`, добавляют после `PRIMARY_KEY` два поля типа `NUMBER` с допуском NULL. Оба поля доступны и в пустом каталоге. Значения определяет объявление колонки.
+
+| Объявление | DATA_TYPE | DATA_LENGTH | DATA_PRECISION | DATA_SCALE |
+|---|---|---:|---:|---:|
+| `NUMBER` | NUMBER | NULL | NULL | NULL |
+| `NUMBER(19,0)` | NUMBER | NULL | 19 | 0 |
+| `NUMBER(5,2)` | NUMBER | NULL | 5 | 2 |
+| `DATE` | DATE | NULL | NULL | NULL |
+| `VARCHAR2(8)` | VARCHAR2 | 8 | NULL | NULL |
 
 ## Чтение и права
 
