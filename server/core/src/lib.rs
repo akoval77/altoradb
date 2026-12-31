@@ -32,6 +32,8 @@ pub use dbms_output::DbmsOutput;
 pub use exact::DecimalType;
 pub use execution::{Checkpoint, Execution};
 pub use explain::{AccessPath, Counters, Operation, PlanNode};
+#[cfg(any(test, feature = "typed-codec"))]
+pub use journal::codec::typed as typed_codec;
 #[cfg(any(test, feature = "journal-test"))]
 pub use journal::probe as journal_test;
 pub use parser::output::package::{

@@ -16,7 +16,7 @@ pub(super) const MIN_IMAGE: usize = 8 + 2 + 13 + 1 + 4 + 5 + 1;
 pub(super) const MAX_IMAGE: usize = 8 + 1 + MAX_NAME + PART * 2 + 4 + SOURCE + 1 + DEPS;
 
 #[derive(PartialEq, Eq)]
-pub(crate) struct PackageImage {
+pub struct PackageImage {
     pub(crate) schema_id: u64,
     pub(crate) name: String,
     data: Vec<u8>,
@@ -175,7 +175,7 @@ impl PackageImage {
         })
     }
 
-    pub(crate) fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8] {
         &self.data
     }
 

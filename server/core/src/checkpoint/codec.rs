@@ -16,7 +16,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"AltoraCP";
-mod rights;
+pub(crate) mod rights;
 const HEADER: usize = 80;
 const OVERHEAD: u64 = HEADER as u64 + 4;
 

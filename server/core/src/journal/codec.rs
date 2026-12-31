@@ -1,8 +1,8 @@
-//! Журнал v1–v3. Отдельный файл и блокировка для работы с байтами не нужны.
+//! Журнал v1–v3 и изолированный кодек v4. Работа с байтами без файлов и блокировок.
 use crate::{ColumnType, Error, TableColumn, Value};
 
 mod decode;
-pub(crate) use decode::PackageImage;
+pub use decode::PackageImage;
 mod encode;
 #[cfg(test)]
 pub(crate) use decode::decode_group;
@@ -11,6 +11,8 @@ pub(crate) use decode::{scan, scan_checked, Check, Scan};
 pub(crate) use encode::{encode_create, encode_group, encode_values};
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "typed-codec"))]
+pub mod typed;
 
 pub(crate) const HEADER_LEN: usize = 32;
 const MAGIC: &[u8; 8] = b"AltoraWL";
@@ -78,7 +80,7 @@ pub(crate) fn check_header(bytes: &[u8], id: [u8; 16]) -> Result<WalVersion, Err
 
 /// Граница после последнего целого COMMIT. lsn — начало следующей записи.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Position {
+pub struct Position {
     pub lsn: u64,
     pub seq: u64,
     pub last_tx: u64,
@@ -100,15 +102,17 @@ impl Position {
     };
 }
 
+pub(crate) type Group = Batch<Value>;
+
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Group {
+pub struct Batch<V> {
     pub tx: u64,
     pub last_tx: u64,
-    pub changes: Vec<Change>,
+    pub changes: Vec<Change<V>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Change {
+pub enum Change<V = Value> {
     Package(PackageImage),
     Principal {
         id: u64,
@@ -145,7 +149,7 @@ pub(crate) enum Change {
         object_id: u64,
         row_no: usize,
         change: u64,
-        values: Vec<Value>,
+        values: Vec<V>,
     },
     Delete {
         object_id: u64,
@@ -162,17 +166,47 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'$'))
 }
 
-fn valid_columns(columns: &[TableColumn]) -> bool {
+// В рабочем пути тип ячейки всегда Value. Второй формат требует
+// одновременного выбора нового описания колонки и нового кодека PUT.
+pub(crate) trait Cell: Sized {
+    const TYPED: bool;
+    fn valid(&self) -> bool;
+    fn put(buf: &mut Vec<u8>, values: &[Self]) -> Result<(), Error>;
+    fn read(
+        reader: &mut decode::Reader<'_>,
+        columns: Option<&[TableColumn]>,
+    ) -> Result<Vec<Self>, Error>;
+}
+
+impl Cell for Value {
+    const TYPED: bool = false;
+    fn valid(&self) -> bool {
+        !matches!(self, Value::Text(s) if !(1..=MAX_TEXT).contains(&s.len()))
+    }
+    fn put(buf: &mut Vec<u8>, values: &[Self]) -> Result<(), Error> {
+        encode_values(buf, values);
+        Ok(())
+    }
+    fn read(
+        reader: &mut decode::Reader<'_>,
+        columns: Option<&[TableColumn]>,
+    ) -> Result<Vec<Self>, Error> {
+        reader.values(columns)
+    }
+}
+
+fn valid_columns(columns: &[TableColumn], typed: bool) -> bool {
     (1..=MAX_COLUMNS).contains(&columns.len())
         && columns.iter().filter(|c| c.primary_key).count() <= 1
         && columns.iter().enumerate().all(|(i, c)| {
             valid_name(&c.name)
                 && !columns[..i].iter().any(|prev| c.name == prev.name)
                 && !(c.nullable && c.primary_key)
-                && matches!(
-                    c.column_type,
-                    ColumnType::Number | ColumnType::Varchar2(1..=MAX_TEXT)
-                )
+                && ((typed && c.column_type.is_exact() && !c.primary_key)
+                    || matches!(
+                        c.column_type,
+                        ColumnType::Number | ColumnType::Varchar2(1..=MAX_TEXT)
+                    ))
         })
 }
 
@@ -240,7 +274,7 @@ impl Order {
         Ok((first, next_row - 1))
     }
 
-    fn push(&mut self, version: u64, edit: &Change) -> Result<(), Error> {
+    fn push<V: Cell>(&mut self, version: u64, edit: &Change<V>) -> Result<(), Error> {
         let (kind, id) = match *edit {
             Change::Package(ref image) => (PACKAGE, image.schema_id),
             Change::Principal { id, .. } => (PRINCIPAL, id),
@@ -299,7 +333,7 @@ impl Order {
                 columns,
                 ..
             } => {
-                if !valid_name(schema) || !valid_name(table) || !valid_columns(columns) {
+                if !valid_name(schema) || !valid_name(table) || !valid_columns(columns, V::TYPED) {
                     return Err(INVALID);
                 }
                 *self = if matches!(self, Self::First(WalVersion::V2 | WalVersion::V3)) {
@@ -322,8 +356,7 @@ impl Order {
                     return Err(INVALID);
                 }
                 if let Change::Put { values, .. } = edit {
-                    let invalid_text = |v: &Value| matches!(v, Value::Text(s) if !(1..=MAX_TEXT).contains(&s.len()));
-                    if !(1..=MAX_COLUMNS).contains(&values.len()) || values.iter().any(invalid_text)
+                    if !(1..=MAX_COLUMNS).contains(&values.len()) || !values.iter().all(Cell::valid)
                     {
                         return Err(INVALID);
                     }
@@ -337,8 +370,11 @@ impl Order {
     }
 }
 
-impl Group {
-    fn validate(&self, wal: WalVersion, start: Position) -> Result<u64, Error> {
+impl<V> Batch<V> {
+    fn validate(&self, wal: WalVersion, start: Position) -> Result<u64, Error>
+    where
+        V: Cell,
+    {
         if start.lsn < HEADER_LEN as u64
             || self.tx == 0
             || self.last_tx < self.tx.max(start.last_tx)

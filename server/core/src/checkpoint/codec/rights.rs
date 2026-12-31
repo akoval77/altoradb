@@ -4,7 +4,7 @@ use super::{number, read, INVALID};
 use crate::{journal::codec::PRIVILEGE_MASK, table_catalog::snapshot::Rights, Error};
 use std::io::{Read, Take};
 
-pub(super) fn encode(
+pub(crate) fn encode(
     rights: &Rights,
     mut write: impl FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -71,7 +71,7 @@ fn count(input: &mut Take<impl Read>, min: u64) -> Result<u64, Error> {
     Ok(n)
 }
 
-pub(super) fn decode(input: &mut Take<impl Read>, tables: u64) -> Result<Rights, Error> {
+pub(crate) fn decode(input: &mut Take<impl Read>, tables: u64) -> Result<Rights, Error> {
     if input.limit() < 48 {
         return Err(INVALID);
     }

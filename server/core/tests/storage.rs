@@ -384,3 +384,56 @@ fn exact_columns_are_rejected_on_disk_before_implicit_commit() {
             .is_none());
     }
 }
+
+#[cfg(feature = "typed-codec")]
+#[test]
+fn normal_open_rejects_typed_headers_before_touching_the_tail() {
+    use altora_core::typed_codec::{headers, Journal, Rights, Snapshot};
+    let sandbox = Sandbox::new();
+    let dir = sandbox.db();
+    fs::create_dir(&dir).unwrap();
+    let (db, wal) = headers([13; 16]);
+    let journal = Journal::open(&db, &wal).unwrap();
+    let snapshot = Snapshot {
+        rights: Rights {
+            principals: vec![(1, "ALTORA".into())],
+            schemas: vec![(1, "ALTORA".into(), 1), (2, "APP".into(), 1)],
+            ..Rights::default()
+        },
+        tables: Vec::new(),
+        packages: Vec::new(),
+    };
+    let checkpoint = journal.encode_checkpoint(&snapshot).unwrap();
+    assert_eq!(journal.decode_checkpoint(&checkpoint).unwrap(), snapshot);
+    for (dv, wv, code) in [
+        (3, 4, "UNSUPPORTED_DATABASE_FORMAT"),
+        (3, 3, "UNSUPPORTED_DATABASE_FORMAT"),
+        (2, 4, "UNSUPPORTED_JOURNAL_FORMAT"),
+        (2, 3, "INVALID_CHECKPOINT"),
+    ] {
+        let (mut db, mut wal) = (db, wal);
+        db[8] = dv;
+        wal[8] = wv;
+        for bytes in [&mut db, &mut wal] {
+            let crc = crc32fast::hash(&bytes[..28]);
+            bytes[28..].copy_from_slice(&crc.to_le_bytes());
+        }
+        let bytes = [wal.as_slice(), &[56]].concat();
+        fs::write(dir.join("altora.db"), db).unwrap();
+        fs::write(dir.join("altora.wal"), &bytes).unwrap();
+        let with_checkpoint = (dv, wv) == (2, 3);
+        if with_checkpoint {
+            fs::write(dir.join("altora.ckp"), &checkpoint).unwrap();
+        }
+        assert_eq!(Database::open(&dir).err().unwrap().code(), code);
+        if with_checkpoint {
+            assert_eq!(fs::read(dir.join("altora.ckp")).unwrap(), checkpoint);
+        }
+        assert_eq!(fs::read(dir.join("altora.db")).unwrap(), db);
+        assert_eq!(fs::read(dir.join("altora.wal")).unwrap(), bytes);
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            2 + usize::from(with_checkpoint)
+        );
+    }
+}
