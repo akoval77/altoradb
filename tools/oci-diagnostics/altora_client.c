@@ -16,7 +16,7 @@
 #error The pilot encodes little-endian Win32 integers.
 #endif
 
-enum { V2=2, V3=3, V6=6, V7=7, MAX_FRAME=1<<20, MAX_TEXT=4000, MAX_BLOCK_TEXT=32767,
+enum { V2=2, V3=3, V6=6, V7=7, V8=8, MAX_FRAME=1<<20, MAX_TEXT=4000, MAX_BLOCK_TEXT=32767,
        IO_TIMEOUT=5000, EXECUTE_TIMEOUT=30000,
        CELL_NULL=0, CELL_NUMBER=1, CELL_TEXT=2,
        RESULT_CURSOR=1, RESULT_COUNT=2, RESULT_BLOCK=3 };
@@ -230,7 +230,7 @@ static AltoraReason reply(AltoraConnection *c,unsigned char op,uint64_t expected
     return AR_OK;
 }
 
-// After the v3/v6 handshake, prefix every request with its ID and, where
+// After the handshake for v3 and later, prefix every request with its ID and, where
 // applicable, the nonzero statement/cursor ID. Never retry a partial RPC.
 static AltoraReason rpc(AltoraConnection *c,unsigned char op,uint64_t target,
                         const void *request,uint32_t size,void *response,uint32_t capacity,uint32_t *used) {
@@ -389,6 +389,16 @@ AltoraReason altora_break_send(AltoraConnection *source,AltoraBreak *copy) {
     return result;
 }
 
+static int valid_features(unsigned char version,uint32_t features) {
+    switch (version) {
+    case V3: return (features&3)==3;
+    case V6: return features==31;
+    case V7: return features==63;
+    case V8: return features==127;
+    default: return 0;
+    }
+}
+
 static AltoraReason open_connection(AltoraConnection **out,uint16_t port,unsigned char version) {
     if (!out) return AR_INPUT;
     *out=NULL;
@@ -412,8 +422,7 @@ static AltoraReason open_connection(AltoraConnection **out,uint16_t port,unsigne
         memcpy(&features,hello+1,4);
         memcpy(&c->active.session,hello+5,8);
         memcpy(&c->active.port,hello+13,2);
-        if ((version>=V6 ? features!=(version==V7 ? 63u : 31u) : (features&3)!=3) ||
-            !c->active.session || !c->active.port) err=AR_VERSION;
+        if (!valid_features(version,features) || !c->active.session || !c->active.port) err=AR_VERSION;
         else if (version>=V6) memcpy(c->active.secret,hello+15,sizeof(c->active.secret));
         else altora_forget_control(c);
     }
@@ -437,6 +446,10 @@ AltoraReason altora_connect_v6(AltoraConnection **out,uint16_t port) {
 
 AltoraReason altora_connect_v7(AltoraConnection **out,uint16_t port) {
     return open_connection(out,port,V7);
+}
+
+AltoraReason altora_connect_v8(AltoraConnection **out,uint16_t port) {
+    return open_connection(out,port,V8);
 }
 
 static int valid_id(const AltoraConnection *connection,uint64_t id,int cursor) {
@@ -468,6 +481,7 @@ static int read_descriptor(const unsigned char *p,AltoraColumn *d) {
 
 static int description(AltoraClient *c,const unsigned char *p,const unsigned char *end,unsigned version) {
     int typed=version>=V6;
+    int descriptors=version==V7 || version==V8;
     AltoraMeta *m=&c->meta;
     m->kind=ALTORA_SELECT;
     if (typed) {
@@ -477,7 +491,7 @@ static int description(AltoraClient *c,const unsigned char *p,const unsigned cha
     }
     if (!names(&p,end,&m->ncols,m->columns,typed) || !names(&p,end,&m->nparams,m->params,0) ||
         (m->kind==ALTORA_SELECT)!=(m->ncols!=0)) return 0;
-    if (end-p!=(int)(m->kind==ALTORA_BLOCK ? 5*m->nparams : (version==V7 ? 8 : 4)*m->ncols)) return 0;
+    if (end-p!=(int)(m->kind==ALTORA_BLOCK ? 5*m->nparams : (descriptors ? 8 : 4)*m->ncols)) return 0;
     for (uint32_t i=0;i<m->nparams;i++) {
         for (uint32_t j=0;j<i;j++) if (!strcmp(m->params[i],m->params[j])) return 0;
         m->direction[i]=ALTORA_IN;
@@ -490,7 +504,7 @@ static int description(AltoraClient *c,const unsigned char *p,const unsigned cha
     }
     for (uint32_t i=0;i<m->ncols;i++) {
         AltoraColumn *d=&m->result[i];
-        if (version==V7) {
+        if (descriptors) {
             if (!read_descriptor(p,d)) return 0;
             p+=8;
         } else {

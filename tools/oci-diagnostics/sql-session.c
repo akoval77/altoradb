@@ -528,6 +528,18 @@ static int send_barrier(HMODULE dll) {
     return a.drop(h.env,1);
 }
 
+// Protocol choice is fixed when the environment is created, before a service
+// opens its first channel. A mismatched server must refuse the handshake.
+static int wrong_profile(void) {
+    LoginHandles h={0};
+    P st=NULL,invalid=(P)1;
+    EXPECT(!start(&h) && !a.alloc(h.env,&st,4,0,NULL));
+    EXPECT(SetEnvironmentVariableW(L"ALTORA_OCI_PROTOCOL",L"88"));
+    EXPECT(a.env(&invalid,3,NULL,NULL,NULL,NULL,0,NULL)==-1 && !invalid);
+    EXPECT(prepare(st,h.error,"select 1 from dual")==-1 && !failure(h.error,"BAD_VERSION"));
+    return a.drop(h.env,1);
+}
+
 int wmain(int argc,wchar_t **argv) {
     EXPECT(argc==3);
     HMODULE dll=LoadLibraryExW(argv[1],NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -542,6 +554,7 @@ int wmain(int argc,wchar_t **argv) {
     EXPECT(f);
     memcpy(&rollback,&f,sizeof(f));
     if (!wcscmp(argv[2],L"server")) EXPECT(!plans() && !lifecycle() && !owners());
+    else if (!wcscmp(argv[2],L"wrong-profile")) EXPECT(!wrong_profile());
     else if (!wcscmp(argv[2],L"metadata7")) EXPECT(!metadata7());
     else if (!wcscmp(argv[2],L"metadata")) EXPECT(!metadata());
     else if (!wcscmp(argv[2],L"blockwire")) EXPECT(!blockwire());
