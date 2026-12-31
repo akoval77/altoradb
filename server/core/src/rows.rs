@@ -96,7 +96,13 @@ impl Session {
             crate::table_catalog::Target::Name(&name),
             crate::Privilege::Insert,
             &Execution::default(),
-            |table, rows, _, next| rows.insert(table, &insert.bind(table, binds)?, next),
+            |table, rows, _, next| {
+                rows.insert(
+                    table,
+                    &insert.bind(table, crate::parameter::Binds::Legacy(binds))?,
+                    next,
+                )
+            },
         )
     }
 

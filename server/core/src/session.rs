@@ -1,12 +1,13 @@
 //! Владение базой, экземпляром и ресурсами сессий. Номера сессий, операторов и курсоров уникальны в процессе.
 use crate::{
     builtin::Inputs,
+    parameter::Binds,
     parser::{self, StatementPlan},
     result::{convert, ResultDescription, ResultRows},
     select::{join::JoinCursor, Plan, TableCursor},
     storage, AccessPath, Checkpoint, ColumnType, DbmsOutput, Error, Execution, JoinOptions,
-    OutputBind, OutputParam, PrincipalId, Privilege, ResultValue, SchemaId, TypedCursor, Value,
-    TYPE_MISMATCH,
+    OutputBind, OutputParam, Parameter, PrincipalId, Privilege, ResultValue, SchemaId, TypedCursor,
+    Value, TYPE_MISMATCH,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -674,12 +675,54 @@ impl Session {
         values: &[Value],
         execution: &Execution<'_>,
     ) -> Result<Outcome, Error> {
+        self.execute_bound(id, Binds::Legacy(values), execution)
+    }
+
+    /// В типизированной базе принимает числа с собственным масштабом.
+    /// Результат SELECT читается через fetch_result.
+    pub fn execute_parameters(
+        &mut self,
+        id: StatementId,
+        values: &[Parameter],
+    ) -> Result<Outcome, Error> {
+        self.execute_parameters_with(id, values, &Execution::default())
+    }
+
+    /// Как execute_parameters, с проверкой отмены в текущем запуске.
+    pub fn execute_parameters_with(
+        &mut self,
+        id: StatementId,
+        values: &[Parameter],
+        execution: &Execution<'_>,
+    ) -> Result<Outcome, Error> {
+        self.execute_bound(id, Binds::Typed(values), execution)
+    }
+
+    fn execute_bound(
+        &mut self,
+        id: StatementId,
+        values: Binds<'_>,
+        execution: &Execution<'_>,
+    ) -> Result<Outcome, Error> {
         let index = self.begin_execute(id)?;
         execution.check(Checkpoint::Begin)?;
+        if matches!(values, Binds::Typed(_)) && !self.typed_columns() {
+            return Err(TYPE_MISMATCH);
+        }
         match &self.prepared[index].plan {
-            StatementPlan::Select(_) => self
-                .bound_select(index, values, SelectMode::Legacy, execution)
-                .map(Outcome::Cursor),
+            StatementPlan::Select(_) => match values {
+                Binds::Legacy(v) => self.bound_select(index, v, SelectMode::Legacy, execution),
+                Binds::Typed(_) => {
+                    if self.describe_result(id)?.params.len() != values.len() {
+                        return Err(Error("BIND_COUNT"));
+                    }
+                    let v = (0..values.len())
+                        .map(|i| values.operand(i).map(|v| v.into_owned()))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.bound_select(index, &v, SelectMode::Extended, execution)
+                }
+            }
+            .map(Outcome::Cursor),
             StatementPlan::Insert(table, insert) => {
                 self.write_rows(
                     crate::table_catalog::Target::Plan(table),

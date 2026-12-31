@@ -2,8 +2,9 @@
 use super::{ddl::TableName, parser, Parser, Token, SYNTAX};
 use crate::{
     exact::{ExactCell, ExactType},
+    parameter::Binds,
     result::dual::Item,
-    ColumnType, Error, Table, Value, OVERFLOW, TYPE_MISMATCH,
+    ColumnType, DecimalInput, Error, Table, Value, OVERFLOW, TYPE_MISMATCH,
 };
 use Token::{Symbol, Word};
 
@@ -19,7 +20,7 @@ impl Insert {
         self.row.len()
     }
 
-    pub fn bind(&self, table: &Table, binds: &[Value]) -> Result<Vec<Value>, Error> {
+    pub fn bind(&self, table: &Table, binds: Binds<'_>) -> Result<Vec<Value>, Error> {
         if self.params.len() != binds.len() {
             return Err(BIND_COUNT);
         }
@@ -71,28 +72,40 @@ impl Scalar {
         &self,
         table: &Table,
         index: usize,
-        binds: &[Value],
+        binds: Binds<'_>,
     ) -> Result<Value, Error> {
         // Только присваивание знает тип столбца. Для условий остаётся обычный bind.
-        let assign = |ty: ExactType, cell: &ExactCell| {
-            let target = table.columns.get(index).ok_or(Error("COLUMN_COUNT"))?;
-            ty.assign(cell, target.column_type)
-        };
+        let target = table
+            .columns
+            .get(index)
+            .map(|column| column.column_type)
+            .ok_or(Error("COLUMN_COUNT"));
         match self {
-            Self::Exact(ty, cell) => assign(*ty, cell),
-            Self::Bind(i) => match binds.get(*i) {
-                Some(Value::Date(d)) => assign(ExactType::Date, &ExactCell::Date(*d)),
-                _ => self.bind(binds),
-            },
+            Self::Exact(ty, cell) => ty.assign(cell, target?),
+            Self::Bind(i) => {
+                if let Some(n) = binds.decimal(*i) {
+                    return n.assign(target?);
+                }
+                match binds.value(*i)? {
+                    Value::Date(d) => ExactType::Date.assign(&ExactCell::Date(*d), target?),
+                    Value::Number(n)
+                        if matches!(binds, Binds::Typed(_))
+                            && matches!(target?, ColumnType::Decimal(_)) =>
+                    {
+                        DecimalInput::new(i128::from(*n), 0)?.assign(target?)
+                    }
+                    _ => self.bind(binds),
+                }
+            }
             Self::Literal(_) => self.bind(binds),
         }
     }
 
-    pub(super) fn bind(&self, binds: &[Value]) -> Result<Value, Error> {
+    pub(super) fn bind(&self, binds: Binds<'_>) -> Result<Value, Error> {
         let value = match self {
             Self::Exact(..) => return Err(TYPE_MISMATCH),
             Self::Literal(value) => value,
-            Self::Bind(index) => binds.get(*index).ok_or(BIND_COUNT)?,
+            Self::Bind(index) => binds.value(*index)?,
         };
         match value {
             Value::Decimal(_) | Value::Date(_) => Err(TYPE_MISMATCH),

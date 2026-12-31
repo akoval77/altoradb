@@ -1,5 +1,8 @@
-//! Внутренние типы точных значений. Масштаб принадлежит колонке даже для NULL.
+//! Масштаб хранимых значений принадлежит колонке даже для NULL.
 //! Представление в памяти не задаёт формат диска или сетевого протокола.
+mod input;
+pub use input::DecimalInput;
+
 use crate::{ColumnType, Date, Error, ResultType, ResultValue, Value, OVERFLOW, TYPE_MISMATCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,16 +38,25 @@ impl DecimalType {
         usize::from(self.precision - self.scale)
     }
 
-    /// CAST уже округлил исходную константу. При присваивании переводим
-    /// коэффициент в масштаб колонки, половины округляем от нуля.
-    fn assign(self, n: &Coeff, source: DecimalType) -> Result<Coeff, Error> {
-        let n = i128::from(n);
-        let factor = 10i128.pow(self.scale.abs_diff(source.scale).into());
-        let converted = if self.scale < source.scale {
+    /// Для CAST берём уже округлённый литерал, для параметра — исходный
+    /// коэффициент. В обоих случаях округляем половины от нуля.
+    fn assign(self, n: i128, source_scale: i32) -> Result<Coeff, Error> {
+        let shift = i64::from(self.scale) - i64::from(source_scale);
+        let converted = if n == 0 || shift < -38 {
+            0
+        } else if shift < 0 {
+            let factor = 10i128.pow((-shift) as u32);
             let round = (n % factor).abs() >= factor / 2;
             n / factor + if round { n.signum() } else { 0 }
+        } else if shift == 0 {
+            n
         } else {
-            n.checked_mul(factor).ok_or(OVERFLOW)?
+            let digits = n.unsigned_abs().ilog10() + 1;
+            if i64::from(digits) + shift > i64::from(self.precision) {
+                return Err(OVERFLOW);
+            }
+            // Произведение содержит не больше 38 цифр.
+            n * 10i128.pow(shift as u32)
         };
         self.coefficient(converted)
     }
@@ -119,7 +131,7 @@ impl ExactType {
     pub(crate) fn assign(self, value: &ExactCell, target: ColumnType) -> Result<Value, Error> {
         match (self, value, target) {
             (Self::Decimal(source), ExactCell::Decimal(n), ColumnType::Decimal(ty)) => {
-                ty.assign(n, source).map(Value::Decimal)
+                ty.assign(n.into(), source.scale.into()).map(Value::Decimal)
             }
             (Self::Date, ExactCell::Date(d), ColumnType::Date) => Ok(Value::Date(*d)),
             (Self::Decimal(_), ExactCell::Null, ColumnType::Decimal(_))
