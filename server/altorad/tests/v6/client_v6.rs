@@ -404,3 +404,6 @@ fn v6_text_cast_reports_width_and_keeps_neighbor_cursor() {
     a.fetch_typed(kept, 1, &[[Number(1)]]);
     a.close();
 }
+
+#[path = "ac025.rs"]
+mod ac025;
