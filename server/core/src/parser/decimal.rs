@@ -1,7 +1,10 @@
 //! Литерал не проходит через i64 или float. Сначала проверяем всю форму,
 //! затем собираем только те разряды, которые останутся после округления.
 use super::{Parser, Token, SYNTAX};
-use crate::{Error, OVERFLOW};
+use crate::{
+    exact::{Coeff, DecimalType},
+    Error, OVERFLOW,
+};
 use Token::{Number, Symbol, Word};
 
 struct Literal<'a> {
@@ -11,24 +14,21 @@ struct Literal<'a> {
 }
 
 impl Literal<'_> {
-    fn coefficient(self, precision: u8, scale: u8) -> Result<i128, Error> {
+    fn coefficient(self, ty: DecimalType) -> Result<Coeff, Error> {
         let whole = self.whole.trim_start_matches('0');
-        if whole.len() > usize::from(precision - scale) {
+        if whole.len() > ty.whole_digits() {
             return Err(OVERFLOW);
         }
         let mut fraction = self.fraction.bytes();
         let digits = whole
             .bytes()
-            .chain((0..scale).map(|_| fraction.next().unwrap_or(b'0')));
+            .chain((0..ty.scale()).map(|_| fraction.next().unwrap_or(b'0')));
         let mut value = digits.fold(0i128, |v, digit| v * 10 + i128::from(digit - b'0'));
         if fraction.next().is_some_and(|d| d >= b'5') {
             value += 1;
         }
         // Даже перенос в 10^38 помещается в i128.
-        if value >= 10i128.pow(precision.into()) {
-            return Err(OVERFLOW);
-        }
-        Ok(if self.negative { -value } else { value })
+        ty.coefficient(if self.negative { -value } else { value })
     }
 }
 
@@ -101,20 +101,8 @@ impl<'a> Parser<'a> {
         let s = self.dimension()?;
         self.expect(Symbol(b')'))?;
         self.expect(Symbol(b')'))?;
-        if !(1..=38).contains(&p) {
-            return Err(Error("DECIMAL_PRECISION"));
-        }
-        if !(0..=p).contains(&s) {
-            return Err(Error("DECIMAL_SCALE"));
-        }
-        let (precision, scale) = (p as u8, s as u8);
-        let value = literal
-            .map(|n| n.coefficient(precision, scale))
-            .transpose()?;
-        Ok(crate::result::dual::Item::Decimal {
-            precision,
-            scale,
-            value,
-        })
+        let ty = DecimalType::new(p, s)?;
+        let value = literal.map(|n| n.coefficient(ty)).transpose()?;
+        Ok(crate::result::dual::Item::decimal(ty, value))
     }
 }

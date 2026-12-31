@@ -1141,6 +1141,62 @@ mod tests {
         assert!(s.prepared.is_empty());
     }
 
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn exact_values_leave_the_legacy_cursor_budget_unchanged() {
+        assert_eq!(size_of::<crate::exact::ExactCell>(), 24);
+        assert_eq!(size_of::<Value>(), 24);
+        assert_eq!(size_of::<crate::ResultValue>(), 32);
+        assert_eq!(MAX_RESULTS, 2 << 20);
+
+        let db = Instance::new(Database::new().unwrap()).unwrap();
+        let mut s = db.open_session().unwrap();
+        // 512 строк по 4096 байт с учётом Vec и четырёх ячеек.
+        // В последней строке оставляем 218 байт для соседнего курсора.
+        s.execute_ddl(
+            "create table t(id number primary key, n number, x varchar2(4000), z number)",
+        )
+        .unwrap();
+        for id in 1..=512 {
+            let len = if id == 512 { 3758 } else { 3976 };
+            s.execute_insert(
+                "insert into t values (:id,7,:x,null)",
+                &[Number(id), Value::Text("x".repeat(len))],
+            )
+            .unwrap();
+        }
+        let (table, _) = s.prepare_v7("select id,n,x,z from t order by id").unwrap();
+        let other = s.execute_result(table, &[]).unwrap();
+        assert_eq!(s.result_budget(), 218);
+
+        let (query, _) = s
+            .prepare_v7(
+                "select 7 as id, cast(-12.305 as number(5,2)) as n, \
+                 to_date('2024-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS') as d, \
+                 cast(null as number(5,2)) as xn, cast(null as date) as xd, \
+                 cast(:p as varchar2(8)) as label from dual",
+            )
+            .unwrap();
+        for text in ["a", "ab"] {
+            let cursor = s
+                .execute_result(query, &[Value::Text(text.into())])
+                .unwrap();
+            assert_eq!(s.result_budget(), 2 - text.len());
+            assert_eq!(s.fetch_result(cursor, 1).unwrap().len(), 1);
+            assert!(s.fetch_result(cursor, 1).unwrap().is_empty());
+            assert_eq!(s.result_budget(), 2 - text.len());
+        }
+        let err = s
+            .execute_result(query, &[Value::Text("abc".into())])
+            .unwrap_err();
+        assert_eq!(err.code(), "RESULT_LIMIT");
+        assert_eq!(s.current_cursor(query), None);
+        assert_eq!(s.result_budget(), 218);
+        assert_eq!(s.fetch_result(other, 512).unwrap().len(), 512);
+        assert!(s.close_cursor(other));
+        assert_eq!(s.result_budget(), MAX_RESULTS);
+    }
+
     #[test]
     fn sparse_projection_only_reserves_its_result() {
         let db = Database::new().unwrap();

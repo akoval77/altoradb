@@ -1,6 +1,6 @@
 //! Описание принадлежит плану. Расширенные ячейки существуют только на выходе SELECT.
 pub(crate) mod dual;
-use crate::{ColumnType, Description, Error, Value};
+use crate::{exact::DecimalType, ColumnType, Description, Error, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultType {
@@ -26,9 +26,7 @@ pub struct Descriptor {
 impl Descriptor {
     fn validate(self) -> Result<(), Error> {
         if let ResultType::Decimal { precision, scale } = self.data_type {
-            if !(1..=38).contains(&precision) || scale > precision {
-                return Err(INVALID_PLAN);
-            }
+            DecimalType::new(precision.into(), scale.into()).map_err(|_| INVALID_PLAN)?;
         }
         Ok(())
     }
@@ -182,11 +180,10 @@ impl ResultDescription<'_> {
                     (ResultValue::Null, _) => desc.nullability != Nullability::NotNull,
                     (ResultValue::Number(_), ResultType::Number)
                     | (ResultValue::Date(_), ResultType::Date) => true,
-                    (ResultValue::Decimal(n), ResultType::Decimal { precision, .. }) => {
-                        let bound = 10i128.pow(precision.into());
-                        if *n <= -bound || *n >= bound {
-                            return Err(crate::OVERFLOW);
-                        }
+                    (ResultValue::Decimal(n), ResultType::Decimal { precision, scale }) => {
+                        DecimalType::new(precision.into(), scale.into())
+                            .map_err(|_| INVALID_PLAN)?
+                            .coefficient(*n)?;
                         true
                     }
                     (ResultValue::Text(text), ResultType::Varchar2(width)) => {
