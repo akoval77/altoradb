@@ -149,6 +149,7 @@ fn v8_rejects_plain_disk_and_mixed_memory_flags() {
         let server = db.start(mode);
         let mut c = server.connect();
         assert_eq!(c.call(b"H\x08"), b"\x01BAD_VERSION");
+        assert_eq!(c.call(b"H\x09"), b"\x01BAD_VERSION");
         assert_eq!(c.call(b"H\x01"), [0, 1]);
         c.close();
         Multi::handshake(&server, 7, 63).close();

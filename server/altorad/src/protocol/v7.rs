@@ -1,11 +1,10 @@
 //! TCP v7 меняет только описание и выдачу SELECT. Входные ячейки остаются прежними.
-use super::{encode_cell, names, Reply, Value, CELL_NUMBER, CELL_TEXT, MAX_BINDS};
+use super::{encode_cell, names, Reply, Value, CELL_DATE, CELL_NUMBER, CELL_TEXT, MAX_BINDS};
 use altora_core::{
     CursorId, Descriptor, Nullability, ResultDescription, ResultType, ResultValue, Session,
 };
 
 const CELL_DECIMAL: u8 = 3;
-const CELL_DATE: u8 = 4;
 const FETCH_HEADER: usize = 1 + 8 + 4; // статус, request_id, число строк
 
 fn valid_name(name: &str, column: bool) -> bool {

@@ -634,18 +634,21 @@ fn v4_bind_limits_and_truncated_cells() {
     let text = "я".repeat(2000);
     packet.extend_from_slice(text.as_bytes());
     for end in 0..packet.len() {
-        assert_eq!(typed_binds(&packet[..end]), Err("BAD_REQUEST"));
+        assert_eq!(typed_binds(&packet[..end], false), Err("BAD_REQUEST"));
     }
     assert_eq!(
-        typed_binds(&packet).unwrap(),
+        typed_binds(&packet, false).unwrap(),
         [Value::Null, Value::Number(i64::MAX), Value::Text(text)]
     );
     packet.push(CELL_NULL);
-    assert_eq!(typed_binds(&packet), Err("BAD_REQUEST"));
+    assert_eq!(typed_binds(&packet, false), Err("BAD_REQUEST"));
     let mut max = 32u32.to_le_bytes().to_vec();
     max.extend_from_slice(&[CELL_NULL; 32]);
-    assert_eq!(typed_binds(&max).unwrap(), vec![Value::Null; 32]);
-    assert_eq!(typed_binds(&u32::MAX.to_le_bytes()), Err("BAD_REQUEST"));
+    assert_eq!(typed_binds(&max, false).unwrap(), vec![Value::Null; 32]);
+    assert_eq!(
+        typed_binds(&u32::MAX.to_le_bytes(), false),
+        Err("BAD_REQUEST")
+    );
 }
 
 fn open_writer(
