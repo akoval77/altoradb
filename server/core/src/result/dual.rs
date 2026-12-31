@@ -1,39 +1,37 @@
 //! Типы точных констант принадлежат только выходу. Параметры остаются Value.
-use super::{Descriptor, Nullability, ResultDescription, ResultType, ResultValue, INVALID_PLAN};
-use crate::{builtin::Inputs, ColumnType, Error, Projection};
+use super::{Descriptor, Nullability, ResultDescription, ResultValue, INVALID_PLAN};
+use crate::{
+    builtin::Inputs,
+    exact::{Coeff, DecimalType, ExactCell, ExactType},
+    ColumnType, Error, Projection,
+};
 
 pub(crate) enum Item {
     Legacy(Projection),
-    Date(Option<crate::Date>),
-    Decimal {
-        precision: u8,
-        scale: u8,
-        value: Option<i128>,
-    },
+    Exact(ExactType, ExactCell),
 }
 
 impl Item {
+    pub(crate) fn date(value: Option<crate::Date>) -> Self {
+        Self::Exact(
+            ExactType::Date,
+            value.map_or(ExactCell::Null, ExactCell::Date),
+        )
+    }
+
+    pub(crate) fn decimal(ty: DecimalType, value: Option<Coeff>) -> Self {
+        Self::Exact(
+            ExactType::Decimal(ty),
+            value.map_or(ExactCell::Null, ExactCell::Decimal),
+        )
+    }
+
     fn descriptor(&self) -> Descriptor {
         match self {
             Self::Legacy(p) => p.column_type().into(),
-            Self::Date(value) => Descriptor {
-                data_type: ResultType::Date,
-                nullability: if value.is_some() {
-                    Nullability::NotNull
-                } else {
-                    Nullability::Nullable
-                },
-            },
-            Self::Decimal {
-                precision,
-                scale,
-                value,
-            } => Descriptor {
-                data_type: ResultType::Decimal {
-                    precision: *precision,
-                    scale: *scale,
-                },
-                nullability: if value.is_some() {
+            Self::Exact(ty, value) => Descriptor {
+                data_type: (*ty).into(),
+                nullability: if *value != ExactCell::Null {
                     Nullability::NotNull
                 } else {
                     Nullability::Nullable
@@ -100,11 +98,8 @@ impl Dual {
         let mut row = Vec::with_capacity(self.items.len());
         for item in &self.items {
             row.push(match item {
-                Item::Date(value) => value.map_or(ResultValue::Null, ResultValue::Date),
+                Item::Exact(_, value) => (*value).into(),
                 Item::Legacy(p) => inputs.project(p, 0, &mut stack, &mut remaining)?.into(),
-                Item::Decimal { value, .. } => {
-                    value.map_or(ResultValue::Null, ResultValue::Decimal)
-                }
             });
         }
         Ok(row)

@@ -12,6 +12,7 @@ mod checkpoint;
 mod cost;
 mod date;
 mod dbms_output;
+mod exact;
 mod execution;
 mod explain;
 mod journal;

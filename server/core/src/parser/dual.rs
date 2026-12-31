@@ -152,7 +152,7 @@ impl Parser<'_> {
                 };
                 self.advance()?;
                 self.expect(Symbol(b')'))?;
-                return Ok(Some(Item::Date(Some(crate::Date::parse(value, mask)?))));
+                return Ok(Some(Item::date(Some(crate::Date::parse(value, mask)?))));
             }
             (self.current, self.start, self.rest) = cursor;
             return Ok(None);
@@ -172,7 +172,7 @@ impl Parser<'_> {
                 self.expect(Word("AS"))?;
                 if self.consume(Word("DATE"))? {
                     self.expect(Symbol(b')'))?;
-                    return Ok(Some(Item::Date(None)));
+                    return Ok(Some(Item::date(None)));
                 }
                 (self.current, self.start, self.rest) = null;
             }
