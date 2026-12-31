@@ -213,7 +213,7 @@ def exact_cases(version):
     def column(tag, nullable, precision, scale, size):
         return struct.pack('<4BI', tag, nullable, precision, scale, size)
 
-    masks = {6: 31, 7: 63, 8: 127, 9: 255}
+    masks = {6: 31, 7: 63, 8: 127, 9: 255, 10: 511}
 
     def hello(v=version, mask=masks[version], session=2**32, port=256):
         return struct.pack('<BIQH16x', v, mask, session, port)
@@ -222,7 +222,7 @@ def exact_cases(version):
     for bad in (hello()[:-1], hello(version-1), hello(version-1, masks[version-1]),
                 hello(session=0), hello(port=0)):
         yield 'hello', [(handshake, b'\0' + bad)]
-    for mask in (31, 63, 127, 255, masks[version] & ~1):
+    for mask in (*masks.values(), masks[version] & ~1, masks[version] | 512):
         if mask != masks[version]:
             yield 'hello', [(handshake, b'\0' + hello(mask=mask))]
     yield 'bad-frame-hello', [(handshake, b'\0' + hello() + b'!')]
@@ -232,13 +232,31 @@ def exact_cases(version):
     insert = request(b'P', 1, b'insert into t values (:d)')
     meta = plan + b'\x02' + u32(0) + u32(1) + b'\x01D'
     steps = start + [(insert, ok(1, meta))]
-    if version == 9:
+    if version >= 9:
         date = struct.pack('<BH5B', 4, 2024, 2, 29, 23, 59, 59)
         for i, cell in enumerate((date, b'\0'), 2):
             steps.append((request(b'E', i, plan + u32(1) + cell), ok(i, b'\x02' + u64(1))))
     release = len(steps)
     yield 'date-input', steps + [(request(b'R', release, plan), ok(release)),
                                  (request(b'C', release + 1), ok(release + 1))]
+    if version == 10:
+        def number(coefficient, scale):
+            return b'\x05' + coefficient.to_bytes(16, 'little', signed=True) + struct.pack('<i', scale)
+
+        high = number(10**38-1, -(2**31))
+        low = number(1-10**38, 2**31-1)
+        update = request(b'P', 1, b'update t set a=:a,b=:b,d=:d,c=:c where k=:k')
+        meta = plan + b'\x03' + u32(0) + u32(5) + b'\x01A\x01B\x01D\x01C\x01K'
+        tail = low + date + b'\0\x01' + struct.pack('<q', -1)
+        delete = request(b'P', 5, b'delete from t where k=:k')
+        deletion = plan + b'\x04' + u32(0) + u32(1) + b'\x01K'
+        yield 'number-input', start + [
+            (update, ok(1, meta)),
+            (request(b'E', 2, plan + u32(5) + high + tail), b'\x01' + u64(2) + b'DECIMAL_PRECISION'),
+            (request(b'E', 3, plan + u32(5) + b'\0' + tail), ok(3, b'\x02' + u64(1))),
+            (request(b'R', 4, plan), ok(4)), (delete, ok(5, deletion)),
+            (request(b'E', 6, plan + u32(1) + number(1, 0)), ok(6, b'\x02' + u64(0))),
+            (request(b'R', 7, plan), ok(7)), (request(b'C', 8), ok(8))]
     prepare = request(b'P', 1, b'select 1 as n from dual')
     decimal = column(3, 1, 5, 3, 16)
     date = column(4, 2, 0, 0, 7)
@@ -247,8 +265,14 @@ def exact_cases(version):
     names = u32(32) + b''.join(b'\x1e' + b'N'*28 + f'{i:02}'.encode() for i in range(32))
     maximum = plan + b'\x01' + names*2 + decimal*32
     assert len(maximum) == 2257
-    yield 'max', start + [(prepare, ok(1, maximum)),
-                          (request(b'R', 2, plan), ok(2)), (request(b'C', 3), ok(3))]
+    steps = start + [(prepare, ok(1, maximum))]
+    if version == 10:
+        execute = request(b'E', 2, plan + u32(32) + (high + low)*16)
+        assert len(execute) == 693
+        steps.append((execute, ok(2, b'\x01' + cursor)))
+    release = len(steps)
+    yield 'max', steps + [(request(b'R', release, plan), ok(release)),
+                          (request(b'C', release + 1), ok(release + 1))]
     prefix = plan + b'\x01' + u32(4) + b'\x01D\x01T\x01S\x01I' + u32(1) + b'\x01P'
     schema = decimal + date + text + integer
     for bad in (ok(2, prefix + schema), ok(1, u64(0) + prefix[8:] + schema)):
@@ -330,7 +354,7 @@ def run():
         exe = Path(tmp) / 'client-v7.exe'
         subprocess.run([CC, *FLAGS, SRC/'client-v7.c', SRC/'altora_client.c',
                         '-lws2_32', '-o', exe], check=True)
-        for version in (7, 8, 9):
+        for version in (7, 8, 9, 10):
             tests = list(exact_cases(version))
             names = [name for name, _ in tests]
             with subprocess.Popen(['wine', exe, str(version), *names], env=env, cwd=tmp) as child:

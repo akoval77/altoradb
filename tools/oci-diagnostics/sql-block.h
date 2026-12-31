@@ -64,6 +64,12 @@ static AltoraReason read_input(Buffer b,bool wide,WCHAR *scratch,unsigned char *
         return AR_OK;
     }
     if (indicator) return AR_INPUT;
+    if (b.type==SQLT_NUM || b.type==SQLT_VNU) {
+        if (!number_to_wire(storage,b.data,b.stride,b.length,b.type==SQLT_VNU)) return AR_INPUT;
+        cell->exact=storage;
+        cell->bytes=20;
+        return AR_OK;
+    }
     uint16_t bytes=b.stride;
     if (b.length) memcpy(&bytes,b.length,sizeof(bytes));
     if (b.type==SQLT_DAT) {
@@ -133,7 +139,9 @@ static AltoraReason stage_inputs(const Query *q,bool wide,Block **out) {
             !add_range(ranges,&count,b.indicator,2,write) ||
             !add_range(ranges,&count,b.length,2,write) ||
             !add_range(ranges,&count,b.rcode,2,true)) return AR_INPUT;
-        if (b.type==SQLT_DAT) {
+        if (b.type==SQLT_NUM || b.type==SQLT_VNU) {
+            size+=20;
+        } else if (b.type==SQLT_DAT) {
             size+=7;
         } else if (b.type!=SQLT_INT) {
             text=true;
@@ -166,7 +174,8 @@ static AltoraReason stage_inputs(const Query *q,bool wide,Block **out) {
             if (reason) return reason;
             // Integer SELECT binds still reject NULL before choosing a login.
             if (m->kind==ALTORA_SELECT && b.type==SQLT_INT && cell->is_null) return AR_INPUT;
-            if (b.type==SQLT_DAT) next+=7;
+            if (b.type==SQLT_NUM || b.type==SQLT_VNU) next+=20;
+            else if (b.type==SQLT_DAT) next+=7;
             else if (b.type!=SQLT_INT) next+=max_bytes;
         }
         if (input_only || slot->direction==ALTORA_IN) continue;

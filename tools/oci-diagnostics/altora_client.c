@@ -16,9 +16,9 @@
 #error The pilot encodes little-endian Win32 integers.
 #endif
 
-enum { V2=2, V3=3, V6=6, V7=7, V8=8, V9=9, MAX_FRAME=1<<20, MAX_TEXT=4000, MAX_BLOCK_TEXT=32767,
+enum { V2=2, V3=3, V6=6, V7=7, V8=8, V9=9, V10=10, MAX_FRAME=1<<20, MAX_TEXT=4000, MAX_BLOCK_TEXT=32767,
        IO_TIMEOUT=5000, EXECUTE_TIMEOUT=30000,
-       CELL_NULL=0, CELL_NUMBER=1, CELL_TEXT=2,
+       CELL_NULL=0, CELL_NUMBER=1, CELL_TEXT=2, CELL_DECIMAL_INPUT=5,
        RESULT_CURSOR=1, RESULT_COUNT=2, RESULT_BLOCK=3 };
 
 struct AltoraConnection {
@@ -396,6 +396,7 @@ static int valid_features(unsigned char version,uint32_t features) {
     case V7: return features==63;
     case V8: return features==127;
     case V9: return features==255;
+    case V10: return features==511;
     default: return 0;
     }
 }
@@ -455,6 +456,10 @@ AltoraReason altora_connect_v8(AltoraConnection **out,uint16_t port) {
 
 AltoraReason altora_connect_v9(AltoraConnection **out,uint16_t port) {
     return open_connection(out,port,V9);
+}
+
+AltoraReason altora_connect_v10(AltoraConnection **out,uint16_t port) {
+    return open_connection(out,port,V10);
 }
 
 static int valid_id(const AltoraConnection *connection,uint64_t id,int cursor) {
@@ -651,8 +656,8 @@ static unsigned char *write_cell(unsigned char *p,const AltoraCell *v) {
     if (v->is_null || (v->text && !v->bytes)) {
         *p++=CELL_NULL;
     } else if (v->exact) {
-        *p++=ALTORA_DATE;
-        memcpy(p,v->exact,7); p+=7;
+        *p++=v->bytes==7 ? ALTORA_DATE : CELL_DECIMAL_INPUT;
+        memcpy(p,v->exact,v->bytes); p+=v->bytes;
     } else if (v->text) {
         *p++=CELL_TEXT;
         memcpy(p,&v->bytes,4); p+=4;
@@ -664,20 +669,27 @@ static unsigned char *write_cell(unsigned char *p,const AltoraCell *v) {
     return p;
 }
 
-static AltoraReason encode_inputs(const AltoraCell *values,uint32_t count,bool allow_date,
+static AltoraReason encode_inputs(const AltoraCell *values,uint32_t count,bool allow_date,bool allow_number,
                                   unsigned char **data,uint32_t *bytes) {
     // P supplies names only. Validate the wire representation before sending E.
     // At most 32 cells of 4005 bytes each fit comfortably in one frame.
     uint32_t size=4;
     for (uint32_t i=0;i<count;i++) {
         const AltoraCell *v=&values[i];
-        if (v->exact && (!allow_date || v->text)) return AR_TYPE_MISMATCH;
         size++;
-        if (v->is_null) continue;
         if (v->exact) {
-            if (v->bytes!=7) return AR_TYPE_MISMATCH;
-            if (!exact_date(NULL,7,v->exact)) return AR_INVALID_DATE;
-            size+=7;
+            if (v->text || !((v->bytes==7 && allow_date) || (v->bytes==20 && allow_number)))
+                return AR_TYPE_MISMATCH;
+            if (v->is_null) continue;
+            if (v->bytes==7) {
+                if (!exact_date(NULL,7,v->exact)) return AR_INVALID_DATE;
+            } else {
+                // Check only the coefficient. All signed i32 input scales are legal.
+                if (!exact_number(NULL,22,v->exact,38,0,false)) return AR_DECIMAL_PRECISION;
+            }
+            size+=v->bytes;
+        } else if (v->is_null) {
+            continue;
         } else if (!v->text) {
             if (v->bytes) return AR_TYPE_MISMATCH;
             size+=8;
@@ -710,10 +722,10 @@ static AltoraReason execute_inputs(AltoraClient *c,const AltoraCell *values,uint
 
     unsigned char *buf;
     uint32_t size;
-    bool allow_date=connection->version==V9 &&
+    bool allow_date=connection->version>=V9 &&
                     (c->meta.kind==ALTORA_INSERT || c->meta.kind==ALTORA_UPDATE);
     AltoraReason err=count!=c->meta.nparams ? AR_BIND_COUNT :
-                     encode_inputs(values,count,allow_date,&buf,&size);
+                     encode_inputs(values,count,allow_date,connection->version==V10,&buf,&size);
     if (err) return affected ? err : reject_select(c,err);
     if (!affected) {
         err=execute_cursor(c,buf,size);
