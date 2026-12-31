@@ -18,6 +18,7 @@ const MAX_SESSIONS: usize = 32;
 
 enum Storage {
     Memory,
+    TypedMemory,
     Create(PathBuf),
     Open(PathBuf),
 }
@@ -35,6 +36,12 @@ fn options() -> Option<(u16, Storage)> {
     let Some(mode) = args.next() else {
         return Some((port, Storage::Memory));
     };
+    if mode == "--typed-memory" {
+        return args
+            .next()
+            .is_none()
+            .then_some((port, Storage::TypedMemory));
+    }
     let dir = args.next()?;
     if dir.is_empty() || dir.as_encoded_bytes().starts_with(b"-") || args.next().is_some() {
         return None;
@@ -50,6 +57,7 @@ fn options() -> Option<(u16, Storage)> {
 fn run(port: u16, storage: Storage) -> io::Result<()> {
     let database = match storage {
         Storage::Memory => Database::new(),
+        Storage::TypedMemory => Database::new_typed(),
         Storage::Create(dir) => Database::create(dir),
         Storage::Open(dir) => Database::open(dir),
     };
@@ -123,7 +131,7 @@ fn accept(
 
 fn main() -> ExitCode {
     let Some((port, storage)) = options() else {
-        eprintln!("usage: altorad --port <0..65535> [--create DIR | --open DIR]");
+        eprintln!("usage: altorad --port <0..65535> [--typed-memory | --create DIR | --open DIR]");
         return ExitCode::from(2);
     };
     match run(port, storage) {

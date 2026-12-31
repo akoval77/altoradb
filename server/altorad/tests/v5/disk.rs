@@ -134,6 +134,27 @@ fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[test]
+fn v8_requires_typed_memory_and_never_opens_files() {
+    let db = Sandbox::new();
+    let flag = "--typed-memory";
+    for extra in [flag, "extra"] {
+        rejected(db.command().args([flag, extra]), 2);
+    }
+    let dir = db.dir();
+    for mode in ["--create", "--open"] {
+        let before = dir.exists().then(|| files(&dir));
+        rejected(db.command().args([flag, mode]).arg(&dir), 2);
+        rejected(db.command().arg(mode).arg(&dir).arg(flag), 2);
+        assert_eq!(dir.exists().then(|| files(&dir)), before);
+        let server = db.start(mode);
+        let mut c = server.connect();
+        assert_eq!(c.call(b"H\x08"), b"\x01BAD_VERSION");
+        assert_eq!(c.call(b"H\x01"), [0, 1]);
+        c.close();
+    }
+}
+
+#[test]
 fn errors_leave_the_directory_intact() {
     let db = Sandbox::new();
     let dir = db.dir();

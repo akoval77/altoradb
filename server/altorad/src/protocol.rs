@@ -16,12 +16,14 @@ const V4: u8 = 4;
 const V5: u8 = 5;
 const V6: u8 = 6;
 const V7: u8 = 7;
+const V8: u8 = 8;
 const MULTI_STATEMENT: u32 = 1;
 const CANCEL_SIGNAL: u32 = 2;
 const USER_TABLES: u32 = 4;
 const TRANSACTIONS: u32 = 8;
 const OUTPUT_BLOCKS: u32 = 16;
 const RESULT_DESCRIPTORS: u32 = 32;
+const TYPED_COLUMNS: u32 = 64;
 const CELL_NULL: u8 = 0;
 const CELL_NUMBER: u8 = 1;
 const CELL_TEXT: u8 = 2;
@@ -239,32 +241,39 @@ impl<'a> Connection<'a> {
     ) -> Reply<()> {
         match op {
             b'H' if self.version != 0 => return Err("ALREADY_OPEN"),
-            b'H' if matches!(payload, [V1 | V2 | V3 | V4 | V5 | V6 | V7]) => {
-                reply.push(payload[0]);
-                if payload[0] >= V3 {
+            b'H' => {
+                let version = match (self.session.typed_columns(), payload) {
+                    (false, [v @ V1..=V7]) => *v,
+                    (true, [V8]) => V8,
+                    _ => return Err("BAD_VERSION"),
+                };
+                reply.push(version);
+                if version >= V3 {
                     getrandom::fill(&mut self.secret).map_err(|_| "NO_ENTROPY")?;
                     let mut capabilities = MULTI_STATEMENT | CANCEL_SIGNAL;
-                    if payload[0] >= V4 {
+                    if version >= V4 {
                         capabilities |= USER_TABLES;
                     }
-                    if payload[0] >= V5 {
+                    if version >= V5 {
                         self.session.enable_transactions();
                         capabilities |= TRANSACTIONS;
                     }
-                    if payload[0] >= V6 {
+                    if version >= V6 {
                         capabilities |= OUTPUT_BLOCKS;
                     }
-                    if payload[0] >= V7 {
+                    if version >= V7 {
                         capabilities |= RESULT_DESCRIPTORS;
+                    }
+                    if version == V8 {
+                        capabilities |= TYPED_COLUMNS;
                     }
                     reply.extend_from_slice(&capabilities.to_le_bytes());
                     reply.extend_from_slice(&self.session.id().number().to_le_bytes());
                     reply.extend_from_slice(&port.to_le_bytes());
                     reply.extend_from_slice(&self.secret);
                 }
-                self.version = payload[0];
+                self.version = version;
             }
-            b'H' => return Err("BAD_VERSION"),
             _ if self.version == 0 => return Err("HANDSHAKE_REQUIRED"),
             b'D' if self.version >= V4 => {
                 let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
