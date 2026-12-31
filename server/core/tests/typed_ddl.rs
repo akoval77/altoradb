@@ -189,7 +189,7 @@ fn check_syntax_before_commit_and_key_type_after_commit() {
 }
 
 #[test]
-fn replacement_invalidates_plans_and_does_not_enable_legacy_access() {
+fn replacement_invalidates_plans_and_checks_access_to_new_table() {
     let db = Instance::new(Database::new_typed().unwrap()).unwrap();
     db.create_principal("reader").unwrap();
     let mut a = db.open_session().unwrap();
@@ -210,29 +210,35 @@ fn replacement_invalidates_plans_and_does_not_enable_legacy_access() {
     );
 
     let t = b.table("ledger").unwrap();
-    assert_eq!(b.row_snapshot(&t).err().unwrap().code(), UNSUPPORTED);
+    assert_eq!(b.row_snapshot(&t).unwrap().scan().len(), 0);
     assert_eq!(
         b.execute_insert("insert into ledger values(1,null,null)", &[])
             .unwrap_err()
             .code(),
-        UNSUPPORTED
+        "NOT_NULL"
     );
     for sql in ["select * from ledger", "select id from ledger"] {
         let (plan, _) = b.prepare_v7(sql).unwrap();
-        assert_eq!(b.execute(plan, &[]).unwrap_err().code(), UNSUPPORTED);
-        assert_eq!(b.execute_result(plan, &[]).unwrap_err().code(), UNSUPPORTED);
-        assert_eq!(b.current_cursor(plan), None);
-        assert_eq!(b.explain(sql).unwrap_err().code(), UNSUPPORTED);
+        let cursor = b.execute(plan, &[]).unwrap();
+        assert!(b.fetch(cursor, 1).unwrap().is_empty());
+        let cursor = b.execute_result(plan, &[]).unwrap();
+        assert!(b.fetch_result(cursor, 1).unwrap().is_empty());
+        assert_eq!(b.current_cursor(plan), Some(cursor));
+        b.explain(sql).unwrap();
     }
     a.execute_ddl("create table other(id number)").unwrap();
     for sql in [
         "select ledger.id from ledger join other on ledger.id = other.id",
         "begin select id into :x from ledger; end;",
+    ] {
+        assert_eq!(b.prepare_v7(sql).unwrap_err().code(), UNSUPPORTED);
+    }
+    for sql in [
         "insert into ledger values(1,null,null)",
         "update ledger set id = 1 where id = 2",
         "delete from ledger where id = 2",
     ] {
-        assert_eq!(b.prepare_v7(sql).unwrap_err().code(), UNSUPPORTED, "{sql}");
+        b.prepare_v7(sql).unwrap();
     }
     assert_eq!(other.table("altora.ledger").unwrap_err().code(), "NO_TABLE");
     let select = "select id from altora.ledger";
@@ -241,7 +247,8 @@ fn replacement_invalidates_plans_and_does_not_enable_legacy_access() {
         .unwrap();
     assert_eq!(other.table("altora.ledger").unwrap(), t);
     let plan = other.prepare(select).unwrap();
-    assert_eq!(other.execute(plan, &[]).unwrap_err().code(), UNSUPPORTED);
+    let cursor = other.execute_result(plan, &[]).unwrap();
+    assert!(other.fetch_result(cursor, 1).unwrap().is_empty());
     let (dictionary, _) = b
         .prepare_v7("select * from user_tab_columns where table_name='LEDGER'")
         .unwrap();

@@ -14,8 +14,11 @@ pub(super) struct Secondary {
 
 impl Secondary {
     pub(super) fn new(table: &Table) -> Option<Self> {
-        Some(Self {
-            column: table.columns.iter().position(|c| !c.primary_key)?,
+        let column = table.columns.iter().position(|c| !c.primary_key)?;
+        // Для точной первой колонки доступен только полный обход.
+        // Не переносим автоматический индекс на следующую колонку.
+        (!table.columns[column].column_type.is_exact()).then(|| Self {
+            column,
             groups: BTreeMap::new(),
         })
     }

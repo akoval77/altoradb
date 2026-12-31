@@ -132,14 +132,36 @@ fn projection_preserves_order_repetitions_and_declared_types() {
         (Varchar2(8), Nullable),
         (amount, NotNull),
     ];
-    assert_eq!(
-        d.descriptors,
-        fields.map(|(data_type, nullability)| Descriptor {
-            data_type,
-            nullability
-        })
-    );
+    let expected = fields.map(|(data_type, nullability)| Descriptor {
+        data_type,
+        nullability,
+    });
+    assert_eq!(d.descriptors, expected);
     assert_eq!(s.describe(plan).unwrap().descriptors, d.descriptors);
+    let empty = s.execute_result(plan, &[Int(1)]).unwrap();
+    assert!(s.fetch_result(empty, 1).unwrap().is_empty());
+    s.execute_insert(
+        "insert into app.ledger values (1,null,null,cast(-12.305 as number(5,2)),null)",
+        &[],
+    )
+    .unwrap();
+    let cursor = s.execute_result(plan, &[Int(1)]).unwrap();
+    assert_eq!(
+        s.describe_cursor_result(cursor).unwrap().descriptors,
+        expected
+    );
+    use altora_core::ResultValue as Cell;
+    assert!(
+        s.fetch_result(cursor, 1).unwrap()
+            == [[
+                Cell::Null,
+                Cell::Decimal(-1231),
+                Cell::Number(1),
+                Cell::Null,
+                Cell::Null,
+                Cell::Decimal(-1231)
+            ]]
+    );
 }
 
 #[test]

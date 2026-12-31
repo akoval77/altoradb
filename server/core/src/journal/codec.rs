@@ -181,11 +181,14 @@ pub(crate) trait Cell: Sized {
 impl Cell for Value {
     const TYPED: bool = false;
     fn valid(&self) -> bool {
-        !matches!(self, Value::Text(s) if !(1..=MAX_TEXT).contains(&s.len()))
+        match self {
+            Value::Decimal(_) | Value::Date(_) => false,
+            Value::Text(s) => (1..=MAX_TEXT).contains(&s.len()),
+            _ => true,
+        }
     }
     fn put(buf: &mut Vec<u8>, values: &[Self]) -> Result<(), Error> {
-        encode_values(buf, values);
-        Ok(())
+        encode_values(buf, values)
     }
     fn read(
         reader: &mut decode::Reader<'_>,

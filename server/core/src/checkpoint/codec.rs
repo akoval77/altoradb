@@ -50,7 +50,7 @@ fn records(
             ] {
                 buf.extend_from_slice(&n.to_le_bytes());
             }
-            codec::encode_values(&mut buf, &row.values);
+            codec::encode_values(&mut buf, &row.values).map_err(|_| INVALID)?;
             emit(&buf)?;
         }
     }

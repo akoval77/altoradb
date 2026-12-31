@@ -114,7 +114,7 @@ impl<'a> Frame<'a> {
     }
 
     fn check(&mut self, target: usize, value: &Value) -> Result<(), Error> {
-        let bytes = value_bytes(value);
+        let bytes = value_bytes(value)?;
         if target < PARAM_LIMIT {
             if bytes > self.binds[target].capacity() {
                 return Err(Error("OUT_CAPACITY"));
@@ -226,13 +226,14 @@ impl<'a> Frame<'a> {
     }
 }
 
-fn value_bytes(value: &Value) -> usize {
-    match value {
+fn value_bytes(value: &Value) -> Result<usize, Error> {
+    Ok(match value {
+        Value::Decimal(_) | Value::Date(_) => return Err(TYPE_MISMATCH),
         Value::Text(text) => text.len(),
         Value::Number(n) if i32::try_from(*n).is_err() => 8,
         Value::Number(_) => 4,
         Value::Null => 0,
-    }
+    })
 }
 
 impl call::Call {
@@ -275,7 +276,7 @@ impl call::Call {
         for (i, (offset, arg)) in self.args.iter().enumerate() {
             if let Argument::Out(slot) = arg {
                 let value = std::mem::replace(&mut values[first + i], Value::Null);
-                if value_bytes(&value) > binds[*slot].capacity() {
+                if value_bytes(&value).map_err(|e| at(*offset, e))? > binds[*slot].capacity() {
                     return Err(at(*offset, Error("OUT_CAPACITY")));
                 }
                 results.push(value);

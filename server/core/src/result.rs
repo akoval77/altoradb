@@ -86,6 +86,8 @@ impl From<Value> for ResultValue {
         match value {
             Value::Number(n) => Self::Number(n),
             Value::Text(s) => Self::Text(s),
+            Value::Decimal(n) => Self::Decimal(n.into()),
+            Value::Date(d) => Self::Date(d),
             Value::Null => Self::Null,
         }
     }

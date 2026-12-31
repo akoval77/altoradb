@@ -165,17 +165,8 @@ impl TableColumn {
 }
 
 impl Table {
-    fn has_exact_columns(&self) -> bool {
+    pub(crate) fn has_exact_columns(&self) -> bool {
         self.columns.iter().any(|c| c.column_type.is_exact())
-    }
-
-    // Пока Value не поддерживает точные типы, даже вставка одних NULL
-    // или запрос только ключа не должны попадать в старый исполнитель.
-    fn require_support(&self, action: Privilege) -> Result<(), Error> {
-        if action != Privilege::Metadata && self.has_exact_columns() {
-            return Err(Error("UNSUPPORTED_COLUMN_TYPE"));
-        }
-        Ok(())
     }
 
     fn allocate(name: &Name, version: u64, columns: Vec<TableColumn>) -> Result<Arc<Self>, Error> {
@@ -221,17 +212,6 @@ impl Catalog {
         actor: PrincipalId,
         action: Privilege,
     ) -> Result<&Arc<Table>, Error> {
-        let table = self.lookup_definition(name, actor, action)?;
-        table.require_support(action)?;
-        Ok(table)
-    }
-
-    fn lookup_definition(
-        &self,
-        name: &Name,
-        actor: PrincipalId,
-        action: Privilege,
-    ) -> Result<&Arc<Table>, Error> {
         let table = self.tables.get(name).ok_or(NO_TABLE)?;
         if self.permits(table, actor, action)? {
             Ok(table)
@@ -249,7 +229,6 @@ impl Catalog {
     ) -> Result<&Arc<Table>, Error> {
         let current = self.current(table)?;
         if self.permits(current, actor, action)? {
-            current.require_support(action)?;
             Ok(current)
         } else {
             Err(Error("ACCESS_DENIED"))
@@ -271,16 +250,6 @@ impl Session {
     /// Возвращает описание на момент чтения. После DROP оно может устареть.
     pub fn table(&self, name: &str) -> Result<Arc<Table>, Error> {
         self.lookup_table(ddl::name(name)?, Privilege::Metadata)
-    }
-
-    // Для описания SELECT достаточно определения. При исполнении read_rows
-    // заново проверяет версию, право Select и поддержку чтения строк.
-    pub(crate) fn lookup_projection(&self, name: ddl::TableName) -> Result<Arc<Table>, Error> {
-        let name = name.resolve(self);
-        let catalog = self.tables().0.read().map_err(|_| UNAVAILABLE)?;
-        catalog
-            .lookup_definition(&name, self.principal_id(), Privilege::Select)
-            .cloned()
     }
 
     pub(crate) fn lookup_table(

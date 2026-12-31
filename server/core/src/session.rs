@@ -72,7 +72,7 @@ impl Database {
     }
 
     /// Отдельная база в памяти с определениями NUMBER(p,s) и DATE.
-    /// Доступны словарь и описание проекции. Чтение строк с этими типами пока закрыто.
+    /// Доступны словарь, описание проекции, чтение и изменение строк.
     pub fn new_typed() -> Result<Self, Error> {
         Ok(Self {
             typed: true,
@@ -663,7 +663,7 @@ impl Session {
                     crate::table_catalog::Target::Plan(table),
                     Privilege::Insert,
                     execution,
-                    |table, rows, _, next| rows.insert(table, &insert.bind(values)?, next),
+                    |table, rows, _, next| rows.insert(table, &insert.bind(table, values)?, next),
                 )?;
                 Ok(Outcome::Affected(1))
             }

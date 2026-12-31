@@ -340,11 +340,13 @@ fn reserve_projection<'a>(
     let fixed = size_of::<Vec<Value>>() + projection.len() * size_of::<Value>();
     *remaining = remaining.checked_sub(fixed).ok_or(Error("RESULT_LIMIT"))?;
     for value in projection {
-        if let Value::Text(text) = value {
-            *remaining = remaining
-                .checked_sub(text.len())
-                .ok_or(Error("RESULT_LIMIT"))?;
-        }
+        let extra = match value {
+            Value::Text(text) => text.len(),
+            #[cfg(target_pointer_width = "32")]
+            Value::Decimal(_) => size_of::<i128>(),
+            _ => continue,
+        };
+        *remaining = remaining.checked_sub(extra).ok_or(Error("RESULT_LIMIT"))?;
     }
     Ok(())
 }

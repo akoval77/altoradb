@@ -932,3 +932,25 @@ fn result_tags_are_invalid_in_create_and_put_in_both_wal_versions() {
         }
     }
 }
+
+#[test]
+fn legacy_wal_refuses_exact_values_before_first_write() {
+    for wal in [WalVersion::V1, WalVersion::V2, WalVersion::V3] {
+        for value in [
+            Value::Date(crate::Date::new(2000, 2, 29, 0, 0, 0).unwrap()),
+            Value::Decimal(
+                crate::DecimalType::new(5, 2)
+                    .unwrap()
+                    .coefficient(-1)
+                    .unwrap(),
+            ),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(
+                encode_group(wal, AFTER_CREATE, &put(vec![value]), &mut out),
+                Err(INVALID)
+            );
+            assert!(out.is_empty());
+        }
+    }
+}

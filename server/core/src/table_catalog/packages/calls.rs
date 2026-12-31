@@ -149,6 +149,7 @@ impl Session {
         let (tables, states, queue) = self.package_resources();
         let bytes = values.iter().try_fold(0usize, |sum, value| {
             let n = match value {
+                Value::Decimal(_) | Value::Date(_) => return Err(crate::TYPE_MISMATCH),
                 Value::Null => 0,
                 Value::Number(_) => 8,
                 Value::Text(s) => s.len(),

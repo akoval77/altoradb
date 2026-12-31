@@ -98,7 +98,7 @@ impl Dual {
         let mut row = Vec::with_capacity(self.items.len());
         for item in &self.items {
             row.push(match item {
-                Item::Exact(_, value) => (*value).into(),
+                Item::Exact(_, value) => value.into(),
                 Item::Legacy(p) => inputs.project(p, 0, &mut stack, &mut remaining)?.into(),
             });
         }

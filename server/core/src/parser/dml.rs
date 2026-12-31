@@ -58,12 +58,14 @@ fn privilege(update: bool) -> Privilege {
 #[derive(Debug)]
 enum Operand {
     Scalar(Scalar),
+    Bound(Value),
     Number(Expression),
 }
 
 impl Operand {
     fn bind(&self, values: &[Value]) -> Result<Value, Error> {
         match self {
+            Self::Bound(value) => Ok(value.clone()),
             Self::Scalar(value) => value.bind(values),
             Self::Number(expr) => {
                 // В SET может быть строковая привязка. Проверяем только параметры
@@ -76,7 +78,7 @@ impl Operand {
                             Value::Number(n) => numbers[*i] = *n,
                             Value::Null => null = true,
                             Value::Text(s) if s.is_empty() => null = true,
-                            Value::Text(_) => return Err(TYPE_MISMATCH),
+                            _ => return Err(TYPE_MISMATCH),
                         }
                     }
                 }
@@ -105,13 +107,16 @@ impl Session {
             if op != Comparison::Eq {
                 return Err(SYNTAX);
             }
-            Some((column, p.scalar()?))
+            Some((column, p.assignment(self.typed_columns())?))
         } else {
             None
         };
         p.expect(Word("WHERE"))?;
         let (column, op) = p.comparison_target(&table.columns)?;
-        let rhs = if table.columns[column].column_type == ColumnType::Number
+        let target = table.columns[column].column_type;
+        let rhs = if target.is_exact() {
+            Operand::Bound(p.exact_bound(target)?)
+        } else if target == ColumnType::Number
             && !p.at(Word("NULL"))
             && !matches!(p.current, Token::Text(_))
         {
@@ -156,11 +161,15 @@ impl Session {
                 let assignment = plan
                     .assignment
                     .as_ref()
-                    .map(|(column, value)| value.bind(values).map(|v| (*column, v)))
+                    .map(|(column, value)| {
+                        value.assign(table, *column, values).map(|v| (*column, v))
+                    })
                     .transpose()?;
                 let rhs = plan.rhs.bind(values)?;
                 match (table.columns[plan.column].column_type, &rhs) {
                     (_, Value::Null)
+                    | (ColumnType::Decimal(_), Value::Decimal(_))
+                    | (ColumnType::Date, Value::Date(_))
                     | (ColumnType::Number, Value::Number(_))
                     | (ColumnType::Varchar2(_), Value::Text(_)) => {}
                     _ => return Err(TYPE_MISMATCH),

@@ -29,7 +29,7 @@ pub use cost::join::{JoinDecision, JoinMethod, JoinOptions, JoinReason, JoinSide
 pub use cost::{AccessDecision, AccessReason, TableStats};
 pub use date::Date;
 pub use dbms_output::DbmsOutput;
-pub use exact::DecimalType;
+pub use exact::{Coeff, DecimalType};
 pub use execution::{Checkpoint, Execution};
 pub use explain::{AccessPath, Counters, Operation, PlanNode};
 #[cfg(any(test, feature = "typed-codec"))]
@@ -73,7 +73,7 @@ const TYPE_MISMATCH: Error = Error("TYPE_MISMATCH");
 pub enum ColumnType {
     Number,
     Varchar2(usize),
-    /// Только для определений колонок в Database::new_typed.
+    /// Точные типы таблиц доступны только в Database::new_typed.
     Decimal(DecimalType),
     Date,
 }
@@ -98,6 +98,9 @@ impl ColumnType {
 pub enum Value {
     Number(i64),
     Text(String),
+    /// Масштаб всегда задаётся описанием колонки.
+    Decimal(Coeff),
+    Date(Date),
     Null,
 }
 

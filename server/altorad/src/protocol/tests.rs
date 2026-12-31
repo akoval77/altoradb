@@ -173,7 +173,7 @@ impl Active {
         fetch.extend_from_slice(&1u32.to_le_bytes());
         send(&mut self.client, &frame(b'F', id + 2, &fetch)).unwrap();
         let mut row = frame(0, id + 2, &1u32.to_le_bytes());
-        encode_cell(&mut row, Value::Number(expected));
+        encode_cell(&mut row, Value::Number(expected)).unwrap();
         assert_eq!(read(&mut self.client), row);
     }
 
@@ -511,8 +511,8 @@ fn v6_cancel_after_staged_get_line_preserves_the_queue() {
         a.start(id, &single);
         a.resume.send(()).unwrap();
         let mut expected = frame(0, id, b"\x03\x02\0\0\0");
-        encode_cell(&mut expected, text);
-        encode_cell(&mut expected, Value::Number(code));
+        encode_cell(&mut expected, text).unwrap();
+        encode_cell(&mut expected, Value::Number(code)).unwrap();
         assert_eq!(read(&mut a.client), expected);
     }
     send(&mut a.client, &frame(b'C', 11, &[])).unwrap();
