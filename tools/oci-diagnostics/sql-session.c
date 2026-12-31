@@ -324,6 +324,8 @@ static int parallel(void) {
     EXPECT(!a.alloc(h.env,&err,2,0,NULL) && !prepare(second,h.error,single));
     EXPECT(!a.alloc(independent.env,&live,4,0,NULL));
     EXPECT(!prepare(live,independent.error,single));
+    P rid=NULL;
+    EXPECT(!q.alloc_desc(h.env,&rid,54,0,NULL));
     Call pending={h,first,0},waiting={h,second,'E'};
     waiting.h.error=h.second;
     for (const char *op="PEFR";*op;op++) {
@@ -331,6 +333,12 @@ static int parallel(void) {
         HANDLE one=CreateThread(NULL,0,worker,&pending,0,NULL);
         EXPECT(one && !barrier());
         if (*op!='R') {
+            U size=99;
+            I code=0;
+            unsigned char msg[128];
+            EXPECT(s.read(first,4,rid,&size,19,err)==-1 && size==99);
+            EXPECT(!a.get(err,1,NULL,&code,msg,sizeof(msg),2) && code==4);
+            EXPECT(s.read(second,4,rid,&size,19,h.error)==-2 && size==99);
             EXPECT(a.drop(first,4)==-1 && a.drop(h.error,2)==-1);
             EXPECT(q.end(h.svc,err,h.session,0)==-1);
             EXPECT(s.detach(h.server,err,0)==-1 && a.drop(h.env,1)==-1);

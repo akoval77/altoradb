@@ -12,6 +12,7 @@ typedef struct {
     int (__cdecl *bypos)(P,P*,P,U,P,I,H,P,H*,H*,U,U*,U);
     int (__cdecl *execute)(P,P,P,U,U,const void *,P,U);
     int (__cdecl *param)(const void *,U,P,P*,U);
+    int (__cdecl *alloc_desc)(const void *,P*,U,size_t,P*);
     int (__cdecl *free_desc)(P,U);
     int (__cdecl *define)(P,P*,P,U,P,I,H,P,H*,H*,U);
     int (__cdecl *fetch2)(P,P,U,H,I,U);
@@ -26,6 +27,7 @@ static int bind_sql(HMODULE dll,Sql *q) {
     LOAD(bypos,OCIBindByPos);
     LOAD(execute,OCIStmtExecute);
     LOAD(param,OCIParamGet);
+    LOAD(alloc_desc,OCIDescriptorAlloc);
     LOAD(free_desc,OCIDescriptorFree);
     LOAD(define,OCIDefineByPos);
     LOAD(fetch2,OCIStmtFetch2);
