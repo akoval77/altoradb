@@ -1,12 +1,42 @@
-// Loopback v7 and v8 cases from test-client.py. No external database or driver.
+// Loopback v7, v8 and v9 cases from test-client.py. No external database or driver.
 #include "altora_client.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
-static void run(int v8,const char *test) {
+// The peer expects no E for rejected values, then the original request id.
+static void dates(AltoraConnection *db,int version) {
+    static const unsigned char sql[]="insert into t values (:d)";
+    unsigned char wire[]={0xe8,7,2,29,23,59,59};
+    AltoraClient *plan=NULL;
+    AltoraMeta m;
+    assert(altora_prepare_on(&plan,db,sql,sizeof(sql)-1,&m)==AR_OK);
+    AltoraCell input={.exact=wire,.bytes=7};
+    uint64_t changed=99;
+    if (version!=9) {
+        assert(altora_execute_dml(plan,&input,1,&changed)==AR_TYPE_MISMATCH && changed==99);
+    } else {
+        input.bytes=6;
+        assert(altora_execute_dml(plan,&input,1,&changed)==AR_TYPE_MISMATCH && changed==99);
+        input.bytes=7;
+        input.text=wire;
+        assert(altora_execute_dml(plan,&input,1,&changed)==AR_TYPE_MISMATCH && changed==99);
+        input.text=NULL;
+        wire[6]=60;
+        assert(altora_execute_dml(plan,&input,1,&changed)==AR_INVALID_DATE && changed==99);
+        wire[6]=59;
+        assert(altora_execute_dml(plan,&input,1,&changed)==AR_OK && changed==1);
+        input.is_null=1;
+        wire[6]=60; // An indicator must suppress the previous value.
+        assert(altora_execute_dml(plan,&input,1,&changed)==AR_OK && changed==1);
+    }
+    assert(altora_close(plan)==AR_OK && altora_disconnect(db)==AR_OK);
+}
+
+static void run(int version,const char *test) {
     AltoraConnection *db=NULL;
-    AltoraReason result=v8 ? altora_connect_v8(&db,altora_port())
+    AltoraReason result=version==9 ? altora_connect_v9(&db,altora_port())
+                        : version==8 ? altora_connect_v8(&db,altora_port())
                            : altora_connect_v7(&db,altora_port());
     if (!strcmp(test,"hello")) {
         assert(result==AR_VERSION && !db);
@@ -21,6 +51,10 @@ static void run(int v8,const char *test) {
         return;
     }
     assert(result==AR_OK);
+    if (!strcmp(test,"date-input")) {
+        dates(db,version);
+        return;
+    }
     AltoraClient *plan=NULL;
     AltoraMeta m,original;
     memset(&m,0x57,sizeof(m));
@@ -82,8 +116,8 @@ static void run(int v8,const char *test) {
 }
 
 int main(int argc,char **argv) {
-    assert(argc>2 && (!strcmp(argv[1],"7") || !strcmp(argv[1],"8")));
-    for (int i=2;i<argc;i++) run(!strcmp(argv[1],"8"),argv[i]);
+    assert(argc>2 && (!strcmp(argv[1],"7") || !strcmp(argv[1],"8") || !strcmp(argv[1],"9")));
+    for (int i=2;i<argc;i++) run(argv[1][0]-'0',argv[i]);
     printf("PASS v%s TCP client x86\n",argv[1]);
     return 0;
 }
