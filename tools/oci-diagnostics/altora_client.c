@@ -6,6 +6,11 @@
 #include <string.h>
 #include "altora_client.h"
 
+// Only client-timing.c enables measurements in its temporary test DLL.
+#ifndef TRACE_E
+#define TRACE_E(event) ((void)0)
+#endif
+
 #ifndef __i386__
 #error The pilot encodes little-endian Win32 integers.
 #endif
@@ -154,7 +159,10 @@ static int send_bytes(SOCKET s,const void *data,uint32_t n) {
 // can consume a ready byte on this stream. Keep SO_RCVTIMEO unchanged.
 static int ready(SOCKET s,int connecting,ULONGLONG deadline) {
     ULONGLONG now=GetTickCount64();
-    if (now>=deadline) return 0;
+    if (now>=deadline) {
+        TRACE_E(measure_failure("expired"));
+        return 0;
+    }
     DWORD left=(DWORD)(deadline-now);
     struct timeval limit={left/1000,(left%1000)*1000};
     fd_set io,errors;
@@ -162,7 +170,9 @@ static int ready(SOCKET s,int connecting,ULONGLONG deadline) {
     FD_SET(s,&io);
     errors=io;
     int n=select(0,connecting ? NULL : &io,connecting ? &io : NULL,&errors,&limit);
-    return n>0 && !FD_ISSET(s,&errors) && FD_ISSET(s,&io);
+    int ok=n>0 && !FD_ISSET(s,&errors) && FD_ISSET(s,&io);
+    TRACE_E(if (!ok) measure_failure(n==0 ? "timeout" : n<0 ? "select_error" : "exception"));
+    return ok;
 }
 
 static int receive_bytes(SOCKET s,void *data,uint32_t n,ULONGLONG deadline) {
@@ -170,6 +180,7 @@ static int receive_bytes(SOCKET s,void *data,uint32_t n,ULONGLONG deadline) {
     while (n) {
         if (deadline && !ready(s,0,deadline)) return 0;
         int k=recv(s,p,(int)n,0);
+        TRACE_E(if (k<=0) measure_failure(k ? "recv_error" : "eof"));
         if (k<=0) return 0;
         p+=k; n-=(uint32_t)k;
     }
@@ -181,14 +192,17 @@ static AltoraReason reply(AltoraConnection *c,unsigned char op,uint64_t expected
                           void *response,uint32_t capacity,uint32_t *used,ULONGLONG deadline) {
     SOCKET s=c->socket;
     uint32_t n;
+    TRACE_E(sample.stage="length");
     if (!receive_bytes(s,&n,4,deadline)) return poison(c,AR_TRANSPORT);
     if (!n || n>MAX_FRAME) return poison(c,AR_PROTOCOL);
     unsigned char status;
+    TRACE_E(sample.stage="status");
     if (!receive_bytes(s,&status,1,deadline)) return poison(c,AR_TRANSPORT);
     n--;
     if (expected) {
         uint64_t id;
         if (n<8) return poison(c,AR_PROTOCOL);
+        TRACE_E(sample.stage="echo");
         if (!receive_bytes(s,&id,8,deadline)) return poison(c,AR_TRANSPORT);
         if (id!=expected) return poison(c,AR_PROTOCOL);
         n-=8;
@@ -196,6 +210,7 @@ static AltoraReason reply(AltoraConnection *c,unsigned char op,uint64_t expected
     if (status==1) {
         char code[40];
         if (!n || n>sizeof(code)) return poison(c,AR_PROTOCOL);
+        TRACE_E(sample.stage="error");
         if (!receive_bytes(s,code,n,deadline)) return poison(c,AR_TRANSPORT);
         if (expected || op=='H') {
             for (uint32_t i=0;i<n;i++) {
@@ -207,6 +222,7 @@ static AltoraReason reply(AltoraConnection *c,unsigned char op,uint64_t expected
         return err==AR_BAD_REQUEST_ID ? poison(c,err) : err;
     }
     if (status || n>capacity) return poison(c,AR_PROTOCOL);
+    TRACE_E(sample.stage="payload");
     if (!receive_bytes(s,response,n,deadline)) return poison(c,AR_TRANSPORT);
     *used=n;
     return AR_OK;
@@ -240,8 +256,10 @@ static AltoraReason rpc(AltoraConnection *c,unsigned char op,uint64_t target,
     if (execute) {
         publish_execute(c,c->last_request,0);
         deadline=GetTickCount64()+EXECUTE_TIMEOUT;
+        TRACE_E(measure_begin(deadline-EXECUTE_TIMEOUT));
     } else if (op=='K') deadline=GetTickCount64()+IO_TIMEOUT;
     AltoraReason result=reply(c,op,c->last_request,response,capacity,used,deadline);
+    TRACE_E(if (execute) sample.active=0);
     if (execute) publish_execute(c,0,0);
     return result;
 }

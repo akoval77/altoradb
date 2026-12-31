@@ -1,4 +1,6 @@
 """Timing of a single synthetic E deadline. Never retain frames or socket details."""
+import re
+import subprocess
 from select import select
 from time import monotonic
 
@@ -51,3 +53,37 @@ class BreakDeadline:
         self.eof = 'read_error'
         self.eof = reader.read(1) == b''
         assert self.eof, 'unexpected replay or disconnect traffic'
+
+
+def client_timing(output):
+    """Return only a single allowlisted client sample, never arbitrary child output."""
+    records = [line for line in output.splitlines() if line.startswith(b'Break client')]
+    if len(records) != 1:
+        return None
+    m = re.fullmatch(
+        rb'Break client \(ms\) stage=(?:length|status|echo|error|payload) '
+        rb'reason=(?:expired|timeout|select_error|exception|recv_error|eof) '
+        rb'read=([0-9]{1,20}) close=([0-9]{1,20}) result=(?:ok|error)', records[0])
+    if m and int(m[1]) <= int(m[2]) < 2**64:
+        return records[0]
+    return None
+
+
+def measure_client(exercise, main, child, passed):
+    # Preserve the peer failure even when the child cannot finish in time.
+    try:
+        exercise(main, child)
+    finally:
+        try:
+            output, _ = child.communicate(timeout=10)
+        except subprocess.TimeoutExpired as exc:
+            output = exc.output or b''
+            complete = False
+        else:
+            complete = True
+        sample = client_timing(output)
+        print(sample.decode('ascii') if sample else 'Break client unavailable', flush=True)
+    assert complete and child.returncode == 0, 'timing child did not finish successfully'
+    assert sample and sample.endswith(b' result=ok'), 'missing or failed E close'
+    assert b' reason=timeout ' in sample or b' reason=expired ' in sample, 'unexpected E failure'
+    assert output.splitlines() == [sample, passed]
