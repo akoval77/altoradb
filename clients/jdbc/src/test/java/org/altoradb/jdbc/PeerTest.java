@@ -46,7 +46,9 @@ public final class PeerTest {
                     socket.setSoTimeout(TIMEOUT);
                     socket.setTcpNoDelay(true);
                     ByteBuffer data = read(socket, 'H', 0);
-                    check(data.get() == version && !data.hasRemaining());
+                    check(data.get() == version);
+                    if (version == 11) check(data.getInt() == 0x200);
+                    check(!data.hasRemaining());
                     peer.run(socket);
                 }
                 return null;
@@ -470,5 +472,6 @@ public final class PeerTest {
         V8PeerTest.run();
         V9PeerTest.run();
         V10PeerTest.run();
+        V11PeerTest.run();
     }
 }

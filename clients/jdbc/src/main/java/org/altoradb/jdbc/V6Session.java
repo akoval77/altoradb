@@ -18,8 +18,10 @@ import java.util.List;
 
 import static org.altoradb.jdbc.Wire.require;
 
-/** Одна локальная сессия v6–v10. Только cancel обходит очередь основного канала. */
+/** Одна локальная сессия v6–v11. Только cancel обходит очередь основного канала. */
 public final class V6Session implements AutoCloseable {
+    private static final int DATE_FILTER = 0x200;
+
     public enum Kind { SELECT, INSERT, UPDATE, DELETE, OUTPUT }
     public record Column(String name, int width) {}
 
@@ -69,7 +71,14 @@ public final class V6Session implements AutoCloseable {
         }
 
         public Kind kind() { return kind; }
-        boolean acceptsDate() { return version >= 9 && (kind == Kind.INSERT || kind == Kind.UPDATE); }
+        boolean acceptsDate() {
+            return switch (kind) {
+                case INSERT, UPDATE -> version >= 9;
+                case SELECT, DELETE -> version >= 11;
+                case OUTPUT -> false;
+            };
+        }
+
         boolean acceptsDecimal() { return version >= 10 && kind != Kind.OUTPUT; }
 
         // Совместимость с открытым API v6, где 0 означает целое число.
@@ -126,6 +135,7 @@ public final class V6Session implements AutoCloseable {
             case 8 -> 127;
             case 9 -> 255;
             case 10 -> 511;
+            case 11 -> 511 | DATE_FILTER;
             default -> throw new SQLDataException("Недопустимая версия протокола");
         };
         this.version = version;
@@ -135,7 +145,9 @@ public final class V6Session implements AutoCloseable {
         this.timeoutMillis = timeoutMillis;
         try {
             connect(socket, port);
-            Wire.send(socket, Wire.buffer(2).put((byte) 'H').put((byte) version));
+            var request = Wire.buffer(version == 11 ? 6 : 2).put((byte) 'H').put((byte) version);
+            if (version == 11) request.putInt(DATE_FILTER);
+            Wire.send(socket, request);
             ByteBuffer hello = Wire.receive(socket, 0);
             try {
                 require(hello.limit() == 32 && hello.get() == version && hello.getInt() == mask);
@@ -174,7 +186,7 @@ public final class V6Session implements AutoCloseable {
         return plan;
     }
 
-    /** Привязки передаются в порядке Plan.parameters() как Long, String, null, LocalDateTime (с v9, INSERT и UPDATE) или BigDecimal (с v10). */
+    /** Привязки передаются в порядке Plan.parameters() как Long, String, null, LocalDateTime (запись с v9, фильтр с v11) или BigDecimal (с v10). */
     public synchronized Result execute(Plan plan, List<?> args) throws SQLException {
         plan.checkOwner(this);
         var body = Wire.execute(plan.id, args, plan.parameters.size(), plan.acceptsDate(), plan.acceptsDecimal());

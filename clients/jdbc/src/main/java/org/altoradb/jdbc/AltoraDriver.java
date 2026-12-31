@@ -67,7 +67,8 @@ public final class AltoraDriver implements Driver {
                     case "8" -> 8;
                     case "9" -> 9;
                     case "10" -> 10;
-                    default -> throw new SQLFeatureNotSupportedException("Допустимы protocolVersion 6, 7, 8, 9 или 10");
+                    case "11" -> 11;
+                    default -> throw new SQLFeatureNotSupportedException("Допустимы protocolVersion 6, 7, 8, 9, 10 или 11");
                 };
             } else if (key.equals("user") && ("ALTORA".equalsIgnoreCase(value) || value.isEmpty())) {
                 continue;
@@ -80,8 +81,8 @@ public final class AltoraDriver implements Driver {
 
     @Override public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
         var protocol = new DriverPropertyInfo(PROTOCOL, info == null ? "6" : info.getProperty(PROTOCOL, "6"));
-        protocol.choices = new String[]{"6", "7", "8", "9", "10"};
-        protocol.description = "Версия протокола AltoraDB. Точные NUMBER и DATE в DUAL с v7, в таблицах с v8. Параметры DATE с v9, точные NUMBER с v10.";
+        protocol.choices = new String[]{"6", "7", "8", "9", "10", "11"};
+        protocol.description = "Версия протокола AltoraDB. Точные NUMBER и DATE в DUAL с v7, в таблицах с v8. Параметры DATE с v9, точные NUMBER с v10, сравнение DATE с параметром с v11.";
         return new DriverPropertyInfo[]{protocol};
     }
 

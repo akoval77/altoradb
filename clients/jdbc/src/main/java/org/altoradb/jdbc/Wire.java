@@ -21,7 +21,7 @@ import java.util.regex.Pattern;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-/** Кадры v6–v10. Все длины проверяются до выделения памяти и чтения данных. */
+/** Кадры v6–v11. Все длины проверяются до выделения памяти и чтения данных. */
 final class Wire {
     static final int MAX_FRAME = 1 << 20;
     private static final int MAX_TEXT = 4000;
