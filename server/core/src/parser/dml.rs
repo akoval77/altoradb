@@ -1,8 +1,8 @@
 //! Один UPDATE или DELETE. Позиции параметров общие для SET и WHERE.
 use super::{insert::Scalar, parser, select::Comparison, Token, SYNTAX};
 use crate::{
-    evaluate, ColumnType, Error, Execution, Expression, Op, Privilege, Session, Table, Value,
-    TYPE_MISMATCH,
+    evaluate, parameter::Binds, ColumnType, Error, Execution, Expression, Op, Privilege, Session,
+    Table, Value, TYPE_MISMATCH,
 };
 use std::sync::Arc;
 use Token::{Symbol, Word};
@@ -63,7 +63,7 @@ enum Operand {
 }
 
 impl Operand {
-    fn bind(&self, values: &[Value]) -> Result<Value, Error> {
+    fn bind(&self, values: Binds<'_>) -> Result<Value, Error> {
         match self {
             Self::Bound(value) => Ok(value.clone()),
             Self::Scalar(value) => value.bind(values),
@@ -74,7 +74,7 @@ impl Operand {
                 let mut null = false;
                 for op in expr {
                     if let Op::Param(i) = op {
-                        match &values[*i] {
+                        match values.operand(*i)?.as_ref() {
                             Value::Number(n) => numbers[*i] = *n,
                             Value::Null => null = true,
                             Value::Text(s) if s.is_empty() => null = true,
@@ -140,13 +140,13 @@ impl Session {
 
     /// Возвращает число подходящих строк, включая присваивания прежнего значения.
     pub fn execute_dml(&mut self, plan: &DmlPlan, values: &[Value]) -> Result<u64, Error> {
-        self.apply_dml(plan, values, &Execution::default())
+        self.apply_dml(plan, Binds::Legacy(values), &Execution::default())
     }
 
     pub(crate) fn apply_dml(
         &self,
         plan: &DmlPlan,
-        values: &[Value],
+        values: Binds<'_>,
         execution: &Execution<'_>,
     ) -> Result<u64, Error> {
         let (target, action) = plan.target();

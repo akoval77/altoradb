@@ -16,6 +16,7 @@ mod exact;
 mod execution;
 mod explain;
 mod journal;
+mod parameter;
 mod parser;
 mod result;
 mod rows;
@@ -29,13 +30,14 @@ pub use cost::join::{JoinDecision, JoinMethod, JoinOptions, JoinReason, JoinSide
 pub use cost::{AccessDecision, AccessReason, TableStats};
 pub use date::Date;
 pub use dbms_output::DbmsOutput;
-pub use exact::{Coeff, DecimalType};
+pub use exact::{Coeff, DecimalInput, DecimalType};
 pub use execution::{Checkpoint, Execution};
 pub use explain::{AccessPath, Counters, Operation, PlanNode};
 #[cfg(any(test, feature = "typed-codec"))]
 pub use journal::codec::typed as typed_codec;
 #[cfg(any(test, feature = "journal-test"))]
 pub use journal::probe as journal_test;
+pub use parameter::Parameter;
 pub use parser::output::package::{
     AlterPackage, PackageBody, PackageDependency, PackageError, PackagePart, PackageProcedure,
     PackageSpecification,
