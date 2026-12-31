@@ -827,8 +827,10 @@ mod tests {
                 gate.wait();
                 a.commit().unwrap();
             });
-            let snapshots = [crate::AccessPath::TableScan, crate::AccessPath::IndexRange]
-                .map(|access| query.read(&b, &[10], access, &Execution::default()));
+            let snapshots =
+                [crate::AccessPath::TableScan, crate::AccessPath::IndexRange].map(|access| {
+                    query.read(&b, [10].as_slice().into(), access, &Execution::default())
+                });
             gate.wait();
             snapshots
         });

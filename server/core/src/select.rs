@@ -1,6 +1,6 @@
 //! Логический план табличного SELECT хранит описание и позиции столбцов, но не строки.
 //! EXECUTE закрепляет версии результата, FETCH копирует только запрошенную порцию.
-use crate::parser::select::Comparison;
+use crate::{builtin::Inputs, parameter::Binds, parser::select::Comparison};
 use crate::{
     evaluate, execution::BATCH, rows::PinnedRow, table_catalog::ReadView, Checkpoint, Description,
     Error, Execution, Expression, Order, RowSnapshot, Statement, Table, Value,
@@ -22,6 +22,16 @@ pub(crate) enum Plan {
 }
 
 impl Plan {
+    pub(crate) fn date_parameter(&self) -> Option<usize> {
+        let Self::Table(plan) = self else {
+            return None;
+        };
+        match plan.filter.as_ref()?.rhs {
+            Operand::DateParam(i) => Some(i),
+            _ => None,
+        }
+    }
+
     pub(crate) fn describe(&self) -> Result<Description<'_>, Error> {
         match self {
             Self::Dual(_) => Err(crate::TYPE_MISMATCH),
@@ -54,14 +64,19 @@ pub(crate) struct Filter {
 
 pub(crate) enum Operand {
     Literal(Value),
+    DateParam(usize),
     Number(Expression),
 }
 
 impl Filter {
-    fn bind(&self, values: &[i64]) -> Result<Value, Error> {
+    fn bind(&self, inputs: Inputs<'_>) -> Result<Value, Error> {
         match &self.rhs {
             Operand::Literal(value) => Ok(value.clone()),
-            Operand::Number(expr) => evaluate(expr, values, &mut Vec::new()).map(Value::Number),
+            Operand::DateParam(_) if inputs.typed.is_empty() => Err(crate::TYPE_MISMATCH),
+            Operand::DateParam(i) => Binds::Legacy(inputs.typed).date(*i),
+            Operand::Number(expr) => {
+                evaluate(expr, inputs.numbers, &mut Vec::new()).map(Value::Number)
+            }
         }
     }
 
@@ -141,13 +156,13 @@ impl<T> TablePlan<T> {
         Ok(desc)
     }
 
-    fn bind(&self, values: &[i64]) -> Result<Option<Value>, Error> {
-        if values.len() != self.params.len() {
+    fn bind(&self, inputs: Inputs<'_>) -> Result<Option<Value>, Error> {
+        if inputs.numbers.len() != self.params.len() {
             return Err(Error("BIND_COUNT"));
         }
         self.filter
             .as_ref()
-            .map(|filter| filter.bind(values))
+            .map(|filter| filter.bind(inputs))
             .transpose()
     }
 }
@@ -166,7 +181,7 @@ impl TablePlan {
                 [crate::Op::Literal(n)] => Some(Value::Number(*n)),
                 _ => None,
             },
-            None => None,
+            Some(Operand::DateParam(_)) | None => None,
         };
         let eligible = self.eligible(rows, access)?;
         Ok(self.physical(rows, access, eligible, literal.as_ref()))
@@ -229,7 +244,7 @@ impl TablePlan {
     pub(crate) fn read(
         &self,
         session: &Session,
-        values: &[i64],
+        inputs: Inputs<'_>,
         access: AccessPath,
         execution: &Execution<'_>,
     ) -> Result<(PhysicalTable<'_>, RowSnapshot, Option<Value>), Error> {
@@ -237,7 +252,7 @@ impl TablePlan {
             .tables()
             .read_rows(session, &self.table, |current, rows, view| {
                 let eligible = self.eligible(rows, access)?;
-                let rhs = self.bind(values)?;
+                let rhs = self.bind(inputs)?;
                 let plan = self.physical(rows, access, eligible, rhs.as_ref());
                 let snapshot = match plan.range {
                     Some(filter) => {

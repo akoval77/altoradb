@@ -1,19 +1,23 @@
 //! Проекция v7 выбирается только при наличии новой константы.
 //! Обычный SQL остаётся на пути v6, включая CAST строкового параметра.
-use super::{parser, statement, Parser, StatementPlan, Token, DUAL};
+use super::{parser, statement, Parser, PrepareMode, StatementPlan, Token, DUAL};
 use crate::result::dual::{Dual, Item};
 use crate::{select::Plan, Error, Projection, Session, TYPE_MISMATCH};
 use Token::{Symbol, Word};
 
-pub(crate) fn prepare(session: &Session, sql: &str) -> Result<StatementPlan, Error> {
+pub(crate) fn prepare(
+    session: &Session,
+    sql: &str,
+    mode: PrepareMode,
+) -> Result<StatementPlan, Error> {
     let mut p = parser(sql)?;
     if session.typed_columns() && ["INSERT", "UPDATE", "DELETE"].iter().any(|w| p.at(Word(w))) {
         // DML разбирает типизированные константы в контексте целевой колонки.
-        return statement(session, sql, true);
+        return statement(session, sql, mode);
     }
     if !p.at(Word("SELECT")) {
         // За именем CAST может стоять вызов обычной пакетной процедуры.
-        return statement(session, sql, true).map_err(|error| {
+        return statement(session, sql, mode).map_err(|error| {
             if forbidden_constant(&mut p) {
                 TYPE_MISMATCH
             } else {
@@ -22,7 +26,7 @@ pub(crate) fn prepare(session: &Session, sql: &str) -> Result<StatementPlan, Err
         });
     }
     if !extended(&mut p, session.typed_columns())? {
-        return statement(session, sql, true);
+        return statement(session, sql, mode);
     }
     let mut p = parser(sql)?;
     p.bind_types = Some(Vec::new());

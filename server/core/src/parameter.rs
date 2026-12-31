@@ -47,7 +47,14 @@ impl<'a> Binds<'a> {
         value.ok_or(Error("BIND_COUNT"))
     }
 
-    /// В SELECT и числовых выражениях допустимы только точные целые.
+    pub(crate) fn date(self, i: usize) -> Result<Value, Error> {
+        match self.value(i)? {
+            value @ (Value::Date(_) | Value::Null) => Ok(value.clone()),
+            _ => Err(TYPE_MISMATCH),
+        }
+    }
+
+    /// Для числовых выражений допустимы только точные целые.
     pub(crate) fn operand(self, i: usize) -> Result<Cow<'a, Value>, Error> {
         match self.decimal(i) {
             Some(n) => Ok(Cow::Owned(Value::Number(n.integer()?))),
