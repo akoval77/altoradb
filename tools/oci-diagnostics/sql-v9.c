@@ -3,7 +3,7 @@
 #include <windows.h>
 #include "sql-test.h"
 
-enum { SQLT_INT=3, SQLT_DAT=12 };
+enum { SQLT_NUM=2, SQLT_INT=3, SQLT_DAT=12 };
 static Api a;
 static SessionApi s;
 static Sql q;
@@ -67,9 +67,7 @@ static int scan(Reader *r) {
     return q.execute(h.svc,r->stmt,h.error,0,0,NULL,NULL,0);
 }
 
-static int rows(Reader *r,U count,const unsigned char *one,const unsigned char *two) {
-    const unsigned char *expected[]={one,two,NULL};
-    EXPECT(count<=ARRAYSIZE(expected));
+static int check_rows(Reader *r,U count,const unsigned char *const expected[]) {
     for (U i=0;i<count;i++) {
         Field *f=&r->stamp;
         memset(f,0x55,sizeof(*f));
@@ -80,6 +78,12 @@ static int rows(Reader *r,U count,const unsigned char *one,const unsigned char *
     }
     EXPECT(q.fetch(r->stmt,h.error,1,2,0)==100);
     return 0;
+}
+
+static int rows(Reader *r,U count,const unsigned char *one,const unsigned char *two) {
+    const unsigned char *expected[]={one,two,NULL};
+    EXPECT(count<=ARRAYSIZE(expected));
+    return check_rows(r,count,expected);
 }
 
 static int bind_date(P st,P *bind,Field *f,U pos,I bytes) {
@@ -197,7 +201,105 @@ static int tables(P st,int legacy) {
     return 0;
 }
 
-static int run(U width,int peer,int legacy) {
+// ALT-132. JDBC writes the first pair, OCI writes the second pair.
+static const Date jdbc_stamp={120,124,2,29,24,60,60};
+static const Date oci_stamp={120,125,1,1,1,1,2};
+typedef const unsigned char *State[4];
+static const State A={NULL,leap,NULL,leap};
+static const State B={jdbc_stamp,NULL,NULL,leap};
+static const State C={jdbc_stamp,NULL,oci_stamp,NULL};
+
+static int metadata(Reader *r) {
+    static const struct { const char *name; H type,size,precision; unsigned char nullable; } columns[]={
+        {"ID",SQLT_NUM,22,19,0},{"STAMP",SQLT_DAT,7,0,1}
+    };
+    U count=0;
+    EXPECT(!s.read(r->stmt,4,&count,NULL,18,h.error) && count==ARRAYSIZE(columns));
+    for (U i=0;i<count;i++) {
+        P param=NULL,name=NULL;
+        U bytes=0;
+        H type=0,size=0,precision=UINT16_MAX;
+        unsigned char scale=255,nullable=255;
+        EXPECT(!q.param(r->stmt,4,h.error,&param,i+1) && param);
+        EXPECT(!s.read(param,53,&name,&bytes,4,h.error) && name);
+        EXPECT(bytes==strlen(columns[i].name) && !memcmp(name,columns[i].name,bytes));
+        EXPECT(!s.read(param,53,&type,NULL,2,h.error) && type==columns[i].type);
+        EXPECT(!s.read(param,53,&size,NULL,1,h.error) && size==columns[i].size);
+        EXPECT(!s.read(param,53,&precision,NULL,5,h.error) && precision==columns[i].precision);
+        EXPECT(!s.read(param,53,&scale,NULL,6,h.error) && !scale);
+        EXPECT(!s.read(param,53,&nullable,NULL,7,h.error) && nullable==columns[i].nullable);
+        EXPECT(!q.free_desc(param,53));
+    }
+    return 0;
+}
+
+static int read_state(Reader *r,const State expected) {
+    EXPECT(!scan(r) && !metadata(r));
+    return check_rows(r,ARRAYSIZE(A),expected);
+}
+
+static int update_pair(P st,const State target) {
+    EXPECT(!PREPARE(st,"update events set stamp=:stamp where id=:id"));
+    P date=NULL,key=NULL;
+    Field fields[2]={0};
+    for (I id=3;id<=4;id++) {
+        Field *in=&fields[id-3];
+        const unsigned char *stamp=target[id-1];
+        if (stamp) {
+            memcpy(in->data,stamp,sizeof(Date));
+            in->length=sizeof(Date);
+        } else in->indicator=-1;
+        EXPECT(!bind_date(st,&date,in,1,sizeof(Date)));
+        EXPECT(!q.bypos(st,&key,h.error,2,&id,4,SQLT_INT,NULL,NULL,NULL,0,NULL,0));
+        EXPECT(!write_row(st,in,0));
+    }
+    return 0;
+}
+
+static int sync_step(const char *marker,const char *command) {
+    char line[16];
+    EXPECT(puts(marker)>=0 && !fflush(stdout));
+    EXPECT(fgets(line,sizeof(line),stdin) && !strcmp(line,command));
+    return 0;
+}
+
+enum Mode { NORMAL, LEGACY, PEER, SNAPSHOT, VERIFY_B, WRITE, ROLLBACK, VERIFY };
+
+static int transaction(P st,enum Mode mode) {
+    Reader r={0};
+    EXPECT(!reader(&r));
+    switch (mode) {
+        case SNAPSHOT:
+            EXPECT(!read_state(&r,A));
+            EXPECT(!scan(&r) && !metadata(&r));
+            EXPECT(!sync_step("SNAPSHOT","READ\n"));
+            EXPECT(!check_rows(&r,ARRAYSIZE(A),A));
+            EXPECT(!read_state(&r,B));
+            break;
+        case VERIFY_B:
+            EXPECT(!read_state(&r,B));
+            break;
+        case WRITE:
+            EXPECT(!read_state(&r,B) && !update_pair(st,C) && !read_state(&r,C));
+            EXPECT(!sync_step("PENDING","COMMIT\n"));
+            EXPECT(!PREPARE(st,"commit") && !execute(st));
+            EXPECT(!read_state(&r,C));
+            break;
+        case ROLLBACK:
+            EXPECT(!read_state(&r,C) && !update_pair(st,B) && !read_state(&r,B));
+            EXPECT(!PREPARE(st,"rollback") && !execute(st));
+            EXPECT(!read_state(&r,C));
+            break;
+        case VERIFY:
+            EXPECT(!read_state(&r,C));
+            break;
+        default:
+            return 1;
+    }
+    return a.drop(r.stmt,4);
+}
+
+static int run(U width,enum Mode mode) {
     unit=width;
     memset(&h,0,sizeof(h));
     EXPECT(!a.env(&h.env,unit==2 ? 0x4000 : 3,NULL,NULL,NULL,NULL,0,NULL));
@@ -209,21 +311,31 @@ static int run(U width,int peer,int legacy) {
     EXPECT(!s.begin(h.svc,h.error,h.session,1,0));
     P st=NULL;
     EXPECT(!a.alloc(h.env,&st,4,0,NULL));
-    EXPECT(!(peer ? inserts(st,NULL) : tables(st,legacy)));
+    if (mode==PEER) EXPECT(!inserts(st,NULL));
+    else if (mode==NORMAL || mode==LEGACY) EXPECT(!tables(st,mode==LEGACY));
+    else EXPECT(!transaction(st,mode));
     EXPECT(!a.drop(st,4) && !q.end(h.svc,h.error,h.session,0));
     EXPECT(!s.detach(h.server,h.error,0));
     return a.drop(h.env,1);
 }
 
 int wmain(int argc,wchar_t **argv) {
-    int peer=argc==3 && !wcscmp(argv[2],L"peer");
-    int legacy=argc==3 && !wcscmp(argv[2],L"legacy");
-    EXPECT(argc==2 || peer || legacy);
+    static const wchar_t *const names[]={
+        [LEGACY]=L"legacy",[PEER]=L"peer",[SNAPSHOT]=L"snapshot",[VERIFY_B]=L"verify-b",
+        [WRITE]=L"write",[ROLLBACK]=L"rollback",[VERIFY]=L"verify"
+    };
+    enum Mode mode=NORMAL;
+    EXPECT(argc==2 || argc==3);
+    if (argc==3) {
+        for (U i=1;i<ARRAYSIZE(names);i++) if (!wcscmp(argv[2],names[i])) mode=i;
+        EXPECT(mode!=NORMAL);
+    }
     HMODULE dll=LoadLibraryExW(argv[1],NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
     EXPECT(dll && !bind_api(dll,&a) && !bind_session(dll,&s) && !bind_sql(dll,&q));
-    EXPECT(!run(1,peer,legacy));
-    if (!peer) EXPECT(!run(2,0,legacy));
+    EXPECT(!run(1,mode));
+    if (mode==NORMAL || mode==LEGACY) EXPECT(!run(2,mode));
     EXPECT(FreeLibrary(dll));
-    puts("PASS SQL DATE binds x86");
+    if (mode>=SNAPSHOT) printf("PASS OCI %ls\n",names[mode]);
+    else puts("PASS SQL DATE binds x86");
     return 0;
 }

@@ -55,22 +55,22 @@ def wine_path(path):
     return subprocess.check_output(['winepath', '-w', path], text=True, timeout=30).strip()
 
 
-def exercise(work, command, windows):
-    case = work / ('win' if windows else 'linux')
-    case.mkdir()
+def exercise(work, command, windows, version):
+    case = work / ('win' if windows else 'linux') / version
+    case.mkdir(parents=True)
     db = case / 'database'
     directory = wine_path(db) if windows else db
     library = wine_path(work / 'altora_oci_probe.dll')
 
     def jdbc(port, mode):
         return client([os.environ.get('JAVA', 'java'), '-cp', os.pathsep.join((str(work), str(JAR))),
-                       'LedgerJdbc', port, mode], case)
+                       'LedgerJdbc' if version == '8' else 'DateJdbc', port, mode], case)
 
     def oci(port, mode):
         env = dict(os.environ, ALTORA_OCI_LOCAL_ATTACH='1', ALTORA_OCI_LOCAL_SESSION='1',
-                   ALTORA_OCI_TEST_PORT=port, ALTORA_OCI_PROTOCOL='8')
+                   ALTORA_OCI_TEST_PORT=port, ALTORA_OCI_PROTOCOL=version)
         env.pop('ALTORA_OCI_PROBE_DIR', None)
-        name = 'sql-session.exe' if mode == 'wrong-profile' else 'sql-v8.exe'
+        name = 'sql-session.exe' if mode == 'wrong-profile' else f'sql-v{version}.exe'
         return client(['wine', work / name, library, mode], case, env)
 
     with listening(command) as (port, _):
@@ -78,8 +78,42 @@ def exercise(work, command, windows):
             finish(j, 'PASS JDBC reject')
         with oci(port, 'wrong-profile') as c:
             finish(c, 'PASS SQL shared login x86')
-    print('PASS H8 JDBC and OCI refuse ordinary profile', command[-1].name, flush=True)
+    print(f'PASS H{version} JDBC and OCI refuse ordinary profile', command[-1].name, flush=True)
 
+    if version == '9':
+        exercise_dates(command, directory, jdbc, oci)
+    else:
+        exercise_ledger(command, directory, jdbc, oci)
+
+
+def exercise_dates(command, directory, jdbc, oci):
+    with listening(command, storage=('--create-typed', directory)) as (port, _):
+        with jdbc(port, 'seed') as j:
+            finish(j, 'PASS JDBC seed')
+        for writer, reader, source, target, check in (
+                (jdbc, oci, 'JDBC', 'OCI', 'verify-b'),
+                (oci, jdbc, 'OCI', 'JDBC', 'verify')):
+            with writer(port, 'write') as a:
+                marker(a, 'PENDING')
+                with reader(port, 'snapshot') as b:
+                    marker(b, 'SNAPSHOT')
+                    finish(a, f'PASS {source} write', b'COMMIT\n')
+                    finish(b, f'PASS {target} snapshot', b'READ\n')
+            with writer(port, 'rollback') as a:
+                finish(a, f'PASS {source} rollback')
+            with reader(port, check) as b:
+                finish(b, f'PASS {target} {check}')
+            print(f'PASS H9 {source} commit, {target} snapshot and rollback check',
+                  command[-1].name, flush=True)
+
+    with listening(command, storage=('--open-typed', directory)) as (port, _):
+        for probe, name in ((jdbc, 'JDBC'), (oci, 'OCI')):
+            with probe(port, 'verify') as child:
+                finish(child, f'PASS {name} verify')
+    print('PASS H9 JDBC and OCI after restart', command[-1].name, flush=True)
+
+
+def exercise_ledger(command, directory, jdbc, oci):
     with listening(command, storage=('--create-typed', directory)) as (port, _):
         with jdbc(port, 'seed') as j:
             finish(j, 'PASS JDBC seed')
@@ -104,13 +138,14 @@ def run():
     with tempfile.TemporaryDirectory(prefix='Altora ledger ') as tmp:
         work = Path(tmp)
         shutil.copyfile(OUT / 'altora_oci_probe.dll', work / 'altora_oci_probe.dll')
-        for name in ('sql-session', 'sql-v8'):
+        for name in ('sql-session', 'sql-v8', 'sql-v9'):
             subprocess.run([CC, *FLAGS, '-municode', SRC / (name + '.c'), '-o',
                             work / (name + '.exe')], check=True)
         subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '17', '-Xlint:all', '-Werror',
-                        '-cp', JAR, '-d', work, SRC / 'LedgerJdbc.java'], check=True)
-        exercise(work, [LINUX], False)
-        exercise(work, ['wine', OUT / 'altorad.exe'], True)
+                        '-cp', JAR, '-d', work, SRC / 'LedgerJdbc.java', SRC / 'DateJdbc.java'], check=True)
+        for command, windows in (([LINUX], False), (['wine', OUT / 'altorad.exe'], True)):
+            for version in ('8', '9'):
+                exercise(work, command, windows, version)
 
 
 if __name__ == '__main__':
