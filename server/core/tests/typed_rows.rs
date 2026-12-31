@@ -236,12 +236,12 @@ fn not_null_and_bind_rules_apply_before_modification() {
             "NOT_NULL"
         );
         for value in row {
-            assert_eq!(
-                s.execute_dml(&plan, std::slice::from_ref(value))
-                    .unwrap_err()
-                    .code(),
-                "TYPE_MISMATCH"
-            );
+            let result = s.execute_dml(&plan, std::slice::from_ref(value));
+            if column == "d" && matches!(value, Value::Date(_)) {
+                assert_eq!(result.unwrap(), 1);
+            } else {
+                assert_eq!(result.unwrap_err().code(), "TYPE_MISMATCH");
+            }
         }
     }
     assert_eq!(
