@@ -63,7 +63,12 @@ def exercise(work, command, windows, version):
     library = wine_path(work / 'altora_oci_probe.dll')
 
     def jdbc(port, mode):
-        args = ['LedgerJdbc', port, mode] if version == '8' else ['TypedJdbc', port, mode, version]
+        if version == '8':
+            args = ['LedgerJdbc', port, mode]
+        elif version == '11':
+            args = ['FilterJdbc', port, mode]
+        else:
+            args = ['TypedJdbc', port, mode, version]
         return client([os.environ.get('JAVA', 'java'), '-cp', os.pathsep.join((str(work), str(JAR))),
                        *args], case)
 
@@ -74,7 +79,8 @@ def exercise(work, command, windows, version):
         if mode == 'wrong-profile':
             name = 'sql-session.exe'
         else:
-            name = 'decimal-interop.exe' if version == '10' else f'sql-v{version}.exe'
+            name = {'10': 'decimal-interop.exe', '11': 'filter-interop.exe'}.get(
+                version, f'sql-v{version}.exe')
         return client(['wine', work / name, library, mode], case, env)
 
     with listening(command) as (port, _):
@@ -84,7 +90,7 @@ def exercise(work, command, windows, version):
             finish(c, 'PASS SQL shared login x86')
     print(f'PASS H{version} JDBC and OCI refuse ordinary profile', command[-1].name, flush=True)
 
-    if version in ('9', '10'):
+    if version != '8':
         exercise_writes(command, directory, jdbc, oci, version)
     else:
         exercise_ledger(command, directory, jdbc, oci)
@@ -142,13 +148,14 @@ def run():
     with tempfile.TemporaryDirectory(prefix='Altora ledger ') as tmp:
         work = Path(tmp)
         shutil.copyfile(OUT / 'altora_oci_probe.dll', work / 'altora_oci_probe.dll')
-        for name in ('sql-session', 'sql-v8', 'sql-v9', 'decimal-interop'):
+        for name in ('sql-session', 'sql-v8', 'sql-v9', 'decimal-interop', 'filter-interop'):
             subprocess.run([CC, *FLAGS, '-municode', SRC / (name + '.c'), '-o',
                             work / (name + '.exe')], check=True)
         subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '17', '-Xlint:all', '-Werror',
-                        '-cp', JAR, '-d', work, SRC / 'LedgerJdbc.java', SRC / 'TypedJdbc.java'], check=True)
+                        '-cp', JAR, '-d', work, SRC / 'LedgerJdbc.java', SRC / 'TypedJdbc.java',
+                        SRC / 'FilterJdbc.java'], check=True)
         for command, windows in (([LINUX], False), (['wine', OUT / 'altorad.exe'], True)):
-            for version in ('8', '9', '10'):
+            for version in ('8', '9', '10', '11'):
                 exercise(work, command, windows, version)
 
 
