@@ -50,6 +50,13 @@ check-sql: check-oci-exact
 	xvfb-run -a python3 -B tools/oci-diagnostics/test-break.py
 	xvfb-run -a python3 -B tools/oci-diagnostics/test-client.py
 
+.PHONY: check-oci-jdbc
+check-oci-jdbc:
+	cargo build --locked --release --manifest-path server/altorad/Cargo.toml
+	python3 -B tools/oci-diagnostics/build.py
+	$(MAKE) -C clients/jdbc all
+	xvfb-run -a python3 -B tools/oci-diagnostics/test-ledger.py
+
 .PHONY: check-alt6
 check-alt6:
 	@set -e; for dir in server/core server/altorad; do \

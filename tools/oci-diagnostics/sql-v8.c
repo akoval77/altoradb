@@ -1,4 +1,4 @@
-// ALT-129. Read the synthetic H8 LEDGER fixture through the exported x86 DLL.
+// ALT-129, ALT-130. Read the synthetic H8 LEDGER fixture through the exported x86 DLL.
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include "sql-test.h"
@@ -107,8 +107,9 @@ static int eof(Reader *r,U total) {
 }
 
 // Fixed OCI bytes, independent of the transport and conversion code.
-static void expected_row(Output *out,U row,U id,H type,H stride) {
+static void expected_row(Output *out,U row,U id,H type,H stride,int updated) {
     static const unsigned char amount[]={0x3e,0x59,0x46,0x66};
+    static const unsigned char changed[]={0xc1,0x08,0x1a}; // 7.25
     static const unsigned char date[]={0x78,0x7c,0x02,0x1d,0x18,0x3c,0x3c};
     out[ID].data[22*row]=0xc1;
     out[ID].data[22*row+1]=id+1;
@@ -122,9 +123,11 @@ static void expected_row(Output *out,U row,U id,H type,H stride) {
         return;
     }
     unsigned char *dest=out[AMOUNT].data+stride*row;
-    if (type==SQLT_VNU) *dest++=sizeof(amount);
-    memcpy(dest,amount,sizeof(amount));
-    out[AMOUNT].length[row]=sizeof(amount)+(type==SQLT_VNU);
+    int first=updated && id==1;
+    H len=first ? sizeof(changed) : sizeof(amount);
+    if (type==SQLT_VNU) *dest++=len;
+    memcpy(dest,first ? changed : amount,len);
+    out[AMOUNT].length[row]=len+(type==SQLT_VNU);
     memcpy(out[D].data+7*row,date,sizeof(date));
     out[D].length[row]=sizeof(date);
 }
@@ -135,19 +138,23 @@ static int columns(Reader *r,H type,H stride) {
     return define(r,D,SQLT_DAT,7,1);
 }
 
-static int read_all(Reader *r,H type,H stride,int use_fetch2) {
-    EXPECT(!execute(r));
+static int fetch_all(Reader *r,H type,H stride,int use_fetch2,int updated) {
     for (U total=0;total<10;total+=BATCH) {
         Output expected[COLS];
         memset(expected,0x55,sizeof(expected));
         memset(r->out,0x55,sizeof(r->out));
         U n=total==9 ? 1 : BATCH;
-        for (U i=0;i<n;i++) expected_row(expected,i,total+i+1,type,stride);
+        for (U i=0;i<n;i++) expected_row(expected,i,total+i+1,type,stride,updated);
         EXPECT(fetch(r,BATCH,use_fetch2)==(n==BATCH ? 0 : 100));
         EXPECT(!counts(r,n,total+n));
         EXPECT(!memcmp(r->out,expected,sizeof(expected)));
     }
     return eof(r,10);
+}
+
+static int read_all(Reader *r,H type,H stride,int use_fetch2,int updated) {
+    EXPECT(!execute(r));
+    return fetch_all(r,type,stride,use_fetch2,updated);
 }
 
 static int error_code(Reader *r,I expected) {
@@ -178,7 +185,10 @@ static int rejected_batch(Reader *r,U col) {
 }
 
 int wmain(int argc,wchar_t **argv) {
-    EXPECT(argc==2 || (argc==3 && !wcscmp(argv[2],L"snapshot")));
+    int snapshot=argc==3 && !wcscmp(argv[2],L"snapshot");
+    int joint=argc==3 && !wcscmp(argv[2],L"joint");
+    int reopened=argc==3 && !wcscmp(argv[2],L"reopened");
+    EXPECT(argc==2 || snapshot || joint || reopened);
     HMODULE dll=LoadLibraryExW(argv[1],NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
     EXPECT(dll && !bind_api(dll,&api) && !bind_session(dll,&s) && !bind_sql(dll,&q));
     P env=NULL,server=NULL,err=NULL;
@@ -195,21 +205,26 @@ int wmain(int argc,wchar_t **argv) {
     }
     Reader *r=&readers[0];
     EXPECT(!columns(r,SQLT_NUM,21));
-    if (argc==3) {
+    // JDBC has updated one row but has not yet committed. A second Execute
+    // pins the same original rows until the cursor is consumed after COMMIT.
+    if (joint) EXPECT(!read_all(r,SQLT_NUM,21,0,0));
+    if (snapshot || joint) {
         EXPECT(!execute(r));
         puts("SNAPSHOT");
         EXPECT(!fflush(stdout) && getchar()=='C');
-        EXPECT(!eof(r,0));
+        if (snapshot) EXPECT(!eof(r,0));
+        else EXPECT(!fetch_all(r,SQLT_NUM,21,1,0));
     }
-    EXPECT(!read_all(r,SQLT_NUM,21,0));
+    int updated=joint || reopened;
+    EXPECT(!read_all(r,SQLT_NUM,21,0,updated));
     EXPECT(!columns(&readers[1],SQLT_VNU,22));
-    EXPECT(!read_all(&readers[1],SQLT_VNU,22,1));
+    EXPECT(!read_all(&readers[1],SQLT_VNU,22,1,updated));
     EXPECT(!columns(r,SQLT_NUM,22));
-    EXPECT(!read_all(r,SQLT_NUM,22,1));
+    EXPECT(!read_all(r,SQLT_NUM,22,1,updated));
     for (U col=0;col<COLS;col++) {
         EXPECT(!rejected_batch(r,col));
         EXPECT(!columns(r,SQLT_NUM,22));
-        EXPECT(!read_all(r,SQLT_NUM,22,0));
+        EXPECT(!read_all(r,SQLT_NUM,22,0,updated));
     }
     for (U i=0;i<2;i++) {
         EXPECT(!api.drop(readers[i].stmt,4));
