@@ -56,7 +56,7 @@ final class JdbcConnection extends JdbcHandle<Connection> {
                 return statement.jdbc;
             }
             case "getMetaData": return new JdbcMetadata(this, url).jdbc;
-            // Сервер вызывает open_session() с начальной схемой ALTORA. В TCP v6 нет смены схемы.
+            // Сервер вызывает open_session() с начальной схемой ALTORA. В TCP v6/v7 нет смены схемы.
             case "getSchema": return "ALTORA";
             case "getAutoCommit": return autoCommit;
             case "setAutoCommit":

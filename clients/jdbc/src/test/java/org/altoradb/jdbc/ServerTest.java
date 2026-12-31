@@ -132,9 +132,11 @@ public final class ServerTest {
             new Thread(ready).start();
             String line = ready.get(10, TimeUnit.SECONDS);
             check(line != null && line.matches("READY [0-9]{1,5}"));
-            run(Integer.parseInt(line.substring(6)));
-            MetadataTest.run(Integer.parseInt(line.substring(6)));
-            JdbcTest.run(Integer.parseInt(line.substring(6)));
+            int port = Integer.parseInt(line.substring(6));
+            run(port);
+            MetadataTest.run(port);
+            JdbcTest.run(port);
+            V7ServerTest.run(port);
         } finally {
             server.destroyForcibly().waitFor();
         }

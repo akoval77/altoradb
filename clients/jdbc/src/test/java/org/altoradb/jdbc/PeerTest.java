@@ -3,10 +3,12 @@ package org.altoradb.jdbc;
 import java.io.DataInputStream;
 import java.math.BigInteger;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.ServerSocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.sql.DriverManager;
 import java.sql.SQLDataException;
@@ -22,22 +24,29 @@ public final class PeerTest {
     private static final int TIMEOUT = 5000;
 
     @FunctionalInterface
-    private interface Step<T> {
+    interface Step<T> {
         void run(T arg) throws Exception;
     }
 
     private static void check(boolean ok) {
-        if (!ok) throw new AssertionError("Нарушение контракта v6");
+        if (!ok) throw new AssertionError("Нарушение контракта протокола");
     }
 
     private static void test(Step<Socket> peer, Step<Integer> client) throws Exception {
-        try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+        test(6, peer, client);
+    }
+
+    static void test(int version, Step<Socket> peer, Step<Integer> client) throws Exception {
+        try (var channel = ServerSocketChannel.open()) {
+            var listener = channel.socket();
+            listener.bind(new InetSocketAddress("127.0.0.1", 0), 1);
             listener.setSoTimeout(TIMEOUT);
             FutureTask<Void> server = new FutureTask<>(() -> {
                 try (Socket socket = listener.accept()) {
                     socket.setSoTimeout(TIMEOUT);
+                    socket.setTcpNoDelay(true);
                     ByteBuffer data = read(socket, 'H', 0);
-                    check(data.get() == 6 && !data.hasRemaining());
+                    check(data.get() == version && !data.hasRemaining());
                     peer.run(socket);
                 }
                 return null;
@@ -45,10 +54,15 @@ public final class PeerTest {
             new Thread(server).start();
             client.run(listener.getLocalPort());
             server.get(TIMEOUT, TimeUnit.MILLISECONDS);
+            // Включая отказ H7, повторного соединения с другой версией не должно быть.
+            channel.configureBlocking(false);
+            try (var extra = channel.accept()) {
+                check(extra == null);
+            }
         }
     }
 
-    private static ByteBuffer buffer() {
+    static ByteBuffer buffer() {
         return ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN);
     }
 
@@ -57,11 +71,11 @@ public final class PeerTest {
                 .putShort((short) 65535).put(new byte[16]);
     }
 
-    private static ByteBuffer ok(long request) {
+    static ByteBuffer ok(long request) {
         return buffer().put((byte) 0).putLong(request);
     }
 
-    private static ByteBuffer read(Socket socket, char op, long request) throws Exception {
+    static ByteBuffer read(Socket socket, char op, long request) throws Exception {
         DataInputStream in = new DataInputStream(socket.getInputStream());
         int size = Integer.reverseBytes(in.readInt());
         check(size > 0 && size <= 1048576);
@@ -71,7 +85,7 @@ public final class PeerTest {
         return frame;
     }
 
-    private static void send(Socket socket, ByteBuffer body) throws Exception {
+    static void send(Socket socket, ByteBuffer body) throws Exception {
         var out = socket.getOutputStream();
         out.write(buffer().putInt(body.position()).array(), 0, 4);
         out.write(body.array(), 0, body.position());
@@ -452,5 +466,6 @@ public final class PeerTest {
         jdbcDdlFailure();
         dictionaryFailure();
         System.out.println("OK проверка кадров, обрывов и значений v6");
+        V7PeerTest.run();
     }
 }

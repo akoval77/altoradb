@@ -3,12 +3,16 @@ package org.altoradb.jdbc;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.net.ProtocolException;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.CharacterCodingException;
 import java.sql.SQLDataException;
+import java.time.DateTimeException;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -17,9 +21,9 @@ import java.util.regex.Pattern;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-/** Кадры v6. Все длины проверяются до выделения памяти и чтения данных. */
+/** Кадры v6 и v7. Все длины проверяются до выделения памяти и чтения данных. */
 final class Wire {
-    private static final int MAX_FRAME = 1 << 20;
+    static final int MAX_FRAME = 1 << 20;
     private static final int MAX_TEXT = 4000;
     private static final Pattern COLUMN_NAME = Pattern.compile("[A-Z][A-Z0-9_$]{0,29}");
     private static final Pattern BIND_NAME = Pattern.compile("[A-Z][A-Z0-9_]{0,29}");
@@ -32,7 +36,7 @@ final class Wire {
     }
 
     static void require(boolean valid) throws ProtocolException {
-        if (!valid) throw new ProtocolException("Неверный ответ протокола v6");
+        if (!valid) throw new ProtocolException("Неверный ответ протокола");
     }
 
     // Возвращаем буфер в режиме записи. Номер резервируется только после проверки данных.
@@ -136,28 +140,79 @@ final class Wire {
         return List.copyOf(names);
     }
 
-    static List<List<Object>> rows(ByteBuffer in, List<V6Session.Column> columns, int limit)
+    static V6Session.Descriptor descriptor(ByteBuffer in, String name, int version) throws ProtocolException {
+        if (version == 6) {
+            int width = in.getInt();
+            require(width >= 0 && width <= MAX_TEXT);
+            return width == 0 ? new V6Session.Descriptor(name, 1, 0, 19, 0, 8)
+                    : new V6Session.Descriptor(name, 2, 0, 0, 0, width);
+        }
+        int tag = Byte.toUnsignedInt(in.get());
+        int nullable = Byte.toUnsignedInt(in.get());
+        int precision = Byte.toUnsignedInt(in.get());
+        int scale = Byte.toUnsignedInt(in.get());
+        int width = in.getInt();
+        require(nullable <= 2);
+        require(switch (tag) {
+            case 1 -> precision == 19 && scale == 0 && width == 8;
+            case 2 -> precision == 0 && scale == 0 && width >= 1 && width <= MAX_TEXT;
+            case 3 -> precision >= 1 && precision <= 38 && scale <= precision && width == 16;
+            case 4 -> precision == 0 && scale == 0 && width == 7;
+            default -> false;
+        });
+        return new V6Session.Descriptor(name, tag, nullable, precision, scale, width);
+    }
+
+    static List<List<Object>> rows(ByteBuffer in, List<V6Session.Descriptor> columns, int limit)
             throws IOException {
         int count = in.getInt();
         require(count >= 0 && count <= limit);
         List<List<Object>> rows = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             List<Object> row = new ArrayList<>(columns.size());
-            for (var column : columns) row.add(cell(in, column.width()));
+            for (var column : columns) row.add(cell(in, column));
             // List.copyOf отвергает SQL NULL.
             rows.add(Collections.unmodifiableList(row));
         }
         return List.copyOf(rows);
     }
 
-    private static Object cell(ByteBuffer in, int width) throws IOException {
+    private static Object cell(ByteBuffer in, V6Session.Descriptor column) throws IOException {
         int tag = in.get();
-        if (tag == 0) return null;
-        if (tag == 1) {
-            require(width == 0);
-            return in.getLong();
+        if (tag == 0) {
+            require(column.nullable() != 1);
+            return null;
         }
-        require(tag == 2);
+        require(tag == column.tag());
+        return switch (tag) {
+            case 1 -> in.getLong();
+            case 2 -> text(in, column.width());
+            case 3 -> decimal(in, column);
+            case 4 -> date(in);
+            default -> throw new ProtocolException("Неизвестный тип ячейки");
+        };
+    }
+
+    private static BigDecimal decimal(ByteBuffer in, V6Session.Descriptor column) throws ProtocolException {
+        // Знаковый коэффициент i128 передаётся младшим байтом вперёд.
+        byte[] coefficient = new byte[16];
+        for (int i = coefficient.length - 1; i >= 0; i--) coefficient[i] = in.get();
+        BigDecimal value = new BigDecimal(new BigInteger(coefficient), column.scale());
+        require(value.precision() <= column.precision());
+        return value;
+    }
+
+    private static LocalDateTime date(ByteBuffer in) throws ProtocolException {
+        int year = Short.toUnsignedInt(in.getShort());
+        require(year >= 1 && year <= 9999);
+        try {
+            return LocalDateTime.of(year, in.get(), in.get(), in.get(), in.get(), in.get());
+        } catch (DateTimeException e) {
+            throw new ProtocolException("Некорректная дата в ответе");
+        }
+    }
+
+    private static String text(ByteBuffer in, int width) throws IOException {
         int size = in.getInt();
         require(size > 0 && size <= width && size <= in.remaining());
         String value = UTF_8.newDecoder().decode(in.slice(in.position(), size)).toString();
