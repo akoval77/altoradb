@@ -29,6 +29,7 @@ pub use cost::join::{JoinDecision, JoinMethod, JoinOptions, JoinReason, JoinSide
 pub use cost::{AccessDecision, AccessReason, TableStats};
 pub use date::Date;
 pub use dbms_output::DbmsOutput;
+pub use exact::DecimalType;
 pub use execution::{Checkpoint, Execution};
 pub use explain::{AccessPath, Counters, Operation, PlanNode};
 #[cfg(any(test, feature = "journal-test"))]
@@ -70,9 +71,16 @@ const TYPE_MISMATCH: Error = Error("TYPE_MISMATCH");
 pub enum ColumnType {
     Number,
     Varchar2(usize),
+    /// Только для определений колонок в Database::new_typed.
+    Decimal(DecimalType),
+    Date,
 }
 
 impl ColumnType {
+    pub(crate) fn is_exact(self) -> bool {
+        matches!(self, Self::Decimal(_) | Self::Date)
+    }
+
     fn merge(self, other: Self) -> Result<Self, Error> {
         match (self, other) {
             (Self::Number, Self::Number) => Ok(Self::Number),

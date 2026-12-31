@@ -211,7 +211,8 @@ impl<'a> Parser<'a> {
                         Value::Text(text)
                     })
                 }
-                (ColumnType::Number, Token::Text(_)) | (ColumnType::Varchar2(_), _) => {
+                (ColumnType::Number, Token::Text(_))
+                | (ColumnType::Varchar2(_) | ColumnType::Date | ColumnType::Decimal(_), _) => {
                     return Err(TYPE_MISMATCH)
                 }
                 (ColumnType::Number, _) => {

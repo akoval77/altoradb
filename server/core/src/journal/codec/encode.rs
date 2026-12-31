@@ -17,7 +17,7 @@ pub(crate) fn encode_create(
     schema: &str,
     table: &str,
     columns: &[TableColumn],
-) {
+) -> Result<(), Error> {
     buf.extend_from_slice(&object_id.to_le_bytes());
     name(buf, schema);
     name(buf, table);
@@ -25,6 +25,7 @@ pub(crate) fn encode_create(
     for c in columns {
         name(buf, &c.name);
         let (tag, width) = match c.column_type {
+            ColumnType::Decimal(_) | ColumnType::Date => return Err(INVALID),
             ColumnType::Number => (1, 0),
             ColumnType::Varchar2(n) => (2, n as u16),
         };
@@ -32,6 +33,7 @@ pub(crate) fn encode_create(
         buf.push(u8::from(c.nullable) | (u8::from(c.primary_key) << 1));
         buf.extend_from_slice(&width.to_le_bytes());
     }
+    Ok(())
 }
 
 pub(crate) fn encode_values(buf: &mut Vec<u8>, values: &[Value]) {
@@ -101,7 +103,7 @@ fn body(buf: &mut Vec<u8>, edit: &Change) -> Result<u8, Error> {
             table,
             columns,
         } => {
-            encode_create(buf, *object_id, schema, table, columns);
+            encode_create(buf, *object_id, schema, table, columns)?;
             CREATE
         }
         Change::Drop { object_id } => {

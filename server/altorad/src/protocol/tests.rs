@@ -581,6 +581,7 @@ fn check_description(stream: &mut TcpStream, request: u64, table: &altora_core::
         let width = match col.column_type {
             ColumnType::Number => 0,
             ColumnType::Varchar2(n) => n as u32,
+            ColumnType::Decimal(_) | ColumnType::Date => panic!("typed column in v4"),
         };
         expected.extend_from_slice(&width.to_le_bytes());
     }

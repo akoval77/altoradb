@@ -241,6 +241,7 @@ impl<'a> BlockParser<'a> {
             self.slots[index].ty = Some(match ty {
                 Number => Number,
                 ColumnType::Varchar2(_) => LINE,
+                ColumnType::Date | ColumnType::Decimal(_) => return Err(crate::TYPE_MISMATCH),
             });
         }
         Ok(())

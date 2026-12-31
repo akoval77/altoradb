@@ -414,6 +414,7 @@ impl<'a> Connection<'a> {
                 ColumnType::Number => 0,
                 ColumnType::Varchar2(_) if self.version == V1 => return Err("TYPE_MISMATCH"),
                 ColumnType::Varchar2(n) => *n as u32,
+                ColumnType::Decimal(_) | ColumnType::Date => return Err("TYPE_MISMATCH"),
             };
             if self.version >= V2 {
                 reply.extend_from_slice(&width.to_le_bytes());
@@ -421,7 +422,7 @@ impl<'a> Connection<'a> {
         }
         if self.version >= V6 {
             if let Some(params) = self.session.output_params(id).map_err(|e| e.code())? {
-                output::describe(reply, params);
+                output::describe(reply, params)?;
             }
         }
         Ok(())

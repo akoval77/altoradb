@@ -86,6 +86,17 @@ impl<'a> Parser<'a> {
         Ok(if negative { -n } else { n })
     }
 
+    // После NUMBER. Сначала проверяем синтаксис всей конструкции,
+    // включая внешнюю скобку CAST, затем границы p и s.
+    pub(super) fn dimensions(&mut self) -> Result<(i16, i16), Error> {
+        self.expect(Symbol(b'('))?;
+        let precision = self.dimension()?;
+        self.expect(Symbol(b','))?;
+        let scale = self.dimension()?;
+        self.expect(Symbol(b')'))?;
+        Ok((precision, scale))
+    }
+
     // После CAST(, включая закрывающую скобку.
     pub(super) fn decimal(&mut self) -> Result<crate::result::dual::Item, Error> {
         let literal = if self.consume(Word("NULL"))? {
@@ -95,11 +106,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(Word("AS"))?;
         self.expect(Word("NUMBER"))?;
-        self.expect(Symbol(b'('))?;
-        let p = self.dimension()?;
-        self.expect(Symbol(b','))?;
-        let s = self.dimension()?;
-        self.expect(Symbol(b')'))?;
+        let (p, s) = self.dimensions()?;
         self.expect(Symbol(b')'))?;
         let ty = DecimalType::new(p, s)?;
         let value = literal.map(|n| n.coefficient(ty)).transpose()?;

@@ -188,7 +188,9 @@ impl<'a> Reader<'a> {
             }
             2 => {
                 let width = match column.map(|c| c.column_type) {
-                    Some(ColumnType::Number) => return Err(INVALID),
+                    Some(ColumnType::Number | ColumnType::Date | ColumnType::Decimal(_)) => {
+                        return Err(INVALID)
+                    }
                     Some(ColumnType::Varchar2(width)) => width,
                     None => MAX_TEXT,
                 };
@@ -206,15 +208,18 @@ impl<'a> Reader<'a> {
     }
 
     fn values(&mut self, columns: Option<&[TableColumn]>) -> Result<Vec<Value>, Error> {
-        let bounds = |i: usize| match columns.map(|c| &c[i]) {
-            Some(c) => {
-                let (min, max) = match c.column_type {
-                    ColumnType::Number => (9, 9),
-                    ColumnType::Varchar2(width) => (6, 5 + width),
-                };
-                (if c.nullable { 1 } else { min }, max)
-            }
-            None => (1, 5 + MAX_TEXT),
+        let bounds = |i: usize| -> Result<_, Error> {
+            Ok(match columns.map(|c| &c[i]) {
+                Some(c) => {
+                    let (min, max) = match c.column_type {
+                        ColumnType::Decimal(_) | ColumnType::Date => return Err(INVALID),
+                        ColumnType::Number => (9, 9),
+                        ColumnType::Varchar2(width) => (6, 5 + width),
+                    };
+                    (if c.nullable { 1 } else { min }, max)
+                }
+                None => (1, 5 + MAX_TEXT),
+            })
         };
         if let Some(cols) = columns {
             if self
@@ -227,7 +232,7 @@ impl<'a> Reader<'a> {
             // Учитываем размер счётчика, даже если обрыв произошёл перед ним.
             let mut size = (1, 1);
             for i in 0..cols.len() {
-                let (min, max) = bounds(i);
+                let (min, max) = bounds(i)?;
                 size.0 += min;
                 size.1 += max;
             }
@@ -236,13 +241,13 @@ impl<'a> Reader<'a> {
         let count = self.count(1, 5 + MAX_TEXT)?;
         let mut after = (0, 0);
         for i in 0..count {
-            let (min, max) = bounds(i);
+            let (min, max) = bounds(i)?;
             after.0 += min;
             after.1 += max;
         }
         let mut values = Vec::with_capacity(count);
         for i in 0..count {
-            let (min, max) = bounds(i);
+            let (min, max) = bounds(i)?;
             after.0 -= min;
             after.1 -= max;
             let (prefix, left) = (self.data, self.left);
@@ -503,6 +508,7 @@ fn value_sizes(columns: &[TableColumn], base: usize) -> Vec<(usize, usize)> {
     let mut sizes = vec![(base, base)];
     for c in columns {
         let (min, max) = match c.column_type {
+            ColumnType::Decimal(_) | ColumnType::Date => return Vec::new(),
             ColumnType::Number => (9, 9),
             ColumnType::Varchar2(width) => (6, 5 + width),
         };

@@ -60,6 +60,7 @@ pub struct Database {
     probe: Option<crate::journal_test::JournalProbe>,
     storage: storage::Storage,
     tables: crate::table_catalog::TableCatalog,
+    typed: bool,
     #[cfg(test)]
     catalog: fixture::Catalog,
 }
@@ -68,6 +69,15 @@ impl Database {
     /// Создаёт изолированную временную базу в памяти.
     pub fn new() -> Result<Self, Error> {
         Ok(Self::from_storage(storage::Storage::temporary()?))
+    }
+
+    /// Отдельная база в памяти с определениями NUMBER(p,s) и DATE.
+    /// Для таблиц с такими колонками пока доступен только каталог.
+    pub fn new_typed() -> Result<Self, Error> {
+        Ok(Self {
+            typed: true,
+            ..Self::new()?
+        })
     }
 
     /// Создаёт новый каталог базы. Существующий путь не меняет.
@@ -120,6 +130,7 @@ impl Database {
             probe,
             tables,
             storage,
+            typed: false,
             #[cfg(test)]
             catalog: fixture::Catalog::default(),
         }
@@ -416,6 +427,10 @@ impl Session {
         let probe = self.instance.database.probe.as_ref()?;
         let (tx, seq) = (*self.published.lock().unwrap())?;
         Some(probe.attempt(tx, seq).for_request(self.request))
+    }
+
+    pub(super) fn typed_columns(&self) -> bool {
+        self.instance.database.typed
     }
 
     pub(super) fn tables(&self) -> &crate::table_catalog::TableCatalog {

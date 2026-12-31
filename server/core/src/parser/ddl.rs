@@ -54,7 +54,7 @@ pub(crate) enum Ddl {
     Drop(TableName),
 }
 
-pub(crate) fn parse(sql: &str) -> Result<Ddl, Error> {
+pub(crate) fn parse(sql: &str, typed: bool) -> Result<Ddl, Error> {
     let mut p = parser(sql)?;
     let create = p.consume(Word("CREATE"))?;
     if !create {
@@ -64,7 +64,7 @@ pub(crate) fn parse(sql: &str) -> Result<Ddl, Error> {
     let name = p.table_name()?;
     let ddl = if create {
         p.expect(Symbol(b'('))?;
-        let mut columns = vec![p.column_definition()?];
+        let mut columns = vec![p.column_definition(typed)?];
         let mut key = None;
         while p.consume(Symbol(b','))? {
             if p.consume(Word("PRIMARY"))? {
@@ -77,7 +77,7 @@ pub(crate) fn parse(sql: &str) -> Result<Ddl, Error> {
             if columns.len() == 32 {
                 return Err(Error("COLUMN_LIMIT"));
             }
-            columns.push(p.column_definition()?);
+            columns.push(p.column_definition(typed)?);
         }
         p.expect(Symbol(b')'))?;
         Ddl::Create(name, columns, key)
@@ -145,10 +145,17 @@ impl Parser<'_> {
         }
     }
 
-    fn column_definition(&mut self) -> Result<TableColumn, Error> {
+    fn column_definition(&mut self, typed: bool) -> Result<TableColumn, Error> {
         let name = self.ddl_name()?;
         let column_type = if self.consume(Word("NUMBER"))? {
-            ColumnType::Number
+            if typed && self.at(Symbol(b'(')) {
+                let (p, s) = self.dimensions()?;
+                ColumnType::Decimal(crate::DecimalType::new(p, s)?)
+            } else {
+                ColumnType::Number
+            }
+        } else if typed && self.consume(Word("DATE"))? {
+            ColumnType::Date
         } else {
             self.expect(Word("VARCHAR2"))?;
             self.expect(Symbol(b'('))?;
