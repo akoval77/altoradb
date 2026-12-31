@@ -1,7 +1,7 @@
 //! INSERT INTO [схема.]таблица VALUES (...) для одной полной строки.
 use super::{ddl::TableName, parser, Parser, Token, SYNTAX};
 use crate::{
-    exact::{ExactCell, ExactType},
+    exact::{ExactCell, ExactParam, ExactType},
     parameter::Binds,
     result::dual::Item,
     ColumnType, DecimalInput, Error, Table, Value, OVERFLOW, TYPE_MISMATCH,
@@ -74,7 +74,6 @@ impl Scalar {
         index: usize,
         binds: Binds<'_>,
     ) -> Result<Value, Error> {
-        // Только присваивание знает тип столбца. Для условий остаётся обычный bind.
         let target = table
             .columns
             .get(index)
@@ -126,15 +125,21 @@ impl Parser<'_> {
         self.scalar()
     }
 
-    pub(super) fn date_parameter(&mut self, target: ColumnType) -> Result<Option<usize>, Error> {
-        if self.date_predicates && target == ColumnType::Date {
-            if let Token::Bind(name) = self.current {
-                let index = self.typed_param(name, target)?;
-                self.advance()?;
-                return Ok(Some(index));
-            }
-        }
-        Ok(None)
+    pub(super) fn exact_parameter(
+        &mut self,
+        target: ColumnType,
+    ) -> Result<Option<ExactParam>, Error> {
+        let Token::Bind(name) = self.current else {
+            return Ok(None);
+        };
+        let ty = match target {
+            ColumnType::Date if self.predicates.date => ExactType::Date,
+            ColumnType::Decimal(d) if self.predicates.number => ExactType::Decimal(d),
+            _ => return Ok(None),
+        };
+        let slot = self.typed_param(name, target)?;
+        self.advance()?;
+        Ok(Some(ExactParam { slot, ty }))
     }
 
     pub(super) fn exact_bound(&mut self, target: ColumnType) -> Result<Value, Error> {

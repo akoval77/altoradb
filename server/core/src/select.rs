@@ -1,6 +1,6 @@
 //! Логический план табличного SELECT хранит описание и позиции столбцов, но не строки.
 //! EXECUTE закрепляет версии результата, FETCH копирует только запрошенную порцию.
-use crate::{builtin::Inputs, parameter::Binds, parser::select::Comparison};
+use crate::{builtin::Inputs, exact::ExactParam, parser::select::Comparison};
 use crate::{
     evaluate, execution::BATCH, rows::PinnedRow, table_catalog::ReadView, Checkpoint, Description,
     Error, Execution, Expression, Order, RowSnapshot, Statement, Table, Value,
@@ -22,12 +22,12 @@ pub(crate) enum Plan {
 }
 
 impl Plan {
-    pub(crate) fn date_parameter(&self) -> Option<usize> {
+    pub(crate) fn exact_parameter(&self) -> Option<usize> {
         let Self::Table(plan) = self else {
             return None;
         };
-        match plan.filter.as_ref()?.rhs {
-            Operand::DateParam(i) => Some(i),
+        match &plan.filter.as_ref()?.rhs {
+            Operand::ExactParam(param) => Some(param.slot),
             _ => None,
         }
     }
@@ -64,24 +64,43 @@ pub(crate) struct Filter {
 
 pub(crate) enum Operand {
     Literal(Value),
-    DateParam(usize),
+    ExactParam(ExactParam),
     Number(Expression),
 }
 
 impl Filter {
-    fn bind(&self, inputs: Inputs<'_>) -> Result<Value, Error> {
-        match &self.rhs {
-            Operand::Literal(value) => Ok(value.clone()),
-            Operand::DateParam(_) if inputs.typed.is_empty() => Err(crate::TYPE_MISMATCH),
-            Operand::DateParam(i) => Binds::Legacy(inputs.typed).date(*i),
+    fn bind(&self, inputs: Inputs<'_>) -> Result<Predicate, Error> {
+        let rhs = match &self.rhs {
+            Operand::Literal(value) => value.clone(),
+            Operand::ExactParam(_) if inputs.typed.len() == 0 => return Err(crate::TYPE_MISMATCH),
+            Operand::ExactParam(param) => return param.bind(inputs.typed, self.op),
             Operand::Number(expr) => {
-                evaluate(expr, inputs.numbers, &mut Vec::new()).map(Value::Number)
+                Value::Number(evaluate(expr, inputs.numbers, &mut Vec::new())?)
             }
-        }
+        };
+        Ok(Predicate::Compare(self.op, rhs))
     }
 
-    fn matches(&self, row: &[Value], rhs: &Value) -> bool {
-        self.op.matches(&row[self.column], rhs)
+    fn matches(&self, row: &[Value], predicate: &Predicate) -> bool {
+        predicate.matches(&row[self.column])
+    }
+}
+
+/// Условие после привязки. Для точных чисел оператор может отличаться
+/// от исходного, например после перехода к следующему целому ключу.
+pub(crate) enum Predicate {
+    Compare(Comparison, Value),
+    Empty,
+    NonNull,
+}
+
+impl Predicate {
+    pub(crate) fn matches(&self, lhs: &Value) -> bool {
+        match self {
+            Self::Compare(op, rhs) => op.matches(lhs, rhs),
+            Self::Empty => false,
+            Self::NonNull => lhs != &Value::Null,
+        }
     }
 }
 
@@ -156,7 +175,7 @@ impl<T> TablePlan<T> {
         Ok(desc)
     }
 
-    fn bind(&self, inputs: Inputs<'_>) -> Result<Option<Value>, Error> {
+    fn bind(&self, inputs: Inputs<'_>) -> Result<Option<Predicate>, Error> {
         if inputs.numbers.len() != self.params.len() {
             return Err(Error("BIND_COUNT"));
         }
@@ -175,14 +194,17 @@ impl TablePlan {
     ) -> Result<PhysicalTable<'_>, Error> {
         // Для EXPLAIN известны только сами литералы. Даже константные
         // арифметические выражения могут дать ошибку при выполнении.
-        let literal = match self.filter.as_ref().map(|filter| &filter.rhs) {
-            Some(Operand::Literal(value)) => Some(value.clone()),
-            Some(Operand::Number(expr)) => match expr.as_slice() {
-                [crate::Op::Literal(n)] => Some(Value::Number(*n)),
-                _ => None,
-            },
-            Some(Operand::DateParam(_)) | None => None,
-        };
+        let literal = self.filter.as_ref().and_then(|filter| {
+            let value = match &filter.rhs {
+                Operand::Literal(value) => value.clone(),
+                Operand::Number(expr) => match expr.as_slice() {
+                    [crate::Op::Literal(n)] => Value::Number(*n),
+                    _ => return None,
+                },
+                Operand::ExactParam(_) => return None,
+            };
+            Some(Predicate::Compare(filter.op, value))
+        });
         let eligible = self.eligible(rows, access)?;
         Ok(self.physical(rows, access, eligible, literal.as_ref()))
     }
@@ -203,7 +225,7 @@ impl TablePlan {
         rows: &Rows,
         access: AccessPath,
         eligible: Option<&'a Filter>,
-        rhs: Option<&Value>,
+        rhs: Option<&Predicate>,
     ) -> PhysicalTable<'a> {
         let count = rows.len();
         let (range, decision) = match eligible {
@@ -247,7 +269,7 @@ impl TablePlan {
         inputs: Inputs<'_>,
         access: AccessPath,
         execution: &Execution<'_>,
-    ) -> Result<(PhysicalTable<'_>, RowSnapshot, Option<Value>), Error> {
+    ) -> Result<(PhysicalTable<'_>, RowSnapshot, Option<Predicate>), Error> {
         session
             .tables()
             .read_rows(session, &self.table, |current, rows, view| {
@@ -255,10 +277,26 @@ impl TablePlan {
                 let rhs = self.bind(inputs)?;
                 let plan = self.physical(rows, access, eligible, rhs.as_ref());
                 let snapshot = match plan.range {
-                    Some(filter) => {
-                        let bounds = filter.op.bounds(rhs.as_ref().ok_or(Error("BIND_COUNT"))?)?;
-                        rows.pin_range(current, view, filter.column, bounds, execution)?
-                    }
+                    Some(filter) => match rhs.as_ref().ok_or(Error("BIND_COUNT"))? {
+                        Predicate::Empty => RowSnapshot {
+                            view,
+                            rows: Vec::new(),
+                        },
+                        Predicate::NonNull => rows.pin_range(
+                            current,
+                            view,
+                            filter.column,
+                            (Unbounded, Unbounded),
+                            execution,
+                        )?,
+                        Predicate::Compare(op, key) => rows.pin_range(
+                            current,
+                            view,
+                            filter.column,
+                            op.bounds(key)?,
+                            execution,
+                        )?,
+                    },
                     None => rows.pin_all(current.id, view, execution)?,
                 };
                 Ok((plan, snapshot, rhs))
@@ -293,7 +331,7 @@ impl PhysicalTable<'_> {
     pub(crate) fn execute(
         &mut self,
         mut snapshot: RowSnapshot,
-        rhs: Option<Value>,
+        rhs: Option<Predicate>,
         budget: usize,
         execution: &Execution<'_>,
     ) -> Result<(TableCursor, usize), Error> {

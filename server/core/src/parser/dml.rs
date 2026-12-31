@@ -1,8 +1,8 @@
 //! Один UPDATE или DELETE. Позиции параметров общие для SET и WHERE.
 use super::{insert::Scalar, parser, select::Comparison, Token, SYNTAX};
 use crate::{
-    evaluate, parameter::Binds, ColumnType, Error, Execution, Expression, Op, Privilege, Session,
-    Table, Value, TYPE_MISMATCH,
+    evaluate, exact::ExactParam, parameter::Binds, select::Predicate, ColumnType, Error, Execution,
+    Expression, Op, Privilege, Session, Table, Value, TYPE_MISMATCH,
 };
 use std::sync::Arc;
 use Token::{Symbol, Word};
@@ -59,15 +59,20 @@ fn privilege(update: bool) -> Privilege {
 enum Operand {
     Scalar(Scalar),
     Bound(Value),
-    DateParam(usize),
+    ExactParam(ExactParam),
     Number(Expression),
 }
 
 impl Operand {
-    fn bind(&self, values: Binds<'_>) -> Result<Value, Error> {
-        match self {
+    fn bind(
+        &self,
+        values: Binds<'_>,
+        op: Comparison,
+        target: ColumnType,
+    ) -> Result<Predicate, Error> {
+        let rhs = match self {
             Self::Bound(value) => Ok(value.clone()),
-            Self::DateParam(i) => values.date(*i),
+            Self::ExactParam(param) => return param.bind(values, op),
             Self::Scalar(value) => value.bind(values),
             Self::Number(expr) => {
                 // В SET может быть строковая привязка. Проверяем только параметры
@@ -85,10 +90,19 @@ impl Operand {
                     }
                 }
                 if null {
-                    return Ok(Value::Null);
+                    Ok(Value::Null)
+                } else {
+                    evaluate(expr, &numbers, &mut Vec::new()).map(Value::Number)
                 }
-                evaluate(expr, &numbers, &mut Vec::new()).map(Value::Number)
             }
+        }?;
+        match (target, &rhs) {
+            (_, Value::Null)
+            | (ColumnType::Decimal(_), Value::Decimal(_))
+            | (ColumnType::Date, Value::Date(_))
+            | (ColumnType::Number, Value::Number(_))
+            | (ColumnType::Varchar2(_), Value::Text(_)) => Ok(Predicate::Compare(op, rhs)),
+            _ => Err(TYPE_MISMATCH),
         }
     }
 }
@@ -119,8 +133,8 @@ impl Session {
         p.expect(Word("WHERE"))?;
         let (column, op) = p.comparison_target(&table.columns)?;
         let target = table.columns[column].column_type;
-        let rhs = if let Some(i) = p.date_parameter(target)? {
-            Operand::DateParam(i)
+        let rhs = if let Some(param) = p.exact_parameter(target)? {
+            Operand::ExactParam(param)
         } else if target.is_exact() {
             Operand::Bound(p.exact_bound(target)?)
         } else if target == ColumnType::Number
@@ -172,17 +186,11 @@ impl Session {
                         value.assign(table, *column, values).map(|v| (*column, v))
                     })
                     .transpose()?;
-                let rhs = plan.rhs.bind(values)?;
-                match (table.columns[plan.column].column_type, &rhs) {
-                    (_, Value::Null)
-                    | (ColumnType::Decimal(_), Value::Decimal(_))
-                    | (ColumnType::Date, Value::Date(_))
-                    | (ColumnType::Number, Value::Number(_))
-                    | (ColumnType::Varchar2(_), Value::Text(_)) => {}
-                    _ => return Err(TYPE_MISMATCH),
-                }
+                let predicate =
+                    plan.rhs
+                        .bind(values, plan.op, table.columns[plan.column].column_type)?;
                 rows.change(table, view, next, assignment.as_ref(), execution, |row| {
-                    plan.op.matches(&row[plan.column], &rhs)
+                    predicate.matches(&row[plan.column])
                 })
             },
         )

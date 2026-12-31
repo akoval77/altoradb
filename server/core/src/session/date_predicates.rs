@@ -63,7 +63,7 @@ fn analyze(
         index,
         Inputs {
             numbers: &[0],
-            typed: std::slice::from_ref(boundary),
+            typed: Binds::Legacy(std::slice::from_ref(boundary)),
         },
         SelectMode::Analyze(path, JoinOptions::default()),
         &Execution::default(),
