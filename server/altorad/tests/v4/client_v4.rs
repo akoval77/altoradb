@@ -5,6 +5,8 @@ use super::*;
 mod client_v5;
 #[path = "../v6/client_v6.rs"]
 mod client_v6;
+#[path = "../v7/client_v7.rs"]
+mod client_v7;
 
 include!("lifecycle.rs");
 

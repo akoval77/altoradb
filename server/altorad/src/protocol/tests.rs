@@ -353,7 +353,7 @@ fn cancel_only_the_active_scan_then_execute_and_fetch_again() {
             .unwrap();
     }
     let builtin = vec!["select 1 from dual"; 257].join(" union all ");
-    for version in [V3, V4, V5, V6] {
+    for version in [V3, V4, V5, V6, V7] {
         let mut a = Active::open(
             &instance,
             &control,
@@ -1026,7 +1026,41 @@ fn cancelled_table_execute_closes_only_its_previous_cursor() {
 }
 
 #[test]
+fn v7_cancel_at_publish_allows_retry_of_extended_select() {
+    let (instance, listener, control) = writers(0);
+    let mut a = Active::open(
+        &instance,
+        &control,
+        V7,
+        Progress::Check(Checkpoint::Publish),
+    );
+    let plan = a.plan(1, "select cast(-12.305 as number(5,2)) as d from dual");
+    a.start(2, &plan);
+    cancel(&listener, &control, a.session, a.secret, 2, true);
+    a.resume.send(()).unwrap();
+    assert_eq!(read(&mut a.client), frame(1, 2, b"CANCELLED"));
+    assert_eq!(control.active_count(), 0);
+    a.start(3, &plan);
+    a.resume.send(()).unwrap();
+    let reply = read(&mut a.client);
+    assert_eq!(&reply[..10], frame(0, 3, &[1]));
+    let mut args = reply[10..].to_vec();
+    args.extend_from_slice(&1u32.to_le_bytes());
+    send(&mut a.client, &frame(b'F', 4, &args)).unwrap();
+    let mut expected = frame(0, 4, &[1, 0, 0, 0, 3]);
+    expected.extend_from_slice(&(-1231i128).to_le_bytes());
+    assert_eq!(read(&mut a.client), expected);
+    a.close(5);
+}
+
+#[test]
 fn trusted_session_rechecks_prepare_and_execute_without_leaking_slots() {
+    for version in [V6, V7] {
+        recheck_privileges(version);
+    }
+}
+
+fn recheck_privileges(version: u8) {
     use altora_core::Privilege::Select;
     use std::cell::{Cell, RefCell};
 
@@ -1062,8 +1096,8 @@ fn trusted_session_rechecks_prepare_and_execute_without_leaking_slots() {
             },
         )
     });
-    send(&mut client, &[b'H', V6]).unwrap();
-    assert_eq!(&read(&mut client)[..2], &[0, V6]);
+    send(&mut client, &[b'H', version]).unwrap();
+    assert_eq!(&read(&mut client)[..2], &[0, version]);
     let mut request = |op, id, args: &[u8]| {
         send(&mut client, &frame(op, id, args)).unwrap();
         read(&mut client)
