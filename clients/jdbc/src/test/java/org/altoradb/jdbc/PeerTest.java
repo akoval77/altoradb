@@ -54,7 +54,7 @@ public final class PeerTest {
             new Thread(server).start();
             client.run(listener.getLocalPort());
             server.get(TIMEOUT, TimeUnit.MILLISECONDS);
-            // Включая отказ H7, повторного соединения с другой версией не должно быть.
+            // Включая отказ H, повторного соединения с другой версией не должно быть.
             channel.configureBlocking(false);
             try (var extra = channel.accept()) {
                 check(extra == null);
@@ -467,5 +467,6 @@ public final class PeerTest {
         dictionaryFailure();
         System.out.println("OK проверка кадров, обрывов и значений v6");
         V7PeerTest.run();
+        V8PeerTest.run();
     }
 }

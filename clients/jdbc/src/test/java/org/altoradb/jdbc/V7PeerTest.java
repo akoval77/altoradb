@@ -34,7 +34,7 @@ final class V7PeerTest {
         if (!condition) throw new AssertionError("Нарушение контракта JDBC v7");
     }
 
-    private static Connection connect(int port, int version) throws SQLException {
+    static Connection connect(int port, int version) throws SQLException {
         var options = new Properties();
         options.setProperty("protocolVersion", Integer.toString(version));
         return DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" + port, options);
@@ -53,13 +53,13 @@ final class V7PeerTest {
             var info = driver.getPropertyInfo(url, null);
             check(info.length == 1 && "protocolVersion".equals(info[0].name));
             check(!info[0].required && "6".equals(info[0].value));
-            check(Arrays.equals(info[0].choices, new String[]{"6", "7"}));
+            check(Arrays.equals(info[0].choices, new String[]{"6", "7", "8"}));
             var options = new Properties();
             options.setProperty("protocolVersion", "7");
             check("7".equals(driver.getPropertyInfo(url, options)[0].value));
             // Ограничиваем ожидание и при регрессии, когда драйвер всё же пытается читать H.
             var attempts = new FutureTask<Void>(() -> {
-                for (Object value : List.of("", "5", "8", "07", "7 ", 7, "7")) {
+                for (Object value : List.of("", "5", "9", "07", "7 ", 7, "08", "8 ", 8, "7")) {
                     options.put("protocolVersion", value);
                     if (value.equals("7")) options.setProperty("unknown", "x");
                     for (var invalid : List.of(options, new Properties(options))) {
@@ -93,27 +93,31 @@ final class V7PeerTest {
         for (var bad : List.of(hello().put(1, (byte) 6), hello().putInt(2, 31), hello().putInt(2, 127),
                 hello().putLong(6, 0), hello().putShort(14, (short) 0), hello().position(31),
                 hello().put((byte) 0), buffer().put((byte) 1).put("BAD_VERSION".getBytes(US_ASCII)))) {
-            test(7, socket -> {
-                send(socket, bad);
-                check(socket.getInputStream().read() == -1);
-            }, port -> {
-                try (var connection = connect(port, 7)) {
-                    throw new AssertionError("Принят неверный ответ H, closed=" + connection.isClosed());
-                } catch (SQLNonTransientConnectionException e) {
-                    check(bad.get(0) == 0 && "08001".equals(e.getSQLState()));
-                } catch (V6Session.ServerError e) {
-                    check(bad.get(0) == 1 && "BAD_VERSION".equals(e.code()));
-                }
-            });
+            reject(7, bad);
         }
     }
 
-    private static byte[] descriptor(int tag, int nulls, int p, int s, int size) {
+    static void reject(int version, ByteBuffer bad) throws Exception {
+        test(version, socket -> {
+            send(socket, bad);
+            check(socket.getInputStream().read() == -1);
+        }, port -> {
+            try (var connection = connect(port, version)) {
+                throw new AssertionError("Принят неверный ответ H, closed=" + connection.isClosed());
+            } catch (SQLNonTransientConnectionException e) {
+                check(bad.get(0) == 0 && "08001".equals(e.getSQLState()));
+            } catch (V6Session.ServerError e) {
+                check(bad.get(0) == 1 && "BAD_VERSION".equals(e.code()));
+            }
+        });
+    }
+
+    static byte[] descriptor(int tag, int nulls, int p, int s, int size) {
         return ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
                 .put((byte) tag).put((byte) nulls).put((byte) p).put((byte) s).putInt(size).array();
     }
 
-    private static ByteBuffer plan(String... names) {
+    static ByteBuffer plan(String... names) {
         var frame = ByteBuffer.allocate(2048).order(ByteOrder.LITTLE_ENDIAN);
         frame.put(ok(1).flip()).putLong(1).put((byte) 1).putInt(names.length);
         for (String name : names) frame.put((byte) name.length()).put(name.getBytes(US_ASCII));
@@ -169,7 +173,7 @@ final class V7PeerTest {
         send(socket, result);
     }
 
-    private static void close(Socket socket, long request) throws Exception {
+    static void close(Socket socket, long request) throws Exception {
         check(read(socket, 'X', request).getLong() == 7);
         send(socket, ok(request++));
         check(read(socket, 'R', request).getLong() == 1);

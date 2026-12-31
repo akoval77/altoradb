@@ -18,7 +18,7 @@ import java.util.List;
 
 import static org.altoradb.jdbc.Wire.require;
 
-/** Одна локальная сессия v6 или v7. Только cancel обходит очередь основного канала. */
+/** Одна локальная сессия v6–v8. Только cancel обходит очередь основного канала. */
 public final class V6Session implements AutoCloseable {
     public enum Kind { SELECT, INSERT, UPDATE, DELETE, OUTPUT }
     public record Column(String name, int width) {}
@@ -117,7 +117,12 @@ public final class V6Session implements AutoCloseable {
     }
 
     V6Session(int port, int timeoutMillis, int version) throws SQLException {
-        if (version != 6 && version != 7) throw new SQLDataException("Недопустимая версия протокола");
+        int mask = switch (version) {
+            case 6 -> 31;
+            case 7 -> 63;
+            case 8 -> 127;
+            default -> throw new SQLDataException("Недопустимая версия протокола");
+        };
         this.version = version;
         if (port < 1 || port > 65535 || timeoutMillis < 1) {
             throw new SQLDataException("Недопустимый порт или тайм-аут");
@@ -128,7 +133,6 @@ public final class V6Session implements AutoCloseable {
             Wire.send(socket, Wire.buffer(2).put((byte) 'H').put((byte) version));
             ByteBuffer hello = Wire.receive(socket, 0);
             try {
-                int mask = version == 7 ? 63 : 31;
                 require(hello.limit() == 32 && hello.get() == version && hello.getInt() == mask);
                 sessionId = Wire.id(hello);
                 controlPort = Short.toUnsignedInt(hello.getShort());
@@ -152,6 +156,7 @@ public final class V6Session implements AutoCloseable {
         channel.setTcpNoDelay(true);
     }
 
+    boolean typedTables() { return version == 8; }
     public long sessionId() { return sessionId; }
     public boolean isClosed() { return socket.isClosed(); }
 
