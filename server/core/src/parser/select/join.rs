@@ -19,9 +19,6 @@ impl Parser<'_> {
             session.lookup_table(left, Privilege::Select)?,
             session.lookup_table(right, Privilege::Select)?,
         ];
-        if tables.iter().any(|table| table.has_exact_columns()) {
-            return Err(Error("UNSUPPORTED_COLUMN_TYPE"));
-        }
         if tables[0].name == tables[1].name {
             return Err(SYNTAX);
         }
