@@ -2,12 +2,12 @@
 use super::sum::DecimalSum;
 use crate::{ColumnType, DecimalType, Error, Nullability, Value, OVERFLOW, TYPE_MISMATCH};
 
-pub(crate) enum Aggregate {
+pub(crate) enum Aggregate<C = usize> {
     CountStar,
-    Sum { column: usize, result: DecimalType },
+    Sum { column: C, result: DecimalType },
 }
 
-impl Aggregate {
+impl<C: Copy> Aggregate<C> {
     pub(crate) fn describe(&self) -> (ColumnType, Nullability) {
         match self {
             Self::CountStar => (ColumnType::Number, Nullability::NotNull),
@@ -15,7 +15,7 @@ impl Aggregate {
         }
     }
 
-    pub(super) fn start(&self) -> Accumulator {
+    pub(super) fn start(&self) -> Accumulator<C> {
         match *self {
             Self::CountStar => Accumulator::Count(0),
             Self::Sum { column, result } => Accumulator::Sum {
@@ -27,21 +27,21 @@ impl Aggregate {
     }
 }
 
-pub(super) enum Accumulator {
+pub(super) enum Accumulator<C> {
     Count(i64),
     Sum {
-        column: usize,
+        column: C,
         result: DecimalType,
         total: DecimalSum,
     },
 }
 
-impl Accumulator {
-    pub(super) fn push(&mut self, row: &[Value]) -> Result<(), Error> {
+impl<C: Copy> Accumulator<C> {
+    pub(super) fn push<'a>(&mut self, cell: impl FnOnce(C) -> &'a Value) -> Result<(), Error> {
         match self {
             Self::Count(count) => super::increment(count),
             Self::Sum { column, total, .. } => {
-                let coefficient = match &row[*column] {
+                let coefficient = match cell(*column) {
                     Value::Null => None,
                     Value::Decimal(n) => Some(n.into()),
                     _ => return Err(TYPE_MISMATCH),
@@ -60,4 +60,12 @@ impl Accumulator {
             },
         }
     }
+}
+
+#[test]
+fn count_overflow_is_checked_before_publishing() {
+    let mut count = Accumulator::<usize>::Count(i64::MAX - 1);
+    count.push(|_| unreachable!()).unwrap();
+    assert!(matches!(count.push(|_| unreachable!()), Err(OVERFLOW)));
+    assert!(matches!(count.finish(), Ok(Value::Number(i64::MAX))));
 }

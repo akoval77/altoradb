@@ -1,9 +1,11 @@
-//! Снимки закрепляются вместе. Все методы передают совпавшие версии общему курсору.
+//! Снимки закрепляются вместе. Методы соединения используют общий отбор и вывод пар.
 mod merge;
 mod order;
 #[cfg(test)]
 mod outer_tests;
-use super::{reserve_projection, BATCH};
+use super::{
+    aggregate::Accumulator, reserve_projection, Aggregate, ResultCursor, TypedCursor, BATCH,
+};
 use crate::{
     cost::join::MEMORY_LIMIT, rows::PinnedRow, table_catalog::ReadView, Checkpoint, Counters,
     Error, Execution, JoinDecision, JoinMethod, JoinOptions, JoinReason, JoinSide, Operation,
@@ -14,7 +16,7 @@ use std::{
     sync::Arc,
 };
 
-type Projection = (usize, usize);
+type CellPosition = (usize, usize);
 // Отсутствие правой версии отличается от совпадения со строкой,
 // содержащей NULL в одном или нескольких столбцах.
 struct Pair {
@@ -23,7 +25,7 @@ struct Pair {
 }
 
 impl Pair {
-    fn cell(&self, view: ReadView, (side, col): Projection) -> &Value {
+    fn cell(&self, view: ReadView, (side, col): CellPosition) -> &Value {
         if side == 0 {
             &self.left.values_at(view)[col]
         } else {
@@ -36,7 +38,7 @@ impl Pair {
 
 #[derive(Clone, Copy)]
 pub(crate) struct NullFilter {
-    pub column: Projection,
+    pub column: CellPosition,
     pub is_null: bool,
 }
 
@@ -46,7 +48,7 @@ pub(crate) struct JoinPlan {
     pub tables: [Arc<Table>; 2],
     pub keys: [usize; 2],
     pub result: crate::result::ResultColumns,
-    pub projection: Vec<Projection>,
+    pub projection: super::Projection<CellPosition>,
     // Сторона FROM и порядок по столбцу исходной таблицы.
     pub order: Vec<(usize, crate::Order)>,
 }
@@ -125,12 +127,12 @@ impl JoinPlan {
 pub(crate) struct JoinCursor {
     view: ReadView,
     pairs: Vec<Pair>,
-    projection: Box<[Projection]>,
+    projection: Box<[CellPosition]>,
     offset: usize,
 }
 
 impl JoinCursor {
-    fn new(view: ReadView, projection: &[Projection]) -> Self {
+    fn new(view: ReadView, projection: &[CellPosition]) -> Self {
         Self {
             view,
             projection: projection.into(),
@@ -174,7 +176,7 @@ pub(crate) struct PhysicalJoin<'a> {
     decision: JoinDecision,
     scans: [Counters; 2],
     joined: usize,
-    output: usize,
+    accepted: usize,
 }
 
 impl<'a> PhysicalJoin<'a> {
@@ -184,7 +186,7 @@ impl<'a> PhysicalJoin<'a> {
             decision,
             scans: Default::default(),
             joined: 0,
-            output: 0,
+            accepted: 0,
         }
     }
 
@@ -225,8 +227,8 @@ impl<'a> PhysicalJoin<'a> {
         let estimate = self.decision.estimated_rows;
         let project = Counters {
             starts: 1,
-            rows: self.output,
-            reads: self.output,
+            rows: self.accepted,
+            reads: self.accepted,
         };
         let join = Counters {
             rows: self.joined,
@@ -250,6 +252,14 @@ impl<'a> PhysicalJoin<'a> {
                 },
             ));
         }
+        if matches!(self.query.projection, super::Projection::Aggregates(_)) {
+            report.push(node(
+                Operation::Aggregate,
+                1,
+                Counters { rows: 1, ..project },
+            ));
+            return report;
+        }
         // Сортировка выдачи читает уже собранные пары. Не смешивать
         // её со входными сортировками соединения слиянием.
         if !self.query.order.is_empty() {
@@ -264,7 +274,7 @@ impl<'a> PhysicalJoin<'a> {
         snapshots: [RowSnapshot; 2],
         budget: usize,
         execution: &Execution<'_>,
-    ) -> Result<(JoinCursor, usize), Error> {
+    ) -> Result<(ResultCursor, usize), Error> {
         execution.check(Checkpoint::Scan)?;
         let (mut links, mut marks) = match workspace(
             self.decision.method,
@@ -293,7 +303,14 @@ impl<'a> PhysicalJoin<'a> {
             scans: &mut self.scans,
             comparisons: 0,
             remaining: budget,
-            cursor: JoinCursor::new(snapshots[0].view, &self.query.projection),
+            output: match &self.query.projection {
+                super::Projection::Columns(cols) => {
+                    Output::Rows(JoinCursor::new(snapshots[0].view, cols))
+                }
+                super::Projection::Aggregates(items) => {
+                    Output::Totals(items.iter().map(Aggregate::start).collect())
+                }
+            },
             execution,
             steps: 0,
         };
@@ -316,14 +333,28 @@ impl<'a> PhysicalJoin<'a> {
         if reverse {
             run.finish_left(&marks)?;
         }
-        // К этому моменту собраны и совпадения, и оставшиеся левые строки.
-        run.cursor.sort_pairs(&self.query.order, execution)?;
+        let cursor = match run.output {
+            Output::Rows(mut cursor) => {
+                cursor.sort_pairs(&self.query.order, execution)?;
+                ResultCursor::Join(cursor)
+            }
+            Output::Totals(states) => {
+                let row = states
+                    .into_iter()
+                    .map(Accumulator::finish)
+                    .collect::<Result<Vec<_>, _>>()?;
+                reserve_projection(&mut run.remaining, row.iter())?;
+                ResultCursor::Materialized(TypedCursor {
+                    rows: vec![row].into_iter(),
+                })
+            }
+        };
         let bytes = budget - run.remaining;
         self.joined = run.joined;
-        self.output = run.accepted;
+        self.accepted = run.accepted;
         self.decision.comparisons = Some(run.comparisons);
         self.decision.result_bytes = Some(bytes);
-        Ok((run.cursor, bytes))
+        Ok((cursor, bytes))
     }
 }
 
@@ -355,6 +386,12 @@ fn workspace(
     Ok((links, marks))
 }
 
+// Для сводки не создаём курсор пар даже на время вычисления.
+enum Output {
+    Rows(JoinCursor),
+    Totals(Vec<Accumulator<CellPosition>>),
+}
+
 struct Run<'a> {
     filter: Option<NullFilter>,
     joined: usize,
@@ -365,7 +402,7 @@ struct Run<'a> {
     scans: &'a mut [Counters; 2],
     comparisons: usize,
     remaining: usize,
-    cursor: JoinCursor,
+    output: Output,
     execution: &'a Execution<'a>,
     steps: usize,
 }
@@ -412,7 +449,12 @@ impl Run<'_> {
             }
         }
         self.accepted = self.accepted.saturating_add(1);
-        self.cursor.append(pair, &mut self.remaining)
+        match &mut self.output {
+            Output::Rows(cursor) => cursor.append(pair, &mut self.remaining),
+            Output::Totals(states) => states.iter_mut().try_for_each(|state| {
+                state.push(|column| pair.cell(self.snapshots[0].view, column))
+            }),
+        }
     }
 
     fn finish_left(&mut self, marks: &[u8]) -> Result<(), Error> {

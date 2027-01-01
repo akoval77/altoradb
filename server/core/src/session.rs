@@ -1026,7 +1026,7 @@ impl Session {
                 if analyze.is_some() {
                     report = plan.report();
                 }
-                (ResultCursor::Join(cursor), bytes)
+                (cursor, bytes)
             }
             Plan::Table(query) => {
                 let (mut plan, snapshot, rhs) = query.read(
