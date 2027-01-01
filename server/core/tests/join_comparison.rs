@@ -9,11 +9,12 @@ use altora_core::{
 };
 use std::time::Instant;
 
-const METHODS: [JoinMethod; 5] = [
+const METHODS: [JoinMethod; 6] = [
     NestedLoops(Left),
     NestedLoops(Right),
     Hash(Left),
     Hash(Right),
+    JoinMethod::Merge,
     Auto,
 ];
 
@@ -204,6 +205,7 @@ impl Case {
                         assert!(d.result_bytes.is_some());
                         let mut planned = d.clone();
                         planned.comparisons = None;
+                        planned.sort_comparisons = None;
                         planned.result_bytes = None;
                         assert_eq!(join(&explain).1, &planned);
                         assert_eq!(d.input_rows, sizes);

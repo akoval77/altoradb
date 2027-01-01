@@ -21,12 +21,14 @@ pub enum JoinMethod {
     Auto,
     NestedLoops(JoinSide),
     Hash(JoinSide),
+    /// Слияние двух упорядоченных входов.
+    Merge,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JoinOptions {
     pub method: JoinMethod,
-    /// Только массивы голов и следующих позиций в байтах.
+    /// Лимит массивов хеша или позиций сортировки в байтах, отдельно от снимков и выдачи.
     pub memory_limit: usize,
 }
 
@@ -60,8 +62,12 @@ pub struct JoinDecision {
     pub hash_cost: [usize; 2],
     /// None при переполнении размера.
     pub hash_bytes: [Option<usize>; 2],
+    /// Рабочая память слияния, None при переполнении размера.
+    pub merge_bytes: Option<usize>,
+    /// Сравнения при сортировке каждой стороны только после исполнения слияния.
+    pub sort_comparisons: Option<[usize; 2]>,
     pub memory_limit: usize,
-    /// Проверки равенства ключей и логический резерв результата только после исполнения.
+    /// Сравнения ключей при соединении без сортировки и логический резерв результата после исполнения.
     pub comparisons: Option<usize>,
     pub result_bytes: Option<usize>,
 }
@@ -99,6 +105,12 @@ impl Distribution {
         }
         Ok(total)
     }
+}
+
+fn merge_bytes(rows: [usize; 2]) -> Option<usize> {
+    rows[0]
+        .checked_add(rows[1])?
+        .checked_mul(size_of::<usize>())
 }
 
 fn hash_bytes(rows: usize) -> Option<usize> {
@@ -139,6 +151,8 @@ impl JoinDecision {
                     .saturating_add(counts[1 - i].saturating_mul(2))
             }),
             hash_bytes: counts.map(hash_bytes),
+            merge_bytes: merge_bytes(counts),
+            sort_comparisons: None,
             memory_limit: options.memory_limit,
             comparisons: None,
             result_bytes: None,
@@ -158,6 +172,9 @@ impl JoinDecision {
                 if plan.hash_cost.iter().any(|&c| c < cost) {
                     plan.reason = JoinReason::MemoryLimit;
                 }
+            }
+            JoinMethod::Merge if plan.merge_bytes.is_none_or(|n| n > plan.memory_limit) => {
+                return Err(MEMORY_LIMIT)
             }
             JoinMethod::Hash(side) if !plan.fits(side) => return Err(MEMORY_LIMIT),
             _ => {}
@@ -189,5 +206,7 @@ mod tests {
         assert!(hash_bytes(max_rows).is_some());
         assert_eq!(hash_bytes(max_rows + 1), None);
         assert_eq!(hash_bytes(usize::MAX), None);
+        assert_eq!(super::merge_bytes([usize::MAX, 1]), None);
+        assert_eq!(super::merge_bytes([usize::MAX, 0]), None);
     }
 }

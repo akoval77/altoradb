@@ -1,4 +1,5 @@
-//! Снимки закрепляются вместе. Оба метода передают совпавшие версии общему курсору.
+//! Снимки закрепляются вместе. Все методы передают совпавшие версии общему курсору.
+mod merge;
 use super::{reserve_projection, BATCH};
 use crate::{
     cost::join::MEMORY_LIMIT, rows::PinnedRow, table_catalog::ReadView, Checkpoint, Counters,
@@ -119,7 +120,17 @@ impl<'a> PhysicalJoin<'a> {
                 self.scans[i],
             )
         });
-        let [a, b] = scans;
+        let mut report = Vec::new();
+        for (i, scan) in scans.into_iter().enumerate() {
+            report.push(scan);
+            if self.decision.method == JoinMethod::Merge {
+                report.push(node(
+                    Operation::Sort,
+                    self.decision.input_rows[i],
+                    self.scans[i],
+                ));
+            }
+        }
         let estimate = self.decision.estimated_rows;
         let project = Counters {
             starts: 1,
@@ -130,12 +141,13 @@ impl<'a> PhysicalJoin<'a> {
             reads: self.scans[0].reads.saturating_add(self.scans[1].reads),
             ..project
         };
-        vec![
-            a,
-            b,
-            node(Operation::Join(Box::new(self.decision)), estimate, join),
-            node(Operation::Project, estimate, project),
-        ]
+        report.push(node(
+            Operation::Join(Box::new(self.decision)),
+            estimate,
+            join,
+        ));
+        report.push(node(Operation::Project, estimate, project));
+        report
     }
 
     pub(crate) fn execute(
@@ -160,6 +172,9 @@ impl<'a> PhysicalJoin<'a> {
             execution,
             steps: 0,
         };
+        if self.decision.method == JoinMethod::Merge {
+            self.decision.sort_comparisons = Some(run.merge()?);
+        }
         if let JoinMethod::Hash(side) = self.decision.method {
             let count = snapshots[side.index()].rows.len();
             // Оба массива в одном блоке. Размер уже проверен в choose.
