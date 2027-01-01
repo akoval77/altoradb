@@ -1086,3 +1086,74 @@ fn torn_package_rejects_reserved_names_before_source() {
         dir.reject(WAL, &bad, "INVALID_JOURNAL", Some(start));
     }
 }
+
+#[test]
+fn elsif_diagnostics_dependencies_and_identifiers_survive_wal_and_checkpoint_recovery() {
+    recovery_cases(|typed, snapshot| {
+        let (mut db, reopen) = recovery_database(typed, snapshot);
+        let mut s = db.open_session().unwrap();
+        s.execute_ddl(TABLE).unwrap();
+        let version = s.table("app.t").unwrap().version;
+        s.execute_package_ddl(SPEC).unwrap();
+        let source = concat!(
+            "create or replace package body p as\r\n",
+            "procedure q(v out number) as is number; elsif number; msg varchar2(16); begin\r\n",
+            "  is := 6;\r\n",
+            "  if is is not null then\r\n",
+            "    is := is + 1; elsif /*ёж*/ := is + 2;\r\n",
+            "    /*ёж*/ elsif msg is null then select n into v from app.t;\r\n",
+            "  end if;\r\n",
+            "  if v is not null then v := 0; elsif elsif is not null then v := elsif + is; end if;\r\n",
+            "end; end;"
+        );
+        let call = "begin p.q(:v); end;";
+        for (expr, code, groups) in [
+            ("absent", "UNKNOWN_NAME", 3),
+            ("msg + 1", "TYPE_MISMATCH", 4),
+        ] {
+            let broken = source.replace("elsif msg is null", &format!("elsif {expr} is null"));
+            let bad = s.execute_package_ddl(&broken).unwrap();
+            let body = bad.body.as_ref().unwrap();
+            assert_eq!(body.status, Invalid);
+            assert_eq!(body.source.as_ref(), broken);
+            assert!(body.dependencies.is_empty());
+            let d = body.diagnostic.unwrap();
+            assert_eq!(
+                (d.part, d.error.code(), d.line, d.column),
+                (PackagePart::Body, code, 6, 18)
+            );
+            drop(s);
+
+            db = reopen(db, groups);
+            s = db.open_session().unwrap();
+            assert_eq!(s.package_info("p").unwrap(), bad);
+            assert_eq!(
+                s.prepare_output(call).unwrap_err().code(),
+                "INVALID_PACKAGE"
+            );
+        }
+        let fixed = s.execute_package_ddl(source).unwrap();
+        let body = fixed.body.as_ref().unwrap();
+        assert_eq!(body.status, Valid);
+        assert_eq!(body.source.as_ref(), source);
+        assert_eq!(body.diagnostic, None);
+        assert_eq!(
+            body.dependencies.as_ref(),
+            [PackageDependency {
+                schema: "APP".into(),
+                name: "T".into(),
+                version,
+            }]
+        );
+        drop(s);
+
+        let db = reopen(db, 5);
+        let mut s = db.open_session().unwrap();
+        assert_eq!(s.package_info("p").unwrap(), fixed);
+        let plan = s.prepare_output(call).unwrap();
+        assert_eq!(
+            s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+            [Number(16)]
+        );
+    });
+}
