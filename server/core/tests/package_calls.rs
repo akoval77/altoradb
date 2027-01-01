@@ -669,3 +669,128 @@ fn explicit_schemas_do_not_hide_packages_or_builtin_calls() {
     s.execute_output(&builtins, &[]).unwrap();
     lines(&mut s, &["ok"]);
 }
+
+mod inventory {
+    use super::*;
+
+    const SPEC: &str = "create package inventory as
+        procedure lookup(p_id in number, p_qty out number, p_empty in varchar2(16), p_text out varchar2(16));
+        end;";
+    const BODY: &str = "create package body inventory as
+        procedure lookup(p_id in number, p_qty out number, p_empty in varchar2(16), p_text out varchar2(16)) as
+        v_qty number;
+        v_label varchar2(16);
+        begin
+            select qty, label into v_qty, v_label from altora.stock where id = p_id;
+            p_qty := v_qty;
+            if v_qty = 0 then p_text := p_empty; else p_text := v_label; end if;
+        end;
+        end;";
+    const CALL: &str = "begin inventory.lookup(:p1,:p2,:p3,:p4); end;";
+    const COMPILE: &str = "alter package inventory compile body";
+
+    fn stock() -> (Arc<Instance>, Session) {
+        let db = Instance::new(Database::new_typed().unwrap()).unwrap();
+        let mut s = db.open_session().unwrap();
+        s.execute_ddl("create table altora.stock(id number,qty number,label varchar2(16))")
+            .unwrap();
+        for (id, qty, label) in [
+            (1, Number(7), "чай"),
+            (2, Number(0), "кофе"),
+            (3, Null, "сок"),
+            (4, Number(1), "вода"),
+            (4, Number(2), "вода"),
+        ] {
+            s.execute_insert(
+                "insert into altora.stock values(:id,:qty,:label)",
+                &[Number(id), qty, Text(label.into())],
+            )
+            .unwrap();
+        }
+        (db, s)
+    }
+
+    fn inputs(id: Value, empty: &str) -> [OutputBind; 4] {
+        [In(id), Out(8), In(Text(empty.into())), Out(16)]
+    }
+
+    #[test]
+    fn lookup_reuses_mixed_slots_after_empty_ambiguous_and_invalid_keys() {
+        let (_, mut s) = stock();
+        s.execute_package_ddl(SPEC).unwrap();
+        assert_eq!(s.execute_package_ddl_status(BODY).unwrap().status, Valid);
+        let (plan, kind) = s.prepare_with_output(CALL).unwrap();
+        assert_eq!(kind, StatementKind::Output);
+        for (id, empty, expected) in [
+            (1, "нет", result(7, "чай")),
+            (2, "нет", result(0, "нет")),
+            (3, "нет", [Null, Text("сок".into())]),
+            (2, "", [Number(0), Null]),
+        ] {
+            assert_eq!(
+                s.execute_output_prepared(plan, &inputs(Number(id), empty))
+                    .unwrap(),
+                expected
+            );
+        }
+        for (key, code) in [
+            (Number(5), "NO_DATA_FOUND"),
+            (Number(4), "TOO_MANY_ROWS"),
+            (Null, "TYPE_MISMATCH"),
+        ] {
+            rejected(s.execute_output_prepared(plan, &inputs(key, "нет")), code);
+            assert_eq!(
+                s.execute_output_prepared(plan, &inputs(Number(1), "нет"))
+                    .unwrap(),
+                result(7, "чай")
+            );
+        }
+        assert!(s.release_stmt(plan));
+    }
+
+    #[test]
+    fn inventory_lookup_requires_select_and_new_plan_after_grant() {
+        let (db, mut admin) = stock();
+        db.create_principal("ada").unwrap();
+        let mut owner = db.open_session_as("ada").unwrap();
+        let table = admin.table("altora.stock").unwrap();
+        admin.grant(&table, "ada", &[Metadata]).unwrap();
+        owner.execute_package_ddl(SPEC).unwrap();
+        assert_eq!(
+            owner.execute_package_ddl_status(BODY).unwrap().status,
+            Invalid
+        );
+        rejected(owner.prepare_with_output(CALL), "INVALID_PACKAGE");
+        admin.grant(&table, "ada", &[Select]).unwrap();
+        assert_eq!(
+            owner.execute_package_ddl_status(COMPILE).unwrap().status,
+            Valid
+        );
+        rejected(
+            admin.prepare_with_output(&CALL.replace("inventory.", "ada.inventory.")),
+            "NO_PACKAGE",
+        );
+        let args = inputs(Number(2), "нет");
+        let (old, _) = owner.prepare_with_output(CALL).unwrap();
+        assert_eq!(
+            owner.execute_output_prepared(old, &args).unwrap(),
+            result(0, "нет")
+        );
+        admin.revoke(&table, "ada", &[Select]).unwrap();
+        rejected(owner.execute_output_prepared(old, &args), "STALE_PACKAGE");
+        admin.grant(&table, "ada", &[Select]).unwrap();
+        rejected(owner.prepare_with_output(CALL), "INVALID_PACKAGE");
+        assert_eq!(
+            owner.execute_package_ddl_status(COMPILE).unwrap().status,
+            Valid
+        );
+        rejected(owner.execute_output_prepared(old, &args), "STALE_PACKAGE");
+        let (new, _) = owner.prepare_with_output(CALL).unwrap();
+        assert_eq!(
+            owner.execute_output_prepared(new, &args).unwrap(),
+            result(0, "нет")
+        );
+        assert!(owner.release_stmt(old));
+        assert!(owner.release_stmt(new));
+    }
+}

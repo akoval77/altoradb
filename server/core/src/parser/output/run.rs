@@ -255,7 +255,12 @@ impl call::Call {
         frame.values[PARAM_LIMIT..first].swap_with_slice(&mut private);
         for (i, (offset, arg)) in self.args.iter().enumerate() {
             if let Argument::In(expr) = arg {
-                let value = expr.eval(&frame.values).map_err(|e| at(*offset, e))?;
+                // Пустой VARCHAR2 на входе процедуры имеет значение NULL.
+                // Пустые строки самой очереди DBMS_OUTPUT сохраняют свой статус.
+                let value = match expr.eval(&frame.values).map_err(|e| at(*offset, e))? {
+                    Value::Text(text) if text.is_empty() => Value::Null,
+                    value => value,
+                };
                 frame.check(first + i, &value).map_err(|e| at(*offset, e))?;
                 frame.values[first + i] = value;
             }
