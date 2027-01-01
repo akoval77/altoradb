@@ -25,6 +25,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 /** Кадры v6–v12. Все длины проверяются до выделения памяти и чтения данных. */
 final class Wire {
     static final int MAX_FRAME = 1 << 20;
+    static final int MAX_CALL_TEXT = 32767;
     private static final int MAX_TEXT = 4000;
     private static final BigInteger DECIMAL_LIMIT = BigInteger.TEN.pow(38);
     private static final Pattern COLUMN_NAME = Pattern.compile("[A-Z][A-Z0-9_$]{0,29}");
@@ -110,21 +111,56 @@ final class Wire {
         return body;
     }
 
-    static ByteBuffer call(long plan, Long input) {
-        // План, два слота, направление IN и его ячейка, направление OUT и ёмкость.
-        var body = request('E', 8 + 4 + 1 + 9 + 1 + 4);
-        body.putLong(plan).putInt(2).put((byte) 1);
-        if (input == null) body.put((byte) 0);
-        else body.put((byte) 1).putLong(input);
-        return body.put((byte) 2).putInt(8);
+    static ByteBuffer call(long plan, List<V6Session.Slot> slots, List<?> inputs) throws SQLDataException {
+        int size = 12; // Номер плана и количество позиций.
+        int expected = 0;
+        for (var slot : slots) {
+            size++; // Направление.
+            if (slot.isOut()) {
+                size += Integer.BYTES;
+            } else {
+                expected++;
+                size += 1 + slot.capacity() + (slot.isText() ? Integer.BYTES : 0);
+            }
+        }
+        if (inputs.size() != expected) throw new SQLDataException("Неверное число IN");
+        var body = request('E', size).putLong(plan).putInt(slots.size());
+        int index = 0;
+        for (var slot : slots) {
+            body.put((byte) slot.direction());
+            if (slot.isOut()) {
+                body.putInt(slot.capacity());
+                continue;
+            }
+            Object value = inputs.get(index++);
+            if (value == null || (slot.isText() && "".equals(value))) {
+                body.put((byte) 0);
+            } else if (!slot.isText() && value instanceof Long n) {
+                body.put((byte) 1).putLong(n);
+            } else if (slot.isText() && value instanceof String text) {
+                var bytes = encode(text, slot.width());
+                body.put((byte) 2).putInt(bytes.remaining()).put(bytes);
+            } else {
+                throw new SQLDataException("Неверный тип IN");
+            }
+        }
+        return body;
     }
 
-    static Long numberOut(ByteBuffer in) throws ProtocolException {
-        require(in.get() == 3 && in.getInt() == 1);
-        int tag = in.get();
-        if (tag == 0) return null;
-        require(tag == 1);
-        return in.getLong();
+    static List<Object> outputs(ByteBuffer in, List<V6Session.Slot> slots) throws IOException {
+        require(in.get() == 3 && in.getInt() == slots.stream().filter(V6Session.Slot::isOut).count());
+        List<Object> values = new ArrayList<>();
+        for (var slot : slots) {
+            if (!slot.isOut()) continue;
+            int tag = in.get();
+            if (tag == 0) {
+                values.add(null);
+            } else {
+                require(tag == (slot.isText() ? 2 : 1));
+                values.add(slot.isText() ? text(in, slot.width()) : in.getLong());
+            }
+        }
+        return Collections.unmodifiableList(values);
     }
 
     static void send(Socket socket, ByteBuffer body) throws IOException {
