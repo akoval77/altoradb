@@ -193,6 +193,55 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 проверяет, что оба OUT после такой ошибки недоступны, и повторяет поиск
 после открытия сохранённой базы. Подробнее об [исполнении обработчиков](../../server/core/packages.md#обработчики-исключений).
 
+### Поиск в цикле WHILE
+
+Продолжим на той же таблице. Временно обнулим первый остаток и добавим
+дубликат четвёртого ключа. Поиск до третьего ключа пропустит нулевые
+остатки и NULL. При границе 4 сработает обработчик дубликата. После
+отката изменений первый же товар окажется в наличии.
+
+```java
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    String signature = "procedure first_available(u in number, k out number, status out varchar2(16))";
+    s.execute("create package altora.stock_search as " + signature + "; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("create package body altora.stock_search as " + signature + " as "
+            + "i number := 1; amount number; begin k := null; status := 'нет'; "
+            + "while i <= u loop select qty into amount from altora.stock where id = i; "
+            + "if amount > 0 then k := i; status := 'найден'; end if; "
+            + "exit when amount > 0; i := i+1; end loop; "
+            + "exception when no_data_found then k := null; status := 'пропуск'; "
+            + "when too_many_rows then k := null; status := 'дубль'; end; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    try (var p = c.prepareCall("begin altora.stock_search.first_available(?, ?, ?); end;")) {
+        p.registerOutParameter(2, java.sql.Types.NUMERIC);
+        p.registerOutParameter(3, java.sql.Types.VARCHAR);
+        var point = c.setSavepoint("S");
+        s.executeUpdate("update altora.stock set qty = 0 where id = 1");
+        s.executeUpdate("insert into altora.stock values (4,1,'сахар')");
+        for (long limit : new long[]{3, 4}) {
+            p.setLong(1, limit);
+            p.execute();
+            p.getLong(2);
+            if (!p.wasNull()) throw new AssertionError();
+            String expected = limit == 3 ? "нет" : "дубль";
+            if (!expected.equals(p.getString(3))) throw new AssertionError();
+        }
+        c.rollback(point);
+        p.execute();
+        long key = p.getLong(2);
+        if (p.wasNull() || key != 1 || !"найден".equals(p.getString(3))) throw new AssertionError();
+    }
+}
+```
+
+[Интеграционный тест](src/test/java/org/altoradb/jdbc/StockSearchServerTest.java)
+проверяет также пропущенный ключ и повторный вызов после открытия базы.
+[Правила WHILE и EXIT WHEN](../../server/core/packages.md#цикл-while-и-выход-по-условию)
+объясняют расход шагов при выходе из вложенного цикла.
+
 ### Выбор версии для одного подключения
 
 По умолчанию или со свойством `protocolVersion=6` драйвер запрашивает v6. Для точных чисел и дат в SELECT из DUAL передайте строку `"7"` через Properties. URL остаётся прежним. Версию нельзя изменить в открытом соединении. Если сервер отказал, драйвер передаёт ошибку приложению без повторного подключения. На обычном сервере клиенты v6 и v7 могут работать одновременно.
