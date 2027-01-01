@@ -51,7 +51,7 @@ impl Condition {
 
 impl BlockParser<'_> {
     pub(super) fn condition(&mut self) -> Result<Condition, Error> {
-        if self.procedure.is_none() {
+        if !self.supports_blocks() {
             let lhs = self.condition_operand()?;
             let op = self.comparison_op()?;
             let rhs = self.input(Number)?;

@@ -377,8 +377,8 @@ impl<'a> BlockParser<'a> {
     pub(super) fn condition_operand(&mut self) -> Result<Expr, Error> {
         let offset = self.offset();
         let (expr, actual) = self.expr()?;
-        // Тип одиночной строки сохраняется только перед IS в процедуре.
-        let ty = if self.procedure.is_some() && self.p.at(Word("IS")) {
+        // IS [NOT] NULL допускает строковые операнды.
+        let ty = if self.supports_blocks() && self.p.at(Word("IS")) {
             actual.unwrap_or(Number)
         } else {
             Number

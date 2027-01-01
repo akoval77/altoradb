@@ -161,6 +161,7 @@ enum Action {
         reverse: bool,
         body: Vec<Step>,
     },
+    Continue,
     ExitWhen(Condition),
     While {
         condition: Condition,
@@ -206,6 +207,7 @@ struct BlockParser<'a> {
     extended: bool,
     array: Option<&'a str>,
     assigned: Path,
+    on_continue: Path,
     on_error: [Path; SELECT_ERRORS.len()],
     error_offset: Option<usize>,
 }
@@ -259,6 +261,7 @@ impl<'a> BlockParser<'a> {
             extended: false,
             array: None,
             assigned: Some([false; PARAM_LIMIT]),
+            on_continue: None,
             on_error: [None; SELECT_ERRORS.len()],
             error_offset: None,
         })
@@ -547,6 +550,32 @@ impl BlockParser<'_> {
         Ok(self.p.at(Word(keyword)) && super::scan(&mut tail, true)?.0 != Token::Assign)
     }
 
+    fn continue_statement(&mut self, in_loop: bool) -> Result<(), Error> {
+        if !in_loop {
+            return Err(SYNTAX);
+        }
+        self.p.advance()
+    }
+
+    // У FOR с двумя числовыми литералами известен факт входа в цикл.
+    // Для остальных границ и WHILE учитываем оба пути.
+    fn loop_body(&mut self, depth: usize, enters: Option<bool>) -> Result<Vec<Step>, Error> {
+        let before = self.assigned;
+        if enters == Some(false) {
+            self.assigned = None;
+        }
+        let outer = self.on_continue.take();
+        let body = self.actions(depth + 1, true)?;
+        // До следующей итерации или конца цикла доходим через конец тела
+        // и через любой CONTINUE, принадлежащий именно этому циклу.
+        merge_paths(&mut self.assigned, self.on_continue);
+        self.on_continue = outer;
+        if enters != Some(true) {
+            merge_paths(&mut self.assigned, before);
+        }
+        Ok(body)
+    }
+
     fn for_action(&mut self, depth: usize) -> Result<Action, Error> {
         let header = self.for_header(|s| s.input(Number))?;
         self.error_offset = Some(header.offset);
@@ -563,7 +592,11 @@ impl BlockParser<'_> {
             ty: Number,
             write_error: Some(Error("WRITE_TO_INDEX")),
         });
-        let body = self.actions(depth + 1, true)?;
+        let enters = match (&header.lower, &header.upper) {
+            (Expr::Literal(Value::Number(lo)), Expr::Literal(Value::Number(hi))) => Some(lo <= hi),
+            _ => None,
+        };
+        let body = self.loop_body(depth, enters)?;
         self.locals.pop();
         self.p.expect(Word("END"))?;
         self.p.expect(Word("LOOP"))?;
@@ -591,9 +624,7 @@ impl BlockParser<'_> {
     }
 
     fn actions(&mut self, depth: usize, in_loop: bool) -> Result<Vec<Step>, Error> {
-        if (self.supports_blocks() && self.at_action_end())
-            || (self.procedure.is_some() && self.starts_statement("ELSIF")?)
-        {
+        if self.supports_blocks() && (self.at_action_end() || self.starts_statement("ELSIF")?) {
             return Err(SYNTAX);
         }
         if depth > 32 {
@@ -610,17 +641,18 @@ impl BlockParser<'_> {
                 self.p.expect(Word("THEN"))?;
                 let before = self.assigned;
                 let yes = self.actions(depth + 1, in_loop)?;
-                let after_yes = self.assigned;
+                let mut branches = self.assigned;
                 self.assigned = before;
-                // В процедуре нет анонимных привязок с выводом направления.
                 let mut elsif = Vec::new();
-                while self.procedure.is_some() && self.starts_statement("ELSIF")? {
+                while self.supports_blocks() && self.starts_statement("ELSIF")? {
                     let offset = self.offset();
                     self.count_action()?;
                     self.p.advance()?;
                     let condition = self.condition()?;
                     self.p.expect(Word("THEN"))?;
                     let actions = self.actions(depth + 1, in_loop)?;
+                    merge_paths(&mut branches, self.assigned);
+                    self.assigned = before;
                     elsif.push(Elsif {
                         offset,
                         condition,
@@ -632,7 +664,7 @@ impl BlockParser<'_> {
                 } else {
                     Vec::new()
                 };
-                merge_paths(&mut self.assigned, after_yes);
+                merge_paths(&mut self.assigned, branches);
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("IF"))?;
                 Action::If {
@@ -641,6 +673,10 @@ impl BlockParser<'_> {
                     elsif,
                     no,
                 }
+            } else if self.supports_blocks() && self.starts_statement("CONTINUE")? {
+                self.continue_statement(in_loop)?;
+                merge_paths(&mut self.on_continue, self.assigned.take());
+                Action::Continue
             } else if self.procedure.is_some() && self.starts_statement("EXIT")? {
                 if !in_loop {
                     return Err(SYNTAX);
@@ -652,11 +688,11 @@ impl BlockParser<'_> {
                 self.p.advance()?;
                 let condition = self.condition()?;
                 self.p.expect(Word("LOOP"))?;
-                let body = self.actions(depth + 1, true)?;
+                let body = self.loop_body(depth, None)?;
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("LOOP"))?;
                 Action::While { condition, body }
-            } else if self.procedure.is_some() && self.starts_statement("FOR")? {
+            } else if self.supports_blocks() && self.starts_statement("FOR")? {
                 self.for_action(depth)?
             } else if self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")) {
                 self.call()?
@@ -671,9 +707,7 @@ impl BlockParser<'_> {
             };
             self.p.expect(Symbol(b';'))?;
             actions.push(Step { offset, action });
-            if self.at_action_end()
-                || (self.procedure.is_some() && self.starts_statement("ELSIF")?)
-            {
+            if self.at_action_end() || (self.supports_blocks() && self.starts_statement("ELSIF")?) {
                 return Ok(actions);
             }
         }

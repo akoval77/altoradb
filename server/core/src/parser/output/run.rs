@@ -222,7 +222,7 @@ impl<'a> Frame<'a> {
     fn run(&mut self, code: &BlockCode) -> Result<(), Error> {
         match self.run_block(code)? {
             Flow::Next => Ok(()),
-            Flow::ExitLoop => Err(SYNTAX),
+            Flow::Continue | Flow::ExitLoop => Err(SYNTAX),
         }
     }
 
@@ -231,10 +231,10 @@ impl<'a> Frame<'a> {
             self.begin_step(step.offset)?;
             match &step.action {
                 Action::Block(code) => {
-                    if let Flow::ExitLoop =
-                        self.with_locals(&code.local_types, |frame| frame.run_block(code))?
-                    {
-                        return Ok(Flow::ExitLoop);
+                    let flow =
+                        self.with_locals(&code.local_types, |frame| frame.run_block(code))?;
+                    if !matches!(flow, Flow::Next) {
+                        return Ok(flow);
                     }
                 }
                 Action::Assign { target, expr } => {
@@ -336,10 +336,12 @@ impl<'a> Frame<'a> {
                             }
                         }
                     }
-                    if let Flow::ExitLoop = self.run_steps(branch)? {
-                        return Ok(Flow::ExitLoop);
+                    let flow = self.run_steps(branch)?;
+                    if !matches!(flow, Flow::Next) {
+                        return Ok(flow);
                     }
                 }
+                Action::Continue => return Ok(Flow::Continue),
                 Action::ExitWhen(condition) => {
                     if condition.eval(&self.values, self.execution)? {
                         return Ok(Flow::ExitLoop);
@@ -351,9 +353,11 @@ impl<'a> Frame<'a> {
     }
 }
 
-// IF передаёт выход наружу, ближайший цикл его обрабатывает.
+// IF и блоки передают переход ближайшему циклу. После Continue
+// FOR берёт следующий индекс, WHILE расходует шаг на проверку условия.
 enum Flow {
     Next,
+    Continue,
     ExitLoop,
 }
 
