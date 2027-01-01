@@ -187,6 +187,16 @@ fn diagnostics_use_original_tokens_in_skipped_branches_and_queries() {
         ),
         ("IF 1 = 0 THEN p_in := 1; END IF;", "WRITE_TO_IN", 19),
         ("SELECT id INTO p_in FROM app.t;", "WRITE_TO_IN", 20),
+        (
+            "FOR i IN 2..1 LOOP /*ёж*/ I := 0; END LOOP;",
+            "WRITE_TO_INDEX",
+            31,
+        ),
+        (
+            "FOR i IN 2..1 LOOP /*ёж*/ SELECT id INTO I FROM app.t; END LOOP;",
+            "WRITE_TO_INDEX",
+            46,
+        ),
         ("SELECT id INTO p_out FROM t;", "TABLE_SCHEMA_REQUIRED", 31),
         ("p_out := 1 + :b;", "BIND_IN_PACKAGE", 18),
         (
@@ -411,6 +421,31 @@ fn reserved_package_names_do_not_depend_on_schema_qualification() {
             assert!(s.compile_package_specification(&spec).is_err(), "{full}");
             assert!(s.parse_alter_package(&alter).is_err(), "{full}");
         }
+    }
+}
+
+#[test]
+fn for_loop_and_reverse_remain_usable_as_package_and_member_names() {
+    let mut s = session();
+    for name in ["FoR", "LoOp", "ReVeRsE"] {
+        let spec =
+            format!("create package app.{name} as procedure loop(reverse out number); end {name};");
+        let body = format!(
+            "create package body app.{name} as
+                procedure loop(reverse out number) as for number;
+                begin for := 7; reverse := for; end loop;
+            end {name};"
+        );
+        s.execute_package_ddl(&spec).unwrap();
+        s.execute_package_ddl(&body).unwrap();
+        let plan = s
+            .prepare_output(&format!("begin app.{name}.loop(:v); end;"))
+            .unwrap();
+        assert_eq!(
+            s.execute_output(&plan, &[altora_core::OutputBind::Out(8)])
+                .unwrap(),
+            [Value::Number(7)]
+        );
     }
 }
 
