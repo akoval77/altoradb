@@ -76,3 +76,7 @@ check-break-timing:
 	python3 -B tools/oci-diagnostics/build.py
 	xvfb-run -a python3 -B tools/oci-diagnostics/test-break.py --client-timing
 	xvfb-run -a python3 -B tools/oci-diagnostics/test-break.py --client-timing --protocol 7
+
+.PHONY: requests-demo
+requests-demo:
+	python3 -B examples/requests/package.py
