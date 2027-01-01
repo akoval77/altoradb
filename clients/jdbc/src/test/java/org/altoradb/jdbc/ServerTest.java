@@ -140,6 +140,7 @@ public final class ServerTest {
                 V9ServerTest.run(port);
                 V10ServerTest.run(port);
                 V11ServerTest.run(port);
+                SummaryServerTest.run(port);
                 return;
             }
             V8ServerTest.reject(port, "8");
@@ -150,6 +151,7 @@ public final class ServerTest {
             MetadataTest.run(port);
             JdbcTest.run(port);
             V7ServerTest.run(port);
+            SummaryServerTest.legacy(port);
         } finally {
             server.destroyForcibly().waitFor();
         }
