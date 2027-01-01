@@ -669,3 +669,65 @@ fn filtered_reference_preserves_duplicates_across_batches() {
     rows.swap(256, 257);
     assert!(!expected.matches(&rows, |(i, _)| i));
 }
+
+#[path = "common/aggregate_pairs.rs"]
+mod aggregate_pairs;
+
+#[test]
+fn aggregate_reference_handles_empty_inputs_and_rejected_matches() {
+    use aggregate_pairs::{aggregate, Kind::*, Pair};
+
+    let keys = [Some(1), Some(1)];
+    let all = |_| true;
+    let amount = |(i, _): Pair| [Some(125), None][i];
+    for kind in [Inner, Left] {
+        assert!(aggregate(kind, &[], &keys, all, amount) == (0, None));
+    }
+    assert!(aggregate(Left, &[], &[], all, amount) == (0, None));
+    assert!(aggregate(Inner, &keys, &[], all, amount) == (0, None));
+    assert!(aggregate(Left, &keys, &[], all, amount) == (2, Some(125)));
+
+    // Все совпадения отсечены. Повторное дополнение дало бы две строки.
+    let missing = |(_, j): Pair| j.is_none();
+    for kind in [Inner, Left] {
+        assert!(aggregate(kind, &keys, &keys, missing, amount) == (0, None));
+    }
+}
+
+#[test]
+fn aggregate_reference_repeats_both_sides_of_a_product() {
+    use aggregate_pairs::{aggregate, Kind::*, Pair};
+
+    // Две заявки с суммами в сотых и три статуса со сборами в тысячных.
+    let a = [Some(7); 2];
+    let b = [Some(7); 3];
+    let amount = |(i, _): Pair| [Some(125), Some(-25)][i];
+    let fee = |(_, j): Pair| j.and_then(|n| [Some(15), None, Some(23)][n]);
+    for kind in [Inner, Left] {
+        assert!(aggregate(kind, &a, &b, |_| true, amount) == (6, Some(300)));
+        assert!(aggregate(kind, &a, &b, |_| true, fee) == (6, Some(76)));
+    }
+    assert!(aggregate(Left, &a, &b, |p| fee(p).is_some(), amount) == (4, Some(200)));
+    assert!(aggregate(Left, &a, &b, |p| fee(p).is_none(), fee) == (2, None));
+}
+
+#[test]
+fn aggregate_reference_distinguishes_missing_status_null_name_and_zero() {
+    use aggregate_pairs::{aggregate, Kind::*, Pair};
+
+    let a = [Some(1), Some(2), None, Some(3)];
+    let b = [Some(2), None, Some(1)];
+    let status = [None, Some("новый"), Some("готов")];
+    let amount = |(i, _): Pair| [None, Some(-325), Some(125), Some(200)][i];
+    let fee = |(_, j): Pair| j.and_then(|n| [Some(30), Some(50), None][n]);
+    let missing = |(_, j): Pair| j.and_then(|n| b[n]).is_none();
+    let unnamed = |(_, j): Pair| j.and_then(|n| status[n]).is_none();
+
+    // У двух заявок нет совпадений, в том числе у заявки с пустым ключом.
+    assert!(aggregate(Left, &a, &b, missing, amount) == (2, Some(325)));
+    assert!(aggregate(Left, &a, &b, missing, fee) == (2, None));
+    assert!(aggregate(Inner, &a, &b, unnamed, amount) == (1, Some(-325)));
+    assert!(aggregate(Left, &a, &b, unnamed, amount) == (3, Some(0)));
+    assert!(aggregate(Left, &a, &b, |p| amount(p).is_none(), amount) == (1, None));
+    assert!(aggregate(Inner, &a, &b, |p| amount(p).is_some(), amount) == (1, Some(-325)));
+}
