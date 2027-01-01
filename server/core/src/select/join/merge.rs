@@ -6,12 +6,12 @@ use std::cmp::Ordering;
 struct Input<'a> {
     rows: &'a [PinnedRow],
     column: usize,
-    positions: &'a [usize],
+    positions: Option<&'a [usize]>,
 }
 
 impl Input<'_> {
     fn row(&self, i: usize) -> &PinnedRow {
-        &self.rows[self.positions[i]]
+        &self.rows[self.positions.map_or(i, |order| order[i])]
     }
 
     fn key(&self, i: usize) -> &Value {
@@ -91,14 +91,21 @@ impl Run<'_> {
         Ok(a.cmp(b))
     }
 
-    pub(super) fn merge(&mut self) -> Result<[usize; 2], Error> {
+    pub(super) fn merge(&mut self, ordered: [bool; 2]) -> Result<[usize; 2], Error> {
         let counts = self.snapshots.each_ref().map(|s| s.rows.len());
-        let total = counts[0].checked_add(counts[1]).ok_or(MEMORY_LIMIT)?;
+        let sizes = [0, 1].map(|i| if ordered[i] { 0 } else { counts[i] });
+        let total = sizes[0].checked_add(sizes[1]).ok_or(MEMORY_LIMIT)?;
         let mut indices = workspace(total)?;
         let mut comparisons = [0; 2];
         for side in 0..2 {
             let begin = indices.len();
             self.scans[side].starts = 1;
+            if ordered[side] {
+                // Весь диапазон уже прочитан при закреплении снимка.
+                self.scans[side].rows = counts[side];
+                self.scans[side].reads = counts[side];
+                continue;
+            }
             for i in 0..counts[side] {
                 self.read(side)?;
                 indices.push(i);
@@ -113,11 +120,11 @@ impl Run<'_> {
             comparisons[side] = sorter.comparisons;
         }
 
-        let (a, b) = indices.split_at(counts[0]);
+        let (a, b) = indices.split_at(sizes[0]);
         let [left, right] = [0, 1].map(|side| Input {
             rows: &self.snapshots[side].rows,
             column: self.keys[side],
-            positions: [a, b][side],
+            positions: (!ordered[side]).then_some([a, b][side]),
         });
         self.execution.check(Checkpoint::Merge)?;
         let (mut i, mut j) = (0, 0);

@@ -118,3 +118,72 @@ fn cancellation_during_ordering_and_inside_one_equal_run_publishes_nothing() {
     let (cursor, _) = s.analyze_with_join(id, &[], options).unwrap();
     assert_eq!(s.fetch(cursor, 1).unwrap().len(), 1);
 }
+
+#[test]
+fn ordered_inputs_share_one_snapshot_and_use_no_sort_space() {
+    for ordered in [[false, false], [false, true], [true, false], [true, true]] {
+        let db = Instance::new(Database::new().unwrap()).unwrap();
+        let mut a = db.open_session().unwrap();
+        for (i, name) in ["a", "b"].into_iter().enumerate() {
+            let pad = if ordered[i] { "" } else { "spare number," };
+            let blank = if ordered[i] { "" } else { "null," };
+            a.execute_ddl(&format!(
+                "create table {name} (id number primary key,{pad} k number)"
+            ))
+            .unwrap();
+            let sql = format!("insert into {name} values(:id,{blank}:k)");
+            for (n, value) in [Number(8), altora_core::Value::Null, Number(2), Number(8)]
+                .into_iter()
+                .enumerate()
+            {
+                a.execute_insert(&sql, &[Number(n as i64), value]).unwrap();
+            }
+        }
+        let mut b = db.open_session().unwrap();
+        a.enable_transactions();
+        let id = b.prepare(SQL).unwrap();
+        let sorts = ordered.iter().filter(|&&v| !v).count();
+        let bytes = 4 * sorts * size_of::<usize>();
+        if bytes > 0 {
+            assert_eq!(
+                b.explain_with_join(SQL, merge(bytes - 1))
+                    .unwrap_err()
+                    .code(),
+                "JOIN_MEMORY_LIMIT"
+            );
+        }
+        let options = merge(bytes);
+        let explain = b.explain_with_join(SQL, options).unwrap();
+        assert_eq!(decision(&explain).merge_ordered, ordered);
+        assert_eq!(decision(&explain).merge_bytes, Some(bytes));
+        assert_eq!(
+            explain
+                .iter()
+                .filter(|n| n.operation == Operation::Sort)
+                .count(),
+            sorts
+        );
+        let (old, report) = b.analyze_with_join(id, &[], options).unwrap();
+        let comparisons = decision(&report).sort_comparisons.unwrap();
+        for i in 0..2 {
+            assert_eq!(comparisons[i] == 0, ordered[i]);
+        }
+        let delete = a.prepare_dml("delete from a where k=8").unwrap();
+        a.execute_dml(&delete, &[]).unwrap();
+        a.commit().unwrap();
+        let mut rows = b.fetch(old, 16).unwrap();
+        rows.sort();
+        let expected = [[0, 0], [0, 3], [2, 2], [3, 0], [3, 3]].map(|r| r.map(Number));
+        assert!(rows == expected);
+        let (current, _) = b.analyze_with_join(id, &[], options).unwrap();
+        assert_eq!(b.fetch(current, 16).unwrap(), [[Number(2), Number(2)]]);
+        let delete = a.prepare_dml("delete from b where k=2").unwrap();
+        a.execute_dml(&delete, &[]).unwrap();
+        let own = a.prepare(SQL).unwrap();
+        let (before, _) = a.analyze_with_join(own, &[], options).unwrap();
+        a.rollback().unwrap();
+        assert!(a.fetch(before, 16).unwrap().is_empty());
+        let (restored, _) = a.analyze_with_join(own, &[], options).unwrap();
+        assert_eq!(a.fetch(restored, 16).unwrap(), [[Number(2), Number(2)]]);
+    }
+}
