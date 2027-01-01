@@ -6,8 +6,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Types;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.altoradb.jdbc.V7PeerTest.connect;
 
@@ -42,17 +42,18 @@ final class JoinServerTest {
         writer.commit();
     }
 
-    private static Map<Pair, Integer> pairs(Integer[] a, Integer[] b, boolean outer) {
-        var expected = new HashMap<Pair, Integer>();
-        for (int i = 0; i < a.length; i++) {
-            boolean matched = false;
-            for (int j = 0; j < b.length; j++) {
-                if (a[i] != null && a[i].equals(b[j])) {
-                    matched = true;
-                    expected.merge(new Pair(i + 1, j + 1L), 1, Integer::sum);
-                }
+    private static List<Pair> pairs(Integer[] a, Integer[] b, boolean outer) {
+        var expected = new ArrayList<Pair>();
+        // Пустые правые ключи предшествуют остальным при убывании.
+        if (outer) {
+            for (int i = 0; i < a.length; i++) {
+                if (a[i] == null || !java.util.Arrays.asList(b).contains(a[i])) expected.add(new Pair(i + 1, null));
             }
-            if (outer && !matched) expected.put(new Pair(i + 1, null), 1);
+        }
+        for (int j = b.length - 1; j >= 0; j--) {
+            for (int i = 0; i < a.length; i++) {
+                if (a[i] != null && a[i].equals(b[j])) expected.add(new Pair(i + 1, j + 1L));
+            }
         }
         return expected;
     }
@@ -76,10 +77,10 @@ final class JoinServerTest {
     }
 
     private static void read(PreparedStatement q, boolean typed, boolean outer, int size,
-                             Map<Pair, Integer> expected, Change afterFirstBatch) throws SQLException {
+                             List<Pair> expected, boolean ordered, Change afterFirstBatch) throws SQLException {
         describe(q.getMetaData(), typed, outer);
         q.setFetchSize(size);
-        var actual = new HashMap<Pair, Integer>();
+        var actual = new ArrayList<Pair>();
         try (var rs = q.executeQuery()) {
             describe(rs.getMetaData(), typed, outer);
             check(rs.getFetchSize() == size && rs.findColumn("ID") == 1);
@@ -90,21 +91,26 @@ final class JoinServerTest {
                 long right = rs.getLong(2);
                 boolean missing = rs.wasNull();
                 if (missing) check(outer && right == 0 && rs.getObject(2) == null && rs.wasNull());
-                actual.merge(new Pair(left, missing ? null : right), 1, Integer::sum);
+                actual.add(new Pair(left, missing ? null : right));
                 if (++count == size) afterFirstBatch.apply();
             }
-            check(!rs.next() && actual.equals(expected));
+            check(!rs.next() && actual.size() == expected.size());
+            // В запросах без сортировки сверяем уникальные пары первичных ключей.
+            check(ordered ? actual.equals(expected) : actual.containsAll(expected));
         }
     }
 
     private static void scenario(int port, int version, Integer extensions) throws SQLException {
-        scenario(port, version, extensions, false);
-        scenario(port, version, extensions, true);
+        for (boolean ordered : new boolean[]{false, true}) {
+            scenario(port, version, extensions, false, ordered);
+            scenario(port, version, extensions, true, ordered);
+        }
     }
 
-    private static void scenario(int port, int version, Integer extensions, boolean outer) throws SQLException {
+    private static void scenario(int port, int version, Integer extensions, boolean outer,
+                                 boolean ordered) throws SQLException {
         boolean typed = version >= 8;
-        String sql = outer ? LEFT : FORWARD;
+        String sql = (outer ? LEFT : FORWARD) + (ordered ? " order by b.id desc, a.id" : "");
         // Для LEFT одна строка теряет все совпадения, другая получает их.
         int changed = outer ? 4 : 0;
         try (var writer = connect(port, version, extensions);
@@ -116,8 +122,8 @@ final class JoinServerTest {
             try (var forward = reader.prepareStatement(sql);
                  var reverse = reader.prepareStatement(outer ? OUTER : REVERSE)) {
                 var initial = pairs(A, B, outer);
-                read(reverse, typed, outer, 1, initial, () -> {});
-                read(forward, typed, outer, 2, initial, () -> {
+                read(reverse, typed, outer, 1, initial, false, () -> {});
+                read(forward, typed, outer, 2, initial, ordered, () -> {
                     check(change.executeUpdate("update a set k=1 where k=" + A[changed]) == 1);
                     check(change.executeUpdate("update b set k=1 where k=0") == 1);
                     writer.commit();
@@ -126,18 +132,18 @@ final class JoinServerTest {
                 var b = B.clone();
                 a[changed] = b[1] = 1;
                 var committed = pairs(a, b, outer);
-                read(forward, typed, outer, 5, committed, () -> {
+                read(forward, typed, outer, 5, committed, ordered, () -> {
                     check(change.executeUpdate("delete from a where k=1") == 3);
                     check(change.executeUpdate("delete from b where k=1") == 4);
                     try (var own = writer.prepareStatement(sql)) {
-                        Map<Pair, Integer> remaining = outer
-                                ? Map.of(new Pair(1, null), 1, new Pair(4, null), 1) : Map.of();
-                        read(own, typed, outer, 3, remaining, () -> {});
+                        List<Pair> remaining = outer
+                                ? List.of(new Pair(1, null), new Pair(4, null)) : List.of();
+                        read(own, typed, outer, 3, remaining, ordered, () -> {});
                     }
-                    read(reverse, typed, outer, 3, committed, () -> {});
+                    read(reverse, typed, outer, 3, committed, false, () -> {});
                     writer.rollback();
                 });
-                read(forward, typed, outer, 1024, committed, () -> {});
+                read(forward, typed, outer, 1024, committed, ordered, () -> {});
             }
             change.executeUpdate("drop table b");
             change.executeUpdate("drop table a");
