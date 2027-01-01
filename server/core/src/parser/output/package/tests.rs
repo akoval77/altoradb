@@ -69,10 +69,12 @@ fn procedure_code_owns_typed_slots_and_bound_selects_in_declaration_order() {
         ]
     );
     let base = PARAM_LIMIT;
+    assert_eq!(first.initializers.len(), 1);
+    assert_eq!(first.actions.len(), 2);
     assert!(
-        matches!(first.actions[0].action, Action::Assign { target, expr: Expr::Arithmetic(_) } if target == base + 5)
+        matches!(first.initializers[0].action, Action::Assign { target, expr: Expr::Arithmetic(_) } if target == base + 5)
     );
-    let Action::If { yes, no, .. } = &first.actions[1].action else {
+    let Action::If { yes, no, .. } = &first.actions[0].action else {
         panic!()
     };
     let Action::Select(query) = &yes[0].action else {
@@ -87,7 +89,7 @@ fn procedure_code_owns_typed_slots_and_bound_selects_in_declaration_order() {
     assert_eq!(query.inputs, [base + 5]);
     assert_eq!(query.targets[0].0, base + 4);
     assert!(matches!(&no[0].action, Action::Select(q) if q.targets[0].0 == base));
-    assert!(matches!(first.actions[2].action, Action::PutLine(Expr::Slot(i)) if i == base + 1));
+    assert!(matches!(first.actions[1].action, Action::PutLine(Expr::Slot(i)) if i == base + 1));
     assert!(
         matches!(compiled.code[1].actions[0].action, Action::Assign { target, .. } if target == base)
     );

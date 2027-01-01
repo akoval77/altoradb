@@ -322,7 +322,7 @@ impl BlockParser<'_> {
         let scope = self.procedure.get_or_insert_default();
         scope.first_local = self.locals.len();
         self.action_count = 0;
-        self.on_error = None;
+        self.on_error = [None; SELECT_ERRORS.len()];
         let mut actions = Vec::new();
         if !self.p.at(Word("BEGIN")) {
             self.declarations(&mut actions, false)?;

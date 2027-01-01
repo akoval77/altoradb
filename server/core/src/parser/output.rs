@@ -97,9 +97,8 @@ enum Program {
 // У проверенного кода процедуры нет владельца-сессии и значений переменных.
 struct BlockCode {
     local_types: Vec<ColumnType>,
+    initializers: Vec<Step>,
     actions: Vec<Step>,
-    // Инициализаторы занимают начало массива и выполняются вне EXCEPTION.
-    body_start: usize,
     handlers: Vec<(Error, Vec<Step>)>,
 }
 
@@ -181,6 +180,20 @@ struct Local<'a> {
     write_error: Option<Error>,
 }
 
+const SELECT_ERRORS: [Error; 2] = [Error("NO_DATA_FOUND"), Error("TOO_MANY_ROWS")];
+
+// None — до этой точки нет пути. На достижимом пути отмечены привязки,
+// которым уже гарантированно присвоили значение.
+type Path = Option<[bool; PARAM_LIMIT]>;
+
+fn merge_paths(to: &mut Path, from: Path) {
+    if let Some(writes) = from {
+        for (known, written) in to.get_or_insert(writes).iter_mut().zip(writes) {
+            *known &= written;
+        }
+    }
+}
+
 struct BlockParser<'a> {
     context: Context<'a>,
     sql: &'a str,
@@ -192,8 +205,8 @@ struct BlockParser<'a> {
     locals: Vec<Local<'a>>,
     extended: bool,
     array: Option<&'a str>,
-    assigned: [bool; PARAM_LIMIT],
-    on_error: Option<[bool; PARAM_LIMIT]>,
+    assigned: Path,
+    on_error: [Path; SELECT_ERRORS.len()],
     error_offset: Option<usize>,
 }
 
@@ -245,8 +258,8 @@ impl<'a> BlockParser<'a> {
             locals: Vec::new(),
             extended: false,
             array: None,
-            assigned: [false; PARAM_LIMIT],
-            on_error: None,
+            assigned: Some([false; PARAM_LIMIT]),
+            on_error: [None; SELECT_ERRORS.len()],
             error_offset: None,
         })
     }
@@ -306,26 +319,35 @@ impl BlockParser<'_> {
 
     fn executable(
         &mut self,
-        mut actions: Vec<Step>,
+        initializers: Vec<Step>,
         first: usize,
         depth: usize,
         in_loop: bool,
     ) -> Result<BlockCode, Error> {
-        let body_start = actions.len();
-        actions.extend(self.actions(depth, in_loop)?);
-        let handlers = if depth == 0 {
-            let handler_input = self.on_error.unwrap_or_default();
-            self.handlers(|parser| {
-                parser.assigned = handler_input;
-                parser.actions(depth, in_loop)
-            })?
-        } else {
-            Vec::new()
-        };
+        // Снимки до неудачных INTO принадлежат телу этого блока.
+        let outer = std::mem::take(&mut self.on_error);
+        let actions = self.actions(depth, in_loop)?;
+        let mut success = self.assigned;
+        // Исключения из WHEN идут сразу наружу, минуя соседние WHEN.
+        let mut pending = std::mem::replace(&mut self.on_error, outer);
+        let handlers = self.handlers(|parser, index| {
+            parser.assigned = pending[index].take();
+            // Обычный анонимный блок учитывает чтения даже в WHEN без SELECT.
+            if !parser.supports_blocks() {
+                parser.assigned.get_or_insert([false; PARAM_LIMIT]);
+            }
+            let steps = parser.actions(depth, in_loop)?;
+            merge_paths(&mut success, parser.assigned);
+            Ok(steps)
+        })?;
+        for (outer, uncaught) in self.on_error.iter_mut().zip(pending) {
+            merge_paths(outer, uncaught);
+        }
+        self.assigned = success;
         Ok(BlockCode {
             local_types: self.locals[first..].iter().map(|l| l.ty).collect(),
+            initializers,
             actions,
-            body_start,
             handlers,
         })
     }
@@ -353,7 +375,7 @@ impl BlockParser<'_> {
 
     fn handlers<T>(
         &mut self,
-        branch: impl Fn(&mut Self) -> Result<T, Error>,
+        mut branch: impl FnMut(&mut Self, usize) -> Result<T, Error>,
     ) -> Result<Vec<(Error, T)>, Error> {
         let mut handlers = Vec::new();
         if self.array.is_some() || !self.p.consume(Word("EXCEPTION"))? {
@@ -361,19 +383,17 @@ impl BlockParser<'_> {
         }
         loop {
             self.p.expect(Word("WHEN"))?;
-            let code = if self.p.at(Word("NO_DATA_FOUND")) {
-                Error("NO_DATA_FOUND")
-            } else if self.p.at(Word("TOO_MANY_ROWS")) {
-                Error("TOO_MANY_ROWS")
-            } else {
-                return Err(SYNTAX);
-            };
+            let index = SELECT_ERRORS
+                .iter()
+                .position(|code| self.p.at(Word(code.code())))
+                .ok_or(SYNTAX)?;
+            let code = SELECT_ERRORS[index];
             if handlers.iter().any(|(e, _)| *e == code) {
                 return Err(SYNTAX);
             }
             self.p.advance()?;
             self.p.expect(Word("THEN"))?;
-            handlers.push((code, branch(self)?));
+            handlers.push((code, branch(self, index)?));
             if !self.p.at(Word("WHEN")) {
                 return Ok(handlers);
             }
@@ -612,10 +632,7 @@ impl BlockParser<'_> {
                 } else {
                     Vec::new()
                 };
-                // В анонимном блоке после IF гарантированы только записи, общие для обеих ветвей.
-                for (assigned, yes) in self.assigned.iter_mut().zip(after_yes) {
-                    *assigned &= yes;
-                }
+                merge_paths(&mut self.assigned, after_yes);
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("IF"))?;
                 Action::If {
