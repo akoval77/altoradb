@@ -63,6 +63,8 @@ def run():
         env.pop('ALTORA_OCI_LOCAL_ATTACH',None)
         env.pop('ALTORA_OCI_LOCAL_SESSION',None)
         env.pop('ALTORA_OCI_TEST_PORT',None)
+        env.pop('ALTORA_OCI_PROTOCOL',None)
+        env.pop('ALTORA_OCI_EXTENSIONS',None)
         ref=[row.split() for row in (SRC/'oracle11g.txt').read_text().splitlines()]
         assert len(ref)==173
         (work/'requests.txt').write_text(''.join(name+'\n' for _,name in ref))

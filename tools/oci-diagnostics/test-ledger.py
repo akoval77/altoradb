@@ -76,6 +76,7 @@ def exercise(work, command, windows, version):
         env = dict(os.environ, ALTORA_OCI_LOCAL_ATTACH='1', ALTORA_OCI_LOCAL_SESSION='1',
                    ALTORA_OCI_TEST_PORT=port, ALTORA_OCI_PROTOCOL=version)
         env.pop('ALTORA_OCI_PROBE_DIR', None)
+        env.pop('ALTORA_OCI_EXTENSIONS', None)
         if mode == 'wrong-profile':
             name = 'sql-session.exe'
         else:
