@@ -27,9 +27,22 @@ pub fn ordered<K: Ord>(
     right: &[Key],
     key: impl Fn(Pair) -> K,
 ) -> Expected<K> {
+    filtered(kind, left, right, |_| true, key)
+}
+
+/// Отбор видит уже дополненные пары. Отказ не меняет факт совпадения.
+/// Без сортировки передаём |_| (), тогда вся выдача сравнивается как мультимножество.
+pub fn filtered<K: Ord>(
+    kind: Kind,
+    left: &[Key],
+    right: &[Key],
+    keep: impl Fn(Pair) -> bool,
+    key: impl Fn(Pair) -> K,
+) -> Expected<K> {
     let mut expected: Vec<_> = pairs(left, right)
         .into_iter()
         .filter(|(_, j)| matches!(kind, Kind::Left) || j.is_some())
+        .filter(|&pair| keep(pair))
         .map(|pair| (key(pair), pair))
         .collect();
     expected.sort_by(|a, b| a.0.cmp(&b.0));
