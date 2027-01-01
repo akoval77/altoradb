@@ -109,6 +109,22 @@ pub(crate) enum Operand {
     Number(Expression),
 }
 
+// Сохраняем позицию вместе с условием. Выбор индекса не переставляет параметры.
+struct Candidate<'a> {
+    condition: &'a Condition,
+    second: bool,
+}
+
+impl Candidate<'_> {
+    fn key<'b>(&self, bounds: &'b BoundFilter) -> Option<&'b Predicate> {
+        if self.second {
+            bounds.second.as_ref()
+        } else {
+            Some(&bounds.first)
+        }
+    }
+}
+
 impl Condition {
     fn bind(&self, inputs: &Inputs<'_>) -> Result<Predicate, Error> {
         let rhs = match &self.rhs {
@@ -238,8 +254,9 @@ impl TablePlan {
     ) -> Result<PhysicalTable<'_>, Error> {
         // Для EXPLAIN известны только сами литералы. Даже константные
         // арифметические выражения могут дать ошибку при выполнении.
-        let literal = self.filter.as_ref().and_then(|filter| {
-            let filter = &filter.first;
+        let eligible = self.eligible(rows, access)?;
+        let literal = eligible.as_ref().and_then(|candidate| {
+            let filter = candidate.condition;
             let value = match &filter.rhs {
                 Operand::Literal(value) => value.clone(),
                 Operand::Number(expr) => match expr.as_slice() {
@@ -250,20 +267,30 @@ impl TablePlan {
             };
             Some(Predicate::Compare(filter.op, value))
         });
-        let eligible = self.eligible(rows, access)?;
         Ok(self.physical(rows, access, eligible, literal.as_ref()))
     }
 
     // После проверки прав, но до вычисления параметров, как и в EXPLAIN.
-    fn eligible(&self, rows: &Rows, access: AccessPath) -> Result<Option<&Condition>, Error> {
-        let eligible = self
-            .filter
-            .as_ref()
-            .filter(|f| f.second.is_none())
-            .map(|f| &f.first)
-            .filter(|filter| {
-                filter.op != Comparison::Ne && rows.secondary_column() == Some(filter.column)
-            });
+    fn eligible(&self, rows: &Rows, access: AccessPath) -> Result<Option<Candidate<'_>>, Error> {
+        let eligible = self.filter.as_ref().and_then(|filter| {
+            let matches = |test: &Condition| {
+                test.op != Comparison::Ne && rows.secondary_column() == Some(test.column)
+            };
+            if matches(&filter.first) {
+                return Some(Candidate {
+                    condition: &filter.first,
+                    second: false,
+                });
+            }
+            filter
+                .second
+                .as_deref()
+                .filter(|test| matches(test))
+                .map(|condition| Candidate {
+                    condition,
+                    second: true,
+                })
+        });
         if access == AccessPath::IndexRange && eligible.is_none() {
             return Err(Error("NO_INDEX_RANGE"));
         }
@@ -274,11 +301,11 @@ impl TablePlan {
         &'a self,
         rows: &Rows,
         access: AccessPath,
-        eligible: Option<&'a Condition>,
+        eligible: Option<Candidate<'a>>,
         rhs: Option<&Predicate>,
     ) -> PhysicalTable<'a> {
         let count = rows.len();
-        let (range, decision) = match eligible {
+        let (range, decision) = match eligible.map(|candidate| candidate.condition) {
             Some(filter) => {
                 let (chosen, decision) = crate::cost::choose(
                     count,
@@ -337,7 +364,9 @@ impl TablePlan {
             .read_rows(session, &self.table, |current, rows, view| {
                 let eligible = self.eligible(rows, access)?;
                 let rhs = self.bind(inputs)?;
-                let key = rhs.as_ref().map(|b| &b.first);
+                let key = eligible
+                    .as_ref()
+                    .and_then(|candidate| rhs.as_ref().and_then(|bounds| candidate.key(bounds)));
                 let plan = self.physical(rows, access, eligible, key);
                 let snapshot = match plan.range {
                     Some(filter) => match key.ok_or(Error("BIND_COUNT"))? {
