@@ -41,6 +41,12 @@ public final class Probe {
     }
 
     private static void read(Connection db, BigDecimal amount) throws SQLException {
+        // Opening or editing a snapshot must leave the source a one-table journal.
+        try (var tables = db.getMetaData().getTables(null, null, "%", null)) {
+            if (!tables.next() || !"APP".equals(tables.getString("TABLE_SCHEM"))
+                    || !"REQUESTS".equals(tables.getString("TABLE_NAME"))
+                    || tables.next()) throw new AssertionError();
+        }
         try (var s = db.prepareStatement("select amount from app.requests where id = ? order by id")) {
             s.setLong(1, 3);
             try (var rows = s.executeQuery()) {
@@ -73,7 +79,7 @@ public final class Probe {
                     read(db, new BigDecimal(args[3]));
                 }
                 System.out.println("READ");
-            } else {
+            } else if (args[1].equals("write")) {
                 try (var s = db.prepareStatement("update app.requests set amount = ? where id = ?")) {
                     s.setBigDecimal(1, amount);
                     s.setLong(2, 3);
@@ -82,13 +88,15 @@ public final class Probe {
                     System.out.println("PENDING");
                     System.out.flush();
                     int action = System.in.read();
+                    // The importer has finished. The writer must still see its own edit.
+                    combined(db, amount);
                     if (action == 'C') db.commit();
                     else if (action == 'R') db.rollback();
                     else throw new AssertionError();
                     combined(db, new BigDecimal(args[3]));
                     System.out.println("DONE");
                 }
-            }
+            } else throw new AssertionError();
         } catch (Exception | AssertionError failure) {
             System.err.println("External JDBC check failed");
             System.exit(1);

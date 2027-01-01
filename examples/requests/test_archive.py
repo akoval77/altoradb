@@ -117,14 +117,60 @@ def run(work, bundle, env):
         expected = f"Заявок {len(included)} · сумма {total}"
         check(demo("summary", *bounds)[1:] == [expected], "server summary")
 
+    def report(db, entries, assignments, deadline, minimum=None):
+        # Compute from the fixture, independently of both server aggregates.
+        groups = {}
+        for row in entries:
+            number, amount, due = row.split()
+            if due <= deadline:
+                status = assignments.get(int(number[1:]))
+                groups.setdefault(status, []).append(int(Decimal(amount) * 100))
+
+        def money(cents):
+            return f"{cents // 100}.{cents % 100:02d}"
+
+        expected = []
+        for status in sorted(groups, key=lambda s: (-len(groups[s]), s is None, s)):
+            amounts = groups[status]
+            if len(amounts) >= (2 if minimum is None else minimum):
+                label = status or "Без статуса"
+                expected.append(f"{label} · заявок {len(amounts)} · сумма {money(sum(amounts))}")
+        args = [] if minimum is None else [str(minimum)]
+        actual = demo("--db", db, "statuses", deadline, *args)[1:]
+        check(actual == (expected or ["Подходящих групп нет."]), "ordered status groups")
+        if minimum == 1:
+            count = sum(len(group) for group in groups.values())
+            total = money(sum(map(sum, groups.values()))) if count else "—"
+            check(demo("--db", db, "summary", deadline)[1:] == [f"Заявок {count} · сумма {total}"],
+                  "status totals versus summary")
+
+    prior = "2028-02-29T23:59:59"
+    boundary = "2028-03-01T00:00:00"
+    earlier = "2028-02-28T12:00:00"
+    pair = [f"№1  120.24  {prior}", f"№2  120.25  {boundary}"]
     demo("init-statuses", fail=True)
     demo("--db", "fresh", "init-statuses", "0", fail=True)
     check(not (work / "fresh").exists(), "invalid source port")
+    demo("--db", "fresh", "statuses", boundary, fail=True)
+    demo("--db", "fresh", "set-status", "1", "WAIT", fail=True)
+    check(not (work / "fresh").exists(), "status commands must open an existing database")
     demo("--db", "fresh", "init-statuses")
     demo("--db", "fresh", "init-statuses", fail=True)
     demo("--db", "fresh", "init-statuses", "65535", fail=True)
-    check(len(demo("--db", "fresh", "list")[1:]) == 2, "preserve existing journal")
+    check(demo("--db", "fresh", "list")[1:] == pair, "preserve existing journal")
+    report("fresh", pair, {}, boundary, 1)
     print("PASS status journal initialization", flush=True)
+    waiting = {1: "WAIT", 2: "WAIT"}
+    for number, status in waiting.items():
+        demo("--db", "fresh", "set-status", str(number), status)
+    report("fresh", pair, waiting, boundary)
+    report("fresh", pair, waiting, prior, 2)
+    report("fresh", pair, waiting, prior, 1)
+    report("fresh", pair, waiting, earlier, 1)
+    for invalid in ("0", "-1", "1.5", "2e0", "9223372036854775808"):
+        demo("--db", "fresh", "statuses", boundary, invalid, invalid=True)
+    report("fresh", pair, waiting, boundary, 9223372036854775807)
+    print("PASS status deadlines, empty result and thresholds", flush=True)
     first = demo()
     for step in ("изоляция", "фиксация", "сумма", "срок", "откат"):
         check(f"ОК · {step}" in first, "first run " + step)
@@ -156,7 +202,7 @@ def run(work, bundle, env):
 
     with child(["./altorad", "--port", "0", "--open-typed", "data"], bundle, env) as server:
         ready = re.fullmatch(rb"READY ([1-9][0-9]{0,4})\n", line(server))
-        check(ready, "external server")
+        check(ready and int(ready[1]) <= 65535, "external server")
         command = ["java", "-cp", "altoradb-jdbc.jar:../probe", "Probe", ready[1].decode()]
 
         def read(amount):
@@ -170,6 +216,11 @@ def run(work, bundle, env):
                                                (b"R", "122.50", "122.49", "122.50")):
             with child([*command, "write", pending, after], bundle, env) as writer:
                 check(line(writer) == b"PENDING\n", "writer")
+                if action == b"C":
+                    # Keep the pending edit private until the snapshot has been reopened.
+                    demo("--db", "snapshot", "init-statuses", ready[1].decode())
+                    check(demo("--db", "snapshot", "list")[1:] == added, "committed snapshot only")
+                    report("snapshot", added, {}, due, 1)
                 # Reuse the same reader across commit or rollback, then verify a fresh connection too.
                 with child([*command, "read", before, after], bundle, env) as reader:
                     check(line(reader) == b"OBSERVED\n", "reader before transaction end")
@@ -178,25 +229,67 @@ def run(work, bundle, env):
                     out, _ = reader.communicate(b"A", timeout=25)
                     check(reader.returncode == 0 and out == b"READ\n", "reader after transaction end")
             read(after)
+        check(demo("--db", "snapshot", "list")[1:] == added, "snapshot after source commit")
+        print("PASS snapshot during pending transaction and after commit", flush=True)
+
+        entries = added.copy()
+        for number, amount, deadline in ((4, "1.99", due), (5, "2.01", due), (6, "0.00", earlier)):
+            demo("--db", "snapshot", "add", str(number), amount, deadline)
+            entries.append(f"№{number}  {amount}  {deadline}")
+        assigned = {**waiting, 3: "DONE", 4: "DONE"}
+        for number, status in assigned.items():
+            demo("--db", "snapshot", "set-status", str(number), status)
+        report("snapshot", entries, assigned, due)  # Equal counts, NULL last.
+        report("snapshot", entries, assigned, earlier, 1)
+        demo("--db", "snapshot", "set-status", "3", "WAIT")
+        assigned[3] = "WAIT"
+        report("snapshot", entries, assigned, due, 1)
+        report("snapshot", entries, assigned, due)
+        check(demo("--db", "snapshot", "list")[1:] == entries, "snapshot entries after reassignment")
+        read("122.50")
+        print("PASS ordered groups, reassignment, zero and summary totals", flush=True)
     reopened = rows()
     check(reopened == original + [f"№3  122.50  {due}"], "durable reopen")
     summary(reopened)
     summary(reopened, due, "122.50")
-    earlier = "2028-02-28T12:00:00"
     demo("add", "4", "0.00", earlier)
     check(demo("summary", earlier)[1:] == ["Заявок 1 · сумма 0.00"], "zero versus empty")
     summary(rows(), earlier, "0.00")
     summary(rows())
+    check(demo("--db", "snapshot", "list")[1:] == entries, "snapshot after source append")
+    report("snapshot", entries, assigned, due, 1)
     print("PASS busy database, separate JDBC processes, commit, rollback and reopen", flush=True)
+
+
+def journal_test(bundle, jars, timeout=90):
+    # RequestsTest starts nested altorad processes. Neither the database files
+    # nor a listener should outlive the acceptance run if the JVM is killed.
+    command = ["java", "-ea", "-Djava.io.tmpdir=" + str(bundle.parent.resolve()),
+               "-cp", jars + ":../probe", "RequestsTest", "./altorad"]
+    with sp.Popen(command, cwd=bundle, start_new_session=True, stdout=sp.DEVNULL,
+                  stderr=sp.DEVNULL) as process:
+        try:
+            check(process.wait(timeout=timeout) == 0, "journal schema and transactions")
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
 
 
 def main(path):
     with tempfile.TemporaryDirectory(prefix="AltoraDB archive ") as tmp:
         work = Path(tmp)
         bundle = extract(path, work)
+        jars = "requests.jar:altoradb-jdbc.jar"
         sp.run([os.environ.get("JAVAC", "javac"), "--release", "17", "-encoding", "UTF-8",
-                "-Xlint:all", "-Werror", "-d", work / "probe", HERE / "Probe.java"],
-               check=True, capture_output=True)
+                "-Xlint:all", "-Werror", "-classpath", jars, "-d", "../probe",
+                HERE / "Probe.java", HERE / "RequestsTest.java"],
+               cwd=bundle, check=True, capture_output=True)
+        journal_test(bundle, jars)
+        print("PASS journal schema, snapshot and status transactions", flush=True)
         bindir = work / "bin"
         bindir.mkdir()
         for tool in ("bash", "env", "readlink", "sleep", "java"):
