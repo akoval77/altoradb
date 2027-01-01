@@ -153,6 +153,7 @@ def run(timing=False, protocol=6):
         env = dict(os.environ, ALTORA_OCI_TEST_PORT=str(main.getsockname()[1]),
                    ALTORA_OCI_LOCAL_ATTACH='1', ALTORA_OCI_LOCAL_SESSION='1', ALTORA_OCI_PROBE_DIR=path)
         env.pop('ALTORA_OCI_PROTOCOL', None)
+        env.pop('ALTORA_OCI_EXTENSIONS', None)
         if protocol == 6:
             send_barrier(work, main, env)
         env['ALTORA_OCI_PROTOCOL'] = str(protocol)

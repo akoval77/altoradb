@@ -92,6 +92,8 @@ foreach ($case in $cases) {
     $save=(Get-FileHash $ini).Hash
     $env:PATH0=$env:PATH
     $env:ALTORA_OCI_TEST_PORT='previous'
+    $env:ALTORA_OCI_PROTOCOL='11'
+    $env:ALTORA_OCI_EXTENSIONS='invalid'
     $env:ALTORA_OCI_LOCAL_ATTACH='previous'
     if ($BaselineStages -and $case -eq 'baseline') {
         $stageContext=@{Run=''}
@@ -109,6 +111,7 @@ foreach ($case in $cases) {
     } elseif ($case -eq 'compare') { & $script @settings -OracleLibrary $ref }
     else { & $script @settings -ProbeOnly -LocalAttach:($case -eq 'session') }
     if ($env:ALTORA_OCI_TEST_PORT -ne 'previous') {throw 'port leaked'}
+    if ($env:ALTORA_OCI_PROTOCOL -ne '11' -or $env:ALTORA_OCI_EXTENSIONS -ne 'invalid') {throw 'protocol leaked'}
     if ($env:ALTORA_OCI_LOCAL_ATTACH -ne 'previous') {throw 'attach flag leaked'}
     if ($save -ne (Get-FileHash $ini).Hash -or $env:ALTORA_OCI_PROBE_DIR -ne 'old' -or $env:PATH0 -ne $env:PATH) {throw 'changed state'}
     $last=Get-ChildItem $reports -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1

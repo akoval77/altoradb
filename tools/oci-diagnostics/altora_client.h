@@ -84,12 +84,18 @@ AltoraReason altora_connect_v8(AltoraConnection **out,uint16_t port);
 AltoraReason altora_connect_v9(AltoraConnection **out,uint16_t port);
 // v10 adds exact NUMBER inputs on scalar plans in a typed database.
 AltoraReason altora_connect_v10(AltoraConnection **out,uint16_t port);
-// v11 always requests DATE comparisons and requires the full extended reply.
+enum { ALTORA_DATE_FILTER=0x200, ALTORA_NUMBER_FILTER=0x400 };
+// Request exactly the selected v11 bits, including zero. No version fallback.
+AltoraReason altora_connect_v11_extensions(AltoraConnection **out,uint16_t port,uint32_t extensions);
+// Original v11 entry point retains the DATE-only default.
 AltoraReason altora_connect_v11(AltoraConnection **out,uint16_t port);
 // Scalar input metadata carries names only. The server checks each target type.
-static inline int altora_date_input(uint8_t version,uint32_t kind) {
+static inline int altora_date_input_enabled(uint8_t version,uint32_t extensions,uint32_t kind) {
     if (kind==ALTORA_INSERT || kind==ALTORA_UPDATE) return version>=9;
-    return version==11 && (kind==ALTORA_SELECT || kind==ALTORA_DELETE);
+    return version==11 && (extensions&ALTORA_DATE_FILTER) && (kind==ALTORA_SELECT || kind==ALTORA_DELETE);
+}
+static inline int altora_date_input(uint8_t version,uint32_t kind) {
+    return altora_date_input_enabled(version,ALTORA_DATE_FILTER,kind);
 }
 // v6-v11. Send one SQL command directly, without a plan. Never retry a lost reply.
 AltoraReason altora_ddl(AltoraConnection *connection,const unsigned char *sql,uint32_t bytes);
@@ -108,7 +114,7 @@ AltoraReason altora_execute(AltoraClient *client,const int64_t *values,uint32_t 
 // v6-v11 SELECT. Cells follow metadata order, with the same text rules as DML.
 // For a v10/v11 NUMBER on SELECT or DML set exact to 20 bytes (signed LE i128
 // coefficient, at most 38 digits, then signed LE i32 scale) and bytes to 20.
-// v11 accepts DATE in filters, with the same encoding as DML.
+// v11 with ALTORA_DATE_FILTER accepts DATE in filters, with the same encoding as DML.
 // Only the target cursor is retired on a count or cell validation error.
 AltoraReason altora_execute_select(AltoraClient *client,const AltoraCell *values,uint32_t count);
 // v6-v11 INSERT/UPDATE/DELETE. Inputs in metadata order, empty text maps to NULL.

@@ -14,12 +14,13 @@ if ($ReportFile) {
     $runId=([IO.Path]::GetFileNameWithoutExtension($ReportFile)).Substring('P0-Diagnostic-'.Length)
     if ($runId -notmatch '^AltoraP0[0-9a-f]{12}$') {throw 'report name'}
 }
-$old=@($env:ALTORA_OCI_BLOCK_MAP,$env:ALTORA_OCI_TEST_PORT,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)})
+$old=@($env:ALTORA_OCI_EXTENSIONS,$env:ALTORA_OCI_BLOCK_MAP,$env:ALTORA_OCI_TEST_PORT,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)})
 function Put($path,$value,$enc='UTF8') {
     [void](New-Item -ItemType Directory -Force -Path (Split-Path $path))
     Set-Content -LiteralPath $path -Value $value -Encoding $enc
 }
 try {
+    $env:ALTORA_OCI_EXTENSIONS='1536'
     $env:ALTORA_OCI_TEST_PORT='54321'
     $env:ALTORA_OCI_BLOCK_MAP='SECRET_inherited'
     $env:APPDATA=Join-Path $base 'profile'
@@ -73,6 +74,7 @@ function Get-Client($proc) {
     $target
 }
 function Simulate-Start($info) {
+    if ($info.EnvironmentVariables.ContainsKey('ALTORA_OCI_EXTENSIONS')) {throw 'inherited extensions'}
     $script:started=$true
     if (!$info.Arguments.Contains(('DEFAULTPREFPATH="{0}"' -f $defaults)) -or
         !$info.Arguments.Contains(('PREFPATH="{0}"' -f $prefs)) -or
@@ -265,6 +267,7 @@ function Get-Client($proc) {
     $target
 }
 function Simulate-Start($info) {
+    if ($info.EnvironmentVariables.ContainsKey('ALTORA_OCI_EXTENSIONS')) {throw 'inherited extensions'}
     $name=[IO.Path]::GetFileName($info.FileName)
     $vars=$info.EnvironmentVariables
     if ($InspectBlocks -and $name -eq 'plsqldev.exe') {
@@ -542,6 +545,6 @@ $script:late=$false
         Write-Host "PASS $mode"
     }
 } finally {
-    $env:ALTORA_OCI_BLOCK_MAP,$env:ALTORA_OCI_TEST_PORT,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)}=$old
+    $env:ALTORA_OCI_EXTENSIONS,$env:ALTORA_OCI_BLOCK_MAP,$env:ALTORA_OCI_TEST_PORT,$env:APPDATA,$env:LOCALAPPDATA,$env:TEMP,${env:ProgramFiles(x86)}=$old
     if (Test-Path $base) {Remove-Item -LiteralPath $base -Recurse -Force}
 }
