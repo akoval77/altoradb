@@ -124,6 +124,17 @@ impl BlockParser<'_> {
             self.p.expect(Symbol(b')'))?;
             return Ok(inner);
         }
+        // Прямой вызов compile_package_body может миновать проверку DDL.
+        // Два слова подряд допустимы здесь только для «имя IS ...».
+        // Иначе после оборванной связки THEN или LOOP принимается за имя.
+        if matches!(self.p.current, Word(_)) {
+            let mut tail = self.p.rest;
+            if let Word(next) = crate::parser::scan(&mut tail, true)?.0 {
+                if !next.eq_ignore_ascii_case("IS") {
+                    return Err(SYNTAX);
+                }
+            }
+        }
         let lhs = left(self)?;
         if self.p.consume(Word("IS"))? {
             let negated = self.p.consume(Word("NOT"))?;

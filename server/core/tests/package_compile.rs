@@ -683,6 +683,15 @@ fn null_predicates_and_elsif_require_complete_nonempty_branches() {
     let s = session();
     let spec = s.compile_package_specification(SPEC).unwrap();
     for stmt in [
+        "if p_in = 1 and then p_out := 1; end if;",
+        "if 1=1 then p_out := 1; elsif p_in = 0 or then p_out := 2; end if;",
+        "while not loop p_out := 1; end loop;",
+        "for i in 1..2 loop exit when (); end loop;",
+        "if (p_in = 1 or p_in = 2 then p_out := 1; end if;",
+        "if p_in = 1) then p_out := 1; end if;",
+        "if 0 < p_in < 2 then p_out := 1; end if;",
+        "if 1 + (p_in = 0) > 0 then p_out := 1; end if;",
+        "p_out := 1; exception when no_data_found then if 1=1 or not then p_out := 0; end if;",
         "if p_in is not then p_out := 1; end if;",
         "while p_in is not loop p_out := 1; end loop;",
         "for i in 1..2 loop exit when i is not; end loop;",
@@ -721,4 +730,34 @@ fn skipped_elsif_conditions_use_original_body_coordinates() {
             18,
         );
     }
+}
+
+#[test]
+fn short_circuited_predicates_still_report_the_original_operand() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    for statement in [
+        "IF 1=1 OR\n    /*ёж*/ expr = 0 THEN p_out := 1; END IF;",
+        "IF 1=0 THEN p_out := 1; ELSIF 1=0 AND 0 =\n    /*ёж*/ expr THEN p_out := 2; END IF;",
+        "WHILE 1=0 AND NOT (\n    /*ёж*/ expr > 1) LOOP p_out := 1; END LOOP;",
+        "p_out := 0; EXCEPTION WHEN NO_DATA_FOUND THEN FOR i IN 1..2 LOOP EXIT WHEN 1=1 OR i =\n    /*ёж*/ expr; END LOOP;",
+    ] {
+        for (expr, code) in [("absent", "UNKNOWN_NAME"), ("'нет'", "TYPE_MISMATCH")] {
+            let source = BODY
+                .replace("p_out := p_in;", &statement.replace("expr", expr))
+                .replace('\n', "\r\n");
+            check(s.compile_package_body(&source, &spec).unwrap_err(), Body, code, 5, 12);
+        }
+    }
+}
+
+#[test]
+fn loop_can_still_start_a_predicate_after_not() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    let source = BODY.replace("BEGIN", "loop number := 1; BEGIN").replace(
+        "p_out := p_in;",
+        "while not loop is null loop p_out := loop; loop := null; end loop;",
+    );
+    s.compile_package_body(&source, &spec).unwrap();
 }
