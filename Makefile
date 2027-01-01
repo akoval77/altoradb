@@ -80,3 +80,7 @@ check-break-timing:
 .PHONY: requests-demo
 requests-demo:
 	python3 -B examples/requests/package.py
+
+.PHONY: check-requests-demo
+check-requests-demo: requests-demo
+	python3 -B examples/requests/test_archive.py dist/altoradb-requests-linux-x86_64.tar.gz
