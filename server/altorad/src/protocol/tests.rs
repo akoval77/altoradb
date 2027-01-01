@@ -10,7 +10,7 @@ const WAIT: Duration = Duration::from_secs(5);
 fn overflow_includes_status_and_request_id_and_closes_only_that_cursor() {
     let instance = Instance::new(Database::new().unwrap()).unwrap();
     for version in [V1, V2, V3, V4, V5, V6] {
-        let mut connection = Connection::new(instance.open_session().unwrap(), &|_| {});
+        let mut connection = Connection::new(instance.open_session().unwrap(), false, &|_| {});
         connection.version = version;
         let plan = connection.session.prepare("select 1 from dual").unwrap();
         connection.legacy = (version < V3).then_some(plan);
@@ -105,6 +105,7 @@ impl Active {
                 &mut stream,
                 session,
                 &control,
+                false,
                 READ_TIMEOUTS,
                 send,
                 |point| {
@@ -529,7 +530,7 @@ fn existing_protocols_keep_builtin_sources_and_errors() {
         .unwrap();
     local.prepare("select * from private_fixture").unwrap();
     for version in [V1, V2, V3] {
-        let mut connection = Connection::new(instance.open_session().unwrap(), &|_| {});
+        let mut connection = Connection::new(instance.open_session().unwrap(), false, &|_| {});
         connection.version = version;
         for (sql, code) in [
             ("select * from private_fixture", "EXPECTED_DUAL"),
@@ -558,7 +559,7 @@ fn open_v4(instance: &Arc<Instance>, control: Control) -> (TcpStream, thread::Jo
     client.set_read_timeout(Some(WAIT)).unwrap();
     let mut stream = listener.accept().unwrap().0;
     let session = instance.open_session().unwrap();
-    let worker = thread::spawn(move || serve(&mut stream, session, &control).unwrap());
+    let worker = thread::spawn(move || serve(&mut stream, session, &control, false).unwrap());
     send(&mut client, &[b'H', V4]).unwrap();
     assert_eq!(&read(&mut client)[..6], &[0, V4, 7, 0, 0, 0]);
     (client, worker)
@@ -666,6 +667,7 @@ fn open_writer(
             &mut stream,
             session,
             &control,
+            false,
             READ_TIMEOUTS,
             send_reply,
             |_| {},
@@ -823,7 +825,7 @@ fn only_idle_readers_get_one_long_wait_before_the_first_byte() {
 
     let instance = Instance::new(Database::new().unwrap()).unwrap();
     for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
-        let mut conn = Connection::new(instance.open_session().unwrap(), &|_| {});
+        let mut conn = Connection::new(instance.open_session().unwrap(), false, &|_| {});
         assert_eq!(READ_TIMEOUTS.header(&conn), Duration::from_secs(300));
         conn.version = V6;
         conn.session.enable_transactions();
@@ -870,7 +872,16 @@ fn v6_idle_does_not_break_release_or_prepare() {
         idle: Duration::from_secs(3),
     };
     let worker = thread::spawn(move || {
-        serve_with(&mut stream, session, &Control::new(1), limits, send, |_| {}).unwrap()
+        serve_with(
+            &mut stream,
+            session,
+            &Control::new(1),
+            false,
+            limits,
+            send,
+            |_| {},
+        )
+        .unwrap()
     });
     send(&mut client, &[b'H', V6]).unwrap();
     assert_eq!(&read(&mut client)[..6], &[0, V6, 31, 0, 0, 0]);
@@ -938,7 +949,7 @@ fn v6_response_budget_includes_header_tags_and_text_lengths() {
 #[test]
 fn v6_get_line_validates_before_read_and_obeys_cancel() {
     let instance = Instance::new(Database::new().unwrap()).unwrap();
-    let mut conn = Connection::new(instance.open_session().unwrap(), &|_| {});
+    let mut conn = Connection::new(instance.open_session().unwrap(), false, &|_| {});
     conn.handle(b'H', &[V6], &mut vec![0], 1, &Execution::default())
         .unwrap();
     let (id, _) = conn
@@ -1001,7 +1012,7 @@ fn v6_get_line_validates_before_read_and_obeys_cancel() {
 #[test]
 fn cancelled_table_execute_closes_only_its_previous_cursor() {
     let instance = Instance::new(Database::new().unwrap()).unwrap();
-    let mut conn = Connection::new(instance.open_session().unwrap(), &|_| {});
+    let mut conn = Connection::new(instance.open_session().unwrap(), false, &|_| {});
     conn.version = V5;
     let s = &mut conn.session;
     s.enable_transactions();
@@ -1086,6 +1097,7 @@ fn recheck_privileges(version: u8) {
             &mut stream,
             reader,
             &control,
+            false,
             READ_TIMEOUTS,
             send,
             |point| {

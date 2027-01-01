@@ -1,7 +1,7 @@
 use crate::control::{Control, Secret};
 use altora_core::{
-    Checkpoint, ColumnType, DecimalInput, Execution, Outcome, Parameter, PredicateOptions, Session,
-    StatementId, StatementKind, Value,
+    Checkpoint, ColumnType, DecimalInput, Execution, Outcome, PackagePart, PackageStatus,
+    Parameter, PredicateOptions, Session, StatementId, StatementKind, Value,
 };
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -21,6 +21,7 @@ const V8: u8 = 8;
 const V9: u8 = 9;
 const V10: u8 = 10;
 const V11: u8 = 11;
+const V12: u8 = 12;
 const MULTI_STATEMENT: u32 = 1;
 const CANCEL_SIGNAL: u32 = 2;
 const USER_TABLES: u32 = 4;
@@ -32,6 +33,7 @@ const DATE_BINDS: u32 = 128;
 const DECIMAL_BINDS: u32 = 256;
 const DATE_PREDICATES: u32 = 512;
 const NUMBER_PREDICATES: u32 = 1024;
+const PACKAGE_DDL: u32 = 2048;
 const CELL_NULL: u8 = 0;
 const CELL_NUMBER: u8 = 1;
 const CELL_TEXT: u8 = 2;
@@ -68,8 +70,21 @@ fn request_error(id: u64, code: &'static str) -> Vec<u8> {
     reply
 }
 
-pub fn serve(stream: &mut TcpStream, session: Session, control: &Control) -> io::Result<()> {
-    serve_with(stream, session, control, READ_TIMEOUTS, send, |_| {})
+pub fn serve(
+    stream: &mut TcpStream,
+    session: Session,
+    control: &Control,
+    allow_package_ddl: bool,
+) -> io::Result<()> {
+    serve_with(
+        stream,
+        session,
+        control,
+        allow_package_ddl,
+        READ_TIMEOUTS,
+        send,
+        |_| {},
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,6 +98,7 @@ fn serve_with(
     stream: &mut TcpStream,
     session: Session,
     control: &Control,
+    allow_package_ddl: bool,
     timeouts: ReadTimeouts,
     mut send: impl FnMut(&mut TcpStream, &[u8]) -> io::Result<()>,
     observe: impl Fn(Progress),
@@ -90,7 +106,7 @@ fn serve_with(
     stream.set_read_timeout(Some(timeouts.frame))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     stream.set_nodelay(true)?;
-    let mut connection = Connection::new(session, &observe);
+    let mut connection = Connection::new(session, allow_package_ddl, &observe);
     loop {
         let idle = timeouts.header(&connection);
         if idle != timeouts.frame {
@@ -223,6 +239,7 @@ fn read_length<R: Read>(
 struct Connection<'a> {
     observe: &'a dyn Fn(Progress),
     session: Session,
+    allow_package_ddl: bool,
     version: u8,
     extensions: u32,
     legacy: Option<StatementId>,
@@ -231,10 +248,11 @@ struct Connection<'a> {
 }
 
 impl<'a> Connection<'a> {
-    fn new(session: Session, observe: &'a dyn Fn(Progress)) -> Self {
+    fn new(session: Session, allow_package_ddl: bool, observe: &'a dyn Fn(Progress)) -> Self {
         Self {
             observe,
             session,
+            allow_package_ddl,
             version: 0,
             extensions: 0,
             legacy: None,
@@ -263,6 +281,9 @@ impl<'a> Connection<'a> {
                             return Err("BAD_VERSION");
                         }
                         (V11, requested)
+                    }
+                    (true, [V12]) if self.allow_package_ddl => {
+                        (V12, DATE_PREDICATES | NUMBER_PREDICATES | PACKAGE_DDL)
                     }
                     _ => return Err("BAD_VERSION"),
                 };
@@ -305,6 +326,7 @@ impl<'a> Connection<'a> {
                 let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
                 self.session.execute_ddl(sql).map_err(|e| e.code())?;
             }
+            b'G' if self.version == V12 => self.package_ddl(payload, reply)?,
             b'T' if self.version >= V5 => {
                 let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
                 self.session.execute_tx(sql).map_err(|e| e.code())?;
@@ -396,6 +418,30 @@ impl<'a> Connection<'a> {
                 }
             }
             _ => return Err("UNKNOWN_OPCODE"),
+        }
+        Ok(())
+    }
+
+    fn package_ddl(&mut self, payload: &[u8], reply: &mut Vec<u8>) -> Reply<()> {
+        let sql = std::str::from_utf8(payload).map_err(|_| "BAD_ENCODING")?;
+        let publication = self
+            .session
+            .execute_package_ddl_status(sql)
+            .map_err(|e| e.code())?;
+        reply.push(match publication.part {
+            PackagePart::Specification => 1,
+            PackagePart::Body => 2,
+        });
+        match publication.status {
+            PackageStatus::Valid => reply.push(0),
+            PackageStatus::Invalid => {
+                let diagnostic = publication.diagnostic.ok_or("CATALOG_UNAVAILABLE")?;
+                reply.push(1);
+                // Обе координаты ограничены размером исходника (65 536 байт).
+                reply.extend_from_slice(&(diagnostic.line as u32).to_le_bytes());
+                reply.extend_from_slice(&(diagnostic.column as u32).to_le_bytes());
+                reply.extend_from_slice(diagnostic.error.code().as_bytes());
+            }
         }
         Ok(())
     }

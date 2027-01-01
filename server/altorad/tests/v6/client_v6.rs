@@ -2,6 +2,9 @@
 use super::*;
 use Slot::*;
 
+#[path = "../v12/client_v12.rs"]
+mod client_v12;
+
 const ENABLE: &str = "/* output */ BeGiN sys.dbms_output.enable(null); end;";
 const DISABLE: &str = "begin sys.dbms_output.disable; end;";
 const PUT: &str = "begin dbms_output.put_line(:msg); end;";
