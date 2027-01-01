@@ -9,8 +9,10 @@ fail() {
 
 script=$(readlink -f -- "${BASH_SOURCE[0]}")
 db=${script%/*}/data
+explicit_db=no
 if [[ ${1-} == --db ]]; then
     [[ -n ${2-} ]] || fail 'Укажите каталог после --db.'
+    explicit_db=yes
     db=$2
     [[ $db == /* ]] || db=$PWD/$db
     shift 2
@@ -30,7 +32,14 @@ for jar in altoradb-jdbc.jar requests.jar; do
 done
 
 mode=--create-typed
-if [[ -e $db || -L $db ]]; then
+if [[ ${1-} == init-statuses ]]; then
+    [[ $explicit_db == yes ]] || fail 'Для init-statuses укажите --db с новым каталогом.'
+    [[ ! -e $db && ! -L $db ]] || fail 'Для отчёта нужен новый каталог.'
+    if (( $# != 1 )); then
+        [[ $# == 2 && $2 =~ ^[0-9]{1,5}$ ]] && (( 10#$2 >= 1 && 10#$2 <= 65535 )) ||
+            fail 'Укажите только порт источника от 1 до 65535 или опустите его.'
+    fi
+elif [[ -e $db || -L $db ]]; then
     mode=--open-typed
 fi
 

@@ -137,6 +137,28 @@ public final class Requests {
         return result;
     }
 
+    // Читаем один снимок и закрываем источник до первого изменения цели.
+    private static List<Request> snapshot(int port) throws SQLException {
+        try (var source = connect(port)) {
+            check(schema(source) == Schema.REQUESTS);
+            return read(source, new Filter(""));
+        }
+    }
+
+    private static void initialize(Connection target, Integer sourcePort, PrintStream out) throws SQLException {
+        check(schema(target) == Schema.EMPTY);
+        var entries = sourcePort == null ? PAIR : snapshot(sourcePort);
+        // DDL фиксируется отдельно. Все заявки записываем одной транзакцией после DDL.
+        createRequests(target);
+        try (var statement = target.createStatement()) {
+            statement.execute("create table app.statuses(request_id number primary key, "
+                    + "status varchar2(12) not null)");
+        }
+        for (var request : entries) insert(target, request);
+        target.commit();
+        out.println("Журнал статусов создан. Заявок " + entries.size() + ".");
+    }
+
     private static List<Request> samples(Connection c) throws SQLException {
         return read(c, new Filter(" where id <= ?", SECOND.id));
     }
@@ -241,6 +263,13 @@ public final class Requests {
                 demo(writer, reader, out);
             }
         };
+        if (args[1].equals("init-statuses")) {
+            if (args.length == 2) return (c, out) -> initialize(c, null, out);
+            if (args.length != 3 || !args[2].matches("[0-9]{1,5}")) throw new IllegalArgumentException();
+            int source = Integer.parseInt(args[2]);
+            if (source < 1 || source > 65535 || source == port) throw new IllegalArgumentException();
+            return (c, out) -> initialize(c, source, out);
+        }
         if (args.length == 2 && args[1].equals("summary")) {
             return (c, out) -> summary(c, out, new Filter(""));
         }
@@ -279,16 +308,31 @@ public final class Requests {
         } catch (IllegalArgumentException | DateTimeException invalid) {
             err.println("Проверьте порт, команду и параметры.");
             err.println("Requests ПОРТ [list | add НОМЕР СУММА СРОК | above ПОРОГ | due СРОК [МИНИМУМ] | summary [СРОК [МИНИМУМ]]]");
+            err.println("Requests ПОРТ init-statuses [ПОРТ_ИСТОЧНИКА]");
             err.println("Номер от 3. Сумма с точкой до сотых. Срок в формате ГГГГ-ММ-ДДTчч:мм:сс.");
             err.println("Минимум включается. Порог и минимум задайте без экспоненты, до 38 значащих цифр.");
             return 2;
         }
+        String operation = args.length > 1 ? args[1] : "";
         try (var c = connect(port)) {
-            openJournal(c);
+            if (!operation.equals("init-statuses")) openJournal(c);
             c.setAutoCommit(false);
-            command.execute(c, out);
-            return 0;
+            try {
+                command.execute(c, out);
+                return 0;
+            } catch (SQLException failure) {
+                try {
+                    c.rollback();
+                } catch (SQLException rollback) {
+                    failure.addSuppressed(rollback);
+                }
+                throw failure;
+            }
         } catch (SQLException failure) {
+            if (operation.equals("init-statuses")) {
+                err.println("Не удалось подтвердить создание журнала. Каталог и таблицы могли сохраниться.");
+                return 1;
+            }
             err.println("Не удалось выполнить команду. Проверьте подключение, совместимость журнала и номера заявок.");
             return 1;
         }

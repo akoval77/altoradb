@@ -196,9 +196,59 @@ public final class RequestsTest {
         }
     }
 
+    private static void initialize(String binary, Path dir) throws Exception {
+        server(binary, dir.resolve("source"), false, source -> {
+            server(binary, dir.resolve("snapshot"), false, target -> {
+                run(target, 2, "init-statuses", "65536");
+                run(target, 2, "init-statuses", source, "extra");
+                run(target, 1, "init-statuses", source); // нет таблицы в источнике
+                try (var c = Requests.connect(Integer.parseInt(source));
+                     var other = Requests.connect(Integer.parseInt(target))) {
+                    check(Requests.schema(c) == Requests.Schema.EMPTY && Requests.schema(other) == Requests.Schema.EMPTY);
+                }
+                run(source, 0);
+                run(source, 0, "add", "3", "121.00", "2028-02-29T12:00:00");
+                run(target, 0, "init-statuses", source);
+                run(target, 1, "init-statuses");
+                run(source, 1, "init-statuses");
+                check(run(source, 0, "list").equals(FIRST + SECOND + MANUAL));
+                run(source, 0, "add", "4", "0.01", "2028-02-29T12:00:00");
+                check(run(target, 0, "list").equals(FIRST + SECOND + MANUAL));
+            });
+        });
+        server(binary, dir.resolve("snapshot"), true, target -> {
+            check(run(target, 0, "list").equals(FIRST + SECOND + MANUAL));
+            try (var c = Requests.connect(Integer.parseInt(target))) {
+                Requests.requireStatuses(c);
+            }
+        });
+        server(binary, dir.resolve("empty"), false, source -> {
+            check(run(source, 0, "list").equals("Заявок нет.\n"));
+            server(binary, dir.resolve("no rows"), false, target -> {
+                run(target, 0, "init-statuses", source);
+                check(run(target, 0, "list").equals("Заявок нет.\n"));
+            });
+        });
+        server(binary, dir.resolve("pair"), false, target -> {
+            try (var listener = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+                var disconnect = new FutureTask<>(() -> {
+                    listener.accept().close();
+                    return true;
+                });
+                new Thread(disconnect).start();
+                run(target, 1, "init-statuses", Integer.toString(listener.getLocalPort()));
+                check(disconnect.get(10, TimeUnit.SECONDS));
+            }
+            run(target, 0, "init-statuses");
+            check(run(target, 0, "list").equals(FIRST + SECOND));
+        });
+    }
+
     public static void main(String[] args) throws Exception {
         Path dir = Files.createTempDirectory("requests-");
         try {
+            initialize(args[0], dir);
+            System.out.println("ОК · создание журнала и импорт снимка");
             Path db = dir.resolve("typed database");
             server(args[0], db, false, RequestsTest::firstRun);
             System.out.println("ОК · первый запуск и ручные команды");
