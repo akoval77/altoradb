@@ -100,6 +100,22 @@ final class JoinServerTest {
         }
     }
 
+    private static void rejectTotals(Connection reader, boolean outer) throws SQLException {
+        String join = outer ? "left join" : "inner join";
+        for (String fields : List.of("count(*)", "sum(a.k)", "count(*),sum(a.k)")) {
+            String sql = "select " + fields + " from a " + join + " b on b.k=a.k where b.k is null";
+            PreparedStatement statement;
+            try {
+                statement = reader.prepareStatement(sql);
+            } catch (V6Session.ServerError e) {
+                check("SYNTAX".equals(e.code()));
+                continue;
+            }
+            statement.close();
+            throw new AssertionError("Прежний профиль принял итог");
+        }
+    }
+
     private static void scenario(int port, int version, Integer extensions) throws SQLException {
         for (boolean ordered : new boolean[]{false, true}) {
             scenario(port, version, extensions, false, ordered);
@@ -120,6 +136,7 @@ final class JoinServerTest {
             writer.setAutoCommit(false);
             seed(writer, "a", A);
             seed(writer, "b", B);
+            if (!typed && !ordered) rejectTotals(reader, outer);
             try (var forward = reader.prepareStatement(sql);
                  var reverse = reader.prepareStatement(outer ? OUTER : REVERSE)) {
                 var initial = pairs(A, B, outer);

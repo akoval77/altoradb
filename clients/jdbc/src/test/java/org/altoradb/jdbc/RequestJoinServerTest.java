@@ -12,6 +12,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 
 import static org.altoradb.jdbc.V7PeerTest.connect;
 
@@ -142,6 +143,7 @@ final class RequestJoinServerTest {
         unordered(c, left, true, COMMITTED);
         unordered(c, inner, false, List.of(EARLY, FIRST, LAST));
         checkLabels(port, c, reopened);
+        labelTotals(c);
     }
 
     private static Row row(ResultSet rows) throws SQLException {
@@ -294,17 +296,109 @@ final class RequestJoinServerTest {
         }
     }
 
-    private static void verify(int port, boolean reopened) throws SQLException {
+    private static final String TOTALS = "select count(*),sum(requests.amount) from app.requests ";
+    private static final String MISSING_TOTALS = TOTALS + "left join app.statuses "
+            + "on requests.id=statuses.request_id where statuses.request_id is null";
+    private static final String ADD_STATUS = "insert into app.statuses values (?,?)";
+
+    private static void describeTotal(ResultSetMetaData md, boolean sumFirst) throws SQLException {
+        check(md != null && md.getColumnCount() == 2);
+        var names = sumFirst ? List.of("TOTAL", "N") : List.of("COUNT", "SUM");
+        for (int i = 1; i <= 2; i++) {
+            boolean sum = i == (sumFirst ? 1 : 2);
+            check(names.get(i - 1).equals(md.getColumnName(i)) && names.get(i - 1).equals(md.getColumnLabel(i)));
+            check(md.getColumnType(i) == Types.NUMERIC && "NUMBER".equals(md.getColumnTypeName(i)));
+            check(BigDecimal.class.getName().equals(md.getColumnClassName(i)));
+            check(md.getPrecision(i) == (sum ? 38 : 19) && md.getScale(i) == (sum ? 2 : 0));
+            check(md.isNullable(i) == (sum ? ResultSetMetaData.columnNullable : ResultSetMetaData.columnNoNulls));
+        }
+    }
+
+    private static void readTotal(PreparedStatement q, long count, BigDecimal amount, boolean sumFirst,
+                                  Change beforeFetch) throws SQLException {
+        describeTotal(q.getMetaData(), sumFirst);
+        q.setFetchSize(1);
+        try (var rows = q.executeQuery()) {
+            beforeFetch.apply();
+            describeTotal(rows.getMetaData(), sumFirst);
+            check(rows.getFetchSize() == 1 && rows.next());
+            check(BigDecimal.valueOf(count).equals(rows.getBigDecimal(sumFirst ? 2 : 1)) && !rows.wasNull());
+            check(Objects.equals(amount, rows.getBigDecimal(sumFirst ? "TOTAL" : "SUM")));
+            check(rows.wasNull() == (amount == null));
+            check(rows.getLong(sumFirst ? "N" : "COUNT") == count && !rows.wasNull());
+            check(Objects.equals(amount, rows.getBigDecimal(sumFirst ? 1 : 2)));
+            check(rows.wasNull() == (amount == null));
+            check(!rows.next() && !rows.next());
+        }
+    }
+
+    private static void total(PreparedStatement q, long count, BigDecimal amount) throws SQLException {
+        readTotal(q, count, amount, false, () -> {});
+    }
+
+    private static void labelTotals(Connection c) throws SQLException {
+        String left = TOTALS + "left outer join app.labels on labels.request_id=requests.id where ";
+        String reverse = "select sum(requests.amount) as total,count(*) as n "
+                + "from app.labels inner join app.requests on labels.request_id=requests.id";
+        try (var byKey = c.prepareStatement(left + "labels.request_id is null");
+             var byName = c.prepareStatement(left + "labels.status is null");
+             var matched = c.prepareStatement(reverse)) {
+            total(byKey, 1, EARLY.amount);
+            // К отсутствующей метке добавляется совпадение с пустым названием.
+            total(byName, 2, new BigDecimal("240.41"));
+            readTotal(matched, 3, new BigDecimal("361.44"), true, () -> {});
+        }
+    }
+
+    private static void checkTotals(int port, Connection reader, boolean reopened) throws SQLException {
+        // Проверяем и совпадения: утрата журнала тоже дала бы ноль пропусков.
+        String inner = TOTALS + "inner join app.statuses on requests.id=statuses.request_id";
+        try (var matched = reader.prepareStatement(inner);
+             var plan = reader.prepareStatement(MISSING_TOTALS)) {
+            total(matched, 4, new BigDecimal("481.65"));
+            total(plan, 0, null);
+            if (reopened) return;
+            try (var writer = connect(port, 8);
+                 var remove = writer.prepareStatement("delete from app.statuses where request_id=2");
+                 var add = writer.prepareStatement(ADD_STATUS);
+                 var own = writer.prepareStatement(MISSING_TOTALS)) {
+                writer.setAutoCommit(false);
+                check(remove.executeUpdate() == 1);
+                writer.commit();
+                // Второй сеанс фиксирует статус после executeQuery и до первого next.
+                readTotal(plan, 1, MISSING.amount, false, () -> {
+                    addLabel(add, MISSING.id, "READY");
+                    total(own, 0, null);
+                    writer.commit();
+                });
+                total(plan, 0, null);
+
+                check(remove.executeUpdate() == 1);
+                total(own, 1, MISSING.amount);
+                total(plan, 0, null);
+                writer.rollback();
+                total(own, 0, null);
+                total(plan, 0, null);
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface Profile {
+        void verify(int port, Connection reader, boolean reopened) throws SQLException;
+    }
+
+    private static void verify(int port, boolean reopened, Profile profile) throws SQLException {
         V8ServerTest.reject(port, "6");
         V8ServerTest.reject(port, "7");
         for (int version = 8; version <= 10; version++) {
             try (var c = connect(port, version)) {
-                read(port, c, reopened);
+                profile.verify(port, c, reopened);
             }
         }
         for (int mask : new int[]{0, 512, 1024, 1536}) {
             try (var c = connect(port, 11, mask)) {
-                read(port, c, reopened);
+                profile.verify(port, c, reopened);
             }
         }
     }
@@ -315,10 +409,23 @@ final class RequestJoinServerTest {
             String db = root.resolve("journal").toString();
             ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--create-typed", db), port -> {
                 seed(port);
-                verify(port, false);
+                verify(port, false, RequestJoinServerTest::read);
             });
             ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", db),
-                    port -> verify(port, true));
+                    port -> verify(port, true, RequestJoinServerTest::read));
+
+            String totals = root.resolve("totals").toString();
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--create-typed", totals), port -> {
+                seed(port);
+                try (var writer = connect(port, 8); var add = writer.prepareStatement(ADD_STATUS)) {
+                    writer.setAutoCommit(false);
+                    addLabel(add, MISSING.id, "READY");
+                    writer.commit();
+                }
+                verify(port, false, RequestJoinServerTest::checkTotals);
+            });
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", totals),
+                    port -> verify(port, true, RequestJoinServerTest::checkTotals));
         } finally {
             try (var files = Files.walk(root)) {
                 for (var path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
