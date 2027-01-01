@@ -1,0 +1,232 @@
+import java.io.PrintStream;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.DateTimeException;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Properties;
+
+/** Журнал синтетических заявок. Нужна отдельная типизированная база AltoraDB. */
+public final class Requests {
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss")
+            .withResolverStyle(ResolverStyle.STRICT);
+    private record Request(long id, BigDecimal amount, LocalDateTime due) {}
+
+    private static final Request FIRST = new Request(1, new BigDecimal("120.24"),
+            LocalDateTime.of(2028, 2, 29, 23, 59, 59));
+    private static final Request SECOND = new Request(2, new BigDecimal("120.25"), FIRST.due.plusSeconds(1));
+    private static final List<Request> PAIR = List.of(FIRST, SECOND);
+
+    private static Connection connect(int port) throws SQLException {
+        var options = new Properties();
+        options.setProperty("protocolVersion", "11");
+        options.setProperty("protocolExtensions", "1536");
+        return DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" + port, options);
+    }
+
+    private static void check(boolean ok) throws SQLException {
+        if (!ok) throw new SQLException();
+    }
+
+    private static void column(ResultSet columns, String name, String type, int size, int scale)
+            throws SQLException {
+        check(columns.next() && name.equals(columns.getString("COLUMN_NAME"))
+                && type.equals(columns.getString("TYPE_NAME"))
+                && size == columns.getInt("COLUMN_SIZE") && scale == columns.getInt("DECIMAL_DIGITS")
+                && columns.getInt("NULLABLE") == DatabaseMetaData.columnNoNulls);
+    }
+
+    private static void openJournal(Connection c) throws SQLException {
+        var md = c.getMetaData();
+        try (var tables = md.getTables(null, null, "%", null)) {
+            if (!tables.next()) {
+                try (var statement = c.createStatement()) {
+                    statement.execute("create table app.requests(id number primary key, "
+                            + "amount number(12,2) not null, due date not null)");
+                }
+                return;
+            }
+            check("APP".equals(tables.getString("TABLE_SCHEM"))
+                    && "REQUESTS".equals(tables.getString("TABLE_NAME")) && !tables.next());
+        }
+        try (var columns = md.getColumns(null, "APP", "REQUESTS", "%");
+             var keys = md.getPrimaryKeys(null, "APP", "REQUESTS")) {
+            column(columns, "ID", "NUMBER", 19, 0);
+            column(columns, "AMOUNT", "NUMBER", 12, 2);
+            column(columns, "DUE", "DATE", 19, 0);
+            check(!columns.next() && keys.next() && "ID".equals(keys.getString("COLUMN_NAME")) && !keys.next());
+        }
+    }
+
+    private static void insert(Connection c, Request request) throws SQLException {
+        try (var add = c.prepareStatement("insert into app.requests values (?, ?, ?)")) {
+            add.setLong(1, request.id);
+            add.setBigDecimal(2, request.amount);
+            add.setObject(3, request.due);
+            check(add.executeUpdate() == 1);
+        }
+    }
+
+    // Сервер выполняет каждый фильтр отдельно с исходной точностью параметра.
+    private static List<Request> read(Connection c, String condition, Object value) throws SQLException {
+        var result = new ArrayList<Request>();
+        try (var query = c.prepareStatement("select id, amount, due from app.requests " + condition + " order by id")) {
+            if (value instanceof BigDecimal amount) query.setBigDecimal(1, amount);
+            else if (value != null) query.setObject(1, value);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    result.add(new Request(rows.getLong(1), rows.getBigDecimal(2),
+                            rows.getObject(3, LocalDateTime.class)));
+                }
+            }
+        }
+        return result;
+    }
+
+    private static List<Request> samples(Connection c) throws SQLException {
+        return read(c, "where id <= ?", SECOND.id);
+    }
+
+    private static List<Request> above(Connection c, BigDecimal threshold) throws SQLException {
+        return read(c, "where amount > ?", threshold);
+    }
+
+    private static List<Request> due(Connection c, LocalDateTime deadline) throws SQLException {
+        return read(c, "where due <= ?", deadline);
+    }
+
+    private static void show(PrintStream out, List<Request> rows) {
+        if (rows.isEmpty()) out.println("Заявок нет.");
+        for (var row : rows) {
+            out.println("№" + row.id + "  " + row.amount.toPlainString() + "  " + TIME.format(row.due));
+        }
+    }
+
+    private static void demo(Connection writer, Connection reader, PrintStream out) throws SQLException {
+        var initial = samples(reader);
+        if (initial.isEmpty()) {
+            insert(writer, FIRST);
+            insert(writer, SECOND);
+            check(samples(writer).equals(PAIR) && samples(reader).isEmpty());
+            out.println("ОК · изоляция");
+            writer.commit();
+            check(samples(reader).equals(PAIR));
+            out.println("ОК · фиксация");
+        } else {
+            check(initial.equals(PAIR));
+            out.println("ОК · повтор");
+        }
+        show(out, samples(reader));
+
+        // Исключаем из сверки ручные заявки, которые тоже могут пройти фильтр.
+        var threshold = new BigDecimal("120.249");
+        var higher = above(reader, threshold).stream().filter(r -> r.id <= SECOND.id).toList();
+        check(higher.equals(List.of(SECOND)));
+        out.println("ОК · сумма");
+        out.println("Сумма больше " + threshold.toPlainString());
+        show(out, higher);
+
+        var earlier = due(reader, FIRST.due).stream().filter(r -> r.id <= SECOND.id).toList();
+        check(earlier.equals(List.of(FIRST)));
+        out.println("ОК · срок");
+        out.println("Срок до " + TIME.format(FIRST.due) + " включительно");
+        show(out, earlier);
+
+        var changed = new Request(FIRST.id, new BigDecimal("130.00"), FIRST.due);
+        try (var update = writer.prepareStatement("update app.requests set amount = ? where id = ?")) {
+            update.setBigDecimal(1, changed.amount);
+            update.setLong(2, changed.id);
+            check(update.executeUpdate() == 1);
+            var current = samples(writer);
+            check(current.equals(List.of(changed, SECOND)) && samples(reader).equals(PAIR));
+            out.println("Изменение в первом подключении");
+            show(out, current);
+        } finally {
+            writer.rollback();
+        }
+        var restored = samples(writer);
+        check(restored.equals(PAIR) && samples(reader).equals(PAIR));
+        out.println("ОК · откат");
+        show(out, restored);
+    }
+
+    private static LocalDateTime time(String value) {
+        var date = LocalDateTime.parse(value, TIME);
+        if (value.length() != 19 || date.getYear() < 1) throw new IllegalArgumentException();
+        return date;
+    }
+
+    @FunctionalInterface
+    private interface Command {
+        void execute(Connection c, PrintStream out) throws SQLException;
+    }
+
+    private static Command parse(int port, String[] args) {
+        if (port < 1 || port > 65535) throw new IllegalArgumentException();
+        if (args.length == 1) return (writer, out) -> {
+            try (var reader = connect(port)) {
+                demo(writer, reader, out);
+            }
+        };
+        if (args.length == 2 && args[1].equals("list")) {
+            return (c, out) -> show(out, read(c, "", null));
+        }
+        if (args.length == 3 && args[1].equals("above") && args[2].matches("-?[0-9]+(\\.[0-9]+)?")) {
+            var threshold = new BigDecimal(args[2]);
+            if (threshold.precision() > 38) throw new IllegalArgumentException();
+            return (c, out) -> show(out, above(c, threshold));
+        }
+        if (args.length == 3 && args[1].equals("due")) {
+            var deadline = time(args[2]);
+            return (c, out) -> show(out, due(c, deadline));
+        }
+        if (args.length == 5 && args[1].equals("add") && args[2].matches("[0-9]+")
+                && args[3].matches("[0-9]{1,10}(\\.[0-9]{1,2})?")) {
+            var request = new Request(Long.parseLong(args[2]), new BigDecimal(args[3]), time(args[4]));
+            if (request.id <= SECOND.id) throw new IllegalArgumentException();
+            return (c, out) -> {
+                insert(c, request);
+                c.commit();
+                out.println("Заявка добавлена.");
+            };
+        }
+        throw new IllegalArgumentException();
+    }
+
+    static int run(String[] args, PrintStream out, PrintStream err) {
+        int port;
+        Command command;
+        try {
+            if (args.length == 0 || !args[0].matches("[0-9]{1,5}")) throw new IllegalArgumentException();
+            port = Integer.parseInt(args[0]);
+            command = parse(port, args);
+        } catch (IllegalArgumentException | DateTimeException invalid) {
+            err.println("Проверьте порт, команду и параметры.");
+            err.println("Requests ПОРТ [list | add НОМЕР СУММА СРОК | above ПОРОГ | due СРОК]");
+            err.println("Номер от 3. Сумма с точкой до сотых. Срок в формате ГГГГ-ММ-ДДTчч:мм:сс.");
+            return 2;
+        }
+        try (var c = connect(port)) {
+            openJournal(c);
+            c.setAutoCommit(false);
+            command.execute(c, out);
+            return 0;
+        } catch (SQLException failure) {
+            err.println("Не удалось выполнить команду. Проверьте подключение, совместимость журнала и номера заявок.");
+            return 1;
+        }
+    }
+
+    public static void main(String[] args) {
+        System.exit(run(args, new PrintStream(System.out, true, StandardCharsets.UTF_8),
+                new PrintStream(System.err, true, StandardCharsets.UTF_8)));
+    }
+}
