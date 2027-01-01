@@ -108,9 +108,10 @@ fn reference_and_cursor_keep_unmatched_rows_and_reserve_every_position() {
             let mut cursor = JoinCursor::new(data[0].view, &q.projection);
             for (i, j) in pairs(a, b) {
                 cursor.append(
-                    &data[0].rows[i],
-                    j.map(|k| &data[1].rows[k]),
-                    q.filter,
+                    Pair {
+                        left: data[0].rows[i].clone(),
+                        right: j.map(|k| data[1].rows[k].clone()),
+                    },
                     &mut budget,
                 )?;
             }
@@ -561,6 +562,7 @@ fn filter_after_join_before_reservation_and_order() {
         (Hash(Left), 8 * word + 4),
         (Hash(Right), 6 * word),
         (JoinMethod::Merge, 4 * word),
+        (JoinMethod::Auto, usize::MAX),
     ] {
         let options = JoinOptions {
             method,
@@ -595,7 +597,7 @@ fn filter_after_join_before_reservation_and_order() {
                 Ok::<_, Error>((fetch(cursor), used, physical.report()))
             };
             let budget = ids.len() * width;
-            if need > 0 {
+            if need > 0 && method != JoinMethod::Auto {
                 assert!(matches!(run(need - 1, budget), Err(MEMORY_LIMIT)));
             }
             if budget > 0 {
@@ -632,5 +634,45 @@ fn filter_after_join_before_reservation_and_order() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn rejected_pairs_still_poll_for_cancellation() {
+    let (s, mut q) = setup(&[Some(1); 16], &[Some(1); 16]);
+    q.left_outer = true;
+    q.filter = Some(NullFilter {
+        column: (1, 0),
+        is_null: true,
+    });
+    for method in [
+        NestedLoops(Left),
+        NestedLoops(Right),
+        Hash(Left),
+        Hash(Right),
+        JoinMethod::Merge,
+        JoinMethod::Auto,
+    ] {
+        let scans = std::cell::Cell::new(0);
+        let stop = |p| {
+            if p == Checkpoint::Scan {
+                scans.set(scans.get() + 1);
+            }
+            scans.get() == 2
+        };
+        assert!(matches!(
+            execute(
+                &q,
+                &s,
+                method,
+                usize::MAX,
+                0,
+                &Execution::new(&stop, &|| false)
+            ),
+            Err(Error("CANCELLED"))
+        ));
+        let (rows, d) = execute(&q, &s, method, usize::MAX, 0, &Execution::default()).unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(d.result_bytes, Some(0));
     }
 }

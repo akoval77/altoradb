@@ -139,24 +139,7 @@ impl JoinCursor {
         }
     }
 
-    fn append(
-        &mut self,
-        left: &PinnedRow,
-        right: Option<&PinnedRow>,
-        filter: Option<NullFilter>,
-        remaining: &mut usize,
-    ) -> Result<(), Error> {
-        let pair = Pair {
-            left: left.clone(),
-            right: right.cloned(),
-        };
-        // Пара уже удовлетворяет ON или добавлена как левая без
-        // совпадения. Отказ WHERE не должен менять отметки совпадений.
-        if let Some(test) = filter {
-            if (*pair.cell(self.view, test.column) == Value::Null) != test.is_null {
-                return Ok(());
-            }
-        }
+    fn append(&mut self, pair: Pair, remaining: &mut usize) -> Result<(), Error> {
         reserve_projection(
             remaining,
             self.projection.iter().map(|&p| pair.cell(self.view, p)),
@@ -302,6 +285,7 @@ impl<'a> PhysicalJoin<'a> {
         };
         let mut run = Run {
             filter: self.query.filter,
+            accepted: 0,
             joined: 0,
             left_outer: self.decision.left_outer,
             keys: self.query.keys,
@@ -336,7 +320,7 @@ impl<'a> PhysicalJoin<'a> {
         run.cursor.sort_pairs(&self.query.order, execution)?;
         let bytes = budget - run.remaining;
         self.joined = run.joined;
-        self.output = run.cursor.pairs.len();
+        self.output = run.accepted;
         self.decision.comparisons = Some(run.comparisons);
         self.decision.result_bytes = Some(bytes);
         Ok((run.cursor, bytes))
@@ -374,6 +358,7 @@ fn workspace(
 struct Run<'a> {
     filter: Option<NullFilter>,
     joined: usize,
+    accepted: usize,
     left_outer: bool,
     keys: [usize; 2],
     snapshots: &'a [RowSnapshot; 2],
@@ -415,8 +400,19 @@ impl Run<'_> {
     fn offer(&mut self, left: &PinnedRow, right: Option<&PinnedRow>) -> Result<(), Error> {
         self.step()?;
         self.joined = self.joined.saturating_add(1);
-        self.cursor
-            .append(left, right, self.filter, &mut self.remaining)
+        let pair = Pair {
+            left: left.clone(),
+            right: right.cloned(),
+        };
+        // WHERE отбирает уже соединённые пары. Отказ здесь не отменяет
+        // совпадение по ON и не создаёт ещё одну строку с пустой правой частью.
+        if let Some(test) = self.filter {
+            if (*pair.cell(self.snapshots[0].view, test.column) == Value::Null) != test.is_null {
+                return Ok(());
+            }
+        }
+        self.accepted = self.accepted.saturating_add(1);
+        self.cursor.append(pair, &mut self.remaining)
     }
 
     fn finish_left(&mut self, marks: &[u8]) -> Result<(), Error> {
