@@ -49,7 +49,7 @@ pub(crate) enum Projection {
 }
 
 impl Projection {
-    fn restore_order(&self, filter: &Filter) -> bool {
+    fn restore_order(&self, filter: &Condition) -> bool {
         matches!(self, Self::Columns(_)) && filter.op != Comparison::Eq
     }
 }
@@ -66,6 +66,38 @@ pub(crate) struct TablePlan<T = Arc<Table>> {
 }
 
 pub(crate) struct Filter {
+    pub first: Condition,
+    pub second: Option<Box<Condition>>,
+}
+
+pub(crate) struct BoundFilter {
+    first: Predicate,
+    second: Option<Predicate>,
+}
+
+impl Filter {
+    fn bind(&self, inputs: Inputs<'_>) -> Result<BoundFilter, Error> {
+        // Проверяем обе границы до закрепления строк, даже если первая исключает всё.
+        let first = self.first.bind(&inputs)?;
+        let second = self
+            .second
+            .as_ref()
+            .map(|test| test.bind(&inputs))
+            .transpose()?;
+        Ok(BoundFilter { first, second })
+    }
+
+    fn matches(&self, row: &[Value], bounds: &BoundFilter) -> bool {
+        self.first.matches(row, &bounds.first)
+            && match (&self.second, &bounds.second) {
+                (Some(test), Some(bound)) => test.matches(row, bound),
+                (None, None) => true,
+                _ => unreachable!("условия и границы строятся вместе"),
+            }
+    }
+}
+
+pub(crate) struct Condition {
     pub column: usize,
     pub op: Comparison,
     pub rhs: Operand,
@@ -77,8 +109,8 @@ pub(crate) enum Operand {
     Number(Expression),
 }
 
-impl Filter {
-    fn bind(&self, inputs: Inputs<'_>) -> Result<Predicate, Error> {
+impl Condition {
+    fn bind(&self, inputs: &Inputs<'_>) -> Result<Predicate, Error> {
         let rhs = match &self.rhs {
             Operand::Literal(value) => value.clone(),
             Operand::ExactParam(_) if inputs.typed.len() == 0 => return Err(crate::TYPE_MISMATCH),
@@ -170,7 +202,7 @@ impl TableCursor {
 
 pub(crate) struct PhysicalTable<'a> {
     scan: Node<&'a Table>,
-    range: Option<&'a Filter>,
+    range: Option<&'a Condition>,
     decision: Option<crate::AccessDecision>,
     filter: Option<Node<&'a Filter>>,
     sort: Option<Node<&'a Order>>,
@@ -187,7 +219,7 @@ impl<T> TablePlan<T> {
         Ok(desc)
     }
 
-    fn bind(&self, inputs: Inputs<'_>) -> Result<Option<Predicate>, Error> {
+    fn bind(&self, inputs: Inputs<'_>) -> Result<Option<BoundFilter>, Error> {
         if inputs.numbers.len() != self.params.len() {
             return Err(Error("BIND_COUNT"));
         }
@@ -207,6 +239,7 @@ impl TablePlan {
         // Для EXPLAIN известны только сами литералы. Даже константные
         // арифметические выражения могут дать ошибку при выполнении.
         let literal = self.filter.as_ref().and_then(|filter| {
+            let filter = &filter.first;
             let value = match &filter.rhs {
                 Operand::Literal(value) => value.clone(),
                 Operand::Number(expr) => match expr.as_slice() {
@@ -222,10 +255,15 @@ impl TablePlan {
     }
 
     // После проверки прав, но до вычисления параметров, как и в EXPLAIN.
-    fn eligible(&self, rows: &Rows, access: AccessPath) -> Result<Option<&Filter>, Error> {
-        let eligible = self.filter.as_ref().filter(|filter| {
-            filter.op != Comparison::Ne && rows.secondary_column() == Some(filter.column)
-        });
+    fn eligible(&self, rows: &Rows, access: AccessPath) -> Result<Option<&Condition>, Error> {
+        let eligible = self
+            .filter
+            .as_ref()
+            .filter(|f| f.second.is_none())
+            .map(|f| &f.first)
+            .filter(|filter| {
+                filter.op != Comparison::Ne && rows.secondary_column() == Some(filter.column)
+            });
         if access == AccessPath::IndexRange && eligible.is_none() {
             return Err(Error("NO_INDEX_RANGE"));
         }
@@ -236,7 +274,7 @@ impl TablePlan {
         &'a self,
         rows: &Rows,
         access: AccessPath,
-        eligible: Option<&'a Filter>,
+        eligible: Option<&'a Condition>,
         rhs: Option<&Predicate>,
     ) -> PhysicalTable<'a> {
         let count = rows.len();
@@ -259,7 +297,8 @@ impl TablePlan {
         let estimate = match (decision, &self.filter) {
             (Some(cost), _) => cost.candidates,
             (_, Some(filter))
-                if filter.op == Comparison::Eq && self.table.columns[filter.column].primary_key =>
+                if filter.first.op == Comparison::Eq
+                    && self.table.columns[filter.first.column].primary_key =>
             {
                 count.min(1)
             }
@@ -292,15 +331,16 @@ impl TablePlan {
         inputs: Inputs<'_>,
         access: AccessPath,
         execution: &Execution<'_>,
-    ) -> Result<(PhysicalTable<'_>, RowSnapshot, Option<Predicate>), Error> {
+    ) -> Result<(PhysicalTable<'_>, RowSnapshot, Option<BoundFilter>), Error> {
         session
             .tables()
             .read_rows(session, &self.table, |current, rows, view| {
                 let eligible = self.eligible(rows, access)?;
                 let rhs = self.bind(inputs)?;
-                let plan = self.physical(rows, access, eligible, rhs.as_ref());
+                let key = rhs.as_ref().map(|b| &b.first);
+                let plan = self.physical(rows, access, eligible, key);
                 let snapshot = match plan.range {
-                    Some(filter) => match rhs.as_ref().ok_or(Error("BIND_COUNT"))? {
+                    Some(filter) => match key.ok_or(Error("BIND_COUNT"))? {
                         Predicate::Empty => RowSnapshot {
                             view,
                             rows: Vec::new(),
@@ -358,7 +398,7 @@ impl PhysicalTable<'_> {
     pub(crate) fn execute(
         &mut self,
         mut snapshot: RowSnapshot,
-        rhs: Option<Predicate>,
+        rhs: Option<BoundFilter>,
         budget: usize,
         execution: &Execution<'_>,
     ) -> Result<(ResultCursor, usize), Error> {
@@ -421,7 +461,7 @@ impl PhysicalTable<'_> {
     fn scan_rows(
         &mut self,
         rows: Vec<PinnedRow>,
-        rhs: Option<Predicate>,
+        rhs: Option<BoundFilter>,
         execution: &Execution<'_>,
         mut visit: impl FnMut(PinnedRow) -> Result<(), Error>,
     ) -> Result<usize, Error> {
