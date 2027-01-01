@@ -1,9 +1,9 @@
-//! Один INNER или LEFT JOIN с обязательной квалификацией столбцов.
+//! Два источника с квалифицированными именами в JOIN или коррелированном подзапросе.
 use super::{resolve, Comparison, Error, Parser, Plan, Session, Symbol, Token, Word, SYNTAX};
 use crate::{
     parser::ddl::TableName,
     select::join::{GroupPlan, Having, JoinPlan, NullFilter},
-    Privilege,
+    Existence, Privilege,
 };
 
 // В Value::Decimal хранится только коэффициент. Прямое сравнение,
@@ -21,6 +21,16 @@ fn check_keys(left: crate::ColumnType, right: crate::ColumnType) -> Result<(), E
 pub(super) enum Fields {
     Columns(Vec<super::SelectedColumn>),
     Totals(super::Totals, Option<(String, String)>),
+}
+
+// После разбора ключей и условий обе формы используют общие проекцию и сортировку.
+struct JoinInput {
+    sources: Sources,
+    keys: [usize; 2],
+    left_outer: bool,
+    existence: Option<Existence>,
+    filter: Option<NullFilter>,
+    deadline: Option<(usize, super::Condition)>,
 }
 
 // Позиции сторон задаёт FROM, а порядок операндов равенства на них не влияет.
@@ -150,6 +160,76 @@ impl Parser<'_> {
         Ok(Box::new(GroupPlan { key, having, order }))
     }
 
+    fn date_condition(&mut self, column: usize, op: Comparison) -> Result<super::Condition, Error> {
+        let ty = crate::ColumnType::Date;
+        let rhs = match self.exact_parameter(ty)? {
+            Some(param) => super::Operand::ExactParam(param),
+            None => super::Operand::Literal(self.exact_bound(ty)?),
+        };
+        Ok(super::Condition { column, op, rhs })
+    }
+
+    pub(super) fn exists_select(
+        &mut self,
+        session: &Session,
+        left: TableName,
+        alias: String,
+        columns: Vec<super::SelectedColumn>,
+    ) -> Result<Plan, Error> {
+        if columns.is_empty() {
+            return Err(SYNTAX);
+        }
+        self.expect(Word("WHERE"))?;
+        let mode = if self.consume(Word("NOT"))? {
+            Existence::NotExists
+        } else {
+            Existence::Exists
+        };
+        self.expect(Word("EXISTS"))?;
+        self.expect(Symbol(b'('))?;
+        self.expect(Word("SELECT"))?;
+        self.expect(Token::Number("1"))?;
+        self.expect(Word("FROM"))?;
+        let right = self.table_name()?;
+        let inner = self.source_alias()?.ok_or(SYNTAX)?;
+        self.expect(Word("WHERE"))?;
+        let sources = Sources::new(session, [left, right], [Some(alias), Some(inner)])?;
+        let keys = self.source_equality(&sources)?;
+        let deadline = if self.consume(Word("AND"))? {
+            if !session.typed_columns() {
+                return Err(SYNTAX);
+            }
+            let qualifier = self.ddl_name()?;
+            self.expect(Symbol(b'.'))?;
+            self.comparisons = true;
+            let field = self.ddl_name()?;
+            self.comparisons = false;
+            let (side, column) = sources.locate(&qualifier, &field)?;
+            if side != 1
+                || sources.tables[side].columns[column].column_type != crate::ColumnType::Date
+            {
+                return Err(SYNTAX);
+            }
+            self.expect(Token::Comparison(Comparison::Le))?;
+            Some((side, self.date_condition(column, Comparison::Le)?))
+        } else {
+            None
+        };
+        self.expect(Symbol(b')'))?;
+        self.finish_join(
+            session,
+            Fields::Columns(columns),
+            JoinInput {
+                sources,
+                keys,
+                left_outer: false,
+                existence: Some(mode),
+                filter: None,
+                deadline,
+            },
+        )
+    }
+
     pub(super) fn join_select(
         &mut self,
         session: &Session,
@@ -204,17 +284,49 @@ impl Parser<'_> {
                         return Err(SYNTAX);
                     }
                     self.advance()?;
-                    let rhs = match self.exact_parameter(ty)? {
-                        Some(param) => super::Operand::ExactParam(param),
-                        None => super::Operand::Literal(self.exact_bound(ty)?),
-                    };
-                    deadline = Some((side, super::Condition { column, op, rhs }));
+                    deadline = Some((side, self.date_condition(column, op)?));
                 }
                 if (filter.is_some() && deadline.is_some()) || !self.consume(Word("AND"))? {
                     break;
                 }
             }
         }
+        self.finish_join(
+            session,
+            fields,
+            JoinInput {
+                sources,
+                keys,
+                left_outer,
+                existence: None,
+                filter,
+                deadline,
+            },
+        )
+    }
+
+    fn finish_join(
+        &mut self,
+        session: &Session,
+        fields: Fields,
+        input: JoinInput,
+    ) -> Result<Plan, Error> {
+        let JoinInput {
+            sources,
+            keys,
+            left_outer,
+            existence,
+            filter,
+            deadline,
+        } = input;
+        let tables = &sources.tables;
+        let locate = |name: &str, field: &str| {
+            // После закрывающей скобки внутренний источник больше не виден.
+            if existence.is_some() && name != sources.visible(0) {
+                return Err(Error("UNKNOWN_NAME"));
+            }
+            sources.locate(name, field)
+        };
         let group = if let Fields::Totals(_, Some((table, name))) = &fields {
             self.expect(Word("GROUP"))?;
             self.expect(Word("BY"))?;
@@ -315,7 +427,7 @@ impl Parser<'_> {
             params: std::mem::take(&mut self.params),
             bind_types: self.bind_types.take().unwrap_or_default(),
             left_outer,
-            existence: None,
+            existence,
             tables: sources.tables,
             keys,
             result,
