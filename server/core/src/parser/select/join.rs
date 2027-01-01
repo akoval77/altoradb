@@ -1,6 +1,10 @@
 //! Один INNER или LEFT JOIN с обязательной квалификацией столбцов.
 use super::{resolve, Comparison, Error, Parser, Plan, Session, Symbol, Token, Word, SYNTAX};
-use crate::{parser::ddl::TableName, select::join::JoinPlan, Privilege};
+use crate::{
+    parser::ddl::TableName,
+    select::join::{JoinPlan, NullFilter},
+    Privilege,
+};
 
 // В Value::Decimal хранится только коэффициент. Прямое сравнение,
 // хеширование и статистика корректны при одинаковом масштабе.
@@ -65,6 +69,20 @@ impl Parser<'_> {
                 self.expect(Token::Comparison(Comparison::Eq))?;
             }
         }
+        let filter = if self.consume(Word("WHERE"))? {
+            let qualifier = self.ddl_name()?;
+            self.expect(Symbol(b'.'))?;
+            let field = self.ddl_name()?;
+            self.expect(Word("IS"))?;
+            let is_null = !self.consume(Word("NOT"))?;
+            self.expect(Word("NULL"))?;
+            Some(NullFilter {
+                column: locate(&qualifier, &field)?,
+                is_null,
+            })
+        } else {
+            None
+        };
         let mut order = Vec::new();
         if self.consume(Word("ORDER"))? {
             self.expect(Word("BY"))?;
@@ -106,7 +124,7 @@ impl Parser<'_> {
             }
         }
         Ok(Plan::Join(JoinPlan {
-            filter: None,
+            filter,
             left_outer,
             tables,
             keys,
