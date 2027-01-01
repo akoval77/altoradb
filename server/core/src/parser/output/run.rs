@@ -59,7 +59,44 @@ impl Session {
     }
 }
 
+const MAX_STEPS: usize = 4096;
+
+struct StepBudget(usize);
+
+impl StepBudget {
+    fn take(&mut self) -> Result<(), Error> {
+        self.0 = self.0.checked_sub(1).ok_or(Error("STEP_LIMIT"))?;
+        Ok(())
+    }
+}
+
+// Пока синтаксис FOR не подключён, диапазон доступен только в тестах.
+#[cfg(test)]
+fn iterations(
+    lower: &Expr,
+    upper: &Expr,
+    reverse: bool,
+    values: &[Value],
+) -> Result<impl Iterator<Item = i64>, Error> {
+    let bound = |expr: &Expr| match expr.eval(values)? {
+        Value::Number(n) => Ok(n),
+        _ => Err(TYPE_MISMATCH),
+    };
+    // Снимок границ не удерживает заимствование кадра во время исполнения тела.
+    let first = bound(lower)?;
+    let last = bound(upper)?;
+    let mut range = first..=last;
+    Ok(std::iter::from_fn(move || {
+        if reverse {
+            range.next_back()
+        } else {
+            range.next()
+        }
+    }))
+}
+
 struct Frame<'a> {
+    steps: StepBudget,
     session: &'a Session,
     code: &'a BlockCode,
     execution: &'a Execution<'a>,
@@ -101,6 +138,7 @@ impl<'a> Frame<'a> {
             values,
             lines: Vec::new(),
             remaining: SESSION_BYTES,
+            steps: StepBudget(MAX_STEPS),
             offset: 0,
         })
     }
@@ -156,6 +194,7 @@ impl<'a> Frame<'a> {
         for step in steps {
             self.offset = step.offset;
             self.execution.check(Checkpoint::Output)?;
+            self.steps.take()?;
             match &step.action {
                 Action::Assign { target, expr } => {
                     let value = expr.eval(&self.values)?;
@@ -292,5 +331,56 @@ impl call::Call {
             .publish_call(&self.package, private, output, execution)
             .map_err(at_call)?;
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Op, OVERFLOW};
+
+    #[test]
+    fn range_visits_both_ends_without_stepping_past_i64() {
+        for (lo, hi, expected) in [
+            (-1, 1, vec![-1, 0, 1]),
+            (1, -1, vec![]),
+            (0, 0, vec![0]),
+            (i64::MIN, i64::MIN + 1, vec![i64::MIN, i64::MIN + 1]),
+            (i64::MAX - 1, i64::MAX, vec![i64::MAX - 1, i64::MAX]),
+        ] {
+            let mut values = [Value::Number(lo), Value::Number(hi)];
+            let forward = iterations(&Expr::Slot(0), &Expr::Slot(1), false, &values).unwrap();
+            let backward = iterations(&Expr::Slot(0), &Expr::Slot(1), true, &values).unwrap();
+            values.fill(Value::Null);
+            assert!(forward.eq(expected.iter().copied()));
+            assert!(backward.eq(expected.into_iter().rev()));
+        }
+    }
+
+    #[test]
+    fn bounds_are_checked_in_source_order_even_in_reverse() {
+        let null = Expr::Literal(Value::Null);
+        let overflow = Expr::Arithmetic(vec![Op::Literal(i64::MIN), Op::Negate]);
+        let one = Expr::Literal(Value::Number(1));
+        for reverse in [false, true] {
+            for (lo, hi, error) in [
+                (&null, &overflow, TYPE_MISMATCH),
+                (&overflow, &null, OVERFLOW),
+                (&one, &overflow, OVERFLOW),
+                (&one, &null, TYPE_MISMATCH),
+            ] {
+                assert_eq!(iterations(lo, hi, reverse, &[]).err(), Some(error));
+            }
+        }
+    }
+
+    #[test]
+    fn step_limit_rejects_the_first_excess_action_and_stays_exhausted() {
+        let mut budget = StepBudget(MAX_STEPS);
+        for _ in 0..4096 {
+            budget.take().unwrap();
+        }
+        assert_eq!(budget.take(), Err(Error("STEP_LIMIT")));
+        assert_eq!(budget.take(), Err(Error("STEP_LIMIT")));
     }
 }
