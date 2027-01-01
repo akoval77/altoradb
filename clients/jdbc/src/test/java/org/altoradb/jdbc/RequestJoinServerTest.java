@@ -620,9 +620,9 @@ final class RequestJoinServerTest {
         }
     }
 
-    private static void describeGroups(ResultSetMetaData md, boolean outer) throws SQLException {
+    private static void describeGroups(ResultSetMetaData md, boolean outer, String key) throws SQLException {
         check(md != null && md.getColumnCount() == 3);
-        check("STATUS".equals(md.getColumnName(1)) && "STATUS".equals(md.getColumnLabel(1)));
+        check(key.equals(md.getColumnName(1)) && key.equals(md.getColumnLabel(1)));
         check(md.getColumnType(1) == Types.VARCHAR && "VARCHAR2".equals(md.getColumnTypeName(1)));
         check(String.class.getName().equals(md.getColumnClassName(1)));
         check(md.getPrecision(1) == 12 && md.getScale(1) == 0);
@@ -632,20 +632,25 @@ final class RequestJoinServerTest {
 
     private static void readGroups(PreparedStatement q, boolean outer, List<Group> expected, boolean ordered,
                                    Change afterFirst) throws SQLException {
-        describeGroups(q.getMetaData(), outer);
+        readGroups(q, "STATUS", outer, expected, ordered, afterFirst);
+    }
+
+    private static void readGroups(PreparedStatement q, String key, boolean outer, List<Group> expected,
+                                   boolean ordered, Change afterFirst) throws SQLException {
+        describeGroups(q.getMetaData(), outer, key);
         q.setFetchSize(1);
         try (var rows = q.executeQuery()) {
-            describeGroups(rows.getMetaData(), outer);
+            describeGroups(rows.getMetaData(), outer, key);
             check(rows.getFetchSize() == 1);
             var remaining = new ArrayList<>(expected);
             while (rows.next()) {
-                String status = rows.getString("STATUS");
-                check(rows.wasNull() == (status == null));
+                String value = rows.getString(key);
+                check(rows.wasNull() == (value == null));
                 var count = rows.getBigDecimal(outer ? "COUNT" : "N");
                 check(!rows.wasNull() && count != null && count.scale() == 0);
                 var amount = rows.getBigDecimal(outer ? "SUM" : "TOTAL");
                 check(rows.wasNull() == (amount == null) && (amount == null || amount.scale() == 2));
-                var actual = new Group(status, count, amount);
+                var actual = new Group(value, count, amount);
                 if (ordered) check(!remaining.isEmpty() && remaining.remove(0).equals(actual));
                 else check(remaining.remove(actual));
                 if (remaining.size() == expected.size() - 1) afterFirst.apply();
@@ -750,9 +755,68 @@ final class RequestJoinServerTest {
         });
     }
 
+    private static void seedStaff(int port) throws SQLException {
+        try (var c = connect(port, 11, 1536); var ddl = c.createStatement()) {
+            ddl.execute("create table app.staff(id number primary key, manager_id number,"
+                    + " dept varchar2(12), pay number(12,2), hired date)");
+            c.setAutoCommit(false);
+            record Employee(int id, Integer manager, String dept, String pay, LocalDateTime hired) {}
+            try (var add = c.prepareStatement("insert into app.staff values (?,?,?,?,?)")) {
+                for (var row : List.of(
+                        new Employee(1, null, "HQ", "10.25", BEFORE.due),
+                        new Employee(2, 1, "DEV", "2.75", BEFORE.due),
+                        new Employee(3, 1, "OPS", "5.00", MIDNIGHT),
+                        new Employee(4, 9, "OPS", "1.20", BEFORE.due),
+                        new Employee(5, 1, "DEV", "99.99", AFTER.due),
+                        new Employee(6, 2, "OPS", "4.75", BEFORE.due))) {
+                    add.setInt(1, row.id);
+                    if (row.manager == null) add.setNull(2, Types.NUMERIC);
+                    else add.setInt(2, row.manager);
+                    add.setString(3, row.dept);
+                    add.setBigDecimal(4, new BigDecimal(row.pay));
+                    add.setObject(5, row.hired);
+                    check(add.executeUpdate() == 1);
+                }
+            }
+            c.commit();
+        }
+    }
+
+    private static void staffGroups(int port) throws SQLException {
+        String sql = "select m.dept,count(*),sum(e.pay) from app.staff e left join app.staff m"
+                + " on e.manager_id=m.id where e.hired <= %s group by m.dept"
+                + " having count(*) >= 2 order by count(*) desc, m.dept";
+        // 1 и 4 дают общую группу NULL. У руководителя 2 лишь один сотрудник.
+        var missing = new Group(null, 2, "11.45");
+        var expected = List.of(new Group("HQ", 2, "7.75"), missing);
+        typedReaders(port, (reader, dates) -> {
+            try (var literal = reader.prepareStatement(sql.formatted(CUTOFF))) {
+                readGroups(literal, "DEPT", true, expected, true, () -> {});
+            }
+            if (!dates) {
+                JoinServerTest.rejectPrepare(reader, sql.formatted("?"), "TYPE_MISMATCH");
+                return;
+            }
+            try (var bound = reader.prepareStatement(sql.formatted("?"))) {
+                bound.setObject(1, MIDNIGHT);
+                readGroups(bound, "DEPT", true, expected, true, () -> {});
+                bound.setObject(1, BEFORE.due);
+                readGroups(bound, "DEPT", true, List.of(missing), true, () -> {});
+                bound.setNull(1, Types.TIMESTAMP);
+                readGroups(bound, "DEPT", true, List.of(), true, () -> {});
+            }
+        });
+    }
+
     static void run(String executable) throws Exception {
         var root = Files.createTempDirectory("request-join-");
         try {
+            String staff = root.resolve("staff").toString();
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--create-typed", staff),
+                    RequestJoinServerTest::seedStaff);
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", staff),
+                    RequestJoinServerTest::staffGroups);
+
             String db = root.resolve("journal").toString();
             ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--create-typed", db), port -> {
                 seed(port);

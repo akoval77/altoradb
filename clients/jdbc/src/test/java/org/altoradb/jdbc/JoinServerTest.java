@@ -27,9 +27,9 @@ final class JoinServerTest {
         if (!ok) throw new AssertionError("Нарушен контракт соединения таблиц JDBC");
     }
 
-    private static void seed(Connection writer, String table, Integer[] keys) throws SQLException {
+    private static void seed(Connection writer, String table, String key, Integer[] keys) throws SQLException {
         try (var ddl = writer.createStatement()) {
-            ddl.executeUpdate("create table " + table + "(id number primary key,k number)");
+            ddl.executeUpdate("create table " + table + "(id number primary key," + key + " number)");
         }
         try (var add = writer.prepareStatement("insert into " + table + " values(?,?)")) {
             for (int i = 0; i < keys.length; i++) {
@@ -58,10 +58,12 @@ final class JoinServerTest {
         return expected;
     }
 
-    private static void describe(ResultSetMetaData md, boolean typed, boolean outer) throws SQLException {
+    private static void describe(ResultSetMetaData md, boolean typed, boolean outer, List<String> names)
+            throws SQLException {
         check(md != null && md.getColumnCount() == 2);
         for (int i = 1; i <= 2; i++) {
-            check("ID".equals(md.getColumnLabel(i)) && "ID".equals(md.getColumnName(i)));
+            String name = names.get(i - 1);
+            check(name.equals(md.getColumnLabel(i)) && name.equals(md.getColumnName(i)));
             check(md.getColumnType(i) == Types.NUMERIC && "NUMBER".equals(md.getColumnTypeName(i)));
             check(BigDecimal.class.getName().equals(md.getColumnClassName(i)));
             check(md.getPrecision(i) == 19 && md.getScale(i) == 0);
@@ -78,11 +80,11 @@ final class JoinServerTest {
 
     private static void read(PreparedStatement q, boolean typed, boolean outer, int size,
                              List<Pair> expected, boolean ordered, Change afterFirstBatch) throws SQLException {
-        describe(q.getMetaData(), typed, outer);
+        describe(q.getMetaData(), typed, outer, List.of("ID", "ID"));
         q.setFetchSize(size);
         var actual = new ArrayList<Pair>();
         try (var rs = q.executeQuery()) {
-            describe(rs.getMetaData(), typed, outer);
+            describe(rs.getMetaData(), typed, outer, List.of("ID", "ID"));
             check(rs.getFetchSize() == size && rs.findColumn("ID") == 1);
             int count = 0;
             while (rs.next()) {
@@ -133,7 +135,53 @@ final class JoinServerTest {
         rejectPrepare(reader, groups + " where a.k <= ? group by b.k" + ranking, "SYNTAX");
     }
 
+    private static void staffPairs(Connection reader, int version) throws SQLException {
+        boolean typed = version >= 8;
+        var names = List.of("EMPLOYEE_ID", "MANAGER_ID");
+        var all = List.of(new Pair(1, null), new Pair(2, 1L), new Pair(3, 1L), new Pair(4, null));
+        String fields = "select e.id as employee_id, m.id as manager_id";
+        String left = " from app.staff e left join app.staff m on e.manager_id=m.id";
+        String inner = " from app.staff e inner join app.staff m on e.manager_id=m.id";
+        record Case(String from, boolean outer, List<Pair> expected) {}
+        for (var test : List.of(new Case(left, true, all), new Case(inner, false, all.subList(1, 3)),
+                new Case(left + " where m.id is null", true, List.of(all.get(0), all.get(3))))) {
+            try (var q = reader.prepareStatement(fields + test.from + " order by e.id")) {
+                describe(q.getMetaData(), typed, test.outer, names);
+                q.setFetchSize(1);
+                try (var rs = q.executeQuery()) {
+                    describe(rs.getMetaData(), typed, test.outer, names);
+                    check(rs.getFetchSize() == 1);
+                    check(rs.findColumn("EMPLOYEE_ID") == 1 && rs.findColumn("MANAGER_ID") == 2);
+                    for (var pair : test.expected) {
+                        check(rs.next() && rs.getLong("EMPLOYEE_ID") == pair.left && !rs.wasNull());
+                        long manager = rs.getLong("MANAGER_ID");
+                        check(rs.wasNull() == (pair.right == null));
+                        if (pair.right == null) check(manager == 0 && rs.getObject("MANAGER_ID") == null && rs.wasNull());
+                        else check(manager == pair.right);
+                    }
+                    check(!rs.next());
+                }
+            }
+        }
+        try (var q = reader.prepareStatement("select e.id,m.id" + left + " order by e.id")) {
+            read(q, typed, true, 1, all, true, () -> {});
+        }
+        if (!typed) {
+            rejectPrepare(reader, "select count(*),sum(e.manager_id)" + left, "SYNTAX");
+            String filter = fields + left + " where e.manager_id <= ";
+            rejectPrepare(reader, filter + "to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+                    version == 7 ? "TYPE_MISMATCH" : "SYNTAX");
+            rejectPrepare(reader, filter + "?", "SYNTAX");
+        }
+    }
+
     private static void scenario(int port, int version, Integer extensions) throws SQLException {
+        try (var c = connect(port, version, extensions); var ddl = c.createStatement()) {
+            c.setAutoCommit(false);
+            seed(c, "app.staff", "manager_id", new Integer[]{null, 1, 1, 9});
+            staffPairs(c, version);
+            ddl.executeUpdate("drop table app.staff");
+        }
         for (boolean ordered : new boolean[]{false, true}) {
             scenario(port, version, extensions, false, ordered);
             scenario(port, version, extensions, true, ordered);
@@ -151,8 +199,8 @@ final class JoinServerTest {
              var reader = connect(port, version, extensions);
              var change = writer.createStatement()) {
             writer.setAutoCommit(false);
-            seed(writer, "a", A);
-            seed(writer, "b", B);
+            seed(writer, "a", "k", A);
+            seed(writer, "b", "k", B);
             if (!typed && !ordered) rejectLegacy(reader, version, outer);
             try (var forward = reader.prepareStatement(sql);
                  var reverse = reader.prepareStatement(outer ? OUTER : REVERSE)) {
