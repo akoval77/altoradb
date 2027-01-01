@@ -123,8 +123,7 @@ impl BlockParser<'_> {
         while !self.p.consume(Word("BEGIN"))? {
             self.declaration_syntax(false)?;
         }
-        self.actions_syntax(0, false)?;
-        self.handlers(|parser| parser.actions_syntax(0, false))?;
+        self.block_syntax(0, false)?;
         self.end_named(&name)
     }
 
@@ -149,6 +148,12 @@ impl BlockParser<'_> {
         self.value_syntax()
     }
 
+    fn block_syntax(&mut self, depth: usize, in_loop: bool) -> Result<(), Error> {
+        self.actions_syntax(depth, in_loop)?;
+        self.handlers(|parser, _| parser.actions_syntax(depth, in_loop))?;
+        Ok(())
+    }
+
     fn actions_syntax(&mut self, depth: usize, in_loop: bool) -> Result<(), Error> {
         if depth > 32 {
             return Err(Error("NESTING_LIMIT"));
@@ -162,7 +167,7 @@ impl BlockParser<'_> {
                     }
                 }
                 self.p.expect(Word("BEGIN"))?;
-                self.actions_syntax(depth + 1, in_loop)?;
+                self.block_syntax(depth + 1, in_loop)?;
                 self.p.expect(Word("END"))?;
             } else if self.p.consume(Word("IF"))? {
                 loop {

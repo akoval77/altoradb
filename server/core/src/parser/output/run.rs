@@ -200,9 +200,9 @@ impl<'a> Frame<'a> {
     }
 
     fn run_block(&mut self, code: &BlockCode) -> Result<Flow, Error> {
-        let (initializers, body) = code.actions.split_at(code.body_start);
-        self.run_steps(initializers)?;
-        let error = match self.run_steps(body) {
+        // Ошибка объявления минует обработчики этого блока.
+        self.run_steps(&code.initializers)?;
+        let error = match self.run_steps(&code.actions) {
             Ok(flow) => return Ok(flow),
             Err(error) => error,
         };

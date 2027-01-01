@@ -278,7 +278,7 @@ impl<'a> BlockParser<'a> {
     }
 
     fn mark_input(&mut self, index: usize) {
-        if index < PARAM_LIMIT && !self.assigned[index] {
+        if index < PARAM_LIMIT && self.assigned.is_some_and(|writes| !writes[index]) {
             self.slots[index].input = true;
         }
     }
@@ -292,7 +292,9 @@ impl<'a> BlockParser<'a> {
     fn mark_output(&mut self, index: usize) {
         if index < PARAM_LIMIT {
             self.slots[index].output = true;
-            self.assigned[index] = true;
+            if let Some(writes) = &mut self.assigned {
+                writes[index] = true;
+            }
         }
     }
 
@@ -300,8 +302,10 @@ impl<'a> BlockParser<'a> {
         let index = self.bind()?;
         self.write(index, ty)?;
         // Сохраняем соглашение прежних BEGIN с GET_LINE и последующим чтением.
-        if self.array.is_none() && self.locals.is_empty() {
-            self.assigned[index] = false;
+        if !self.extended && self.array.is_none() && self.locals.is_empty() {
+            if let Some(writes) = &mut self.assigned {
+                writes[index] = false;
+            }
         }
         Ok(index)
     }

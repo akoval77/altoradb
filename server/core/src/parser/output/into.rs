@@ -129,9 +129,8 @@ impl<'a> BlockParser<'a> {
             inputs.push(index);
         }
         // Переход в обработчик возможен до записи любой цели этого SELECT.
-        let before = self.on_error.get_or_insert(self.assigned);
-        for (known, assigned) in before.iter_mut().zip(self.assigned) {
-            *known &= assigned;
+        for path in &mut self.on_error {
+            merge_paths(path, self.assigned);
         }
         for (&(target, offset), &ty) in targets.iter().zip(desc.column_types) {
             self.error_offset = Some(offset);

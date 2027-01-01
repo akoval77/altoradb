@@ -1,7 +1,7 @@
-//! Обработчики принадлежат одной реализации процедуры.
+//! Обработчики внешних и вложенных блоков.
 use altora_core::{
-    Database, Instance,
-    OutputBind::{In, Out},
+    BindDirection, Database, Execution, Instance,
+    OutputBind::{In, InOut, Out},
     PackageStatus, Session,
     Value::{Null, Number, Text},
 };
@@ -155,6 +155,348 @@ fn handler_uses_its_own_index_slots_and_the_same_static_limits() {
     s.compile_package_body(&nested(31), &spec).unwrap();
     assert_eq!(
         s.compile_package_body(&nested(32), &spec)
+            .unwrap_err()
+            .error
+            .code(),
+        "NESTING_LIMIT"
+    );
+}
+
+fn nested_body(actions: &str) -> String {
+    format!(
+        "create package body app.p as
+        procedure run(k in number, v out number) as
+        begin {} end; end;",
+        actions.replace("result", "v")
+    )
+}
+
+fn nested_block(actions: &str) -> String {
+    format!(
+        "declare k number := :k; begin {} end;",
+        actions.replace("result", ":v")
+    )
+}
+
+fn check_nested(actions: &str, cases: &[(i64, i64)]) {
+    let mut s = session();
+    s.execute_package_ddl(RUN).unwrap();
+    let body = s.execute_package_ddl(&nested_body(actions)).unwrap();
+    assert_eq!(body.body.as_ref().unwrap().status, PackageStatus::Valid);
+    let call = s.prepare_output("begin app.p.run(:k,:v); end;").unwrap();
+    let block = s.prepare_extended_output(&nested_block(actions)).unwrap();
+    for plan in [call, block] {
+        for &(key, expected) in cases {
+            assert_eq!(
+                s.execute_output(&plan, &[In(Number(key)), Out(8)]).unwrap(),
+                [Number(expected)]
+            );
+        }
+    }
+}
+
+#[test]
+fn inner_handler_keeps_locals_and_failed_into_targets_then_resumes_after_end() {
+    let missing = "when no_data_found then result := x + y;";
+    let many = "when too_many_rows then result := x * 10 + y;";
+    for (first, second) in [(missing, many), (many, missing)] {
+        let actions = format!(
+            "declare x number := 101; y number := 202;
+            begin
+                select id, qty into x, y from app.stock where id = k;
+                result := x + y;
+            exception {first} {second}
+            end;
+            result := result + 1;
+            exception when no_data_found then result := -1;
+                      when too_many_rows then result := -2;"
+        );
+        check_nested(&actions, &[(1, 9), (9, 304), (4, 1213)]);
+    }
+}
+
+#[test]
+fn nonmatching_handler_defers_to_nearest_enclosing_block() {
+    check_nested(
+        "begin
+            begin
+                select qty into result from app.stock where id = k;
+            exception when no_data_found then result := 10;
+            end;
+            result := result + 100;
+         exception when too_many_rows then result := 20;
+         end;
+         result := result + 1;
+         exception when too_many_rows then result := -1;",
+        &[(1, 108), (4, 21), (9, 111)],
+    );
+}
+
+#[test]
+fn error_in_handler_skips_its_sibling_even_if_it_matches() {
+    check_nested(
+        "result := 0;
+         begin
+             select qty into result from app.stock where id = k;
+         exception
+             when no_data_found then
+                 result := 50;
+                 select qty into result from app.stock where id = 4;
+                 result := 1 / 0;
+             when too_many_rows then result := 100;
+         end;
+         result := result + 1;
+         exception when too_many_rows then result := result + 10;",
+        &[(9, 60), (4, 101), (1, 8)],
+    );
+}
+
+#[test]
+fn errors_point_to_original_statement_or_call_even_during_unwinding() {
+    for (actions, key, code, line) in [
+        ("begin\r\n/* ё */ select qty into result from app.stock where id = k;\r\n
+          exception when no_data_found then result := 0; end;",
+          4, "TOO_MANY_ROWS", 2),
+        ("begin select qty into result from app.stock where id = k;\r\n\
+          exception when too_many_rows then\r\n/* ё */ select qty into result from app.stock where id = 9;
+          when no_data_found then result := 1; end;",
+          4, "NO_DATA_FOUND", 3),
+        ("declare\r\n/* ё */ x number := 1/0;
+          begin result := x;
+          exception when no_data_found then result := 1;
+                    when too_many_rows then result := 2; end;",
+          1, "DIVISION_BY_ZERO", 2),
+    ] {
+        let mut s = session();
+        s.execute_package_ddl(RUN).unwrap();
+        s.execute_package_ddl(&nested_body(actions)).unwrap();
+        let call = s.prepare_output("begin\r\n  /*ё*/ app.p.run(:k,:v); end;").unwrap();
+        let block = s.prepare_extended_output(&nested_block(actions)).unwrap();
+        for (plan, expected) in [(block, line), (call, 2)] {
+            let e = s.execute_output_with_diagnostics(
+                &plan, &[In(Number(key)), Out(8)], &Execution::default()
+            ).unwrap_err();
+            assert_eq!((e.error.code(), e.line, e.column), (code, expected, 9));
+        }
+    }
+}
+
+#[test]
+fn nested_handlers_must_be_nonempty_unique_and_known_in_both_passes() {
+    let mut s = session();
+    s.execute_package_ddl(RUN).unwrap();
+    let spec = s.compile_package_specification(RUN).unwrap();
+    for handlers in [
+        "",
+        "when no_data_found then",
+        "when too_many_rows then when no_data_found then result := 1;",
+        "when no_data_found then result := 1; when too_many_rows then",
+        "when too_many_rows then result := 1; when TOO_MANY_ROWS then result := 2;",
+        "when no_data_found then result := 1; when NO_DATA_FOUND then result := 2;",
+        "when others then result := 1;",
+        "when no_data_found or too_many_rows then result := 1;",
+    ] {
+        let actions = format!("begin result := 7; exception {handlers} end;");
+        let sql = nested_body(&actions);
+        assert_eq!(s.execute_package_ddl(&sql).unwrap_err().code(), "SYNTAX");
+        assert_eq!(
+            s.compile_package_body(&sql, &spec)
+                .unwrap_err()
+                .error
+                .code(),
+            "SYNTAX"
+        );
+        assert_eq!(
+            s.prepare_extended_output(&nested_block(&actions))
+                .unwrap_err()
+                .error
+                .code(),
+            "SYNTAX"
+        );
+    }
+    let bad = "begin result := 7; exception when no_data_found then result := missing; end;";
+    assert_eq!(
+        s.compile_package_body(&nested_body(bad), &spec)
+            .unwrap_err()
+            .error
+            .code(),
+        "UNKNOWN_NAME"
+    );
+    assert_eq!(
+        s.prepare_extended_output(&nested_block(bad))
+            .unwrap_err()
+            .error
+            .code(),
+        "UNKNOWN_NAME"
+    );
+    let valid = "begin result := 7; exception when no_data_found then result := 1; end;";
+    assert!(s.prepare_output(&nested_block(valid)).is_err());
+    s.prepare_extended_output(&nested_block(valid)).unwrap();
+}
+
+#[test]
+fn after_end_only_writes_on_every_successful_path_are_guaranteed() {
+    let mut s = session();
+    for (handler, direction, missing) in [
+        (":x := 30;", BindDirection::Out, 31),
+        ("v := 30;", BindDirection::InOut, 41),
+    ] {
+        let sql = format!(
+            "declare v number; begin
+            begin select qty into :x from app.stock where id = :k;
+            exception when no_data_found then {handler}
+            end;
+            :x := :x + 1;
+            end;"
+        );
+        let plan = s.prepare_extended_output(&sql).unwrap();
+        assert_eq!(plan.params()[0].direction, direction);
+        for (key, expected) in [(9, missing), (1, 8)] {
+            let bind = if direction == BindDirection::Out {
+                Out(8)
+            } else {
+                InOut(Number(40), 8)
+            };
+            assert_eq!(
+                s.execute_output(&plan, &[bind, In(Number(key))]).unwrap(),
+                [Number(expected)]
+            );
+        }
+    }
+}
+
+#[test]
+fn every_select_contributes_the_writes_before_its_own_into() {
+    let mut s = session();
+    for (prefix, direction, bind, expected) in [
+        ("", BindDirection::InOut, InOut(Number(40), 8), 41),
+        (":x := 20;", BindDirection::Out, Out(8), 21),
+    ] {
+        let sql = format!(
+            "declare v number; begin
+            {prefix}
+            begin
+                select qty into :x from app.stock where id = 9;
+                :x := 10;
+                select qty into v from app.stock where id = 9;
+            exception when no_data_found then :x := :x + 1;
+            end;
+            end;"
+        );
+        let plan = s.prepare_extended_output(&sql).unwrap();
+        assert_eq!(plan.params()[0].direction, direction);
+        assert_eq!(
+            s.execute_output(&plan, &[bind]).unwrap(),
+            [Number(expected)]
+        );
+    }
+}
+
+#[test]
+fn propagation_tracks_each_exception_separately_including_select_in_handler() {
+    let mut s = session();
+    // NO_DATA_FOUND из первого SELECT всегда перехватывается.
+    // До внешнего WHEN это исключение доходит только после записи 20.
+    // TOO_MANY_ROWS может возникнуть и до записи, и после неё.
+    for (code, direction, key, bind, expected) in [
+        ("no_data_found", BindDirection::Out, 9, Out(8), 21),
+        (
+            "too_many_rows",
+            BindDirection::InOut,
+            4,
+            InOut(Number(40), 8),
+            41,
+        ),
+    ] {
+        let sql = format!(
+            "begin
+             begin
+                 select qty into :x from app.stock where id = :k;
+             exception when no_data_found then
+                 :x := 20;
+                 select qty into :x from app.stock where id = :k;
+             end;
+             exception when {code} then :x := :x + 1;
+             end;"
+        );
+        let plan = s.prepare_extended_output(&sql).unwrap();
+        assert_eq!(plan.params()[0].direction, direction);
+        assert_eq!(
+            s.execute_output(&plan, &[bind, In(Number(key))]).unwrap(),
+            [Number(expected)]
+        );
+    }
+}
+
+#[test]
+fn unreachable_handler_does_not_create_a_path_to_a_read_or_outer_handler() {
+    let mut s = session();
+    let sql = "declare v number; begin
+         begin
+             begin select qty into :x from app.stock where id = 1;
+             exception when no_data_found then :x := 10;
+             end;
+         exception when no_data_found then
+             select qty into v from app.stock where id = :x;
+         end;
+         :x := :x + 1;
+         exception when no_data_found then :x := :x + 10;
+         end;";
+    let plan = s.prepare_extended_output(sql).unwrap();
+    assert_eq!(plan.params()[0].direction, BindDirection::Out);
+    assert_eq!(s.execute_output(&plan, &[Out(8)]).unwrap(), [Number(8)]);
+}
+
+#[test]
+fn legacy_preparation_keeps_its_conservative_directions() {
+    let s = session();
+    for sql in [
+        "begin :x := 1; exception when no_data_found then :x := :x + 1; end;",
+        "begin dbms_output.get_line(:text, :x); :x := :x + 1; end;",
+    ] {
+        let legacy = s.prepare_output(sql).unwrap();
+        let extended = s.prepare_extended_output(sql).unwrap();
+        let direction = |plan: &altora_core::OutputPlan| {
+            plan.params()
+                .iter()
+                .find(|p| p.name == "X")
+                .unwrap()
+                .direction
+        };
+        assert_eq!(direction(&legacy), BindDirection::InOut);
+        assert_eq!(direction(&extended), BindDirection::Out);
+    }
+}
+
+#[test]
+fn nested_handlers_share_the_depth_limit_with_their_bodies() {
+    let nested = |count| {
+        format!(
+            "{} result := 7; {}",
+            "begin select qty into result from app.stock where id = k;
+         exception when no_data_found then "
+                .repeat(count),
+            " end;".repeat(count)
+        )
+    };
+    check_nested(&nested(32), &[(9, 7)]);
+    let mut s = session();
+    s.execute_package_ddl(RUN).unwrap();
+    let spec = s.compile_package_specification(RUN).unwrap();
+    let source = nested_body(&nested(33));
+    assert_eq!(
+        s.execute_package_ddl(&source).unwrap_err().code(),
+        "NESTING_LIMIT"
+    );
+    assert_eq!(
+        s.compile_package_body(&source, &spec)
+            .unwrap_err()
+            .error
+            .code(),
+        "NESTING_LIMIT"
+    );
+    assert_eq!(
+        s.prepare_extended_output(&nested_block(&nested(33)))
             .unwrap_err()
             .error
             .code(),
