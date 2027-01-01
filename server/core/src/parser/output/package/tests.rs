@@ -148,3 +148,29 @@ fn syntax_pass_consumes_nested_actions_without_resolving_names_or_columns() {
     assert_eq!(s.parse_package_name("app.p.x"), Err(SYNTAX));
     assert_eq!(s.parse_package_name("app.p;"), Err(SYNTAX));
 }
+
+#[test]
+fn elsif_steps_keep_their_own_keyword_offsets() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let s = db.open_session().unwrap();
+    let spec = s
+        .compile_package_specification("create package p as procedure run; end;")
+        .unwrap();
+    let source = "create package body p as procedure run as x number; begin
+        if x = 0 then x := 0;
+        elsif x = 1 then x := 1;
+        /* ё */ elsif x is null then x := 2; end if; end; end;";
+    let compiled = s.compile_package_body(source, &spec).unwrap();
+    let step = &compiled.code[0].actions[0];
+    let Action::If { elsif, .. } = &step.action else {
+        panic!()
+    };
+    assert_eq!(step.offset, source.find("if x").unwrap());
+    assert_eq!(
+        elsif.iter().map(|e| e.offset).collect::<Vec<_>>(),
+        source
+            .match_indices("elsif")
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    );
+}
