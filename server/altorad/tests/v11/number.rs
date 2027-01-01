@@ -1,6 +1,9 @@
 //! Четыре режима H11. Целое значение, коэффициент с масштабом и NULL по сети.
 use super::*;
 
+#[path = "summary.rs"]
+mod summary;
+
 const NUMBER: &[u8] = b"H\x0b\0\x04\0\0";
 const BOTH: &[u8] = b"H\x0b\0\x06\0\0";
 const BY_AMOUNT: &str = "select id from events where amount = :x order by id";
