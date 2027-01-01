@@ -173,5 +173,6 @@ public final class ServerTest {
         System.out.println("OK altorad v6, две сессии, транзакции и отмена");
         serve(args[0], true);
         RequestJoinServerTest.run(args[0]);
+        PackageServerTest.run(args[0]);
     }
 }
