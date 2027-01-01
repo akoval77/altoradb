@@ -97,6 +97,7 @@ impl Parser<'_> {
             keys,
             result,
             projection,
+            order: Vec::new(),
         }))
     }
 }

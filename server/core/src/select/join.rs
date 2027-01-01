@@ -1,5 +1,6 @@
 //! Снимки закрепляются вместе. Все методы передают совпавшие версии общему курсору.
 mod merge;
+mod order;
 #[cfg(test)]
 mod outer_tests;
 use super::{reserve_projection, BATCH};
@@ -39,6 +40,8 @@ pub(crate) struct JoinPlan {
     pub keys: [usize; 2],
     pub result: crate::result::ResultColumns,
     pub projection: Vec<Projection>,
+    // Сторона FROM и порядок по столбцу исходной таблицы.
+    pub order: Vec<(usize, crate::Order)>,
 }
 
 impl JoinPlan {
@@ -292,6 +295,8 @@ impl<'a> PhysicalJoin<'a> {
         if reverse {
             run.finish_left(&marks)?;
         }
+        // К этому моменту собраны и совпадения, и оставшиеся левые строки.
+        run.cursor.sort_pairs(&self.query.order, execution)?;
         let bytes = budget - run.remaining;
         self.matches = run.cursor.pairs.len();
         self.decision.comparisons = Some(run.comparisons);

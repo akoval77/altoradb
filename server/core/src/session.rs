@@ -1343,6 +1343,70 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_pair_sort_never_publishes_a_partial_cursor() {
+        use std::cell::Cell;
+        let mut s = Instance::new(Database::new().unwrap())
+            .unwrap()
+            .open_session()
+            .unwrap();
+        for name in ["a", "b"] {
+            s.execute_ddl(&format!(
+                "create table {name}(id number primary key,k number)"
+            ))
+            .unwrap();
+        }
+        for i in 0..=crate::execution::BATCH {
+            s.execute_insert("insert into a values(:id,1)", &[Value::Number(i as i64)])
+                .unwrap();
+        }
+        let id = s
+            .prepare("select a.id from a left join b on a.k=b.k")
+            .unwrap();
+        let StatementPlan::Select(Plan::Join(plan)) = &mut s.prepared[0].plan else {
+            panic!()
+        };
+        plan.order.push((
+            0,
+            crate::Order {
+                column: 0,
+                descending: true,
+            },
+        ));
+        let options = JoinOptions {
+            method: crate::JoinMethod::NestedLoops(crate::JoinSide::Left),
+            memory_limit: 0,
+        };
+        for (point, occurrence, disconnect) in [
+            (Checkpoint::Sort, 1, false),
+            (Checkpoint::Sort, 2, false),
+            (Checkpoint::Sort, 2, true),
+            (Checkpoint::Publish, 1, false),
+        ] {
+            let hits = Cell::new(0);
+            let stop = |p| {
+                if p == point {
+                    hits.set(hits.get() + 1);
+                }
+                !disconnect && hits.get() == occurrence
+            };
+            let lost = || disconnect && hits.get() == occurrence;
+            let e = Execution::new(&stop, &lost);
+            assert!(matches!(
+                s.analyze_join_with(id, &[], options, &e),
+                Err(Error("CANCELLED"))
+            ));
+            assert_eq!(hits.get(), occurrence);
+            assert!(s.current_cursor(id).is_none());
+            let (cursor, _) = s.analyze_with_join(id, &[], options).unwrap();
+            let rows = s.fetch(cursor, 1024).unwrap();
+            assert_eq!(rows.len(), crate::execution::BATCH + 1);
+            for (i, row) in rows.iter().rev().enumerate() {
+                assert!(row[0] == Value::Number(i as i64));
+            }
+        }
+    }
+
+    #[test]
     fn malformed_plan_does_not_publish_or_advance_a_neighbor() {
         fn resize<T: Clone>(values: &mut Vec<T>, grow: bool) {
             if grow {
