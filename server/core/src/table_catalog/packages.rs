@@ -26,6 +26,16 @@ pub enum PackageStatus {
     Invalid,
 }
 
+/// Результат компиляции именно той части, которую установила команда DDL.
+/// Не содержит текста пакета или информации о других частях.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageDdlStatus {
+    pub part: PackagePart,
+    pub status: PackageStatus,
+    /// Для установленной части со статусом Invalid всегда указана причина.
+    pub diagnostic: Option<PackageError>,
+}
+
 /// Почему прежде проверенное тело больше нельзя исполнять.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageInvalidation {
@@ -373,14 +383,20 @@ impl Session {
     /// Устанавливает CREATE [OR REPLACE] или ALTER PACKAGE COMPILE.
     /// Семантическая ошибка даёт снимок с INVALID, отказ не меняет пакет.
     pub fn execute_package_ddl(&mut self, sql: &str) -> Result<Arc<PackageInfo>, Error> {
-        self.publish_package(sql, || {})
+        self.publish_package(sql, || {}).map(|(info, _)| info)
+    }
+
+    /// Устанавливает часть пакета и возвращает результат из того же снимка.
+    /// Отказ команды возвращает Err. Ошибка компиляции публикует Invalid.
+    pub fn execute_package_ddl_status(&mut self, sql: &str) -> Result<PackageDdlStatus, Error> {
+        self.publish_package(sql, || {}).map(|(_, status)| status)
     }
 
     fn publish_package(
         &self,
         sql: &str,
         after_binding: impl FnOnce(),
-    ) -> Result<Arc<PackageInfo>, Error> {
+    ) -> Result<(Arc<PackageInfo>, PackageDdlStatus), Error> {
         let (target, create) = self.parse_package_ddl(sql)?;
         let mut writer = self.writer(Access::Write)?;
         writer.require_package_support()?;
@@ -396,9 +412,19 @@ impl Session {
             catalog.packages.reserve(1);
         }
         let info = definition.info.clone();
+        let part = input.target.part;
+        let installed = match part {
+            PackagePart::Specification => &info.specification,
+            PackagePart::Body => info.body.as_ref().ok_or(UNAVAILABLE)?,
+        };
+        let result = PackageDdlStatus {
+            part,
+            status: installed.status,
+            diagnostic: installed.diagnostic,
+        };
         let publication = catalog.prepare_metadata(Metadata::Package(input.key, definition))?;
         writer.install(catalog, publication, Boundary::Final)?;
-        Ok(info)
+        Ok((info, result))
     }
 }
 

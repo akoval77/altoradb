@@ -422,7 +422,14 @@ fn dependencies_even_in_skipped_branches_require_explicit_recompile() {
     rejected(ada.execute_output(&p, &binds(1)), "STALE_PACKAGE");
     admin.grant(&table, "ada", &[Select]).unwrap();
     rejected(ada.prepare_output(&call), "INVALID_PACKAGE");
-    ada.execute_package_ddl(&compile).unwrap();
+    rejected(
+        admin.prepare_output("begin ada.counter_pkg.take(:id,:n,:txt); end;"),
+        "NO_PACKAGE",
+    );
+    let report = ada.execute_package_ddl_status(&compile).unwrap();
+    assert_eq!(report.part, altora_core::PackagePart::Body);
+    assert_eq!(report.status, Valid);
+    assert_eq!(report.diagnostic, None);
     rejected(ada.execute_output(&p, &binds(1)), "STALE_PACKAGE");
     let p = ada.prepare_output(&call).unwrap();
     take(&mut ada, &p, 1, 1, "ёж");

@@ -641,3 +641,57 @@ fn into_delimiter_inside_projection_cannot_publish_or_commit() {
         still_pending(&mut s, &peer, "app.u");
     }
 }
+
+#[test]
+fn ddl_result_describes_only_the_published_part() {
+    let Setup {
+        mut ada,
+        mut ben,
+        peer,
+        ..
+    } = installed();
+    let spec = ada.execute_package_ddl_status(&replace(SPEC)).unwrap();
+    assert_eq!(
+        (spec.part, spec.status, spec.diagnostic),
+        (Specification, Valid, None)
+    );
+    let p = peer.package_info("p").unwrap();
+    assert_eq!(
+        p.body.as_ref().unwrap().invalidation,
+        Some(SpecificationChanged)
+    );
+    rejected(ben.execute_package_ddl_status(COMPILE), "ACCESS_DENIED");
+    assert!(Arc::ptr_eq(&p, &peer.package_info("p").unwrap()));
+
+    let bad = replace(BODY).replace("v OUT", "v IN");
+    let body = ada.execute_package_ddl_status(&bad).unwrap();
+    assert_eq!((body.part, body.status), (Body, Invalid));
+    let diagnostic = body.diagnostic.unwrap();
+    assert_eq!(
+        (
+            diagnostic.part,
+            diagnostic.error.code(),
+            diagnostic.line,
+            diagnostic.column
+        ),
+        (Body, "DIRECTION_MISMATCH", 2, 22)
+    );
+    assert_eq!(
+        peer.package_info("p")
+            .unwrap()
+            .body
+            .as_ref()
+            .unwrap()
+            .diagnostic,
+        Some(diagnostic)
+    );
+    assert_eq!(ada.execute_package_ddl_status(COMPILE).unwrap(), body);
+    for statement in [replace(BODY), COMPILE.to_owned()] {
+        let fixed = ada.execute_package_ddl_status(&statement).unwrap();
+        assert_eq!(
+            (fixed.part, fixed.status, fixed.diagnostic),
+            (Body, Valid, None)
+        );
+    }
+    assert_eq!(ada.execute_package_ddl_status(COMPILE_SPEC).unwrap(), spec);
+}
