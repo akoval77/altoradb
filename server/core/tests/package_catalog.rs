@@ -497,6 +497,15 @@ fn malformed_loops_and_handlers_keep_the_savepoint_and_previous_body() {
     let mut f = installed();
     let old = f.peer.package_info("p").unwrap();
     for statement in [
+        "if 1=0 and then v := 1; end if;",
+        "if 1=1 then v := 7; elsif 1=1 or then v := 0; end if;",
+        "while not loop v := 1; end loop;",
+        "for i in 1..2 loop exit when (); end loop;",
+        "if (v = 1 or v = 2 then v := 1; end if;",
+        "if v = 1) then v := 1; end if;",
+        "if 0 < v < 2 then v := 1; end if;",
+        "if (v = 0) + 1 > 0 then v := 1; end if;",
+        "v := missing; exception when no_data_found then if 1=1 or not then v := 0; end if;",
         "if v is not then v := 1; end if;",
         "while v is not loop v := 1; end loop;",
         "for i in 1..2 loop exit when i is not; end loop;",
@@ -979,6 +988,54 @@ fn select_only_in_unreachable_elsif_requires_privilege_and_recompilation() {
         "  PROCEDURE read_n(v OUT NUMBER) AS\r\n",
         "  BEGIN IF NULL IS NULL THEN v := 7;\r\n",
         "    ELSIF 1 IS NOT NULL THEN\r\n",
+        "    /*ёж*/ SELECT n INTO v FROM app.t;\r\n",
+        "    END IF; END read_n; END p;"
+    );
+    let mut f = setup();
+    let spec = f
+        .ada
+        .execute_package_ddl(SPEC)
+        .unwrap()
+        .specification
+        .generation;
+    let denied = f.ada.execute_package_ddl(source).unwrap();
+    failed_body(&denied, source, spec + 1, "NO_TABLE", 33);
+    check_skipped_select(source);
+}
+
+#[test]
+fn short_circuited_operands_publish_invalid_body_after_commit() {
+    for (statement, column) in [
+        ("IF 1=1 OR expr = 0 THEN v := 1; END IF;", 22),
+        ("WHILE 1=0 AND 0 = expr LOOP v := 1; END LOOP;", 30),
+    ] {
+        for (expr, code) in [("absent", "UNKNOWN_NAME"), ("'нет'", "TYPE_MISMATCH")] {
+            let mut f = installed();
+            let old = f.peer.package_info("p").unwrap();
+            let before = old.body.as_ref().unwrap().generation;
+            let source = loop_source(&statement.replace("expr", expr));
+            pending(&mut f.ada, "ada.u");
+            let info = f.ada.execute_package_ddl(&source).unwrap();
+            failed_body(&info, &source, before + 2, code, column);
+            assert_eq!(info.specification, old.specification);
+            assert_eq!(f.peer.package_info("p").unwrap(), info);
+            assert!(visible(&f.peer, "ada.u"));
+            rejected(f.ada.rollback_to("S"), "NO_SAVEPOINT");
+            rejected(
+                f.peer.prepare_output("begin ada.p.read_n(:v); end;"),
+                "INVALID_PACKAGE",
+            );
+        }
+    }
+}
+
+#[test]
+fn unreachable_select_under_compound_condition_still_requires_select() {
+    let source = concat!(
+        "CREATE OR REPLACE PACKAGE BODY p AS\r\n",
+        "  PROCEDURE read_n(v OUT NUMBER) AS\r\n",
+        "  BEGIN v := 7;\r\n",
+        "    IF 1=0 AND NOT (v IS NULL OR v = 7) THEN\r\n",
         "    /*ёж*/ SELECT n INTO v FROM app.t;\r\n",
         "    END IF; END read_n; END p;"
     );

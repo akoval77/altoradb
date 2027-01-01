@@ -124,6 +124,23 @@ impl BlockParser<'_> {
             self.p.expect(Symbol(b')'))?;
             return Ok(inner);
         }
+        // Прямой вызов compile_package_body может миновать проверку DDL.
+        // При оборванной связке THEN или LOOP начинает следующую часть
+        // команды. Само LOOP может быть именем, как и IS в присваивании.
+        // Лексические ошибки оставляем advance с исходной позицией сбоя.
+        if self.p.at(Word("THEN")) {
+            return Err(SYNTAX);
+        }
+        if self.p.at(Word("LOOP")) {
+            let mut tail = self.p.rest;
+            if let Ok((Word(next), mut rest)) = crate::parser::scan(&mut tail, true) {
+                if !next.eq_ignore_ascii_case("IS")
+                    || matches!(crate::parser::scan(&mut rest, true), Ok((Token::Assign, _)))
+                {
+                    return Err(SYNTAX);
+                }
+            }
+        }
         let lhs = left(self)?;
         if self.p.consume(Word("IS"))? {
             let negated = self.p.consume(Word("NOT"))?;
@@ -144,13 +161,15 @@ impl BlockParser<'_> {
     // Внутри скалярного выражения нет ни сравнений, ни IS [NOT] NULL.
     // Смотрим только токены, не связываем имена и не меняем позицию парсера.
     // AND, OR и даже IS сами по себе могут быть именами.
-    fn logical_group(&self) -> Result<bool, Error> {
+    fn logical_group(&mut self) -> Result<bool, Error> {
         let mut tail = self.p.rest;
         let mut nested = 0;
         let mut after_is = false;
         loop {
             let token;
-            (token, tail) = crate::parser::scan(&mut tail, true)?;
+            (token, tail) = crate::parser::scan(&mut tail, true).inspect_err(|_| {
+                self.p.start = tail;
+            })?;
             match token {
                 Token::Comparison(_) => return Ok(true),
                 Word(w)

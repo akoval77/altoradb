@@ -1157,3 +1157,111 @@ fn elsif_diagnostics_dependencies_and_identifiers_survive_wal_and_checkpoint_rec
         );
     });
 }
+
+#[test]
+fn and_or_identifiers_and_compound_conditions_survive_wal_and_checkpoint_recovery() {
+    recovery_cases(|typed, snapshot| {
+        let (mut db, reopen) = recovery_database(typed, snapshot);
+        let mut s = db.open_session().unwrap();
+        s.execute_ddl(TABLE).unwrap();
+        let version = s.table("app.t").unwrap().version;
+        let spec = s.execute_package_ddl(SPEC).unwrap();
+        assert_eq!(spec.specification.generation, 2);
+        let header = concat!(
+            "create or replace package body p as\r\n",
+            "procedure q(v out number) as and number; or number; begin\r\n",
+            "    and := 6; or /*ёж*/ := and;\r\n"
+        );
+        let legacy = format!("{header}    if and = or then v := or; end if; end; end;");
+        let old = s.execute_package_ddl(&legacy).unwrap();
+        let body = old.body.as_ref().unwrap();
+        assert_eq!(body.generation, 3);
+        assert_eq!(body.status, Valid);
+        drop(s);
+
+        db = reopen(db, 3);
+        s = db.open_session().unwrap();
+        assert_eq!(s.package_info("p").unwrap(), old);
+        let call = "begin p.q(:v); end;";
+        let plan = s.prepare_output(call).unwrap();
+        assert_eq!(
+            s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+            [Number(6)]
+        );
+        drop(plan);
+
+        let source = format!(
+            concat!(
+                "{}    if and = or /*ёж*/ or or is null then v := and + or; end if;\r\n",
+                "    if and <> or /*ёж*/ and not (v = 12) then select n into v from app.t; end if;\r\n",
+                "end; end;"
+            ),
+            header
+        );
+        for (broken, code, line, column, groups) in [
+            (
+                source.replace("or or is null", "or absent is null"),
+                "UNKNOWN_NAME",
+                4,
+                27,
+                4,
+            ),
+            (
+                source.replace("and not (v = 12)", "and 'нет' = 0"),
+                "TYPE_MISMATCH",
+                5,
+                29,
+                5,
+            ),
+        ] {
+            let bad = s.execute_package_ddl(&broken).unwrap();
+            assert_eq!(bad.specification, spec.specification);
+            let body = bad.body.as_ref().unwrap();
+            assert_eq!(body.generation, groups as u64);
+            assert_eq!(body.status, Invalid);
+            assert_eq!(body.source.as_ref(), broken);
+            assert_eq!(body.specification_generation, None);
+            assert!(body.dependencies.is_empty());
+            let d = body.diagnostic.unwrap();
+            assert_eq!(
+                (d.part, d.error.code(), d.line, d.column),
+                (PackagePart::Body, code, line, column)
+            );
+            drop(s);
+
+            db = reopen(db, groups);
+            s = db.open_session().unwrap();
+            assert_eq!(s.package_info("p").unwrap(), bad);
+            assert_eq!(
+                s.prepare_output(call).unwrap_err().code(),
+                "INVALID_PACKAGE"
+            );
+        }
+        let fixed = s.execute_package_ddl(&source).unwrap();
+        assert_eq!(fixed.specification, spec.specification);
+        let body = fixed.body.as_ref().unwrap();
+        assert_eq!(body.generation, 6);
+        assert_eq!(body.specification_generation, Some(2));
+        assert_eq!(body.status, Valid);
+        assert_eq!(body.source.as_ref(), source);
+        assert_eq!(body.diagnostic, None);
+        assert_eq!(
+            body.dependencies.as_ref(),
+            [PackageDependency {
+                schema: "APP".into(),
+                name: "T".into(),
+                version,
+            }]
+        );
+        drop(s);
+
+        let db = reopen(db, 6);
+        let mut s = db.open_session().unwrap();
+        assert_eq!(s.package_info("p").unwrap(), fixed);
+        let plan = s.prepare_output(call).unwrap();
+        assert_eq!(
+            s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+            [Number(12)]
+        );
+    });
+}
