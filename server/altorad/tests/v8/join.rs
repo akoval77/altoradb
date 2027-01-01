@@ -88,15 +88,19 @@ type Pair = (i64, Option<i64>);
 
 fn pairs(a: &[Option<i64>], b: &[Option<i64>], outer: bool) -> Vec<Pair> {
     let mut rows = vec![];
-    for (i, left) in a.iter().enumerate() {
-        let before = rows.len();
-        for (j, right) in b.iter().enumerate() {
+    // При убывании правого ключа пустые значения идут первыми.
+    if outer {
+        for (i, left) in a.iter().enumerate() {
+            if left.is_none() || !b.contains(left) {
+                rows.push((i as i64 + 1, None));
+            }
+        }
+    }
+    for (j, right) in b.iter().enumerate().rev() {
+        for (i, left) in a.iter().enumerate() {
             if left.is_some() && left == right {
                 rows.push((i as i64 + 1, Some(j as i64 + 1)));
             }
-        }
-        if outer && rows.len() == before {
-            rows.push((i as i64 + 1, None));
         }
     }
     rows
@@ -121,6 +125,7 @@ fn check_cursor(
     plan: u64,
     limit: u32,
     expected: &[Pair],
+    ordered: bool,
     after_first: impl FnOnce(&mut Multi),
 ) {
     let cursor = cursor(reader, plan);
@@ -145,8 +150,12 @@ fn check_cursor(
     }
     assert!(fetch(reader, cursor, limit) == [0; 5]);
     assert!(fetch(reader, cursor, 1) == [0; 5]);
-    actual.sort_unstable();
-    assert!(actual == expected, "Нарушено мультимножество пар");
+    if ordered {
+        assert!(actual == expected, "JOIN нарушил порядок пар");
+    } else {
+        // Обе позиции — PK, поэтому каждая ожидаемая пара уникальна.
+        assert!(expected.iter().all(|pair| actual.contains(pair)));
+    }
 }
 
 fn query(c: &mut Multi, version: u8, sql: &str, outer: bool) -> u64 {
@@ -159,7 +168,7 @@ fn query(c: &mut Multi, version: u8, sql: &str, outer: bool) -> u64 {
     prepare(c, sql, 1, &["ID"; 2], &[], keys.as_flattened())
 }
 
-fn scenario(server: &Server, mut reader: Multi, version: u8, outer: bool) {
+fn scenario(server: &Server, mut reader: Multi, version: u8, outer: bool, ordered: bool) {
     let (forward_sql, reverse_sql) = if outer {
         (
             "select a.id,b.id from a left join b on b.k=a.k",
@@ -176,12 +185,18 @@ fn scenario(server: &Server, mut reader: Multi, version: u8, outer: bool) {
     let mut writer = Multi::handshake(server, writer_version, (1 << (writer_version - 1)) - 1);
     seed(&mut writer);
     let initial = pairs(A, B, outer);
-    let forward = query(&mut reader, version, forward_sql, outer);
+    let suffix = if ordered {
+        " order by b.id desc, a.id"
+    } else {
+        ""
+    };
+    let sql = format!("{forward_sql}{suffix}");
+    let forward = query(&mut reader, version, &sql, outer);
     let reverse = query(&mut reader, version, reverse_sql, outer);
-    check_cursor(&mut reader, reverse, 1, &initial, |_| {});
+    check_cursor(&mut reader, reverse, 1, &initial, false, |_| {});
     // Для LEFT одна строка теряет все совпадения, другая получает их.
     let changed = if outer { 4 } else { 0 };
-    check_cursor(&mut reader, forward, 2, &initial, |_| {
+    check_cursor(&mut reader, forward, 2, &initial, ordered, |_| {
         for (table, key) in [("a", A[changed].unwrap()), ("b", 0)] {
             let sql = format!("update {table} set k=1 where k={key}");
             let update = prepare(&mut writer, &sql, 3, &[], &[], &[]);
@@ -194,20 +209,20 @@ fn scenario(server: &Server, mut reader: Multi, version: u8, outer: bool) {
     a[changed] = Some(1);
     b[1] = Some(1);
     let committed = pairs(&a, &b, outer);
-    check_cursor(&mut reader, forward, 5, &committed, |reader| {
+    check_cursor(&mut reader, forward, 5, &committed, ordered, |reader| {
         for (table, count) in [("a", 3), ("b", 4)] {
             let sql = format!("delete from {table} where k=1");
             let delete = prepare(&mut writer, &sql, 4, &[], &[], &[]);
             affected(&mut writer, delete, &[], count);
         }
         // Владелец видит свои удаления, читатель ещё видит обе таблицы.
-        let own = query(&mut writer, writer_version, forward_sql, outer);
+        let own = query(&mut writer, writer_version, &sql, outer);
         let remaining: &[Pair] = if outer { &[(1, None), (4, None)] } else { &[] };
-        check_cursor(&mut writer, own, 3, remaining, |_| {});
-        check_cursor(reader, reverse, 3, &committed, |_| {});
+        check_cursor(&mut writer, own, 3, remaining, ordered, |_| {});
+        check_cursor(reader, reverse, 3, &committed, false, |_| {});
         assert!(writer.call(b'T', b"rollback") == [0]);
     });
-    check_cursor(&mut reader, forward, 1024, &committed, |_| {});
+    check_cursor(&mut reader, forward, 1024, &committed, ordered, |_| {});
     reader.close();
     writer.close();
 }
@@ -218,7 +233,7 @@ fn v11_reader(server: &Server, extensions: u32) -> Multi {
     Multi::negotiate(server, &hello, 511 | extensions)
 }
 
-fn profiles_and_snapshot(outer: bool) {
+fn profiles_and_snapshot(outer: bool, ordered: bool) {
     for version in 4..=10 {
         let server = if version < 8 {
             Server::start()
@@ -226,22 +241,24 @@ fn profiles_and_snapshot(outer: bool) {
             typed_server()
         };
         let reader = Multi::handshake(&server, version, (1 << (version - 1)) - 1);
-        scenario(&server, reader, version, outer);
+        scenario(&server, reader, version, outer, ordered);
     }
     for extensions in [0u32, 512, 1024, 1536] {
         let server = typed_server();
-        scenario(&server, v11_reader(&server, extensions), 11, outer);
+        scenario(&server, v11_reader(&server, extensions), 11, outer, ordered);
     }
 }
 
 #[test]
 fn join_profiles_and_snapshot() {
-    profiles_and_snapshot(false);
+    profiles_and_snapshot(false, false);
+    profiles_and_snapshot(false, true);
 }
 
 #[test]
 fn left_join_profiles_and_snapshot() {
-    profiles_and_snapshot(true);
+    profiles_and_snapshot(true, false);
+    profiles_and_snapshot(true, true);
 }
 
 fn seed_requests(server: &Server) {
@@ -260,6 +277,7 @@ fn seed_requests(server: &Server) {
         (1, "120.20", "2028-02-29 23:59:59"),
         (2, "120.24", "2028-02-29 12:00:00"),
         (3, "121.00", "2028-03-01 00:00:00"),
+        (4, "120.21", "2028-02-29 23:59:59"),
     ] {
         let sql = format!(
             "insert into app.requests values ({id}, cast({amount} as number(12,2)),
@@ -276,6 +294,7 @@ fn seed_requests(server: &Server) {
         &["ID", "S"],
         &[],
     );
+    affected(&mut c, add, &[Number(4), Text("WAIT")], 1);
     affected(&mut c, add, &[Number(3), Text("DONE")], 1);
     affected(&mut c, add, &[Number(1), Text("NEW")], 1);
     assert!(
@@ -296,55 +315,161 @@ fn request_row(id: i64, cents: i128, due: [u8; 7], status: Option<&str>) -> Vec<
     frame
 }
 
-fn check_requests(mut c: Multi) {
-    for outer in [false, true] {
-        let join = if outer { "left outer join" } else { "join" };
-        let sql = format!(
-            "select requests.id,requests.amount,requests.due,statuses.status
-           from app.requests {join} app.statuses on requests.id=statuses.request_id"
-        );
-        let descriptors = [
-            KEY,
-            [3, 1, 12, 2, 16, 0, 0, 0],
-            DATE,
-            [2, if outer { 2 } else { 1 }, 0, 0, 12, 0, 0, 0],
-        ];
-        let plan = prepare(
-            &mut c,
-            &sql,
-            1,
-            &["ID", "AMOUNT", "DUE", "STATUS"],
-            &[],
-            descriptors.as_flattened(),
-        );
-        let cursor = cursor(&mut c, plan);
-        let mut expected = vec![
-            request_row(1, 12020, [0xec, 7, 2, 29, 23, 59, 59], Some("NEW")),
-            request_row(3, 12100, [0xec, 7, 3, 1, 0, 0, 0], Some("DONE")),
-        ];
-        if outer {
-            expected.push(request_row(2, 12024, [0xec, 7, 2, 29, 12, 0, 0], None));
-        }
-        let mut rows: Vec<_> = expected.iter().map(|_| fetch(&mut c, cursor, 1)).collect();
-        assert!(
-            fetch(&mut c, cursor, 1) == [0; 5],
-            "Неверное завершение выдачи заявок"
-        );
-        expected.sort_unstable();
-        rows.sort_unstable();
-        assert!(rows == expected, "Не совпали строки заявок со статусами");
-    }
-    c.close();
+const BY_DUE: &str = " order by requests.due, requests.id";
+const TIED: [u8; 7] = [0xec, 7, 2, 29, 23, 59, 59];
+const EARLY: [u8; 7] = [0xec, 7, 2, 29, 11, 59, 59];
+
+fn request_plan(c: &mut Multi, outer: bool, order: &str) -> u64 {
+    let join = if outer { "left outer join" } else { "join" };
+    let sql = format!(
+        "select requests.id,requests.amount,requests.due,statuses.status
+           from app.requests {join} app.statuses on requests.id=statuses.request_id{order}"
+    );
+    let descriptors = [
+        KEY,
+        [3, 1, 12, 2, 16, 0, 0, 0],
+        DATE,
+        [2, if outer { 2 } else { 1 }, 0, 0, 12, 0, 0, 0],
+    ];
+    prepare(
+        c,
+        &sql,
+        1,
+        &["ID", "AMOUNT", "DUE", "STATUS"],
+        &[],
+        descriptors.as_flattened(),
+    )
 }
 
-fn request_profiles(server: &Server) {
+enum RequestOrder {
+    Initial,
+    Committed,
+    ByAmount,
+}
+use RequestOrder::*;
+
+// Порядок задан вручную. Две заявки с одинаковой секундой разделены границей порции.
+fn request_frames(outer: bool, order: RequestOrder) -> Vec<Vec<u8>> {
+    let first = request_row(1, 12020, TIED, Some("NEW"));
+    let missing = request_row(2, 12024, [0xec, 7, 2, 29, 12, 0, 0], None);
+    let last = request_row(3, 12100, [0xec, 7, 3, 1, 0, 0, 0], Some("DONE"));
+    let changed = request_row(
+        4,
+        12021,
+        if matches!(order, Initial) {
+            TIED
+        } else {
+            EARLY
+        },
+        Some("WAIT"),
+    );
+    match (outer, order) {
+        (true, Initial) => vec![missing, first, changed, last],
+        (false, Initial) => vec![first, changed, last],
+        (true, Committed) => vec![changed, missing, first, last],
+        (false, Committed) => vec![changed, first, last],
+        (true, ByAmount) => vec![last, missing, changed, first],
+        (false, ByAmount) => vec![last, changed, first],
+    }
+}
+
+fn read_requests(
+    reader: &mut Multi,
+    plan: u64,
+    expected: &[Vec<u8>],
+    after_first: impl FnOnce(&mut Multi),
+) {
+    let id = cursor(reader, plan);
+    assert!(fetch(reader, id, 1) == expected[0], "Первая строка журнала");
+    after_first(reader);
+    for frame in &expected[1..] {
+        assert!(
+            &fetch(reader, id, 1) == frame,
+            "Порядок или содержимое журнала"
+        );
+    }
+    assert!(fetch(reader, id, 1) == [0; 5], "Лишние строки журнала");
+}
+
+// Для читателя v8 входной тег DATE недоступен. Пишем из независимой сессии v9.
+fn change_due(writer: &mut Multi, update: u64, due: [u8; 7]) {
+    let mut args = execution(update, &[Null]);
+    args.pop();
+    args.push(4);
+    args.extend_from_slice(&due);
+    assert!(writer.call(b'E', &args) == [0, 2, 1, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+fn snapshot(server: &Server, reader: &mut Multi, left: u64, inner: u64) {
+    let mut writer = Multi::handshake(server, 9, 255);
+    let update = prepare(
+        &mut writer,
+        "update app.requests set due=:d where id=4",
+        3,
+        &[],
+        &["D"],
+        &[],
+    );
+    let own = request_plan(&mut writer, true, BY_DUE);
+    let initial = request_frames(true, Initial);
+    let committed = request_frames(true, Committed);
+    // Восстанавливаем начальное состояние для каждого профиля до открытия курсора.
+    change_due(&mut writer, update, TIED);
+    assert!(writer.call(b'T', b"commit") == [0]);
+    read_requests(reader, left, &initial, |reader| {
+        change_due(&mut writer, update, EARLY);
+        read_requests(&mut writer, own, &committed, |_| {});
+        read_requests(reader, inner, &request_frames(false, Initial), |_| {});
+        assert!(writer.call(b'T', b"commit") == [0]);
+    });
+    read_requests(reader, left, &committed, |reader| {
+        change_due(&mut writer, update, TIED);
+        read_requests(&mut writer, own, &initial, |_| {});
+        read_requests(reader, inner, &request_frames(false, Committed), |_| {});
+        assert!(writer.call(b'T', b"rollback") == [0]);
+    });
+    writer.close();
+}
+
+fn check_requests(server: &Server, mut reader: Multi, reopened: bool) {
+    let left = request_plan(&mut reader, true, BY_DUE);
+    let inner = request_plan(&mut reader, false, BY_DUE);
+    if !reopened {
+        snapshot(server, &mut reader, left, inner);
+    }
+    for (outer, plan) in [(false, inner), (true, left)] {
+        let expected = request_frames(outer, Committed);
+        read_requests(&mut reader, plan, &expected, |_| {});
+        // Суммы с общей целой частью различаются только сотыми.
+        let by_amount = request_plan(&mut reader, outer, " order by requests.amount desc");
+        read_requests(
+            &mut reader,
+            by_amount,
+            &request_frames(outer, ByAmount),
+            |_| {},
+        );
+        // Без сортировки сверяем те же уникальные строки в произвольном порядке.
+        let unordered = request_plan(&mut reader, outer, "");
+        let id = cursor(&mut reader, unordered);
+        let rows: Vec<_> = expected.iter().map(|_| fetch(&mut reader, id, 1)).collect();
+        assert!(fetch(&mut reader, id, 1) == [0; 5]);
+        assert!(expected.iter().all(|row| rows.contains(row)));
+    }
+    reader.close();
+}
+
+fn request_profiles(server: &Server, reopened: bool) {
     reject_legacy(server);
     for version in 8..=10 {
-        check_requests(Multi::handshake(server, version, (1 << (version - 1)) - 1));
+        check_requests(
+            server,
+            Multi::handshake(server, version, (1 << (version - 1)) - 1),
+            reopened,
+        );
     }
     // Биты H11 управляют сравнениями с параметрами. Выдача сохранена и при нулевой маске.
     for extensions in [0, 512, 1024, 1536] {
-        check_requests(v11_reader(server, extensions));
+        check_requests(server, v11_reader(server, extensions), reopened);
     }
 }
 
@@ -353,7 +478,7 @@ fn join_requests_keeps_typed_output_on_every_profile() {
     let db = Sandbox::new();
     let server = db.start("--create-typed");
     seed_requests(&server);
-    request_profiles(&server);
+    request_profiles(&server, false);
     drop(server);
-    request_profiles(&db.start("--open-typed"));
+    request_profiles(&db.start("--open-typed"), true);
 }

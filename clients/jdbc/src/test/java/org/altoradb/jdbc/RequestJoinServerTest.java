@@ -3,6 +3,8 @@ package org.altoradb.jdbc;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Types;
@@ -18,11 +20,14 @@ final class RequestJoinServerTest {
     private record Row(long id, BigDecimal amount, LocalDateTime due, String status) {}
 
     private static final LocalDateTime LEAP = LocalDateTime.of(2028, 2, 29, 23, 59, 59);
-    private static final List<Row> EXPECTED = List.of(
-            new Row(1, new BigDecimal("120.20"), LEAP, "NEW"),
-            new Row(3, new BigDecimal("121.00"), LEAP.plusSeconds(1), "DONE"));
-    private static final List<Row> WITH_MISSING = List.of(EXPECTED.get(0),
-            new Row(2, new BigDecimal("120.24"), LEAP.minusSeconds(1), null), EXPECTED.get(1));
+    private static final Row FIRST = new Row(1, new BigDecimal("120.20"), LEAP, "NEW");
+    private static final Row MISSING = new Row(2, new BigDecimal("120.24"), LEAP.minusSeconds(1), null);
+    private static final Row LAST = new Row(3, new BigDecimal("121.00"), LEAP.plusSeconds(1), "DONE");
+    private static final Row TIED = new Row(4, new BigDecimal("120.21"), LEAP, "WAIT");
+    private static final Row EARLY = new Row(TIED.id, TIED.amount, LEAP.minusSeconds(2), TIED.status);
+    private static final List<Row> INITIAL = List.of(MISSING, FIRST, TIED, LAST);
+    private static final List<Row> COMMITTED = List.of(EARLY, MISSING, FIRST, LAST);
+    private static final String BY_DUE = " order by requests.due, requests.id";
     private static final String JOIN = "select requests.id,requests.amount,requests.due,statuses.status "
             + "from app.requests %s app.statuses on requests.id=statuses.request_id";
 
@@ -40,22 +45,19 @@ final class RequestJoinServerTest {
             // Один ориентир соответствует разным заявкам по сумме и времени.
             try (var t = c.prepareStatement("insert into app.targets values (?,?,?)")) {
                 t.setLong(1, 1);
-                t.setBigDecimal(2, EXPECTED.get(0).amount);
+                t.setBigDecimal(2, FIRST.amount);
                 t.setObject(3, LEAP.plusSeconds(1));
                 check(t.executeUpdate() == 1);
             }
             try (var add = c.prepareStatement("insert into app.requests values (?,?,?)")) {
-                for (var row : EXPECTED) {
+                for (var row : List.of(FIRST, LAST, TIED, MISSING)) {
                     add.setLong(1, row.id);
                     add.setBigDecimal(2, row.amount);
                     add.setObject(3, row.due);
                     check(add.executeUpdate() == 1);
                 }
-                add.setLong(1, 2);
-                add.setBigDecimal(2, new BigDecimal("120.24"));
-                add.setObject(3, LEAP.minusSeconds(1));
-                check(add.executeUpdate() == 1);
             }
+            check(s.executeUpdate("insert into app.statuses values (4,'WAIT')") == 1);
             check(s.executeUpdate("insert into app.statuses values (3,'DONE')") == 1);
             check(s.executeUpdate("insert into app.statuses values (1,'NEW')") == 1);
             c.commit();
@@ -88,53 +90,117 @@ final class RequestJoinServerTest {
         }
     }
 
-    private static void read(Connection c) throws SQLException {
+    private static void read(int port, Connection c, boolean reopened) throws SQLException {
         match(c, "requests.amount=targets.price", 1);
         match(c, "targets.moment=requests.due", 3);
         // Заявка без статуса должна сохраниться в журнале и отсутствовать в INNER JOIN.
         try (var s = c.createStatement(); var ids = s.executeQuery("select id from app.requests order by id")) {
-            for (long id = 1; id <= 3; id++) check(ids.next() && ids.getLong(1) == id);
+            for (long id = 1; id <= 4; id++) check(ids.next() && ids.getLong(1) == id);
             check(!ids.next());
         }
-        readStatuses(c, false);
-        readStatuses(c, true);
+        String left = JOIN.formatted("left outer join");
+        String inner = JOIN.formatted("join");
+        try (var journal = c.prepareStatement(left + BY_DUE);
+             var matched = c.prepareStatement(inner + BY_DUE)) {
+            if (!reopened) snapshot(port, journal, matched);
+            ordered(journal, true, COMMITTED, () -> {});
+            ordered(matched, false, List.of(EARLY, FIRST, LAST), () -> {});
+        }
+        String byAmount = " order by requests.amount desc";
+        try (var journal = c.prepareStatement(left + byAmount);
+             var matched = c.prepareStatement(inner + byAmount)) {
+            ordered(journal, true, List.of(LAST, MISSING, EARLY, FIRST), () -> {});
+            ordered(matched, false, List.of(LAST, EARLY, FIRST), () -> {});
+        }
+        unordered(c, left, true, COMMITTED);
+        unordered(c, inner, false, List.of(EARLY, FIRST, LAST));
     }
 
-    private static void readStatuses(Connection c, boolean outer) throws SQLException {
-        try (var q = c.prepareStatement(JOIN.formatted(outer ? "left outer join" : "join"))) {
+    private static Row row(ResultSet rows) throws SQLException {
+        String status = rows.getString("STATUS");
+        check(rows.wasNull() == (status == null));
+        long id = rows.getLong("ID");
+        check(!rows.wasNull());
+        var amount = rows.getBigDecimal("AMOUNT");
+        check(!rows.wasNull());
+        var due = rows.getObject("DUE", LocalDateTime.class);
+        check(!rows.wasNull());
+        return new Row(id, amount, due, status);
+    }
+
+    private static void unordered(Connection c, String sql, boolean outer, List<Row> expected) throws SQLException {
+        try (var q = c.prepareStatement(sql)) {
             describe(q.getMetaData(), outer);
             q.setFetchSize(1);
-            var actual = new ArrayList<Row>();
             try (var rows = q.executeQuery()) {
                 describe(rows.getMetaData(), outer);
-                while (rows.next()) {
-                    String status = rows.getString("STATUS");
-                    check(rows.wasNull() == (status == null));
-                    long id = rows.getLong("ID");
-                    check(!rows.wasNull());
-                    var amount = rows.getBigDecimal("AMOUNT");
-                    check(!rows.wasNull());
-                    var due = rows.getObject("DUE", LocalDateTime.class);
-                    check(!rows.wasNull());
-                    actual.add(new Row(id, amount, due, status));
-                }
+                var actual = new ArrayList<Row>();
+                while (rows.next()) actual.add(row(rows));
+                check(actual.size() == expected.size() && actual.containsAll(expected));
             }
-            actual.sort(Comparator.comparingLong(Row::id));
-            check((outer ? WITH_MISSING : EXPECTED).equals(actual));
         }
     }
 
-    private static void verify(int port) throws SQLException {
+    @FunctionalInterface
+    private interface Change {
+        void apply() throws SQLException;
+    }
+
+    private static void ordered(PreparedStatement q, boolean outer, List<Row> expected, Change afterFirst)
+            throws SQLException {
+        describe(q.getMetaData(), outer);
+        q.setFetchSize(1);
+        try (var rows = q.executeQuery()) {
+            describe(rows.getMetaData(), outer);
+            check(rows.getFetchSize() == 1);
+            for (int i = 0; i < expected.size(); i++) {
+                check(rows.next() && expected.get(i).equals(row(rows)));
+                if (i == 0) afterFirst.apply();
+            }
+            check(!rows.next());
+        }
+    }
+
+    private static void changeDue(PreparedStatement update, Row target) throws SQLException {
+        update.setObject(1, target.due);
+        update.setLong(2, target.id);
+        check(update.executeUpdate() == 1);
+    }
+
+    private static void snapshot(int port, PreparedStatement journal, PreparedStatement matched) throws SQLException {
+        // В v8 DATE доступен только на чтение и в константах. Параметр передаём через v9.
+        try (var writer = connect(port, 9);
+             var update = writer.prepareStatement("update app.requests set due=? where id=?");
+             var own = writer.prepareStatement(JOIN.formatted("left outer join") + BY_DUE)) {
+            writer.setAutoCommit(false);
+            changeDue(update, TIED);
+            writer.commit();
+            ordered(journal, true, INITIAL, () -> {
+                changeDue(update, EARLY);
+                ordered(own, true, COMMITTED, () -> {});
+                ordered(matched, false, List.of(FIRST, TIED, LAST), () -> {});
+                writer.commit();
+            });
+            ordered(journal, true, COMMITTED, () -> {
+                changeDue(update, TIED);
+                ordered(own, true, INITIAL, () -> {});
+                ordered(matched, false, List.of(EARLY, FIRST, LAST), () -> {});
+                writer.rollback();
+            });
+        }
+    }
+
+    private static void verify(int port, boolean reopened) throws SQLException {
         V8ServerTest.reject(port, "6");
         V8ServerTest.reject(port, "7");
         for (int version = 8; version <= 10; version++) {
             try (var c = connect(port, version)) {
-                read(c);
+                read(port, c, reopened);
             }
         }
         for (int mask : new int[]{0, 512, 1024, 1536}) {
             try (var c = connect(port, 11, mask)) {
-                read(c);
+                read(port, c, reopened);
             }
         }
     }
@@ -145,10 +211,10 @@ final class RequestJoinServerTest {
             String db = root.resolve("journal").toString();
             ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--create-typed", db), port -> {
                 seed(port);
-                verify(port);
+                verify(port, false);
             });
             ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", db),
-                    RequestJoinServerTest::verify);
+                    port -> verify(port, true));
         } finally {
             try (var files = Files.walk(root)) {
                 for (var path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
