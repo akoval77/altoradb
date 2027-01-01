@@ -1034,3 +1034,239 @@ mod integer_for {
         lines(&mut s, &["старт"]);
     }
 }
+
+mod exception_calls {
+    use super::*;
+
+    fn add(s: &mut Session, id: i64, label: &str) {
+        s.execute_insert(
+            "insert into app.items values(:label,:id)",
+            &[Text(label.into()), Number(id)],
+        )
+        .unwrap();
+    }
+
+    #[track_caller]
+    fn plan(code: &str) -> (Session, OutputPlan) {
+        let mut s = Instance::new(Database::new_typed().unwrap())
+            .unwrap()
+            .open_session()
+            .unwrap();
+        s.execute_ddl("create table app.items(label varchar2(16), id number)")
+            .unwrap();
+        add(&mut s, 1, "чай");
+        add(&mut s, 2, "а");
+        add(&mut s, 2, "б");
+        s.execute_package_ddl(SPEC).unwrap();
+        let body = format!(
+            "create package body app.counter_pkg as
+            calls number := 0;
+            procedure take(p_id in number, p_n out number, p_text out varchar2(16)) as
+            {code}
+            end take;
+            end counter_pkg;"
+        );
+        let status = s.execute_package_ddl_status(&body).unwrap();
+        assert_eq!(status.status, Valid, "{:?}", status.diagnostic);
+        s.dbms_output().enable();
+        let p = s.prepare_output(CALL).unwrap();
+        (s, p)
+    }
+
+    #[test]
+    fn both_handlers_leave_nested_loops_and_keep_the_last_successful_row() {
+        let (mut s, p) = plan(
+            "v_id number;
+             completed number := 0;
+             begin
+                for i in 1..3 loop
+                    for j in 1..3 loop
+                        if completed = 4 then
+                            select id, label into v_id, p_text from app.items where id = p_id;
+                        else
+                            select id, label into v_id, p_text from app.items where id = 1;
+                        end if;
+                        completed := completed + 1;
+                        calls := calls + 1;
+                        dbms_output.put_line(p_text);
+                    end loop;
+                    dbms_output.put_line('outer');
+                end loop;
+                p_n := calls;
+                dbms_output.put_line('done');
+             exception
+                when no_data_found then
+                    calls := calls + 10;
+                    p_n := calls + completed + v_id;
+                    dbms_output.put_line('missing');
+                when too_many_rows then
+                    calls := calls + 20;
+                    p_n := calls + completed + v_id;
+                    dbms_output.put_line('many');",
+        );
+        // При i=j=2 обе цели сохраняют строку (1, чай). В счётчике
+        // остаются четыре успешные итерации и прибавка обработчика.
+        s.dbms_output().put_line("before").unwrap();
+        take(&mut s, &p, 3, 14 + 4 + 1, "чай");
+        take(&mut s, &p, 2, 14 + 24 + 4 + 1, "чай");
+        lines(
+            &mut s,
+            &[
+                "before", "чай", "чай", "чай", "outer", "чай", "missing", "чай", "чай", "чай",
+                "outer", "чай", "many",
+            ],
+        );
+        take(&mut s, &p, 1, 14 + 24 + 9, "чай");
+        lines(
+            &mut s,
+            &[
+                "чай", "чай", "чай", "outer", "чай", "чай", "чай", "outer", "чай", "чай", "чай",
+                "outer", "done",
+            ],
+        );
+    }
+
+    const FALLBACK: &str = "begin
+        calls := calls + 1;
+        dbms_output.put_line('main');
+        select label into p_text from app.items where id = p_id;
+        p_n := calls;
+    exception when no_data_found then
+        calls := calls + 10;
+        dbms_output.put_line('handler');
+        if p_id < 0 then
+            select label into p_text from app.items where id = 2;
+        end if;
+        p_text := 'нет';
+        p_n := calls;";
+
+    #[track_caller]
+    fn retry(s: &mut Session, p: &OutputPlan, expected: i64) {
+        s.dbms_output().put_line("end").unwrap();
+        lines(s, &["main", "handler", "startend"]);
+        take(s, p, 3, expected, "нет");
+    }
+
+    #[test]
+    fn unhandled_lookup_null_filter_and_short_out_discard_the_call() {
+        let (mut s, p) = plan(FALLBACK);
+        take(&mut s, &p, 3, 11, "нет");
+        let mut short = binds(3);
+        short[2] = Out("нет".len() - 1);
+        for (args, code, next) in [
+            (binds(2), "TOO_MANY_ROWS", 22),
+            ([In(Null), Out(8), Out(16)], "TYPE_MISMATCH", 33),
+            (short, "OUT_CAPACITY", 44),
+        ] {
+            s.dbms_output().put("start").unwrap();
+            rejected(s.execute_output(&p, &args), code);
+            retry(&mut s, &p, next);
+        }
+        lines(&mut s, &["main", "handler"]);
+    }
+
+    #[test]
+    fn handler_failure_escapes_even_when_a_sibling_matches() {
+        let (mut s, p) = plan(&format!(
+            "{FALLBACK}
+             when too_many_rows then
+                p_n := calls;
+                p_text := 'many';"
+        ));
+        take(&mut s, &p, 3, 11, "нет");
+        s.dbms_output().put("start").unwrap();
+        rejected(s.execute_output(&p, &binds(-1)), "TOO_MANY_ROWS");
+        retry(&mut s, &p, 22);
+        lines(&mut s, &["main", "handler"]);
+        // Та же ошибка в основной части обрабатывается соседней ветвью.
+        take(&mut s, &p, 2, 23, "many");
+        lines(&mut s, &["main"]);
+    }
+
+    #[test]
+    fn cancellation_during_read_handler_and_publication_discards_the_call() {
+        let (mut s, p) = plan(FALLBACK);
+        // Поиск по второму столбцу требует Scan даже при отсутствии строки.
+        for _ in 0..300 {
+            add(&mut s, 0, "фон");
+        }
+        take(&mut s, &p, 3, 11, "нет");
+        for (target, next) in [
+            (Checkpoint::Scan, 22),
+            (Checkpoint::Output, 33),
+            (Checkpoint::Publish, 44),
+            (Checkpoint::Apply, 55),
+        ] {
+            s.dbms_output().put("start").unwrap();
+            let scanned = Cell::new(false);
+            let actions = Cell::new(0);
+            let cancel = |point| {
+                if point == Checkpoint::Scan {
+                    scanned.set(true);
+                }
+                // После неудачного чтения дать обработчику изменить
+                // счётчик и очередь. Остановиться перед его IF.
+                if scanned.get() && point == Checkpoint::Output {
+                    actions.set(actions.get() + 1);
+                }
+                point == target && (point != Checkpoint::Output || actions.get() == 3)
+            };
+            let execution = Execution::new(&cancel, &|| false);
+            let err = s
+                .execute_output_with_diagnostics(&p, &binds(3), &execution)
+                .unwrap_err();
+            assert_eq!(err.error.code(), "CANCELLED", "{target:?}");
+            retry(&mut s, &p, next);
+        }
+        lines(&mut s, &["main", "handler"]);
+    }
+
+    #[test]
+    fn last_handler_action_shares_the_step_limit() {
+        let (mut s, p) = plan(
+            "begin
+                calls := calls + 1;
+                dbms_output.put_line('main');
+                for i in 1..p_id loop p_n := i; end loop;
+                select label into p_text from app.items where id = 3;
+             exception when no_data_found then
+                calls := calls + 10;
+                p_n := calls;
+                p_text := 'нет';
+                dbms_output.put_line('handler');",
+        );
+        // Четыре шага вне тела цикла в основной части и четыре в обработчике.
+        take(&mut s, &p, 4088, 11, "нет");
+        rejected(s.execute_output(&p, &binds(4089)), "STEP_LIMIT");
+        lines(&mut s, &["main", "handler"]);
+        take(&mut s, &p, 4088, 22, "нет");
+        lines(&mut s, &["main", "handler"]);
+    }
+
+    #[test]
+    fn last_handler_action_shares_the_utf8_byte_limit() {
+        // После 64 присваиваний по 32 767 байт остаются 64 байта.
+        // Один расходует основная часть, два — OUT, 61 — последняя строка.
+        let chunk = "x".repeat(32767);
+        let tail = format!("{}!", "я".repeat(30));
+        let (mut s, p) = plan(&format!(
+            "tmp varchar2(32767);
+             begin
+                calls := calls + 1;
+                dbms_output.put_line('m');
+                for i in 1..64 loop tmp := '{chunk}'; end loop;
+                if p_id = 4 then dbms_output.put_line('x'); end if;
+                select label into p_text from app.items where id = p_id;
+             exception when no_data_found then
+                calls := calls + 10;
+                p_n := calls;
+                p_text := 'ok';
+                dbms_output.put_line('{tail}');",
+        ));
+        take(&mut s, &p, 3, 11, "ok");
+        rejected(s.execute_output(&p, &binds(4)), "OUTPUT_LIMIT");
+        lines(&mut s, &["m", &tail]);
+        take(&mut s, &p, 3, 22, "ok");
+        lines(&mut s, &["m", &tail]);
+    }
+}
