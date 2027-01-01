@@ -84,3 +84,69 @@ fn aggregate_keeps_open_snapshot_across_commit_and_rollback() {
     let restored = a.cursor(pa, &[]);
     expect_pair(a, restored, 2, Some(101));
 }
+
+#[test]
+fn combined_bounds_on_each_v11_mask() {
+    let server = typed_server();
+    let owner = &mut Multi::negotiate(&server, BOTH, 2047);
+    setup(owner);
+    let shift = owner.plan("update events set stamp = :d where id >= 3", 3, &[], &["D"]);
+    affect(owner, shift, AFTER, 3);
+    assert!(owner.call(b'T', b"commit") == [0]);
+
+    for (hello, flags) in [(BOTH, 2047), (BASE, 511), (EXT, 1023), (NUMBER, 1535)] {
+        let c = &mut Multi::negotiate(&server, hello, flags);
+        for (filter, names) in [
+            ("stamp >= :d and amount <= :x", ["D", "X"]),
+            ("amount <= :x and stamp >= :d", ["X", "D"]),
+        ] {
+            let list = format!("select id from events where {filter} order by id");
+            let summary = format!("{PAIR} where {filter}");
+            if hello != BOTH {
+                for query in [list, summary] {
+                    assert!(c.call(b'P', query.as_bytes()) == MISMATCH);
+                }
+                continue;
+            }
+            let rows = select(c, &list, &["ID"], &names, &[KEY]);
+            let totals = select(c, &summary, &["COUNT", "SUM"], &names, &[KEY, TOTAL]);
+            let bind = |plan: u64, date: &[u8], amount: &[u8]| {
+                let mut fields = [date, amount];
+                if names[0] == "X" {
+                    fields.reverse();
+                }
+                [
+                    &plan.to_le_bytes()[..],
+                    &2u32.to_le_bytes(),
+                    fields[0],
+                    fields[1],
+                ]
+                .concat()
+            };
+            let below = number(1009, 3);
+            let exact = number(101, 2);
+            for plan in [rows, totals] {
+                assert!(c.call(b'E', &bind(plan, AFTER, BEFORE)) == MISMATCH);
+                assert!(c.call(b'E', &bind(plan, &exact, &below)) == MISMATCH);
+            }
+            for (date, amount, keys, sum) in [
+                (AFTER, below.as_slice(), &[3][..], Some(100)),
+                (BEFORE, &below, &[1, 2, 3], Some(199)),
+                (AFTER, &exact, &[3, 4], Some(201)),
+                (NIL, &exact, &[], None),
+                (AFTER, NIL, &[], None),
+            ] {
+                let id = open_cursor(c, &bind(rows, date, amount));
+                let mut expected = vec![0];
+                expected.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+                for &key in keys {
+                    encode(&mut expected, &[Number(key)]);
+                }
+                assert!(fetch(c, id, 10) == expected);
+                assert!(fetch(c, id, 1) == [0; 5]);
+                let id = open_cursor(c, &bind(totals, date, amount));
+                expect_pair(c, id, keys.len() as i64, sum);
+            }
+        }
+    }
+}

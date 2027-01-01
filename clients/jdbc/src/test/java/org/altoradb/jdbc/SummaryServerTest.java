@@ -81,7 +81,11 @@ final class SummaryServerTest {
     }
 
     private static void refused(Connection c, Form form, String suffix, String code) throws SQLException {
-        try (var q = form.query(c, suffix)) {
+        refused(c, "select " + form.expression + suffix, code);
+    }
+
+    private static void refused(Connection c, String sql, String code) throws SQLException {
+        try (var q = c.prepareStatement(sql)) {
             q.getMetaData();
             throw new AssertionError("Сервер принял недоступную форму запроса");
         } catch (V6Session.ServerError e) {
@@ -127,6 +131,65 @@ final class SummaryServerTest {
             failedExecution(q, "TYPE_MISMATCH");
             q.setBigDecimal(1, new BigDecimal("2.25"));
             form.expect(q, 3, "2.25");
+        }
+    }
+
+    private static void listColumns(ResultSetMetaData md) throws SQLException {
+        check(md.getColumnCount() == 3);
+        Form.column(md, 1, "ID", 19, 0, ResultSetMetaData.columnNoNulls);
+        Form.column(md, 2, "AMOUNT", 9, 2, ResultSetMetaData.columnNullable);
+        check("DUE".equals(md.getColumnLabel(3)) && "DUE".equals(md.getColumnName(3)));
+        check(md.getColumnType(3) == Types.TIMESTAMP && "DATE".equals(md.getColumnTypeName(3)));
+        check(LocalDateTime.class.getName().equals(md.getColumnClassName(3)));
+        check(md.getPrecision(3) == 19 && md.getScale(3) == 0 && md.isNullable(3) == ResultSetMetaData.columnNullable);
+    }
+
+    private static void compare(PreparedStatement list, PreparedStatement summary, int date,
+                                LocalDateTime due, BigDecimal minimum, int... ids) throws SQLException {
+        for (var q : new PreparedStatement[]{list, summary}) {
+            q.setObject(date, due, Types.TIMESTAMP);
+            q.setBigDecimal(3 - date, minimum);
+        }
+        listColumns(list.getMetaData());
+        BigDecimal sum = null;
+        try (var rs = list.executeQuery()) {
+            listColumns(rs.getMetaData());
+            for (int id : ids) {
+                check(rs.next() && rs.getInt(1) == id);
+                var amount = rs.getBigDecimal("AMOUNT");
+                check(amount != null && amount.compareTo(minimum) >= 0);
+                check(!rs.getObject("DUE", LocalDateTime.class).isAfter(due));
+                sum = sum == null ? amount : sum.add(amount);
+            }
+            check(!rs.next());
+        }
+        Form.BOTH.expect(summary, ids.length, sum, 2);
+    }
+
+    private static void combined(Connection c, int extensions, int date) throws SQLException {
+        String suffix = LEDGER + (date == 1 ? BY_DATE + " and amount >= ?" : " where amount >= ? and due <= ?");
+        String sql = "select id,amount,due" + suffix + " order by id";
+        if (extensions != (DATE | DECIMAL)) {
+            refused(c, sql, "TYPE_MISMATCH");
+            refused(c, Form.BOTH, suffix, "TYPE_MISMATCH");
+            return;
+        }
+        try (var list = c.prepareStatement(sql); var summary = Form.BOTH.query(c, suffix)) {
+            list.setFetchSize(1);
+            var exact = new BigDecimal("1.25");
+            compare(list, summary, date, DAY, exact, 2);
+            compare(list, summary, date, DAY, new BigDecimal("1.251"));
+            compare(list, summary, date, DAY.minusSeconds(1), exact);
+            compare(list, summary, date, null, exact);
+            compare(list, summary, date, DAY, null);
+            for (var q : new PreparedStatement[]{list, summary}) {
+                q.setObject(3 - date, DAY);
+                failedExecution(q, "TYPE_MISMATCH");
+                q.setBigDecimal(3 - date, exact);
+                q.setBigDecimal(date, exact);
+                failedExecution(q, "TYPE_MISMATCH");
+            }
+            compare(list, summary, date, DAY.plusSeconds(1), exact, 2, 4);
         }
     }
 
@@ -225,8 +288,12 @@ final class SummaryServerTest {
             for (int version = 8; version <= 10; version++) {
                 try (var old = connect(port, version)) { profile(old, 0); }
             }
-            for (int mode : new int[]{0, DATE, DECIMAL, DATE | DECIMAL}) {
-                try (var reader = connect(port, 11, mode)) { profile(reader, mode); }
+            for (int mode : new int[]{DATE | DECIMAL, 0, DATE, DECIMAL}) {
+                try (var reader = connect(port, 11, mode)) {
+                    profile(reader, mode);
+                    combined(reader, mode, 1);
+                    combined(reader, mode, 2);
+                }
             }
             wide(c);
         }

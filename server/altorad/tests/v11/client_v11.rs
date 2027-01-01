@@ -41,7 +41,11 @@ fn args(plan: u64, field: &[u8]) -> Vec<u8> {
 }
 
 fn cursor(c: &mut Multi, plan: u64, field: &[u8]) -> u64 {
-    let result = c.call(b'E', &args(plan, field));
+    open_cursor(c, &args(plan, field))
+}
+
+fn open_cursor(c: &mut Multi, payload: &[u8]) -> u64 {
+    let result = c.call(b'E', payload);
     assert!(result.starts_with(&[0, 1]));
     u64::from_le_bytes(result[2..].try_into().unwrap())
 }
