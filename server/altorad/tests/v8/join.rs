@@ -162,8 +162,11 @@ fn seed_requests(server: &Server) {
         amount number(12,2) not null, due date not null)";
     let statuses = b"create table app.statuses(request_id number primary key,
         status varchar2(12) not null)";
-    assert_eq!(c.call(b'D', requests), [0]);
-    assert_eq!(c.call(b'D', statuses), [0]);
+    assert!(c.call(b'D', requests) == [0], "Не удалось создать журнал");
+    assert!(
+        c.call(b'D', statuses) == [0],
+        "Не удалось создать таблицу статусов"
+    );
     for (id, amount, due) in [
         (1, "120.20", "2028-02-29 23:59:59"),
         (2, "120.24", "2028-02-29 12:00:00"),
@@ -184,7 +187,10 @@ fn seed_requests(server: &Server) {
     );
     c.affected(add, &[Number(3), Text("DONE")], 1);
     c.affected(add, &[Number(1), Text("NEW")], 1);
-    assert_eq!(c.call(b'T', b"commit"), [0]);
+    assert!(
+        c.call(b'T', b"commit") == [0],
+        "Не удалось зафиксировать изменения"
+    );
     c.close();
 }
 
@@ -215,15 +221,16 @@ fn check_requests(mut c: Multi) {
     );
     let cursor = c.cursor(plan, &[]);
     let mut rows = [fetch(&mut c, cursor, 1), fetch(&mut c, cursor, 1)];
-    assert_eq!(fetch(&mut c, cursor, 1), [0; 5]);
-    rows.sort_unstable();
-    assert_eq!(
-        rows,
-        [
-            request_row(1, 12020, [0xec, 7, 2, 29, 23, 59, 59], "NEW"),
-            request_row(3, 12100, [0xec, 7, 3, 1, 0, 0, 0], "DONE"),
-        ]
+    assert!(
+        fetch(&mut c, cursor, 1) == [0; 5],
+        "Неверное завершение выдачи заявок"
     );
+    rows.sort_unstable();
+    let expected = [
+        request_row(1, 12020, [0xec, 7, 2, 29, 23, 59, 59], "NEW"),
+        request_row(3, 12100, [0xec, 7, 3, 1, 0, 0, 0], "DONE"),
+    ];
+    assert!(rows == expected, "Не совпали строки заявок со статусами");
     c.close();
 }
 
