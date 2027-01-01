@@ -18,7 +18,10 @@ final class JoinServerTest {
     private static final String FORWARD = "select a.id,b.id from a inner join b on b.k=a.k";
     private static final String REVERSE = "select a.id,b.id from b join a on b.k=a.k";
 
-    private record Pair(long left, long right) {}
+    private static final String LEFT = "select a.id,b.id from a left join b on b.k=a.k";
+    private static final String OUTER = "select a.id,b.id from a left outer join b on a.k=b.k";
+
+    private record Pair(long left, Long right) {}
 
     private static void check(boolean ok) {
         if (!ok) throw new AssertionError("Нарушен контракт соединения таблиц JDBC");
@@ -39,26 +42,31 @@ final class JoinServerTest {
         writer.commit();
     }
 
-    private static Map<Pair, Integer> pairs(Integer[] a, Integer[] b) {
+    private static Map<Pair, Integer> pairs(Integer[] a, Integer[] b, boolean outer) {
         var expected = new HashMap<Pair, Integer>();
         for (int i = 0; i < a.length; i++) {
+            boolean matched = false;
             for (int j = 0; j < b.length; j++) {
                 if (a[i] != null && a[i].equals(b[j])) {
-                    expected.merge(new Pair(i + 1, j + 1), 1, Integer::sum);
+                    matched = true;
+                    expected.merge(new Pair(i + 1, j + 1L), 1, Integer::sum);
                 }
             }
+            if (outer && !matched) expected.put(new Pair(i + 1, null), 1);
         }
         return expected;
     }
 
-    private static void describe(ResultSetMetaData md, boolean typed) throws SQLException {
+    private static void describe(ResultSetMetaData md, boolean typed, boolean outer) throws SQLException {
         check(md != null && md.getColumnCount() == 2);
         for (int i = 1; i <= 2; i++) {
             check("ID".equals(md.getColumnLabel(i)) && "ID".equals(md.getColumnName(i)));
             check(md.getColumnType(i) == Types.NUMERIC && "NUMBER".equals(md.getColumnTypeName(i)));
             check(BigDecimal.class.getName().equals(md.getColumnClassName(i)));
             check(md.getPrecision(i) == 19 && md.getScale(i) == 0);
-            check(md.isNullable(i) == (typed ? ResultSetMetaData.columnNoNulls : ResultSetMetaData.columnNullableUnknown));
+            int nullable = ResultSetMetaData.columnNullableUnknown;
+            if (typed) nullable = outer && i == 2 ? ResultSetMetaData.columnNullable : ResultSetMetaData.columnNoNulls;
+            check(md.isNullable(i) == nullable);
         }
     }
 
@@ -67,21 +75,22 @@ final class JoinServerTest {
         void apply() throws SQLException;
     }
 
-    private static void read(PreparedStatement q, boolean typed, int size,
+    private static void read(PreparedStatement q, boolean typed, boolean outer, int size,
                              Map<Pair, Integer> expected, Change afterFirstBatch) throws SQLException {
-        describe(q.getMetaData(), typed);
+        describe(q.getMetaData(), typed, outer);
         q.setFetchSize(size);
         var actual = new HashMap<Pair, Integer>();
         try (var rs = q.executeQuery()) {
-            describe(rs.getMetaData(), typed);
+            describe(rs.getMetaData(), typed, outer);
             check(rs.getFetchSize() == size && rs.findColumn("ID") == 1);
             int count = 0;
             while (rs.next()) {
                 long left = rs.getLong(1);
                 check(!rs.wasNull() && rs.getLong("ID") == left);
                 long right = rs.getLong(2);
-                check(!rs.wasNull());
-                actual.merge(new Pair(left, right), 1, Integer::sum);
+                boolean missing = rs.wasNull();
+                if (missing) check(outer && right == 0 && rs.getObject(2) == null && rs.wasNull());
+                actual.merge(new Pair(left, missing ? null : right), 1, Integer::sum);
                 if (++count == size) afterFirstBatch.apply();
             }
             check(!rs.next() && actual.equals(expected));
@@ -89,36 +98,46 @@ final class JoinServerTest {
     }
 
     private static void scenario(int port, int version, Integer extensions) throws SQLException {
+        scenario(port, version, extensions, false);
+        scenario(port, version, extensions, true);
+    }
+
+    private static void scenario(int port, int version, Integer extensions, boolean outer) throws SQLException {
         boolean typed = version >= 8;
+        String sql = outer ? LEFT : FORWARD;
+        // Для LEFT одна строка теряет все совпадения, другая получает их.
+        int changed = outer ? 4 : 0;
         try (var writer = connect(port, version, extensions);
              var reader = connect(port, version, extensions);
              var change = writer.createStatement()) {
             writer.setAutoCommit(false);
             seed(writer, "a", A);
             seed(writer, "b", B);
-            try (var forward = reader.prepareStatement(FORWARD);
-                 var reverse = reader.prepareStatement(REVERSE)) {
-                var initial = pairs(A, B);
-                read(reverse, typed, 1, initial, () -> {});
-                read(forward, typed, 2, initial, () -> {
-                    check(change.executeUpdate("update a set k=1 where k=0") == 1);
+            try (var forward = reader.prepareStatement(sql);
+                 var reverse = reader.prepareStatement(outer ? OUTER : REVERSE)) {
+                var initial = pairs(A, B, outer);
+                read(reverse, typed, outer, 1, initial, () -> {});
+                read(forward, typed, outer, 2, initial, () -> {
+                    check(change.executeUpdate("update a set k=1 where k=" + A[changed]) == 1);
                     check(change.executeUpdate("update b set k=1 where k=0") == 1);
                     writer.commit();
                 });
                 var a = A.clone();
                 var b = B.clone();
-                a[0] = b[1] = 1;
-                var committed = pairs(a, b);
-                read(forward, typed, 5, committed, () -> {
+                a[changed] = b[1] = 1;
+                var committed = pairs(a, b, outer);
+                read(forward, typed, outer, 5, committed, () -> {
                     check(change.executeUpdate("delete from a where k=1") == 3);
                     check(change.executeUpdate("delete from b where k=1") == 4);
-                    try (var own = writer.prepareStatement(FORWARD)) {
-                        read(own, typed, 3, Map.of(), () -> {});
+                    try (var own = writer.prepareStatement(sql)) {
+                        Map<Pair, Integer> remaining = outer
+                                ? Map.of(new Pair(1, null), 1, new Pair(4, null), 1) : Map.of();
+                        read(own, typed, outer, 3, remaining, () -> {});
                     }
-                    read(reverse, typed, 3, committed, () -> {});
+                    read(reverse, typed, outer, 3, committed, () -> {});
                     writer.rollback();
                 });
-                read(forward, typed, 1024, committed, () -> {});
+                read(forward, typed, outer, 1024, committed, () -> {});
             }
             change.executeUpdate("drop table b");
             change.executeUpdate("drop table a");

@@ -21,8 +21,10 @@ final class RequestJoinServerTest {
     private static final List<Row> EXPECTED = List.of(
             new Row(1, new BigDecimal("120.20"), LEAP, "NEW"),
             new Row(3, new BigDecimal("121.00"), LEAP.plusSeconds(1), "DONE"));
+    private static final List<Row> WITH_MISSING = List.of(EXPECTED.get(0),
+            new Row(2, new BigDecimal("120.24"), LEAP.minusSeconds(1), null), EXPECTED.get(1));
     private static final String JOIN = "select requests.id,requests.amount,requests.due,statuses.status "
-            + "from app.requests join app.statuses on requests.id=statuses.request_id";
+            + "from app.requests %s app.statuses on requests.id=statuses.request_id";
 
     private static void check(boolean ok) {
         if (!ok) throw new AssertionError("Неожиданный результат соединения заявок со статусами");
@@ -60,16 +62,23 @@ final class RequestJoinServerTest {
         }
     }
 
-    private static void describe(ResultSetMetaData md) throws SQLException {
+    private static void describe(ResultSetMetaData md, boolean outer) throws SQLException {
         check(md != null && md.getColumnCount() == 4);
         var names = List.of("ID", "AMOUNT", "DUE", "STATUS");
         for (int i = 1; i <= 4; i++) {
-            check(names.get(i - 1).equals(md.getColumnName(i)) && md.isNullable(i) == ResultSetMetaData.columnNoNulls);
+            check(names.get(i - 1).equals(md.getColumnName(i)) && names.get(i - 1).equals(md.getColumnLabel(i)));
+            check(md.isNullable(i) == (outer && i == 4 ? ResultSetMetaData.columnNullable : ResultSetMetaData.columnNoNulls));
         }
         check(md.getColumnType(1) == Types.NUMERIC && md.getPrecision(1) == 19 && md.getScale(1) == 0);
         check(md.getColumnType(2) == Types.NUMERIC && md.getPrecision(2) == 12 && md.getScale(2) == 2);
         check(md.getColumnType(3) == Types.TIMESTAMP && md.getPrecision(3) == 19 && md.getScale(3) == 0);
-        check(md.getColumnType(4) == Types.VARCHAR && md.getPrecision(4) == 12);
+        check(md.getColumnType(4) == Types.VARCHAR && md.getPrecision(4) == 12 && md.getScale(4) == 0);
+        check("NUMBER".equals(md.getColumnTypeName(1)) && "NUMBER".equals(md.getColumnTypeName(2)));
+        check("DATE".equals(md.getColumnTypeName(3)) && "VARCHAR2".equals(md.getColumnTypeName(4)));
+        check(BigDecimal.class.getName().equals(md.getColumnClassName(1)));
+        check(BigDecimal.class.getName().equals(md.getColumnClassName(2)));
+        check(LocalDateTime.class.getName().equals(md.getColumnClassName(3)));
+        check(String.class.getName().equals(md.getColumnClassName(4)));
     }
 
     private static void match(Connection c, String key, long id) throws SQLException {
@@ -82,28 +91,42 @@ final class RequestJoinServerTest {
     private static void read(Connection c) throws SQLException {
         match(c, "requests.amount=targets.price", 1);
         match(c, "targets.moment=requests.due", 3);
-        // Заявка без статуса должна сохраниться в журнале и отсутствовать в JOIN.
+        // Заявка без статуса должна сохраниться в журнале и отсутствовать в INNER JOIN.
         try (var s = c.createStatement(); var ids = s.executeQuery("select id from app.requests order by id")) {
             for (long id = 1; id <= 3; id++) check(ids.next() && ids.getLong(1) == id);
             check(!ids.next());
         }
-        try (var q = c.prepareStatement(JOIN)) {
-            describe(q.getMetaData());
+        readStatuses(c, false);
+        readStatuses(c, true);
+    }
+
+    private static void readStatuses(Connection c, boolean outer) throws SQLException {
+        try (var q = c.prepareStatement(JOIN.formatted(outer ? "left outer join" : "join"))) {
+            describe(q.getMetaData(), outer);
             q.setFetchSize(1);
             var actual = new ArrayList<Row>();
             try (var rows = q.executeQuery()) {
-                describe(rows.getMetaData());
+                describe(rows.getMetaData(), outer);
                 while (rows.next()) {
-                    actual.add(new Row(rows.getLong("ID"), rows.getBigDecimal("AMOUNT"),
-                            rows.getObject("DUE", LocalDateTime.class), rows.getString("STATUS")));
+                    String status = rows.getString("STATUS");
+                    check(rows.wasNull() == (status == null));
+                    long id = rows.getLong("ID");
+                    check(!rows.wasNull());
+                    var amount = rows.getBigDecimal("AMOUNT");
+                    check(!rows.wasNull());
+                    var due = rows.getObject("DUE", LocalDateTime.class);
+                    check(!rows.wasNull());
+                    actual.add(new Row(id, amount, due, status));
                 }
             }
             actual.sort(Comparator.comparingLong(Row::id));
-            check(EXPECTED.equals(actual));
+            check((outer ? WITH_MISSING : EXPECTED).equals(actual));
         }
     }
 
     private static void verify(int port) throws SQLException {
+        V8ServerTest.reject(port, "6");
+        V8ServerTest.reject(port, "7");
         for (int version = 8; version <= 10; version++) {
             try (var c = connect(port, version)) {
                 read(c);
