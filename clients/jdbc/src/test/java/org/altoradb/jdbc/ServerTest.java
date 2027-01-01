@@ -175,5 +175,6 @@ public final class ServerTest {
         RequestJoinServerTest.run(args[0]);
         PackageServerTest.run(args[0]);
         InventoryServerTest.run(args[0]);
+        StockReportServerTest.run(args[0]);
     }
 }
