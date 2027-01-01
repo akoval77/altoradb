@@ -43,9 +43,18 @@ impl Plan {
     }
 }
 
-pub(crate) enum Projection {
-    Columns(Vec<usize>),
-    Aggregates(Vec<Aggregate>),
+pub(crate) enum Projection<C = usize> {
+    Columns(Vec<C>),
+    Aggregates(Vec<Aggregate<C>>),
+}
+
+impl<C> Projection<C> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Columns(columns) => columns.len(),
+            Self::Aggregates(items) => items.len(),
+        }
+    }
 }
 
 impl Projection {
@@ -228,10 +237,7 @@ pub(crate) struct PhysicalTable<'a> {
 impl<T> TablePlan<T> {
     fn describe(&self) -> Result<Description<'_>, Error> {
         let desc = self.result.describe(&self.params)?;
-        desc.check_width(match &self.projection {
-            Projection::Columns(columns) => columns.len(),
-            Projection::Aggregates(items) => items.len(),
-        })?;
+        desc.check_width(self.projection.len())?;
         Ok(desc)
     }
 
@@ -467,7 +473,7 @@ impl PhysicalTable<'_> {
                 let reads = self.scan_rows(snapshot.rows, rhs, execution, |row| {
                     states
                         .iter_mut()
-                        .try_for_each(|state| state.push(row.as_ref()))
+                        .try_for_each(|state| state.push(|i| &row.as_ref()[i]))
                 })?;
                 // При переполнении не выдаём и уже готовый COUNT.
                 let mut row = Vec::with_capacity(states.len());

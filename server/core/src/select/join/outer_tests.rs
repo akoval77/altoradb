@@ -62,7 +62,10 @@ fn expected(left: &[Key], right: &[Key]) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn fetch(mut cursor: JoinCursor) -> Vec<Vec<Value>> {
+fn fetch(cursor: ResultCursor) -> Vec<Vec<Value>> {
+    let ResultCursor::Join(mut cursor) = cursor else {
+        panic!()
+    };
     let mut out = Vec::new();
     loop {
         let batch = cursor.fetch(17).unwrap();
@@ -105,7 +108,10 @@ fn reference_and_cursor_keep_unmatched_rows_and_reserve_every_position() {
             .unwrap();
         let oracle = expected(a, b);
         let build = |mut budget: usize| -> Result<JoinCursor, Error> {
-            let mut cursor = JoinCursor::new(data[0].view, &q.projection);
+            let crate::select::Projection::Columns(cols) = &q.projection else {
+                panic!()
+            };
+            let mut cursor = JoinCursor::new(data[0].view, cols);
             for (i, j) in pairs(a, b) {
                 cursor.append(
                     Pair {
@@ -123,7 +129,7 @@ fn reference_and_cursor_keep_unmatched_rows_and_reserve_every_position() {
         }
         let cursor = build(need).unwrap();
         drop(data);
-        assert!(fetch(cursor) == oracle);
+        assert!(fetch(ResultCursor::Join(cursor)) == oracle);
     }
 }
 
@@ -674,5 +680,136 @@ fn rejected_pairs_still_poll_for_cancellation() {
         let (rows, d) = execute(&q, &s, method, usize::MAX, 0, &Execution::default()).unwrap();
         assert!(rows.is_empty());
         assert_eq!(d.result_bytes, Some(0));
+    }
+}
+
+#[test]
+fn aggregate_budget_and_plan_count_pairs_but_reserve_one_row() {
+    let (s, mut q) = setup(&[Some(1); 16], &[Some(1); 16]);
+    q.left_outer = true;
+    q.projection = crate::select::Projection::Aggregates(vec![Aggregate::CountStar]);
+    let e = Execution::default();
+    let budget = size_of::<Vec<Value>>() + size_of::<Value>();
+    for method in [
+        NestedLoops(Left),
+        NestedLoops(Right),
+        Hash(Left),
+        Hash(Right),
+        JoinMethod::Merge,
+        JoinMethod::Auto,
+    ] {
+        for (filter, count) in [(None, 256), (Some(true), 0), (Some(false), 256)] {
+            q.filter = filter.map(|is_null| NullFilter {
+                column: (1, 0),
+                is_null,
+            });
+            let options = JoinOptions {
+                method,
+                memory_limit: usize::MAX,
+            };
+            let explain = q.explain(&s, options).unwrap();
+            let last = explain.last().unwrap();
+            assert!(last.operation == Operation::Aggregate && last.actual.is_none());
+            assert_eq!(last.estimated_rows, 1);
+            let run = |bytes| {
+                let (mut plan, rows) = q.read(&s, &[], options, &e)?;
+                let (cursor, used) = plan.execute(rows, bytes, &e)?;
+                Ok::<_, Error>((cursor, used, plan.report()))
+            };
+            assert!(matches!(run(budget - 1), Err(Error("RESULT_LIMIT"))));
+            let (ResultCursor::Materialized(cursor), used, report) = run(budget).unwrap() else {
+                panic!()
+            };
+            assert_eq!(used, budget);
+            assert!(cursor.rows.as_slice() == [vec![Number(count as i64)]]);
+            let last = report.last().unwrap();
+            assert!(last.operation == Operation::Aggregate);
+            assert_eq!(
+                last.actual,
+                Some(Counters {
+                    starts: 1,
+                    reads: count,
+                    rows: 1
+                })
+            );
+            let join = &report[report.len() - 2 - usize::from(filter.is_some())];
+            let Operation::Join(d) = &join.operation else {
+                panic!()
+            };
+            assert_eq!(join.actual.unwrap().rows, 256);
+            assert_eq!(d.result_bytes, Some(budget));
+            if filter.is_some() {
+                let node = &report[report.len() - 2];
+                assert!(node.operation == Operation::Filter);
+                assert_eq!(
+                    node.actual,
+                    Some(Counters {
+                        starts: 1,
+                        reads: 256,
+                        rows: count
+                    })
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn total_reserves_decimal_only_if_present_and_keeps_hash_limit() {
+    let mut s = Instance::new(Database::new_typed().unwrap())
+        .unwrap()
+        .open_session()
+        .unwrap();
+    s.execute_ddl("create table a (k number)").unwrap();
+    s.execute_ddl("create table b (k number, fee number(5,2))")
+        .unwrap();
+    s.execute_insert("insert into a values(1)", &[]).unwrap();
+    s.execute_insert("insert into b values(1,cast(1.25 as number(5,2)))", &[])
+        .unwrap();
+    let Plan::Join(mut q) =
+        crate::parser::select::prepare(&s, "select b.fee from a join b on a.k=b.k").unwrap()
+    else {
+        panic!()
+    };
+    let result = crate::DecimalType::new(38, 2).unwrap();
+    q.projection = crate::select::Projection::Aggregates(vec![Aggregate::Sum {
+        column: (1, 1),
+        result,
+    }]);
+    let e = Execution::default();
+    for is_null in [true, false] {
+        q.filter = Some(NullFilter {
+            column: (1, 1),
+            is_null,
+        });
+        let run = |memory_limit, budget| {
+            let (mut plan, rows) = q.read(
+                &s,
+                &[],
+                JoinOptions {
+                    method: Hash(Right),
+                    memory_limit,
+                },
+                &e,
+            )?;
+            plan.execute(rows, budget, &e)
+        };
+        let need = 2 * size_of::<usize>();
+        let mut budget = size_of::<Vec<Value>>() + size_of::<Value>();
+        if cfg!(target_pointer_width = "32") && !is_null {
+            budget += size_of::<i128>();
+        }
+        assert!(matches!(run(need - 1, budget), Err(MEMORY_LIMIT)));
+        assert!(matches!(run(need, budget - 1), Err(Error("RESULT_LIMIT"))));
+        let (ResultCursor::Materialized(cursor), used) = run(need, budget).unwrap() else {
+            panic!()
+        };
+        assert_eq!(used, budget);
+        let value = if is_null {
+            Null
+        } else {
+            Value::Decimal(result.coefficient(125).unwrap())
+        };
+        assert!(cursor.rows.as_slice() == [vec![value]]);
     }
 }

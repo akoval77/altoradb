@@ -129,7 +129,7 @@ impl Parser<'_> {
             tables,
             keys,
             result,
-            projection,
+            projection: super::Projection::Columns(projection),
             order,
         }))
     }
