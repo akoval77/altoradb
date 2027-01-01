@@ -35,7 +35,7 @@ impl Plan {
             Self::Table(p) => p.describe(),
             Self::Join(p) => {
                 let desc = p.result.describe(&p.params)?;
-                desc.check_width(p.projection.len())?;
+                desc.check_width(p.projection.len() + usize::from(p.group.is_some()))?;
                 Ok(desc)
             }
             Self::Dictionary(p) => p.describe(),

@@ -168,6 +168,7 @@ impl Parser<'_> {
             }
         };
         Ok(Plan::Join(JoinPlan {
+            group: None,
             filter,
             deadline,
             params: std::mem::take(&mut self.params),

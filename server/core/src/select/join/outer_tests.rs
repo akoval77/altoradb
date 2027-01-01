@@ -1133,3 +1133,138 @@ fn parsed_date_binds_match_for_all_join_methods() {
         }
     }
 }
+
+fn grouped_plan() -> (Session, JoinPlan) {
+    let mut s = Instance::new(Database::new_typed().unwrap())
+        .unwrap()
+        .open_session()
+        .unwrap();
+    s.execute_ddl("create table a(k number, amount number(38,0))")
+        .unwrap();
+    s.execute_ddl("create table b(k number, label varchar2(64))")
+        .unwrap();
+    let Plan::Join(mut q) = crate::parser::select::prepare(
+        &s,
+        "select count(*),sum(a.amount) from a left join b on a.k=b.k",
+    )
+    .unwrap() else {
+        panic!()
+    };
+    q.group = Some((1, 1));
+    (s, q)
+}
+
+fn group_rows(q: &JoinPlan, s: &Session, method: JoinMethod) -> Result<Vec<Vec<Value>>, Error> {
+    let e = Execution::default();
+    let (mut plan, input) = q.read(
+        s,
+        [].as_slice().into(),
+        JoinOptions {
+            method,
+            ..Default::default()
+        },
+        &e,
+    )?;
+    let (ResultCursor::Materialized(result), _) = plan.execute(input, usize::MAX, &e)? else {
+        panic!()
+    };
+    let mut rows = result.rows.collect::<Vec<_>>();
+    rows.sort_unstable();
+    Ok(rows)
+}
+
+#[test]
+fn group_by_full_key_with_duplicates_and_absent_rows() {
+    let (mut s, q) = grouped_plan();
+    let method = NestedLoops(Left);
+    assert!(group_rows(&q, &s, method).unwrap().is_empty());
+    s.execute_insert("insert into a values(1,cast(3 as number(38,0)))", &[])
+        .unwrap();
+    s.execute_insert("insert into a values(2,null)", &[])
+        .unwrap();
+    for label in ["a", "A", "a", "Я", "я", "aa", "a ", "aa", "a", "Я", "Ю"] {
+        s.execute_insert(
+            "insert into b values(1,:label)",
+            &[Value::Text(label.into())],
+        )
+        .unwrap();
+    }
+    s.execute_insert("insert into b values(1,null)", &[])
+        .unwrap();
+    let ty = crate::DecimalType::new(38, 0).unwrap();
+    let mut expected = Vec::new();
+    for (label, n) in [
+        ("a", 3),
+        ("A", 1),
+        ("Я", 2),
+        ("я", 1),
+        ("aa", 2),
+        ("a ", 1),
+        ("Ю", 1),
+    ] {
+        expected.push(vec![
+            Value::Text(label.into()),
+            Number(n),
+            Value::Decimal(ty.coefficient(3 * i128::from(n)).unwrap()),
+        ]);
+    }
+    expected.push(vec![
+        Null,
+        Number(2),
+        Value::Decimal(ty.coefficient(3).unwrap()),
+    ]);
+    expected.sort_unstable();
+    for method in [
+        method,
+        NestedLoops(Right),
+        Hash(Left),
+        Hash(Right),
+        JoinMethod::Merge,
+        JoinMethod::Auto,
+    ] {
+        assert!(group_rows(&q, &s, method).unwrap() == expected);
+    }
+}
+
+#[test]
+fn group_overflow_is_local_even_if_grand_total_fits() {
+    let max = 10i128.pow(38) - 1;
+    for sign in [1, -1] {
+        let (mut s, mut q) = grouped_plan();
+        s.execute_insert("insert into b values(1,'first')", &[])
+            .unwrap();
+        s.execute_insert("insert into b values(2,'second')", &[])
+            .unwrap();
+        let (insert, _) = s.prepare_v7("insert into a values(:k,:n)").unwrap();
+        let push = |s: &mut Session, k, n| {
+            use crate::{DecimalInput, Parameter};
+            s.execute_parameters(
+                insert,
+                &[
+                    Parameter::Value(Number(k)),
+                    Parameter::Decimal(DecimalInput::new(n, 0).unwrap()),
+                ],
+            )
+            .unwrap();
+        };
+        for n in [sign * max, sign * max, -sign * max] {
+            push(&mut s, 1, n);
+        }
+        let rows = group_rows(&q, &s, NestedLoops(Left)).unwrap();
+        let sum = Value::Decimal(
+            crate::DecimalType::new(38, 0)
+                .unwrap()
+                .coefficient(sign * max)
+                .unwrap(),
+        );
+        assert!(rows == [vec![Value::Text("first".into()), Number(3), sum.clone()]]);
+        push(&mut s, 1, sign);
+        push(&mut s, 2, -sign);
+        assert!(matches!(
+            group_rows(&q, &s, NestedLoops(Left)),
+            Err(crate::OVERFLOW)
+        ));
+        q.group = None;
+        assert!(group_rows(&q, &s, NestedLoops(Left)).unwrap() == [vec![Number(5), sum]]);
+    }
+}

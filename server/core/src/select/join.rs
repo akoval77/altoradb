@@ -1,4 +1,5 @@
 //! Снимки закрепляются вместе. Методы соединения используют общий отбор и вывод пар.
+mod groups;
 mod merge;
 mod order;
 #[cfg(test)]
@@ -43,6 +44,7 @@ pub(crate) struct NullFilter {
 }
 
 pub(crate) struct JoinPlan {
+    pub group: Option<CellPosition>,
     pub filter: Option<NullFilter>,
     // Сторона и условие хранятся в плане. Значение параметра живёт один запуск.
     pub deadline: Option<(usize, super::Condition)>,
@@ -327,9 +329,10 @@ impl<'a> PhysicalJoin<'a> {
                 super::Projection::Columns(cols) => {
                     Output::Rows(JoinCursor::new(snapshots[0].view, cols))
                 }
-                super::Projection::Aggregates(items) => {
-                    Output::Totals(items.iter().map(Aggregate::start).collect())
-                }
+                super::Projection::Aggregates(items) => match self.query.group {
+                    Some(key) => Output::Groups(groups::Groups::new(key, items)),
+                    None => Output::Totals(items.iter().map(Aggregate::start).collect()),
+                },
             },
             execution,
             steps: 0,
@@ -357,6 +360,9 @@ impl<'a> PhysicalJoin<'a> {
             Output::Rows(mut cursor) => {
                 cursor.sort_pairs(&self.query.order, execution)?;
                 ResultCursor::Join(cursor)
+            }
+            Output::Groups(groups) => {
+                ResultCursor::Materialized(groups.finish(&mut run.remaining)?)
             }
             Output::Totals(states) => {
                 let row = states
@@ -407,7 +413,8 @@ fn workspace(
 }
 
 // Для сводки не создаём курсор пар даже на время вычисления.
-enum Output {
+enum Output<'a> {
+    Groups(groups::Groups<'a>),
     Rows(JoinCursor),
     Totals(Vec<Accumulator<CellPosition>>),
 }
@@ -423,7 +430,7 @@ struct Run<'a> {
     scans: &'a mut [Counters; 2],
     comparisons: usize,
     remaining: usize,
-    output: Output,
+    output: Output<'a>,
     execution: &'a Execution<'a>,
     steps: usize,
 }
@@ -477,6 +484,7 @@ impl Run<'_> {
         self.accepted = self.accepted.saturating_add(1);
         match &mut self.output {
             Output::Rows(cursor) => cursor.append(pair, &mut self.remaining),
+            Output::Groups(groups) => groups.push(&pair, self.snapshots[0].view),
             Output::Totals(states) => states.iter_mut().try_for_each(|state| {
                 state.push(|column| pair.cell(self.snapshots[0].view, column))
             }),
