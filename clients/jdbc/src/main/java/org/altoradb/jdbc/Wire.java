@@ -11,6 +11,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.CharacterCodingException;
 import java.sql.SQLDataException;
+import java.sql.SQLWarning;
 import java.time.DateTimeException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -21,7 +22,7 @@ import java.util.regex.Pattern;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-/** Кадры v6–v11. Все длины проверяются до выделения памяти и чтения данных. */
+/** Кадры v6–v12. Все длины проверяются до выделения памяти и чтения данных. */
 final class Wire {
     static final int MAX_FRAME = 1 << 20;
     private static final int MAX_TEXT = 4000;
@@ -126,14 +127,30 @@ final class Wire {
         in.readFully(reply.array());
         int status = reply.get();
         if (request != 0) require(reply.getLong() == request);
-        if (status == 1) {
-            require(reply.remaining() >= 1 && reply.remaining() <= 40);
-            String code = US_ASCII.decode(reply).toString();
-            require(ERROR.matcher(code).matches());
-            throw new V6Session.ServerError(code);
-        }
+        if (status == 1) throw new V6Session.ServerError(errorCode(reply));
         require(status == 0);
         return reply;
+    }
+
+    private static String errorCode(ByteBuffer in) throws ProtocolException {
+        require(in.remaining() >= 1 && in.remaining() <= 40);
+        String code = US_ASCII.decode(in).toString();
+        require(ERROR.matcher(code).matches());
+        return code;
+    }
+
+    static SQLWarning packageWarning(ByteBuffer in) throws ProtocolException {
+        int part = in.get();
+        int status = in.get();
+        require(part == 1 || part == 2);
+        if (status == 0) return null;
+        require(status == 1);
+        long line = Integer.toUnsignedLong(in.getInt());
+        long column = Integer.toUnsignedLong(in.getInt());
+        require(line > 0 && column > 0);
+        String name = part == 1 ? "SPECIFICATION" : "BODY";
+        return new SQLWarning("PACKAGE " + name + " INVALID " + errorCode(in)
+                + " (строка " + line + ", столбец " + column + ")", "01000");
     }
 
     static long id(ByteBuffer in) throws ProtocolException {

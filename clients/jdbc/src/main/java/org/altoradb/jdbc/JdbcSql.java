@@ -7,9 +7,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-/** Лексический проход до P. Грамматику и права доступа проверяет сервер. */
-record JdbcSql(String text, List<String> words, List<String> parameters) {
-    boolean ddl() { return words.get(0).equals("CREATE") || words.get(0).equals("DROP"); }
+/** Лексический проход до отправки SQL. Грамматику и права доступа проверяет сервер. */
+record JdbcSql(String text, List<String> words, List<String> parameters, boolean packageDdl) {
+    boolean ddl() { return packageDdl || words.get(0).equals("CREATE") || words.get(0).equals("DROP"); }
+
+    private static boolean packagePrefix(List<String> words) {
+        return words.equals(List.of("CREATE", "PACKAGE"))
+                || words.equals(List.of("ALTER", "PACKAGE"))
+                || words.equals(List.of("CREATE", "OR", "REPLACE", "PACKAGE"));
+    }
 
     boolean transaction() {
         return switch (words.get(0)) {
@@ -18,11 +24,12 @@ record JdbcSql(String text, List<String> words, List<String> parameters) {
         };
     }
 
-    static JdbcSql parse(String sql) throws SQLException {
+    static JdbcSql parse(String sql, boolean packages) throws SQLException {
         if (sql == null || sql.length() > 65536) throw new SQLDataException("Недопустимый текст SQL");
         List<String> words = new ArrayList<>(4);
         List<String> parameters = new ArrayList<>();
         StringBuilder out = new StringBuilder();
+        boolean packageDdl = false;
         for (int i = 0; i < sql.length();) {
             int begin = i;
             char ch = sql.charAt(i++);
@@ -44,7 +51,10 @@ record JdbcSql(String text, List<String> words, List<String> parameters) {
                 parameters.add(name);
                 continue;
             } else if (ch == ':') {
-                throw JdbcHandle.unsupported("Именованные привязки");
+                if (!packageDdl || i == sql.length() || sql.charAt(i) != '=') {
+                    throw JdbcHandle.unsupported("Именованные привязки");
+                }
+                i++;
             } else if (Character.isLetter(ch)) {
                 while (i < sql.length()) {
                     char c = sql.charAt(i);
@@ -52,12 +62,16 @@ record JdbcSql(String text, List<String> words, List<String> parameters) {
                     i++;
                 }
                 // Для маршрутизации и ROLLBACK TO SAVEPOINT достаточно четырёх слов.
-                if (words.size() < 4) words.add(sql.substring(begin, i).toUpperCase(Locale.ROOT));
+                if (words.size() < 4) {
+                    String word = sql.substring(begin, i).toUpperCase(Locale.ROOT);
+                    words.add(word);
+                    if (packages && word.equals("PACKAGE") && packagePrefix(words)) packageDdl = true;
+                }
             }
             out.append(sql, begin, i);
         }
         if (words.isEmpty()) throw new SQLSyntaxErrorException("Нет команды SQL");
-        JdbcSql result = new JdbcSql(out.toString(), List.copyOf(words), List.copyOf(parameters));
+        JdbcSql result = new JdbcSql(out.toString(), List.copyOf(words), List.copyOf(parameters), packageDdl);
         if ((result.ddl() || result.transaction()) && !parameters.isEmpty()) {
             throw JdbcHandle.unsupported("Параметры в DDL и управлении транзакциями");
         }
