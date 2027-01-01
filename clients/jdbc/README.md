@@ -100,6 +100,51 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 
 В протоколе лимит VARCHAR2 для вызова равен 32 767 байтам UTF-8. Объявление параметра может задавать более строгий предел. Здесь 16 байт вмещают восемь русских букв по два байта. Лимит табличного DML остался равным 4 000 байтам. [Интеграционный тест](src/test/java/org/altoradb/jdbc/InventoryServerTest.java) проверяет обе длины вызова, чтение после изменения, отката и фиксации, замену тела пакета и повторное открытие базы.
 
+### Сводка в цикле FOR
+
+Выполните следующий пример после примера с остатками на том же сервере.
+В таблице уже есть две строки. Добавим ещё две и пройдём от последнего
+номера к первому. Если остаток положительный, прибавим его к сумме и
+запомним название. Так в конце останется товар с наименьшим подходящим
+номером. Для пустого диапазона вернётся переданное сообщение.
+
+```java
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    String signature = "procedure totals(p_last in number, p_total out number, "
+            + "p_empty in varchar2(16), p_first out varchar2(16))";
+    s.execute("create package altora.stock_report as " + signature + "; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("create package body altora.stock_report as " + signature + " as "
+            + "v_qty number; v_label varchar2(16); v_total number := 0; begin "
+            + "p_first := p_empty; for i in reverse 1..p_last loop "
+            + "select qty, label into v_qty, v_label from altora.stock where id = i; "
+            + "if v_qty > 0 then v_total := v_total + v_qty; p_first := v_label; "
+            + "end if; end loop; p_total := v_total; end; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.executeUpdate("insert into altora.stock values (3,null,'сок')");
+    s.executeUpdate("insert into altora.stock values (4,5,'мёд')");
+    c.commit();
+    try (var p = c.prepareCall("begin altora.stock_report.totals(?, ?, ?, ?); end;")) {
+        p.registerOutParameter(2, java.sql.Types.NUMERIC);
+        p.registerOutParameter(4, java.sql.Types.VARCHAR);
+        p.setLong(1, 4);
+        p.setString(3, "нет");
+        p.execute();
+        if (p.getLong(2) != 12 || !"чай".equals(p.getString(4))) throw new AssertionError();
+    }
+}
+```
+
+Пример требует ровно одну строку на каждый номер в диапазоне. Пропуск
+приводит к NO_DATA_FOUND, повтор номера к TOO_MANY_ROWS. Ошибка прерывает
+вызов, оба результата недоступны. После отката удаления строки к точке
+сохранения тот же вызов можно повторить. [Интеграционный тест](src/test/java/org/altoradb/jdbc/StockReportServerTest.java)
+также проверяет предупреждение компилятора и вызов после перезапуска.
+На все итерации, инициализаторы и другие действия процедуры вместе отведено
+[4 096 шагов](../../server/core/packages.md#целочисленный-цикл-for).
+
 ### Выбор версии для одного подключения
 
 По умолчанию или со свойством `protocolVersion=6` драйвер запрашивает v6. Для точных чисел и дат в SELECT из DUAL передайте строку `"7"` через Properties. URL остаётся прежним. Версию нельзя изменить в открытом соединении. Если сервер отказал, драйвер передаёт ошибку приложению без повторного подключения. На обычном сервере клиенты v6 и v7 могут работать одновременно.
