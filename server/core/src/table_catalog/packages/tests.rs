@@ -198,12 +198,14 @@ fn binding_releases_catalog_but_keeps_writer_through_install() {
         let (bound, wait_bound) = sync_channel(0);
         let (resume, wait_resume) = sync_channel(0);
         let first = thread::spawn(move || {
-            let published = a
+            let (published, status) = a
                 .publish_package(BODY, || {
                     bound.send(()).unwrap();
                     wait_resume.recv().unwrap();
                 })
                 .unwrap();
+            assert_eq!(status.part, PackagePart::Body);
+            assert_eq!(status.status, published.body.as_ref().unwrap().status);
             (published, a)
         });
         wait_bound.recv().unwrap();

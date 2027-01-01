@@ -56,8 +56,8 @@ pub use session::{
     SessionId, StatementId, StatementKind,
 };
 pub use table_catalog::{
-    PackageInfo, PackageInvalidation, PackagePartInfo, PackageStatus, PrincipalId, Privilege,
-    SchemaId, Table, TableColumn, TableId,
+    PackageDdlStatus, PackageInfo, PackageInvalidation, PackagePartInfo, PackageStatus,
+    PrincipalId, Privilege, SchemaId, Table, TableColumn, TableId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
