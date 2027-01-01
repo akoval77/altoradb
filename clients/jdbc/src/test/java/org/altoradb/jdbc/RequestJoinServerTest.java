@@ -389,18 +389,139 @@ final class RequestJoinServerTest {
     }
 
     private static void verify(int port, boolean reopened, Profile profile) throws SQLException {
+        typedReaders(port, (reader, dates) -> profile.verify(port, reader, reopened));
+    }
+
+    @FunctionalInterface
+    private interface TypedReader {
+        void verify(Connection reader, boolean dates) throws SQLException;
+    }
+
+    private static void typedReaders(int port, TypedReader profile) throws SQLException {
         V8ServerTest.reject(port, "6");
         V8ServerTest.reject(port, "7");
         for (int version = 8; version <= 10; version++) {
             try (var c = connect(port, version)) {
-                profile.verify(port, c, reopened);
+                profile.verify(c, false);
             }
         }
         for (int mask : new int[]{0, 512, 1024, 1536}) {
             try (var c = connect(port, 11, mask)) {
-                profile.verify(port, c, reopened);
+                profile.verify(c, (mask & 0x200) != 0);
             }
         }
+    }
+
+    private static final LocalDateTime MIDNIGHT = LocalDateTime.of(2024, 3, 1, 0, 0);
+    private static final Row BEFORE = new Row(3, new BigDecimal("10.25"), MIDNIGHT.minusSeconds(1), null);
+    private static final Row AT = new Row(2, new BigDecimal("2.75"), MIDNIGHT, null);
+    private static final Row AFTER = new Row(1, new BigDecimal("5.00"), MIDNIGHT.plusSeconds(1), null);
+    private static final Row MOVED = new Row(AFTER.id, AFTER.amount, MIDNIGHT, null);
+    private static final List<Row> DUE = List.of(BEFORE, AT);
+    private static final List<Row> DUE_AFTER_COMMIT = List.of(BEFORE, MOVED, AT);
+    private static final String CUTOFF = "to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')";
+    private static final String DUE_FILTER = " from app.requests left join app.labels on requests.id=labels.request_id"
+            + " where requests.due <= %s and labels.request_id is null";
+    private static final String DUE_LIST = "select requests.id,requests.amount,requests.due" + DUE_FILTER + BY_DUE;
+    private static final String DUE_SUMMARY = "select count(*),sum(requests.amount)" + DUE_FILTER;
+
+    private static void seedDeadlines(int port) throws SQLException {
+        try (var c = connect(port, 11, 1536); var s = c.createStatement()) {
+            s.execute("create table app.requests(id number primary key, amount number(12,2) not null, due date not null)");
+            s.execute("create table app.labels(request_id number primary key, status varchar2(12))");
+            c.setAutoCommit(false);
+            try (var add = c.prepareStatement("insert into app.requests values (?,?,?)");
+                 var label = c.prepareStatement(ADD_LABEL)) {
+                var namedKey = new Row(4, new BigDecimal("1.00"), BEFORE.due, null);
+                for (var row : List.of(AT, AFTER, BEFORE, namedKey)) {
+                    add.setLong(1, row.id);
+                    add.setBigDecimal(2, row.amount);
+                    add.setObject(3, row.due);
+                    check(add.executeUpdate() == 1);
+                }
+                // Запись с пустым названием не означает отсутствия статуса.
+                addLabel(label, namedKey.id, null);
+            }
+            c.commit();
+        }
+    }
+
+    private static void dueRows(PreparedStatement list, PreparedStatement summary, List<Row> expected,
+                                Change beforeFetch) throws SQLException {
+        list.setFetchSize(1);
+        var sum = expected.stream().map(Row::amount).reduce(BigDecimal::add).orElse(null);
+        try (var rows = list.executeQuery()) {
+            // Оба курсора открыты до изменения срока, оба читаем после фиксации.
+            readTotal(summary, expected.size(), sum, false, beforeFetch);
+            check(rows.getFetchSize() == 1 && rows.getMetaData().getColumnCount() == 3);
+            for (var row : expected) {
+                check(rows.next() && rows.getLong("ID") == row.id && !rows.wasNull());
+                var amount = rows.getBigDecimal("AMOUNT");
+                check(!rows.wasNull() && row.amount.equals(amount) && amount.scale() == 2);
+                check(row.due.equals(rows.getObject("DUE", LocalDateTime.class)) && !rows.wasNull());
+            }
+            check(!rows.next());
+        }
+    }
+
+    private static void deadlineSnapshot(int port, PreparedStatement list, PreparedStatement summary)
+            throws SQLException {
+        try (var writer = connect(port, 9);
+             var update = writer.prepareStatement("update app.requests set due=? where id=?");
+             var ownList = writer.prepareStatement(DUE_LIST.formatted(CUTOFF));
+             var ownSummary = writer.prepareStatement(DUE_SUMMARY.formatted(CUTOFF))) {
+            writer.setAutoCommit(false);
+            dueRows(list, summary, DUE, () -> {
+                changeDue(update, MOVED);
+                dueRows(ownList, ownSummary, DUE_AFTER_COMMIT, () -> {});
+                writer.commit();
+            });
+            dueRows(list, summary, DUE_AFTER_COMMIT, () -> {});
+            changeDue(update, AFTER);
+            dueRows(ownList, ownSummary, DUE, () -> {});
+            dueRows(list, summary, DUE_AFTER_COMMIT, () -> {});
+            writer.rollback();
+            dueRows(ownList, ownSummary, DUE_AFTER_COMMIT, () -> {});
+            dueRows(list, summary, DUE_AFTER_COMMIT, () -> {});
+        }
+    }
+
+    private static void deadlineProfiles(int port, boolean reopened) throws SQLException {
+        typedReaders(port, (reader, dates) -> {
+            reader.setAutoCommit(false);
+            if (!reopened) {
+                // Перед каждым профилем возвращаем исходное состояние.
+                try (var update = reader.prepareStatement("update app.requests set due="
+                        + "to_date('2024-03-01 00:00:01','YYYY-MM-DD HH24:MI:SS') where id=1")) {
+                    check(update.executeUpdate() == 1);
+                    reader.commit();
+                }
+            }
+            var expected = reopened ? DUE_AFTER_COMMIT : DUE;
+            try (var list = reader.prepareStatement(DUE_LIST.formatted(CUTOFF));
+                 var summary = reader.prepareStatement(DUE_SUMMARY.formatted(CUTOFF))) {
+                dueRows(list, summary, expected, () -> {});
+                if (!dates) {
+                    JoinServerTest.rejectPrepare(reader, DUE_LIST.formatted("?"), "TYPE_MISMATCH");
+                    JoinServerTest.rejectPrepare(reader, DUE_SUMMARY.formatted("?"), "TYPE_MISMATCH");
+                    if (!reopened) deadlineSnapshot(port, list, summary);
+                    return;
+                }
+            }
+            try (var list = reader.prepareStatement(DUE_LIST.formatted("?"));
+                 var summary = reader.prepareStatement(DUE_SUMMARY.formatted("?"))) {
+                list.setObject(1, BEFORE.due);
+                summary.setObject(1, BEFORE.due);
+                dueRows(list, summary, List.of(BEFORE), () -> {});
+                list.setNull(1, Types.TIMESTAMP);
+                summary.setNull(1, Types.TIMESTAMP);
+                dueRows(list, summary, List.of(), () -> {});
+                list.setObject(1, MIDNIGHT);
+                summary.setObject(1, MIDNIGHT);
+                dueRows(list, summary, expected, () -> {});
+                if (!reopened) deadlineSnapshot(port, list, summary);
+            }
+        });
     }
 
     static void run(String executable) throws Exception {
@@ -426,6 +547,14 @@ final class RequestJoinServerTest {
             });
             ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", totals),
                     port -> verify(port, true, RequestJoinServerTest::checkTotals));
+
+            String deadlines = root.resolve("deadlines").toString();
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--create-typed", deadlines), port -> {
+                seedDeadlines(port);
+                deadlineProfiles(port, false);
+            });
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", deadlines),
+                    port -> deadlineProfiles(port, true));
         } finally {
             try (var files = Files.walk(root)) {
                 for (var path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);

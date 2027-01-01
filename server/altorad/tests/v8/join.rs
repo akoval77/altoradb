@@ -47,7 +47,11 @@ fn prepare(
 }
 
 fn cursor(c: &mut Multi, plan: u64) -> u64 {
-    let reply = c.call(b'E', &execution(plan, &[]));
+    open_cursor(c, &execution(plan, &[]))
+}
+
+fn open_cursor(c: &mut Multi, payload: &[u8]) -> u64 {
+    let reply = c.call(b'E', payload);
     assert!(
         reply.len() == 10 && reply.starts_with(&[0, 1]),
         "Не удалось открыть курсор"
@@ -186,6 +190,23 @@ fn scenario(server: &Server, mut reader: Multi, version: u8, outer: bool, ordere
     seed(&mut writer);
     if version < 8 && !ordered {
         let join = if outer { "left join" } else { "inner join" };
+        // В v7 предварительная проверка констант отклоняет TO_DATE вне DUAL
+        // ещё до разбора JOIN. Параметр доходит до прежней грамматики.
+        let literal_error = if version == 7 {
+            b"\x01TYPE_MISMATCH".as_slice()
+        } else {
+            b"\x01SYNTAX"
+        };
+        for (rhs, error) in [
+            (MIDNIGHT_LITERAL, literal_error),
+            (":cutoff", b"\x01SYNTAX"),
+        ] {
+            let sql = format!("{forward_sql} where a.k <= {rhs}");
+            assert!(
+                reader.call(b'P', sql.as_bytes()) == error,
+                "Прежний профиль принял сравнение в JOIN или вернул другую ошибку"
+            );
+        }
         for fields in ["count(*)", "sum(a.k)", "count(*),sum(a.k)"] {
             let sql = format!("select {fields} from a {join} b on b.k=a.k where b.k is null");
             assert!(
@@ -351,13 +372,18 @@ fn seed_requests(server: &Server) {
 }
 
 fn request_row(id: i64, cents: i128, due: [u8; 7], status: Option<&str>) -> Vec<u8> {
+    let mut frame = due_frame(id, cents, due);
+    encode(&mut frame, &[status.map_or(Null, Text)]);
+    frame
+}
+
+fn due_frame(id: i64, cents: i128, due: [u8; 7]) -> Vec<u8> {
     let mut frame = vec![0, 1, 0, 0, 0];
     encode(&mut frame, &[Number(id)]);
     frame.push(3);
     frame.extend_from_slice(&cents.to_le_bytes());
     frame.push(4);
     frame.extend_from_slice(&due);
-    encode(&mut frame, &[status.map_or(Null, Text)]);
     frame
 }
 
@@ -607,17 +633,20 @@ fn check_requests(server: &Server, mut reader: Multi, reopened: bool) {
 }
 
 fn request_profiles(server: &Server, reopened: bool, check: fn(&Server, Multi, bool)) {
+    typed_readers(server, |reader, _| check(server, reader, reopened));
+}
+
+fn typed_readers(server: &Server, check: impl Fn(Multi, bool)) {
     reject_legacy(server);
     for version in 8..=10 {
         check(
-            server,
             Multi::handshake(server, version, (1 << (version - 1)) - 1),
-            reopened,
+            false,
         );
     }
     // Биты H11 управляют сравнениями с параметрами. Выдача сохранена и при нулевой маске.
     for extensions in [0, 512, 1024, 1536] {
-        check(server, v11_reader(server, extensions), reopened);
+        check(v11_reader(server, extensions), extensions & 0x200 != 0);
     }
 }
 
@@ -743,4 +772,204 @@ fn join_total_snapshot_rollback_and_reopen() {
     request_profiles(&server, false, check_totals);
     drop(server);
     request_profiles(&db.start("--open-typed"), true, check_totals);
+}
+
+const MIDNIGHT_LITERAL: &str = "to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')";
+const JUST_BEFORE: [u8; 7] = [0xe8, 7, 2, 29, 23, 59, 59];
+const MIDNIGHT: [u8; 7] = [0xe8, 7, 3, 1, 0, 0, 0];
+const JUST_AFTER: [u8; 7] = [0xe8, 7, 3, 1, 0, 0, 1];
+
+fn seed_deadlines(server: &Server) {
+    let mut c = Multi::handshake(server, 8, 127);
+    for ddl in [
+        "create table app.requests(id number primary key, amount number(12,2) not null, due date not null)",
+        "create table app.labels(request_id number primary key, status varchar2(12))",
+    ] {
+        assert!(c.call(b'D', ddl.as_bytes()) == [0]);
+    }
+    for (id, amount, due) in [
+        (2, "2.75", "2024-03-01 00:00:00"),
+        (1, "5.00", "2024-03-01 00:00:01"),
+        (3, "10.25", "2024-02-29 23:59:59"),
+        (4, "1.00", "2024-02-29 23:59:59"),
+    ] {
+        let sql = format!(
+            "insert into app.requests values ({id}, cast({amount} as number(12,2)),
+             to_date('{due}','YYYY-MM-DD HH24:MI:SS'))"
+        );
+        let insert = prepare(&mut c, &sql, 2, &[], &[], &[]);
+        affected(&mut c, insert, &[], 1);
+    }
+    // У последней заявки есть ключ статуса, но нет названия.
+    let insert = label_insert(&mut c);
+    affected(&mut c, insert, &[Number(4), Null], 1);
+    assert!(c.call(b'T', b"commit") == [0]);
+    c.close();
+}
+
+#[derive(Clone, Copy)]
+struct DeadlinePlans {
+    list: u64,
+    summary: u64,
+}
+
+fn deadlines(c: &mut Multi, parameter: bool, permitted: bool) -> Option<DeadlinePlans> {
+    let rhs = if parameter {
+        ":cutoff"
+    } else {
+        MIDNIGHT_LITERAL
+    };
+    let filter = format!(
+        " from app.requests left join app.labels on requests.id=labels.request_id
+          where requests.due <= {rhs} and labels.request_id is null"
+    );
+    let list = format!("select requests.id,requests.amount,requests.due{filter}{BY_DUE}");
+    let summary = format!("select count(*),sum(requests.amount){filter}");
+    if parameter && !permitted {
+        for sql in [&list, &summary] {
+            assert!(
+                c.call(b'P', sql.as_bytes()) == b"\x01TYPE_MISMATCH",
+                "Сравнение DATE с параметром требует расширения H11"
+            );
+        }
+        return None;
+    }
+    let params: &[&str] = if parameter { &["CUTOFF"] } else { &[] };
+    let columns = [KEY, [3, 1, 12, 2, 16, 0, 0, 0], DATE];
+    Some(DeadlinePlans {
+        list: prepare(
+            c,
+            &list,
+            1,
+            &["ID", "AMOUNT", "DUE"],
+            params,
+            columns.as_flattened(),
+        ),
+        summary: prepare(
+            c,
+            &summary,
+            1,
+            &["COUNT", "SUM"],
+            params,
+            [KEY, SUM].as_flattened(),
+        ),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Cutoff {
+    Literal,
+    Bound([u8; 7]),
+    Absent,
+}
+
+impl Cutoff {
+    fn open(self, c: &mut Multi, plan: u64) -> u64 {
+        match self {
+            Self::Literal => cursor(c, plan),
+            Self::Absent => open_cursor(c, &execution(plan, &[Null])),
+            Self::Bound(due) => {
+                let mut args = execution(plan, &[Null]);
+                args.pop();
+                args.push(4);
+                args.extend_from_slice(&due);
+                open_cursor(c, &args)
+            }
+        }
+    }
+}
+
+type DueRow = (i64, i128, [u8; 7]);
+const BEFORE_CHANGE: &[DueRow] = &[(3, 1025, JUST_BEFORE), (2, 275, MIDNIGHT)];
+const AFTER_CHANGE: &[DueRow] = &[
+    (3, 1025, JUST_BEFORE),
+    (1, 500, MIDNIGHT),
+    (2, 275, MIDNIGHT),
+];
+
+fn check_deadlines(
+    c: &mut Multi,
+    plans: DeadlinePlans,
+    cutoff: Cutoff,
+    expected: &[DueRow],
+    before_fetch: impl FnOnce(),
+) {
+    let list = cutoff.open(c, plans.list);
+    let summary = cutoff.open(c, plans.summary);
+    before_fetch();
+    for &(id, cents, due) in expected {
+        assert!(
+            fetch(c, list, 1) == due_frame(id, cents, due),
+            "Строка списка по сроку"
+        );
+    }
+    assert!(fetch(c, list, 1) == [0; 5], "Конец списка по сроку");
+    let sum = expected.iter().map(|row| row.1).reduce(|a, b| a + b);
+    read_total(c, summary, expected.len() as i64, sum, false);
+}
+
+fn deadline_profiles(server: &Server, reopened: bool) {
+    typed_readers(server, |mut reader, permitted| {
+        let literal = deadlines(&mut reader, false, permitted).unwrap();
+        let parameter = deadlines(&mut reader, true, permitted);
+        let (plans, cutoff) =
+            parameter.map_or((literal, Cutoff::Literal), |p| (p, Cutoff::Bound(MIDNIGHT)));
+        let mut writer = Multi::handshake(server, 9, 255);
+        let update = prepare(
+            &mut writer,
+            "update app.requests set due=:d where id=1",
+            3,
+            &[],
+            &["D"],
+            &[],
+        );
+        if !reopened {
+            change_due(&mut writer, update, JUST_AFTER);
+            assert!(writer.call(b'T', b"commit") == [0]);
+        }
+        let expected = if reopened {
+            AFTER_CHANGE
+        } else {
+            BEFORE_CHANGE
+        };
+        check_deadlines(&mut reader, literal, Cutoff::Literal, expected, || {});
+        if let Some(bound) = parameter {
+            check_deadlines(
+                &mut reader,
+                bound,
+                Cutoff::Bound(JUST_BEFORE),
+                &expected[..1],
+                || {},
+            );
+            check_deadlines(&mut reader, bound, Cutoff::Absent, &[], || {});
+            check_deadlines(&mut reader, bound, cutoff, expected, || {});
+        }
+        if !reopened {
+            let own = deadlines(&mut writer, false, false).unwrap();
+            check_deadlines(&mut reader, plans, cutoff, BEFORE_CHANGE, || {
+                change_due(&mut writer, update, MIDNIGHT);
+                check_deadlines(&mut writer, own, Cutoff::Literal, AFTER_CHANGE, || {});
+                assert!(writer.call(b'T', b"commit") == [0]);
+            });
+            check_deadlines(&mut reader, plans, cutoff, AFTER_CHANGE, || {});
+            change_due(&mut writer, update, JUST_AFTER);
+            check_deadlines(&mut writer, own, Cutoff::Literal, BEFORE_CHANGE, || {});
+            check_deadlines(&mut reader, plans, cutoff, AFTER_CHANGE, || {});
+            assert!(writer.call(b'T', b"rollback") == [0]);
+            check_deadlines(&mut writer, own, Cutoff::Literal, AFTER_CHANGE, || {});
+            check_deadlines(&mut reader, plans, cutoff, AFTER_CHANGE, || {});
+        }
+        writer.close();
+        reader.close();
+    });
+}
+
+#[test]
+fn join_deadline_profiles_snapshot_rollback_and_reopen() {
+    let db = Sandbox::new();
+    let server = db.start("--create-typed");
+    seed_deadlines(&server);
+    deadline_profiles(&server, false);
+    drop(server);
+    deadline_profiles(&db.start("--open-typed"), true);
 }
