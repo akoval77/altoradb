@@ -198,7 +198,13 @@ impl Parser<'_> {
             result.descriptors.insert(0, desc);
         }
         Ok(Plan::Join(JoinPlan {
-            group: group.map(|key| Box::new(GroupPlan { key, having: None })),
+            group: group.map(|key| {
+                Box::new(GroupPlan {
+                    key,
+                    having: None,
+                    order: Vec::new(),
+                })
+            }),
             filter,
             deadline,
             params: std::mem::take(&mut self.params),
