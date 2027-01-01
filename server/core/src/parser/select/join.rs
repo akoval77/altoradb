@@ -1,4 +1,4 @@
-//! Один внутренний JOIN с обязательной квалификацией столбцов.
+//! Один INNER или LEFT JOIN с обязательной квалификацией столбцов.
 use super::{resolve, Comparison, Error, Parser, Plan, Session, Symbol, Token, Word, SYNTAX};
 use crate::{parser::ddl::TableName, select::join::JoinPlan, Privilege};
 
@@ -65,6 +65,20 @@ impl Parser<'_> {
                 self.expect(Token::Comparison(Comparison::Eq))?;
             }
         }
+        let mut order = Vec::new();
+        if self.consume(Word("ORDER"))? {
+            self.expect(Word("BY"))?;
+            loop {
+                let qualifier = self.ddl_name()?;
+                self.expect(Symbol(b'.'))?;
+                let field = self.ddl_name()?;
+                let (side, column) = locate(&qualifier, &field)?;
+                order.push((side, self.direction(column)?));
+                if order.len() == 2 || !self.consume(Symbol(b','))? {
+                    break;
+                }
+            }
+        }
         self.consume(Symbol(b';'))?;
         self.expect(Token::End)?;
         check_keys(
@@ -97,7 +111,7 @@ impl Parser<'_> {
             keys,
             result,
             projection,
-            order: Vec::new(),
+            order,
         }))
     }
 }

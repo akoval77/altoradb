@@ -388,6 +388,15 @@ fn commit_after_pinning_changes_only_the_next_execution() {
 #[test]
 fn grammar_still_requires_two_distinct_tables_and_one_qualified_equality() {
     let (_, mut s) = fixture();
+    let id = s
+        .prepare("select a.id from a left join b on a.k=b.k order by a.id")
+        .unwrap();
+    let cursor = s.execute(id, &[]).unwrap();
+    assert!(s.fetch(cursor, 3).unwrap() == [vec![Value::Number(0)], vec![Value::Number(1)]]);
+    for term in ["c.id", "a.missing", "a.id desc,b.missing"] {
+        let sql = format!("select a.id from a left join b on a.k=b.k order by {term}");
+        rejected(s.prepare(&sql), "UNKNOWN_NAME");
+    }
     for join in [
         "left",
         "left outer",
@@ -415,7 +424,11 @@ fn grammar_still_requires_two_distinct_tables_and_one_qualified_equality() {
         "select a.id from a left outer join b on b.k<>a.k",
         "select a.id from a left join b on a.k=b.k and a.id=b.id",
         "select a.id from a left join b on a.k=b.k where a.id=1",
-        "select a.id from a left join b on a.k=b.k order by a.id",
+        "select a.id from a left join b on a.k=b.k order by id",
+        "select a.id from a left join b on a.k=b.k order by a.id,b.id,a.k",
+        "select a.id from a left join b on a.k=b.k order by a.id,",
+        "select a.id from a left join b on a.k=b.k order by 1",
+        "select a.id from a left join b on a.k=b.k order by a.id nulls first",
         "select a.id from a left join b on a.k=b.k join a on a.id=b.id",
     ] {
         rejected(s.prepare(sql), "SYNTAX");
