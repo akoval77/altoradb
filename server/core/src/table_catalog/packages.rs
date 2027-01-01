@@ -87,6 +87,10 @@ pub(super) struct Definition {
     code: Option<Arc<PackageBody>>,
 }
 
+/// Обе ссылки взяты из одной публикации. Номер поколения тела может
+/// сохраниться при отзыве права, поэтому по нему нельзя обновлять снимок.
+pub(super) type DictionaryPackage = (Arc<PackageInfo>, Option<Arc<PackageSpecification>>);
+
 impl Definition {
     pub(super) fn image(&self, schema: SchemaId) -> Result<PackageImage, Error> {
         PackageImage::encode(schema.number(), &self.info, self.interface.as_deref())
@@ -189,6 +193,19 @@ impl Compilation {
 }
 
 impl Catalog {
+    pub(super) fn pin_packages(
+        &self,
+        actor: PrincipalId,
+        packages: &mut Vec<DictionaryPackage>,
+    ) -> Result<(), Error> {
+        for definition in self.packages.values() {
+            if self.identities.owner(&definition.info.schema)? == actor {
+                packages.push((definition.info.clone(), definition.interface.clone()));
+            }
+        }
+        Ok(())
+    }
+
     // Вычисляем единственный допустимый результат этой публикации на том
     // каталоге, который был виден при записи. Старую INVALID не компилируем.
     pub(super) fn recover_package(

@@ -1,11 +1,11 @@
 //! Словарь хранит в плане только форму запроса. Видимость определяется
-//! заново для каждого EXECUTE и EXPLAIN, до оценок и пользовательских условий.
+//! заново для EXECUTE, EXPLAIN и ANALYZE до оценок и пользовательских условий.
 use super::{Filter, TablePlan};
+use crate::table_catalog::DictionarySnapshot;
 use crate::{
     execution::BATCH, explain::Node, Checkpoint, ColumnType, Error, Execution, Operation, Order,
     PlanNode, Session, Table, TableColumn, TypedCursor, Value,
 };
-use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -130,7 +130,7 @@ impl View {
 }
 
 pub(crate) struct DictionaryPlan<'a> {
-    tables: Vec<Arc<Table>>,
+    snapshot: DictionarySnapshot,
     scan: Node<&'a TablePlan<View>>,
     filter: Option<Node<&'a Filter>>,
     sort: Option<Node<&'a Order>>,
@@ -146,19 +146,24 @@ impl TablePlan<View> {
         let super::Projection::Columns(projection) = &self.projection else {
             return Err(crate::result::INVALID_PLAN);
         };
-        let tables = session.tables().dictionary_tables(
+        let snapshot = session.tables().dictionary_snapshot(
             session.principal_id(),
             self.table.owned_only,
+            false, // Обычные шесть представлений читают только таблицы.
             execution,
         )?;
-        let count = tables.iter().map(|t| self.table.count(t)).sum::<usize>();
+        let count = snapshot
+            .tables
+            .iter()
+            .map(|t| self.table.count(t))
+            .sum::<usize>();
         let estimate = if self.filter.is_some() {
             count.div_ceil(2)
         } else {
             count
         };
         Ok(DictionaryPlan {
-            tables,
+            snapshot,
             scan: Node::new(self, count),
             filter: self
                 .filter
@@ -201,7 +206,7 @@ impl DictionaryPlan<'_> {
         let projection = self.project.op;
         let mut remaining = budget;
         let mut rows = Vec::new();
-        for table in &self.tables {
+        for table in &self.snapshot.tables {
             for index in 0..view.count(table) {
                 if scan.reads > 0 && scan.reads % BATCH == 0 {
                     execution.check(Checkpoint::Scan)?;

@@ -266,3 +266,5 @@ fn revocation_or_drop_before_binding_publishes_a_diagnostic_without_code() {
         assert!(definition(&a).code.is_none());
     }
 }
+
+mod dictionary;
