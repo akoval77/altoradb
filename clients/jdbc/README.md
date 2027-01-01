@@ -381,6 +381,64 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 проверяет также ошибки поиска, замену тела и повторное открытие базы.
 Подробнее о [составных условиях](../../server/core/packages.md#составные-условия).
 
+### Сверка остатков
+
+Создайте отдельную таблицу для сверки на том же сервере. На четырёх
+позициях есть два положительных остатка, один неизвестный остаток
+и один пропуск. Отсутствующую строку считаем отдельно. При дубликате
+отбрасываем оба счётчика, чтобы не принять неполную сумму за итог.
+
+```java
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    s.execute("create table altora.audit_items (id number, qty number)");
+    String signature = "procedure audit_stock(p_last in number, p_total out number, p_gaps out number)";
+    s.execute("create package altora.audit_api as " + signature + "; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("""
+        create package body altora.audit_api as
+          %s as
+          begin
+            p_total := 0;
+            p_gaps := 0;
+            for i in 1..p_last loop
+              declare
+                v_qty number;
+              begin
+                select qty into v_qty from altora.audit_items where id = i;
+                if v_qty is null or v_qty <= 0 then continue; end if;
+                p_total := p_total + v_qty;
+              exception
+                when no_data_found then p_gaps := p_gaps + 1;
+              end;
+            end loop;
+          exception
+            when too_many_rows then p_total := null; p_gaps := null;
+          end;
+        end;
+        """.formatted(signature));
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.executeUpdate("insert into altora.audit_items values (1,3)");
+    s.executeUpdate("insert into altora.audit_items values (3,null)");
+    s.executeUpdate("insert into altora.audit_items values (4,7)");
+    c.commit();
+    try (var p = c.prepareCall("begin altora.audit_api.audit_stock(?, ?, ?); end;")) {
+        p.setLong(1, 4);
+        p.registerOutParameter(2, java.sql.Types.NUMERIC);
+        p.registerOutParameter(3, java.sql.Types.NUMERIC);
+        p.execute();
+        if (p.getLong(2) != 10 || p.wasNull()) throw new AssertionError();
+        if (p.getLong(3) != 1 || p.wasNull()) throw new AssertionError();
+    }
+}
+```
+
+Во [встроенной проверке](src/test/java/org/altoradb/jdbc/StockAuditServerTest.java)
+эта процедура входит в свой пакет inventory на отдельной базе.
+Там же проверяются дубликат, откат, устаревший вызов после замены тела
+и открытие базы без повторного создания пакета.
+
 ### Выбор версии для одного подключения
 
 По умолчанию или со свойством `protocolVersion=6` драйвер запрашивает v6. Для точных чисел и дат в SELECT из DUAL передайте строку `"7"` через Properties. URL остаётся прежним. Версию нельзя изменить в открытом соединении. Если сервер отказал, драйвер передаёт ошибку приложению без повторного подключения. На обычном сервере клиенты v6 и v7 могут работать одновременно.

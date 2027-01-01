@@ -1134,3 +1134,60 @@ fn dictionary_tracks_republication_and_invalidation_without_a_new_generation() {
         .unwrap();
     assert_eq!(verify(&mut f.peer, "W"), repaired);
 }
+
+const NESTED_HANDLER: &str = concat!(
+    "CREATE OR REPLACE PACKAGE BODY p AS\r\n",
+    "  PROCEDURE read_n(v OUT NUMBER) AS\r\n",
+    "  BEGIN FOR i IN 1..1 LOOP\r\n",
+    "    DECLARE x NUMBER := 7; BEGIN v := x; CONTINUE; EXCEPTION WHEN NO_DATA_FOUND THEN\r\n",
+    "    /*ёж*/ SELECT n INTO v FROM app.t;\r\n",
+    "    END; END LOOP; END read_n; END p;"
+);
+
+#[test]
+fn nested_syntax_errors_preserve_ddl_state_but_unreachable_name_commits() {
+    let mut f = installed();
+    let old = f.peer.package_info("p").unwrap();
+    for tail in [
+        "END LOOP;",
+        "WHEN no_data_found THEN CONTINUE; END; END LOOP;",
+        "END; END LOOP; CONTINUE;",
+    ] {
+        let source = NESTED_HANDLER.replace("END; END LOOP;", tail);
+        pending(&mut f.ada, "ada.u");
+        #[cfg(feature = "journal-test")]
+        let position = f.peer.journal_position().unwrap();
+        rejected(f.ada.execute_package_ddl(&source), "SYNTAX");
+        #[cfg(feature = "journal-test")]
+        assert_eq!(f.peer.journal_position().unwrap(), position);
+        assert_eq!(f.peer.package_info("p").unwrap(), old);
+        still_pending(&mut f.ada, &f.peer, "ada.u");
+    }
+
+    let source = NESTED_HANDLER.replace(
+        "SELECT n INTO v FROM app.t;",
+        "IF 1=0 THEN absent := x; END IF;",
+    );
+    pending(&mut f.ada, "ada.u");
+    let info = f.ada.execute_package_ddl(&source).unwrap();
+    let before = old.body.as_ref().unwrap().generation;
+    failed_body(&info, &source, before + 2, "UNKNOWN_NAME", 24);
+    assert_eq!(info.specification, old.specification);
+    assert_eq!(f.peer.package_info("p").unwrap(), info);
+    assert!(visible(&f.peer, "ada.u"));
+    rejected(f.ada.rollback_to("S"), "NO_SAVEPOINT");
+}
+
+#[test]
+fn nested_handler_alone_requires_select_even_when_continue_skips_it() {
+    let mut f = setup();
+    let spec = f
+        .ada
+        .execute_package_ddl(SPEC)
+        .unwrap()
+        .specification
+        .generation;
+    let denied = f.ada.execute_package_ddl(NESTED_HANDLER).unwrap();
+    failed_body(&denied, NESTED_HANDLER, spec + 1, "NO_TABLE", 33);
+    check_skipped_select(NESTED_HANDLER);
+}

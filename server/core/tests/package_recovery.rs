@@ -1312,3 +1312,183 @@ fn sql_dictionary_matches_catalog_after_replay_and_checkpoint() {
         assert!(image(&mut s) == fixed);
     });
 }
+
+#[test]
+fn continue_identifier_survives_wal_and_checkpoint_recovery() {
+    recovery_cases(|typed, snapshot| {
+        let (db, reopen) = recovery_database(typed, snapshot);
+        let mut s = db.open_session().unwrap();
+        let header = "procedure continue(continue out number)";
+        s.execute_package_ddl(&format!("create package app.continue as {header}; end;"))
+            .unwrap();
+        let info = s
+            .execute_package_ddl(&format!(
+                "create package body app.continue as {header} as begin
+             continue /* имя */ := 7; end continue; end continue;"
+            ))
+            .unwrap();
+        assert_eq!(info.body.as_ref().unwrap().status, Valid);
+        drop(s);
+
+        let db = reopen(db, 2);
+        let mut s = db.open_session().unwrap();
+        assert_eq!(s.package_info("app.continue").unwrap(), info);
+        let plan = s
+            .prepare_output("begin app.continue.continue(:v); end;")
+            .unwrap();
+        assert_eq!(
+            s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+            [Number(7)]
+        );
+    });
+}
+
+#[test]
+fn stock_audit_diagnostic_and_repair_survive_wal_and_checkpoint_recovery() {
+    recovery_cases(recover_stock_audit);
+}
+
+fn recover_stock_audit(typed: bool, snapshot: bool) {
+    use altora_core::{
+        OutputBind::{In, Out},
+        Value::Null,
+    };
+
+    let (db, reopen) = recovery_database(typed, snapshot);
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table altora.stock(id number, qty number)")
+        .unwrap();
+    let version = s.table("altora.stock").unwrap().version;
+    for row in ["1,3", "3,null", "4,7", "5,0", "6,-8", "7,1", "7,2"] {
+        s.execute_insert(&format!("insert into altora.stock values({row})"), &[])
+            .unwrap();
+    }
+    let header = "procedure audit_stock(p_last in number, p_total out number, p_gaps out number)";
+    s.execute_package_ddl(&format!(
+        "create package altora.inventory as {header}; end;"
+    ))
+    .unwrap();
+    let source = format!(
+        "create or replace package body altora.inventory as
+         {header} as begin
+             p_total := 0; p_gaps := 0;
+             for i in 1..p_last loop
+                 declare v_qty number; begin
+                     select qty into v_qty from altora.stock where id = i;
+                     if v_qty is null or v_qty <= 0 then continue; end if;
+                     p_total := p_total + v_qty;
+                 exception when no_data_found then
+                     /*ёж*/ p_gaps := p_gaps + 1;
+                 end;
+             end loop;
+         exception when too_many_rows then p_total := null; p_gaps := null;
+         end; end;"
+    )
+    .replace('\n', "\r\n");
+    let broken = source.replace("/*ёж*/ p_gaps", "/*ёж*/ absent");
+    let bad = s.execute_package_ddl(&broken).unwrap();
+    let body = bad.body.as_ref().unwrap();
+    assert_eq!(body.status, Invalid);
+    assert_eq!(body.source.as_ref(), broken);
+    assert!(body.dependencies.is_empty());
+    let d = body.diagnostic.unwrap();
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (PackagePart::Body, "UNKNOWN_NAME", 10, 29)
+    );
+    drop(s);
+
+    let db = reopen(db, 10);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info("altora.inventory").unwrap(), bad);
+    let call = "begin altora.inventory.audit_stock(:last, :total, :gaps); end;";
+    assert_eq!(
+        s.prepare_output(call).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    let fixed = s.execute_package_ddl(&source).unwrap();
+    let body = fixed.body.as_ref().unwrap();
+    assert_eq!(body.status, Valid);
+    assert_eq!(body.diagnostic, None);
+    assert_eq!(body.source.as_ref(), source);
+    assert_eq!(
+        body.dependencies.as_ref(),
+        [PackageDependency {
+            schema: "ALTORA".into(),
+            name: "STOCK".into(),
+            version
+        }]
+    );
+    drop(s);
+
+    let db = reopen(db, 11);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info("altora.inventory").unwrap(), fixed);
+    let plan = s.prepare_output(call).unwrap();
+    for (last, expected) in [
+        (4, [Number(10), Number(1)]),
+        (0, [Number(0), Number(0)]),
+        (7, [Null, Null]),
+        (6, [Number(10), Number(1)]),
+    ] {
+        assert_eq!(
+            s.execute_output(&plan, &[In(Number(last)), Out(8), Out(8)])
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_nested_handler_keeps_its_own_table_dependency_after_recovery() {
+    recovery_cases(|typed, snapshot| {
+        let (db, reopen) = recovery_database(typed, snapshot);
+        let mut s = db.open_session().unwrap();
+        s.execute_ddl(TABLE).unwrap();
+        s.execute_ddl("create table app.fallback(n number)")
+            .unwrap();
+        s.execute_insert("insert into app.fallback values(3)", &[])
+            .unwrap();
+        let dependencies = ["T", "FALLBACK"].map(|name| PackageDependency {
+            schema: "APP".into(),
+            name: name.into(),
+            version: s.table(&format!("app.{name}")).unwrap().version,
+        });
+        s.execute_package_ddl(SPEC).unwrap();
+        let info = s
+            .execute_package_ddl(
+                "create package body p as procedure q(v out number) as begin
+                    v := 0;
+                    for i in 1..2 loop
+                        declare x number; begin
+                            select n into x from app.t;
+                        exception when no_data_found then
+                            select n into x from app.fallback;
+                            v := v + x;
+                            continue;
+                        end;
+                        v := 1/0;
+                    end loop;
+                 end; end;",
+            )
+            .unwrap();
+        let body = info.body.as_ref().unwrap();
+        assert_eq!(body.status, Valid);
+        assert_eq!(body.dependencies.as_ref(), dependencies);
+        drop(s);
+
+        let db = reopen(db, 5);
+        let mut s = db.open_session().unwrap();
+        assert_eq!(s.package_info("p").unwrap(), info);
+        let plan = s.prepare_output("begin p.q(:v); end;").unwrap();
+        let args = [OutputBind::Out(8)];
+        assert_eq!(s.execute_output(&plan, &args).unwrap(), [Number(6)]);
+        s.execute_ddl("drop table app.fallback").unwrap();
+        assert_eq!(
+            s.execute_output(&plan, &args).unwrap_err().code(),
+            "STALE_PACKAGE"
+        );
+        let p = s.package_info("p").unwrap();
+        assert_eq!(p.body.as_ref().unwrap().invalidation, Some(TableDropped));
+    });
+}

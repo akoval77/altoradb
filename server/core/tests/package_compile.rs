@@ -809,3 +809,37 @@ fn missing_predicate_before_assignment_to_is_is_a_syntax_error() {
         assert_eq!(s.execute_package_ddl(&source).unwrap_err().code(), "SYNTAX");
     }
 }
+
+#[test]
+fn nested_loop_diagnostics_point_to_the_original_body_tokens() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    for (tail, code, column) in [
+        ("end loop;", "SYNTAX", 16),
+        (
+            "when NO_DATA_FOUND then p_out := 1; end; end loop;",
+            "SYNTAX",
+            17,
+        ),
+        ("end; end loop; continue;", "SYNTAX", 27),
+        (
+            "if 1=0 then absent := 1; end if; end; end loop;",
+            "UNKNOWN_NAME",
+            24,
+        ),
+    ] {
+        let stmt = format!(
+            "for i in 1..1 loop declare x number; begin x := i;
+    exception when no_data_found then continue;
+    /*ёж*/ {tail}"
+        );
+        let source = BODY.replace("p_out := p_in;", &stmt).replace('\n', "\r\n");
+        check(
+            s.compile_package_body(&source, &spec).unwrap_err(),
+            Body,
+            code,
+            6,
+            column,
+        );
+    }
+}
