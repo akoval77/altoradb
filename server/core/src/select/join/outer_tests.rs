@@ -4,25 +4,9 @@ use crate::{
     Database, Instance,
     Value::{Null, Number},
 };
-type Key = Option<i64>;
-
-// Эталон перечисляет исходные позиции. Он не знает о снимках,
-// индексах, физическом порядке и представлении ключа в движке.
-fn pairs(left: &[Key], right: &[Key]) -> Vec<(usize, Option<usize>)> {
-    let mut out = Vec::new();
-    for (i, a) in left.iter().enumerate() {
-        let before = out.len();
-        for (j, b) in right.iter().enumerate() {
-            if a.is_some() && a == b {
-                out.push((i, Some(j)));
-            }
-        }
-        if before == out.len() {
-            out.push((i, None));
-        }
-    }
-    out
-}
+#[path = "../../../tests/common/left_pairs.rs"]
+mod left_pairs;
+use left_pairs::{pairs, Key};
 
 fn setup(left: &[Key], right: &[Key]) -> (Session, JoinPlan) {
     let mut s = Instance::new(Database::new().unwrap())
