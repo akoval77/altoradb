@@ -34,7 +34,7 @@ impl Plan {
             Self::Builtin(p) => p.result.describe(p.params()),
             Self::Table(p) => p.describe(),
             Self::Join(p) => {
-                let desc = p.result.describe(&[])?;
+                let desc = p.result.describe(&p.params)?;
                 desc.check_width(p.projection.len())?;
                 Ok(desc)
             }

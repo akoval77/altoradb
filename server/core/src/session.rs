@@ -802,7 +802,8 @@ impl Session {
             Plan::Builtin(statement) => statement.bind_types.as_slice(),
             Plan::Dual(plan) => &plan.bind_types,
             Plan::Table(plan) => &plan.bind_types,
-            Plan::Dictionary(_) | Plan::Join(_) => &[],
+            Plan::Join(plan) => &plan.bind_types,
+            Plan::Dictionary(_) => &[],
         };
         let numbers = values.select_numbers(self.describe_result(id)?.params.len(), types)?;
         self.run_select(
@@ -1021,7 +1022,7 @@ impl Session {
             }
             Plan::Join(query) => {
                 let options = analyze.map(|(_, join)| join).unwrap_or_default();
-                let (mut plan, snapshots) = query.read(self, values, options, execution)?;
+                let (mut plan, snapshots) = query.read(self, inputs, options, execution)?;
                 let (cursor, bytes) = plan.execute(snapshots, remaining, execution)?;
                 if analyze.is_some() {
                     report = plan.report();

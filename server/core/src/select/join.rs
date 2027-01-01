@@ -44,6 +44,10 @@ pub(crate) struct NullFilter {
 
 pub(crate) struct JoinPlan {
     pub filter: Option<NullFilter>,
+    // Сторона и условие хранятся в плане. Значение параметра живёт один запуск.
+    pub deadline: Option<(usize, super::Condition)>,
+    pub params: Vec<String>,
+    pub bind_types: Vec<crate::ColumnType>,
     pub left_outer: bool,
     pub tables: [Arc<Table>; 2],
     pub keys: [usize; 2],
@@ -81,16 +85,26 @@ impl JoinPlan {
     pub(crate) fn read(
         &self,
         session: &Session,
-        values: &[i64],
+        inputs: super::Inputs<'_>,
         options: JoinOptions,
         execution: &Execution<'_>,
     ) -> Result<(PhysicalJoin<'_>, [RowSnapshot; 2]), Error> {
         session
             .tables()
             .read_pair(session, &self.tables, |rows, view| {
-                if !values.is_empty() {
+                if inputs.numbers.len() != self.params.len() {
                     return Err(Error("BIND_COUNT"));
                 }
+                // Проверяем параметр даже для пустого соединения, прежде чем
+                // закреплять строки. read_pair уже проверил оба источника.
+                let deadline = self
+                    .deadline
+                    .as_ref()
+                    .map(|(side, test)| {
+                        test.bind(&inputs)
+                            .map(|predicate| ((*side, test.column), predicate))
+                    })
+                    .transpose()?;
                 let decision = JoinDecision::choose(
                     rows,
                     self.keys,
@@ -119,7 +133,9 @@ impl JoinPlan {
                 let a = pin(0)?;
                 execution.check_flag(Checkpoint::Pin)?;
                 let b = pin(1)?;
-                Ok((PhysicalJoin::new(self, decision), [a, b]))
+                let mut plan = PhysicalJoin::new(self, decision);
+                plan.deadline = deadline;
+                Ok((plan, [a, b]))
             })
     }
 }
@@ -174,6 +190,7 @@ impl JoinCursor {
 pub(crate) struct PhysicalJoin<'a> {
     query: &'a JoinPlan,
     decision: JoinDecision,
+    deadline: Option<(CellPosition, super::Predicate)>,
     scans: [Counters; 2],
     joined: usize,
     accepted: usize,
@@ -184,6 +201,7 @@ impl<'a> PhysicalJoin<'a> {
         Self {
             query,
             decision,
+            deadline: None,
             scans: Default::default(),
             joined: 0,
             accepted: 0,
@@ -275,6 +293,7 @@ impl<'a> PhysicalJoin<'a> {
         budget: usize,
         execution: &Execution<'_>,
     ) -> Result<(ResultCursor, usize), Error> {
+        debug_assert_eq!(self.deadline.is_some(), self.query.deadline.is_some());
         execution.check(Checkpoint::Scan)?;
         let (mut links, mut marks) = match workspace(
             self.decision.method,
