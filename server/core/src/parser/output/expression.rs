@@ -24,6 +24,15 @@ pub(super) enum Expr {
 }
 
 impl Expr {
+    pub(super) fn is_null(&self, values: &[Value]) -> Result<bool, Error> {
+        let value = match self {
+            Self::Literal(v) => v,
+            Self::Slot(i) => &values[*i],
+            Self::Arithmetic(_) => return Ok(matches!(self.eval(values)?, Value::Null)),
+        };
+        Ok(matches!(value, Value::Null) || matches!(value, Value::Text(s) if s.is_empty()))
+    }
+
     pub(super) fn eval(&self, values: &[Value]) -> Result<Value, Error> {
         let expr = match self {
             Self::Literal(v) => return Ok(v.clone()),

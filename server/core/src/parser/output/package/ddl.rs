@@ -137,10 +137,7 @@ impl BlockParser<'_> {
     }
 
     fn condition_syntax(&mut self) -> Result<(), Error> {
-        self.value_syntax()?;
-        if self.null_test()?.is_none() {
-            self.comparison_syntax()?;
-        }
+        self.logical(0, Self::value_syntax, Self::value_syntax)?;
         Ok(())
     }
 

@@ -283,3 +283,118 @@ fn empty_if_before_elsif_is_a_syntax_error() {
     );
     assert_eq!(s.execute_package_ddl(&source).unwrap_err().code(), "SYNTAX");
 }
+
+#[test]
+fn logic_groups_preserve_scalar_parentheses_and_precedence() {
+    let mut run = runner(
+        session(),
+        "
+        z := 0;
+        if (n + 1) * 2 > 3 and (t) is not null then z := z + 1; end if;
+        if not ((n + 1) > 1 or t is null) then z := z + 2; end if;
+        if not not n=1 or n=0 and n=2 then z := z + 4; end if;
+        if (n=1 or n=0) and n=2 then z := z + 8; end if;
+        if not n=1 and n=2 then z := z + 16; end if;
+        if not (n=null) then z := z + 32; end if;
+        if n=1 or n=0 or n=2 or 1/0=1 then z := z + 64; end if;",
+    );
+    for (n, result) in [(0, 66), (1, 69), (2, 81)] {
+        assert_eq!(run(Number(n), Text("x".into())).unwrap(), [Number(result)]);
+    }
+}
+
+#[test]
+fn operators_remain_contextual_in_names_and_positions() {
+    let mut s = session();
+    let spec = "create package app.p as procedure run(and in number, z out number); end;";
+    let source = "create package body app.p as
+        procedure run(and in number, z out number) as or number; is number;
+        begin
+            or := 1; is := 2; z := 0;
+            if and = or /* */ or or is null then z := (is) + or; end if;
+        end; end;";
+    s.execute_package_ddl(spec).unwrap();
+    s.execute_package_ddl(source).unwrap();
+    let plan = s.prepare_output("begin app.p.run(:x,:y); end;").unwrap();
+    assert_eq!(
+        s.execute_output(&plan, &[In(Number(1)), Out(8)]).unwrap(),
+        [Number(3)]
+    );
+    let mut run = runner(
+        session(),
+        "
+        z := 0;
+        for or in 1..2 loop
+            if (n = or and (n is not null)) then z := z + or; end if;
+        end loop;
+        for and in 1..2 loop
+            if and = n then z := z + and; end if;
+        end loop;",
+    );
+    assert_eq!(run(Number(2), Null).unwrap(), [Number(4)]);
+}
+
+#[test]
+fn independent_condition_depth_and_flat_chains() {
+    let mut s = session();
+    s.execute_package_ddl(SPEC).unwrap();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    for (prefix, groups) in [(32, 0), (16, 16), (0, 32)] {
+        let nested = |extra: usize| {
+            format!(
+                "{}{}{}n{}=1{}",
+                "not ".repeat(prefix + extra),
+                "(".repeat(groups),
+                "(".repeat(32),
+                ")".repeat(32),
+                ")".repeat(groups)
+            )
+        };
+        let actions = format!(
+            "{}if {} then z := 1; end if;{}",
+            "if n=1 then ".repeat(31),
+            nested(0),
+            "end if;".repeat(31)
+        );
+        let mut run = runner(session(), &actions);
+        assert_eq!(run(Number(1), Null).unwrap(), [Number(1)]);
+        let invalid = body(&format!("if {} then z := 1; end if;", nested(1)));
+        assert_eq!(
+            s.compile_package_body(&invalid, &spec)
+                .unwrap_err()
+                .error
+                .code(),
+            "NESTING_LIMIT"
+        );
+        assert_eq!(
+            s.execute_package_ddl(&invalid).unwrap_err().code(),
+            "NESTING_LIMIT"
+        );
+    }
+    for op in [" and ", " or "] {
+        let chain = vec![if op == " and " { "n=1" } else { "n=0" }; 4000].join(op);
+        let mut run = runner(
+            session(),
+            &format!("if {chain} then z := 1; else z := 0; end if;"),
+        );
+        assert_eq!(
+            run(Number(1), Null).unwrap(),
+            [Number(i64::from(op == " and "))]
+        );
+    }
+}
+
+#[test]
+fn compound_conditions_stay_out_of_anonymous_blocks_and_select_into() {
+    let mut s = session();
+    for predicate in ["1=1 and 2=2", "1=1 or 2=2", "(1=1)", "not 1=1"] {
+        assert!(s
+            .prepare_output(&format!("begin if {predicate} then :x := 1; end if; end;"))
+            .is_err());
+        let sql = body(&format!(
+            "select k into z from app.items where {};",
+            predicate.replace("1=1", "k=1")
+        ));
+        assert_eq!(s.execute_package_ddl(&sql).unwrap_err().code(), "SYNTAX");
+    }
+}

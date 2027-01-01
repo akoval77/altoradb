@@ -14,6 +14,8 @@ use ColumnType::Number;
 use Token::{Symbol, Word};
 
 mod call;
+mod condition;
+use condition::Condition;
 mod expression;
 mod into;
 pub(crate) mod package;
@@ -124,36 +126,6 @@ impl OutputPlan {
 struct Step {
     offset: usize,
     action: Action,
-}
-
-enum Condition {
-    Compare {
-        lhs: Expr,
-        op: Comparison,
-        rhs: Expr,
-    },
-    NullTest {
-        operand: Expr,
-        negated: bool,
-    },
-}
-
-impl Condition {
-    fn eval(&self, values: &[Value]) -> Result<bool, Error> {
-        match self {
-            Self::Compare { lhs, op, rhs } => {
-                Ok(op.matches(&lhs.eval(values)?, &rhs.eval(values)?))
-            }
-            Self::NullTest { operand, negated } => {
-                let is_null = match operand.eval(values)? {
-                    Value::Null => true,
-                    Value::Text(text) => text.is_empty(),
-                    _ => false,
-                };
-                Ok(is_null != *negated)
-            }
-        }
-    }
 }
 
 struct Elsif {
@@ -505,34 +477,6 @@ impl BlockParser<'_> {
         } else {
             Err(Error("UNKNOWN_NAME"))
         }
-    }
-
-    // Оба прохода DDL используют одну грамматику IS [NOT] NULL.
-    fn null_test(&mut self) -> Result<Option<bool>, Error> {
-        if !self.p.consume(Word("IS"))? {
-            return Ok(None);
-        }
-        let negated = self.p.consume(Word("NOT"))?;
-        self.p.expect(Word("NULL"))?;
-        Ok(Some(negated))
-    }
-
-    fn condition(&mut self) -> Result<Condition, Error> {
-        let lhs = self.condition_operand()?;
-        if self.procedure.is_some() {
-            if let Some(negated) = self.null_test()? {
-                return Ok(Condition::NullTest {
-                    operand: lhs,
-                    negated,
-                });
-            }
-        }
-        let Token::Comparison(op) = self.p.current else {
-            return Err(SYNTAX);
-        };
-        self.p.advance()?;
-        let rhs = self.input(Number)?;
-        Ok(Condition::Compare { lhs, op, rhs })
     }
 
     fn starts_statement(&self, keyword: &'static str) -> Result<bool, Error> {
