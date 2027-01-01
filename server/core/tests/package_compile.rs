@@ -593,3 +593,41 @@ fn distinguish_sort_directions_from_names_in_select_into() {
         }
     }
 }
+
+#[test]
+fn exception_syntax_and_handler_diagnostics_use_the_original_body() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    for statement in [
+        "p_out := 1; exception",
+        "p_out := 1; exception when no_data_found then",
+        "p_out := 1; exception when no_data_found then when too_many_rows then p_out := 2;",
+        "p_out := 1; exception when no_data_found then p_out := 2; when too_many_rows then",
+        "p_out := 1; exception when no_data_found p_out := 2;",
+        "p_out := 1; exception when no_data_found then p_out := 2; when NO_DATA_FOUND then p_out := 3;",
+        "p_out := 1; exception when missing_row then p_out := 2;",
+        "p_out := 1; exception when others then p_out := 2;",
+        "p_out := 1; exception when no_data_found or too_many_rows then p_out := 2;",
+        "p_out := 1; exception when no_data_found then p_out := 2; exception when too_many_rows then p_out := 3;",
+        "if 1=1 then p_out := 1; exception when no_data_found then p_out := 2; end if;",
+        "for i in 1..2 loop p_out := i; exception when too_many_rows then p_out := 2; end loop;",
+    ] {
+        let source = BODY.replace("p_out := p_in;", statement);
+        let error = s.compile_package_body(&source, &spec).unwrap_err();
+        assert_eq!((error.part, error.error.code()), (Body, "SYNTAX"));
+    }
+
+    let source = BODY
+        .replace(
+            "p_out := p_in;",
+            "p_out := p_in;\n  EXCEPTION WHEN NO_DATA_FOUND THEN\n    /*ёж*/ unknown_var := 1;",
+        )
+        .replace('\n', "\r\n");
+    check(
+        s.compile_package_body(&source, &spec).unwrap_err(),
+        Body,
+        "UNKNOWN_NAME",
+        6,
+        12,
+    );
+}

@@ -72,19 +72,24 @@ impl Drop for Dir {
     }
 }
 
-#[test]
-fn loop_diagnostics_and_repaired_code_survive_wal_and_checkpoint_recovery() {
+fn recovery_cases(scenario: fn(bool, bool)) {
     for typed in [false, true] {
         for snapshot in [false, true] {
             if snapshot && !cfg!(unix) {
                 continue;
             }
-            recover_loop(typed, snapshot);
+            scenario(typed, snapshot);
         }
     }
 }
 
-fn recover_loop(typed: bool, snapshot: bool) {
+fn recovery_database(
+    typed: bool,
+    snapshot: bool,
+) -> (
+    Arc<Instance>,
+    impl Fn(Arc<Instance>, usize) -> Arc<Instance>,
+) {
     let dir = Dir::new();
     let storage = if typed {
         Database::create_typed(&dir.0).unwrap()
@@ -93,7 +98,7 @@ fn recover_loop(typed: bool, snapshot: bool) {
     };
     let wal_version = if typed { 4 } else { 3 };
     assert_eq!(&dir.read(WAL)[8..10], &[wal_version, 0]);
-    let reopen = |db: Arc<Instance>, _groups: usize| {
+    let reopen = move |db: Arc<Instance>, _groups: usize| {
         if snapshot {
             db.checkpoint().unwrap();
             #[cfg(unix)]
@@ -113,7 +118,16 @@ fn recover_loop(typed: bool, snapshot: bool) {
         Instance::new(recovered).unwrap()
     };
 
-    let db = Instance::new(storage).unwrap();
+    (Instance::new(storage).unwrap(), reopen)
+}
+
+#[test]
+fn loop_diagnostics_and_repaired_code_survive_wal_and_checkpoint_recovery() {
+    recovery_cases(recover_loop);
+}
+
+fn recover_loop(typed: bool, snapshot: bool) {
+    let (db, reopen) = recovery_database(typed, snapshot);
     let mut s = db.open_session().unwrap();
     s.execute_ddl(TABLE).unwrap();
     let version = s.table("app.t").unwrap().version;
@@ -172,6 +186,109 @@ fn recover_loop(typed: bool, snapshot: bool) {
         s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
         [Number(21)]
     );
+}
+
+#[test]
+fn handler_diagnostics_dependencies_and_outcomes_survive_wal_and_checkpoint_recovery() {
+    recovery_cases(recover_handlers);
+}
+
+fn recover_handlers(typed: bool, snapshot: bool) {
+    use altora_core::Value::{Null, Text};
+
+    let (db, reopen) = recovery_database(typed, snapshot);
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table app.stock(id number, qty number)")
+        .unwrap();
+    s.execute_ddl("create table app.flags(label varchar2(16))")
+        .unwrap();
+    for (id, qty) in [
+        (1, Number(17)),
+        (2, Number(0)),
+        (3, Null),
+        (4, Number(7)),
+        (4, Number(8)),
+    ] {
+        s.execute_insert(
+            "insert into app.stock values (:id, :qty)",
+            &[Number(id), qty],
+        )
+        .unwrap();
+    }
+    s.execute_insert("insert into app.flags values ('missing')", &[])
+        .unwrap();
+    let dependencies = ["STOCK", "FLAGS"].map(|name| PackageDependency {
+        schema: "APP".into(),
+        name: name.into(),
+        version: s.table(&format!("app.{name}")).unwrap().version,
+    });
+    let header = "procedure lookup(p_id in number, p_qty out number, p_status out varchar2(16))";
+    s.execute_package_ddl(&format!(
+        "create package altora.stock_status as {header}; end;"
+    ))
+    .unwrap();
+    let source = format!(
+        "create or replace package body altora.stock_status as\r\n\
+         {header} as begin\r\n\
+         select qty into p_qty from app.stock where id = p_id;\r\n\
+         p_status := 'ok';\r\n\
+         exception when no_data_found then\r\n\
+         /*ёж*/ p_qty := null; select label into p_status from app.flags;\r\n\
+         when too_many_rows then p_qty := null; p_status := 'many';\r\n\
+         end; end;"
+    );
+    let broken = source.replace("/*ёж*/ p_qty", "/*ёж*/ unknown_var");
+    let bad = s.execute_package_ddl(&broken).unwrap();
+    let body = bad.body.as_ref().unwrap();
+    assert_eq!(body.status, Invalid);
+    assert_eq!(body.source.as_ref(), broken);
+    assert!(body.dependencies.is_empty());
+    let d = body.diagnostic.unwrap();
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (PackagePart::Body, "UNKNOWN_NAME", 6, 8)
+    );
+    drop(s);
+
+    let db = reopen(db, 10);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info("altora.stock_status").unwrap(), bad);
+    let call = "begin altora.stock_status.lookup(:id, :qty, :status); end;";
+    assert_eq!(
+        s.prepare_output(call).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    let fixed = s.execute_package_ddl(&source).unwrap();
+    let body = fixed.body.as_ref().unwrap();
+    assert_eq!(body.status, Valid);
+    assert_eq!(body.source.as_ref(), source);
+    assert_eq!(body.diagnostic, None);
+    assert_eq!(body.dependencies.as_ref(), dependencies);
+    drop(s);
+
+    let db = reopen(db, 11);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info("altora.stock_status").unwrap(), fixed);
+    let plan = s.prepare_output(call).unwrap();
+    for (id, qty, status) in [
+        (1, Number(17), "ok"),
+        (2, Number(0), "ok"),
+        (3, Null, "ok"),
+        (5, Null, "missing"),
+        (1, Number(17), "ok"),
+        (4, Null, "many"),
+        (1, Number(17), "ok"),
+    ] {
+        let args = [
+            OutputBind::In(Number(id)),
+            OutputBind::Out(8),
+            OutputBind::Out(16),
+        ];
+        assert_eq!(
+            s.execute_output(&plan, &args).unwrap(),
+            [qty, Text(status.into())]
+        );
+    }
 }
 
 #[test]

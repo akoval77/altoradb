@@ -38,6 +38,15 @@ const EMPTY_RANGE: &str = concat!(
     "  END read_n;\r\n",
     "END p;"
 );
+const HANDLER: &str = concat!(
+    "CREATE OR REPLACE PACKAGE BODY p AS\r\n",
+    "  PROCEDURE read_n(v OUT NUMBER) AS\r\n",
+    "  BEGIN SELECT n INTO v FROM ada.u;\r\n",
+    "  EXCEPTION WHEN NO_DATA_FOUND THEN\r\n",
+    "    /*ёж*/ SELECT n INTO v FROM app.t;\r\n",
+    "  END read_n;\r\n",
+    "END p;"
+);
 const COMPILE_SPEC: &str = "ALTER PACKAGE ada.p COMPILE SPECIFICATION";
 const COMPILE: &str = "ALTER PACKAGE ada.p COMPILE BODY";
 
@@ -481,6 +490,107 @@ fn complete_syntax_check_precedes_commit_even_after_a_signature_mismatch() {
         assert_eq!(f.peer.package_info("p").unwrap(), old);
         still_pending(&mut f.ada, &f.peer, "ada.u");
     }
+}
+
+#[test]
+fn malformed_handlers_keep_the_savepoint_and_previous_body() {
+    let mut f = installed();
+    let old = f.peer.package_info("p").unwrap();
+    for statement in [
+        "v := 1; exception",
+        "v := 1; exception when no_data_found then",
+        "v := 1; exception when no_data_found then when too_many_rows then v := 2;",
+        "v := 1; exception when no_data_found then v := 2; when too_many_rows then",
+        "v := 1; exception when no_data_found v := 2;",
+        "v := 1; exception when too_many_rows then v := 2; when TOO_MANY_ROWS then v := 3;",
+        "v := 1; exception when missing_row then v := 2;",
+        "v := 1; exception when others then v := 2;",
+        "v := 1; exception when no_data_found or too_many_rows then v := 2;",
+        "v := 1; exception when no_data_found then v := 2; exception when too_many_rows then v := 3;",
+        "if 1=1 then v := 1; exception when no_data_found then v := 2; end if;",
+        "for i in 1..2 loop v := i; exception when too_many_rows then v := 2; end loop;",
+    ] {
+        let source = format!(
+            "create or replace package body p as procedure read_n(v out number) as begin {statement} end; end;"
+        );
+        pending(&mut f.ada, "ada.u");
+        #[cfg(feature = "journal-test")]
+        let position = f.peer.journal_position().unwrap();
+        rejected(f.ada.execute_package_ddl(&source), "SYNTAX");
+        #[cfg(feature = "journal-test")]
+        assert_eq!(f.peer.journal_position().unwrap(), position);
+        assert_eq!(f.peer.package_info("p").unwrap(), old);
+        still_pending(&mut f.ada, &f.peer, "ada.u");
+    }
+}
+
+#[test]
+fn unknown_variable_in_handler_publishes_invalid_body_after_commit() {
+    let mut f = installed();
+    let old = f.peer.package_info("p").unwrap();
+    let before = old.body.as_ref().unwrap().generation;
+    pending(&mut f.ada, "ada.u");
+    let source = HANDLER.replace("SELECT n INTO v FROM app.t;", "unknown_var := 1;");
+    let info = f.ada.execute_package_ddl(&source).unwrap();
+    failed_body(&info, &source, before + 2, "UNKNOWN_NAME", 12);
+    assert_eq!(f.peer.package_info("p").unwrap(), info);
+    assert!(visible(&f.peer, "ada.u"));
+    rejected(f.ada.rollback_to("S"), "NO_SAVEPOINT");
+}
+
+#[test]
+fn select_used_only_in_handler_invalidates_the_regular_path_until_recompiled() {
+    let mut f = setup();
+    let t = f.admin.table("app.t").unwrap();
+    let u = f.ada.table("ada.u").unwrap();
+    f.admin
+        .execute_insert("insert into app.t values (23)", &[])
+        .unwrap();
+    f.ada
+        .execute_insert("insert into ada.u values (17)", &[])
+        .unwrap();
+    let spec = f
+        .ada
+        .execute_package_ddl(SPEC)
+        .unwrap()
+        .specification
+        .generation;
+    let denied = f.ada.execute_package_ddl(HANDLER).unwrap();
+    failed_body(&denied, HANDLER, spec + 1, "NO_TABLE", 33);
+    f.admin.grant(&t, "ADA", &[Select]).unwrap();
+    let info = f.ada.execute_package_ddl(COMPILE).unwrap();
+    let generation = info.body.as_ref().unwrap().generation;
+    let dependencies = &[("ADA", "U", u.version), ("APP", "T", t.version)];
+    bound_body(&info, HANDLER, generation, spec, dependencies, None);
+    let call = "begin ada.p.read_n(:v); end;";
+    let args = [OutputBind::Out(8)];
+    let old = f.peer.prepare_output(call).unwrap();
+    assert_eq!(f.peer.execute_output(&old, &args).unwrap(), [Number(17)]);
+
+    f.admin.revoke(&t, "ADA", &[Select]).unwrap();
+    let revoked = f.peer.package_info("p").unwrap();
+    bound_body(
+        &revoked,
+        HANDLER,
+        generation,
+        spec,
+        dependencies,
+        Some(SelectRevoked),
+    );
+    rejected(f.peer.execute_output(&old, &args), "STALE_PACKAGE");
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    f.admin.grant(&t, "ADA", &[Select]).unwrap();
+    assert_eq!(f.peer.package_info("p").unwrap(), revoked);
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+
+    let repaired = f.ada.execute_package_ddl(COMPILE).unwrap();
+    bound_body(&repaired, HANDLER, generation + 3, spec, dependencies, None);
+    rejected(f.peer.execute_output(&old, &args), "STALE_PACKAGE");
+    let new = f.peer.prepare_output(call).unwrap();
+    assert_eq!(f.peer.execute_output(&new, &args).unwrap(), [Number(17)]);
+    let delete = f.ada.prepare_dml("delete from ada.u where n = 17").unwrap();
+    assert_eq!(f.ada.execute_dml(&delete, &[]).unwrap(), 1);
+    assert_eq!(f.peer.execute_output(&new, &args).unwrap(), [Number(23)]);
 }
 
 #[test]
