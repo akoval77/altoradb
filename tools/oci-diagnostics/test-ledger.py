@@ -56,6 +56,8 @@ def wine_path(path):
 
 
 def exercise(work, command, windows, version):
+    amount = version == '11-number'
+    protocol = '11' if amount else version
     case = work / ('win' if windows else 'linux') / version
     case.mkdir(parents=True)
     db = case / 'database'
@@ -63,7 +65,9 @@ def exercise(work, command, windows, version):
     library = wine_path(work / 'altora_oci_probe.dll')
 
     def jdbc(port, mode):
-        if version == '8':
+        if amount:
+            args = ['AmountJdbc', port, mode]
+        elif version == '8':
             args = ['LedgerJdbc', port, mode]
         elif version == '11':
             args = ['FilterJdbc', port, mode]
@@ -74,11 +78,15 @@ def exercise(work, command, windows, version):
 
     def oci(port, mode):
         env = dict(os.environ, ALTORA_OCI_LOCAL_ATTACH='1', ALTORA_OCI_LOCAL_SESSION='1',
-                   ALTORA_OCI_TEST_PORT=port, ALTORA_OCI_PROTOCOL=version)
+                   ALTORA_OCI_TEST_PORT=port, ALTORA_OCI_PROTOCOL=protocol)
         env.pop('ALTORA_OCI_PROBE_DIR', None)
         env.pop('ALTORA_OCI_EXTENSIONS', None)
+        if amount:
+            env['ALTORA_OCI_EXTENSIONS'] = '1536'
         if mode == 'wrong-profile':
             name = 'sql-session.exe'
+        elif amount:
+            name = 'amount-interop.exe'
         else:
             name = {'10': 'decimal-interop.exe', '11': 'filter-interop.exe'}.get(
                 version, f'sql-v{version}.exe')
@@ -97,6 +105,20 @@ def exercise(work, command, windows, version):
         exercise_ledger(command, directory, jdbc, oci)
 
 
+def commit_with_conflict(port, writer, oci):
+    # The delete targets rows being updated. Require a pending call before the
+    # commit, then verify that its predicate no longer matches the new prices.
+    with oci(port, 'conflict') as contender:
+        marker(contender, 'ENTER')
+        with selectors.DefaultSelector() as events:
+            events.register(contender.stdout, selectors.EVENT_READ)
+            if events.select(0.2) or contender.poll() is not None:
+                raise RuntimeError('competing delete finished before commit')
+        finish(writer, 'PASS JDBC write', b'COMMIT\n')
+        marker(contender, 'RETURNED')
+        finish(contender, 'PASS OCI conflict', b'CHECK\n')
+
+
 def exercise_writes(command, directory, jdbc, oci, version):
     with listening(command, storage=('--create-typed', directory)) as (port, _):
         with jdbc(port, 'seed') as j:
@@ -108,7 +130,11 @@ def exercise_writes(command, directory, jdbc, oci, version):
                 marker(a, 'PENDING')
                 with reader(port, 'snapshot') as b:
                     marker(b, 'SNAPSHOT')
-                    finish(a, f'PASS {source} write', b'COMMIT\n')
+                    if version == '11-number' and source == 'JDBC':
+                        commit_with_conflict(port, a, oci)
+                        print('PASS H11-number competing delete', command[-1].name, flush=True)
+                    else:
+                        finish(a, f'PASS {source} write', b'COMMIT\n')
                     finish(b, f'PASS {target} snapshot', b'READ\n')
             with writer(port, 'rollback') as a:
                 finish(a, f'PASS {source} rollback')
@@ -149,14 +175,15 @@ def run():
     with tempfile.TemporaryDirectory(prefix='Altora ledger ') as tmp:
         work = Path(tmp)
         shutil.copyfile(OUT / 'altora_oci_probe.dll', work / 'altora_oci_probe.dll')
-        for name in ('sql-session', 'sql-v8', 'sql-v9', 'decimal-interop', 'filter-interop'):
+        for name in ('sql-session', 'sql-v8', 'sql-v9', 'decimal-interop', 'filter-interop',
+                     'amount-interop'):
             subprocess.run([CC, *FLAGS, '-municode', SRC / (name + '.c'), '-o',
                             work / (name + '.exe')], check=True)
         subprocess.run([os.environ.get('JAVAC', 'javac'), '--release', '17', '-Xlint:all', '-Werror',
                         '-cp', JAR, '-d', work, SRC / 'LedgerJdbc.java', SRC / 'TypedJdbc.java',
-                        SRC / 'FilterJdbc.java'], check=True)
+                        SRC / 'FilterJdbc.java', SRC / 'AmountJdbc.java'], check=True)
         for command, windows in (([LINUX], False), (['wine', OUT / 'altorad.exe'], True)):
-            for version in ('8', '9', '10', '11'):
+            for version in ('8', '9', '10', '11', '11-number'):
                 exercise(work, command, windows, version)
 
 
