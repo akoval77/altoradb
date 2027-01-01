@@ -126,7 +126,7 @@ struct Parser<'a> {
     // Предварительный разбор CREATE PACKAGE ещё не связывает имена.
     unbound_name: Option<CheckName>,
     params: Vec<String>,
-    // Только верхнеуровневый SELECT в v6 может принять строку при Execute.
+    // У верхнеуровневого SELECT с расширениями типы идут в порядке params.
     bind_types: Option<Vec<ColumnType>>,
 }
 
@@ -507,7 +507,7 @@ impl<'a> Parser<'a> {
             if let Some(types) = &mut self.bind_types {
                 // Одно значение обязано уместиться во всех местах использования.
                 types[index] = match (types[index], ty) {
-                    (ColumnType::Number, ColumnType::Number) => ty,
+                    (previous, _) if previous == ty => ty,
                     (ColumnType::Varchar2(a), ColumnType::Varchar2(b)) => {
                         ColumnType::Varchar2(a.min(b))
                     }

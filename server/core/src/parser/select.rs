@@ -1,4 +1,6 @@
 //! SELECT из таблицы или соединения. К моменту исполнения все имена заменены индексами.
+#[cfg(test)]
+mod binds;
 mod join;
 use super::{parser, Parser, Token, POSITION, SYNTAX};
 use crate::select::{Aggregate, Filter, Operand, Plan, Projection, TablePlan};
@@ -261,46 +263,51 @@ impl<'a> Parser<'a> {
             result,
             projection: Projection::Aggregates(aggregates),
             params: std::mem::take(&mut self.params),
+            bind_types: self.bind_types.take().unwrap_or_default(),
             filter,
             order: None,
         }))
     }
 
     fn table_filter(&mut self, fields: &[TableColumn]) -> Result<Option<Filter>, Error> {
-        Ok(if self.consume(Word("WHERE"))? {
-            let (column, op) = self.comparison_target(fields)?;
-            let rhs = match (fields[column].column_type, self.current) {
-                (ColumnType::Varchar2(_), Token::Text(raw)) => {
-                    let text = raw.replace("''", "'");
-                    if text.len() > 4000 {
-                        return Err(Error("STRING_LENGTH"));
-                    }
-                    self.advance()?;
-                    Operand::Literal(if text.is_empty() {
-                        Value::Null
-                    } else {
-                        Value::Text(text)
-                    })
-                }
-                (ty @ (ColumnType::Date | ColumnType::Decimal(_)), _) => {
-                    match self.exact_parameter(ty)? {
-                        Some(param) => Operand::ExactParam(param),
-                        None => Operand::Literal(self.exact_bound(ty)?),
-                    }
-                }
-                (ColumnType::Number, Token::Text(_)) | (ColumnType::Varchar2(_), _) => {
-                    return Err(TYPE_MISMATCH)
-                }
-                (ColumnType::Number, _) => {
-                    let mut expr = Vec::new();
-                    self.expression(&mut expr, 0, 0)?;
-                    Operand::Number(expr)
-                }
-            };
-            Some(Filter { column, op, rhs })
+        if self.consume(Word("WHERE"))? {
+            self.table_comparison(fields).map(Some)
         } else {
-            None
-        })
+            Ok(None)
+        }
+    }
+
+    fn table_comparison(&mut self, fields: &[TableColumn]) -> Result<Filter, Error> {
+        let (column, op) = self.comparison_target(fields)?;
+        let rhs = match (fields[column].column_type, self.current) {
+            (ColumnType::Varchar2(_), Token::Text(raw)) => {
+                let text = raw.replace("''", "'");
+                if text.len() > 4000 {
+                    return Err(Error("STRING_LENGTH"));
+                }
+                self.advance()?;
+                Operand::Literal(if text.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Text(text)
+                })
+            }
+            (ty @ (ColumnType::Date | ColumnType::Decimal(_)), _) => {
+                match self.exact_parameter(ty)? {
+                    Some(param) => Operand::ExactParam(param),
+                    None => Operand::Literal(self.exact_bound(ty)?),
+                }
+            }
+            (ColumnType::Number, Token::Text(_)) | (ColumnType::Varchar2(_), _) => {
+                return Err(TYPE_MISMATCH)
+            }
+            (ColumnType::Number, _) => {
+                let mut expr = Vec::new();
+                self.expression(&mut expr, 0, 0)?;
+                Operand::Number(expr)
+            }
+        };
+        Ok(Filter { column, op, rhs })
     }
 
     fn select_columns<T>(
@@ -348,6 +355,7 @@ impl<'a> Parser<'a> {
             ),
             projection: Projection::Columns(projection),
             params: std::mem::take(&mut self.params),
+            bind_types: self.bind_types.take().unwrap_or_default(),
             filter,
             order,
         })
