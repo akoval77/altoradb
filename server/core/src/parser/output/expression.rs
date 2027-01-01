@@ -105,7 +105,13 @@ impl<'a> BlockParser<'a> {
         Ok(())
     }
 
-    pub(super) fn declarations(&mut self, steps: &mut Vec<Step>) -> Result<(), Error> {
+    pub(super) fn declarations(
+        &mut self,
+        steps: &mut Vec<Step>,
+        nested: bool,
+    ) -> Result<(), Error> {
+        // Внешний список процедуры по-прежнему общий с параметрами и закрытыми именами.
+        let first = if nested { self.locals.len() } else { 0 };
         loop {
             let offset = self.offset();
             let Word(name) = self.p.current else {
@@ -118,7 +124,10 @@ impl<'a> BlockParser<'a> {
             ) {
                 return Err(SYNTAX);
             }
-            if self.local(name).is_ok() {
+            if self.locals[first..]
+                .iter()
+                .any(|l| l.name.eq_ignore_ascii_case(name))
+            {
                 return Err(Error("DUPLICATE_NAME"));
             }
             self.check_local_limit()?;
@@ -128,7 +137,8 @@ impl<'a> BlockParser<'a> {
                 self.p.advance()?;
             }
             // Для CHARARR сохраняем прежний список запрещённых имён.
-            if self.procedure.is_none()
+            if !nested
+                && self.procedure.is_none()
                 && self.locals.is_empty()
                 && (self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")))
             {
@@ -163,7 +173,11 @@ impl<'a> BlockParser<'a> {
                 });
             }
             self.p.expect(Symbol(b';'))?;
-            self.locals.push((name, ty));
+            self.locals.push(Local {
+                name,
+                ty,
+                write_error: None,
+            });
             if self.p.at(Word("BEGIN")) {
                 return Ok(());
             }
@@ -173,7 +187,7 @@ impl<'a> BlockParser<'a> {
     pub(super) fn local(&self, name: &str) -> Result<usize, Error> {
         self.locals
             .iter()
-            .position(|l| l.0.eq_ignore_ascii_case(name))
+            .rposition(|l| l.name.eq_ignore_ascii_case(name))
             .map(|i| PARAM_LIMIT + i)
             .ok_or(Error("UNKNOWN_NAME"))
     }
@@ -226,13 +240,8 @@ impl<'a> BlockParser<'a> {
     pub(super) fn target(&mut self) -> Result<usize, Error> {
         if let Word(name) = self.p.current {
             let index = self.local(name)?;
-            if let Some(scope) = &self.procedure {
-                if index >= scope.first_index {
-                    return Err(Error("WRITE_TO_INDEX"));
-                }
-                if scope.read_only.contains(&index) {
-                    return Err(Error("WRITE_TO_IN"));
-                }
+            if let Some(error) = self.locals[index - PARAM_LIMIT].write_error {
+                return Err(error);
             }
             self.p.advance()?;
             Ok(index)
@@ -245,7 +254,7 @@ impl<'a> BlockParser<'a> {
         if index < PARAM_LIMIT {
             self.slots[index].ty
         } else {
-            Some(self.locals[index - PARAM_LIMIT].1)
+            Some(self.locals[index - PARAM_LIMIT].ty)
         }
     }
 
@@ -336,8 +345,9 @@ impl<'a> BlockParser<'a> {
     }
 
     pub(super) fn assignment(&mut self, target: usize, offset: usize) -> Result<Action, Error> {
-        if self.procedure.is_some() {
-            // В процедуре тип цели уже объявлен, вывод типов привязок не нужен.
+        if self.procedure.is_some() || (self.extended && target >= PARAM_LIMIT) {
+            // Разрешаем тип входной привязки до выхода из области её цели.
+            // Отложенная связь с локальным слотом пережила бы его повторное использование.
             let ty = self.ty(target).ok_or(TYPE_MISMATCH)?;
             let expr = self.input(ty)?;
             return Ok(Action::Assign { target, expr });
@@ -406,7 +416,7 @@ impl<'a> BlockParser<'a> {
         }
         let offset = self.offset();
         // Тот же разбор приоритетов и границ i64, что у обычного SQL.
-        self.p.locals = self.locals.iter().map(|l| l.0).chain(["NULL"]).collect();
+        self.p.locals = self.locals.iter().map(|l| l.name).chain(["NULL"]).collect();
         let mut ops = Vec::new();
         self.p.expression(&mut ops, 0, 0)?;
         let params = std::mem::take(&mut self.p.params);

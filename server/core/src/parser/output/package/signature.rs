@@ -136,7 +136,11 @@ impl<'a> BlockParser<'a> {
             Value::Null
         };
         self.p.expect(Symbol(b';'))?;
-        self.locals.push((name, ty));
+        self.locals.push(Local {
+            name,
+            ty,
+            write_error: None,
+        });
         Ok(value)
     }
 
@@ -178,7 +182,11 @@ impl<'a> BlockParser<'a> {
                     self.error_offset = Some(offset);
                     return Err(TYPE_MISMATCH);
                 }
-                self.locals.push((name, column_type));
+                self.locals.push(Local {
+                    name,
+                    ty: column_type,
+                    write_error: (direction == BindDirection::In).then_some(Error("WRITE_TO_IN")),
+                });
                 params.push(OutputParam {
                     name: name.to_ascii_uppercase(),
                     direction,

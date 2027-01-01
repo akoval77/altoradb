@@ -154,7 +154,17 @@ impl BlockParser<'_> {
             return Err(Error("NESTING_LIMIT"));
         }
         loop {
-            if self.p.consume(Word("IF"))? {
+            if self.starts_block() {
+                if self.p.consume(Word("DECLARE"))? {
+                    self.declaration_syntax(false)?;
+                    while !self.p.at(Word("BEGIN")) {
+                        self.declaration_syntax(false)?;
+                    }
+                }
+                self.p.expect(Word("BEGIN"))?;
+                self.actions_syntax(depth + 1, in_loop)?;
+                self.p.expect(Word("END"))?;
+            } else if self.p.consume(Word("IF"))? {
                 loop {
                     self.condition_syntax()?;
                     self.p.expect(Word("THEN"))?;
