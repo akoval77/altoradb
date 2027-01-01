@@ -178,6 +178,7 @@ public final class ServerTest {
         StockReportServerTest.run(args[0]);
         StockStatusServerTest.run(args[0]);
         StockSearchServerTest.run(args[0]);
+        PackageDictionaryServerTest.run(args[0]);
         StockCheckServerTest.run(args[0]);
         FulfillmentServerTest.run(args[0]);
     }

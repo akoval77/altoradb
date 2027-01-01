@@ -88,7 +88,7 @@ impl Client {
                 &mut server,
                 session,
                 &Control::new(address.port()),
-                false,
+                PackageMode::Disabled,
                 READ_TIMEOUTS,
                 reply,
                 |_| {},

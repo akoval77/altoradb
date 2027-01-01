@@ -12,7 +12,7 @@ import static org.altoradb.jdbc.V7PeerTest.connect;
 final class StockSearchServerTest {
     private static final String PROCEDURE = """
             procedure first_available(p_last in number, p_id out number, p_status out varchar2(16))""";
-    private static final String BODY = """
+    static final String BODY = """
             create or replace package body altora.stock_search as
               %s as
                 v_id number := 1;
@@ -37,18 +37,19 @@ final class StockSearchServerTest {
               end;
             end;
             """.formatted(PROCEDURE);
-    private static final String CALL = "begin altora.stock_search.first_available(?, ?, ?); end;";
+    static final String SPEC = "create package altora.stock_search as " + PROCEDURE + "; end;";
+    static final String CALL = "begin altora.stock_search.first_available(?, ?, ?); end;";
 
     private static void check(boolean ok) {
         if (!ok) throw new AssertionError("Поиск первого доступного товара");
     }
 
-    private static void register(CallableStatement p) throws SQLException {
+    static void register(CallableStatement p) throws SQLException {
         p.registerOutParameter(2, Types.NUMERIC);
         p.registerOutParameter(3, Types.VARCHAR);
     }
 
-    private static void search(CallableStatement p, Long last, Long expectedId, String status)
+    static void search(CallableStatement p, Long last, Long expectedId, String status)
             throws SQLException {
         if (last == null) p.setNull(1, Types.NUMERIC);
         else p.setLong(1, last);
@@ -60,7 +61,7 @@ final class StockSearchServerTest {
         check(status.equals(p.getString(3)) && !p.wasNull());
     }
 
-    private static void stale(CallableStatement p) throws SQLException {
+    static void stale(CallableStatement p) throws SQLException {
         try {
             p.execute();
             throw new AssertionError("План пережил замену тела пакета");
@@ -82,7 +83,7 @@ final class StockSearchServerTest {
         try (var c = connect(port, 12); var s = c.createStatement()) {
             c.setAutoCommit(false);
             s.execute("create table altora.stock (id number, qty number)");
-            s.execute("create package altora.stock_search as " + PROCEDURE + "; end;");
+            s.execute(SPEC);
             check(s.getWarnings() == null);
             s.execute(BODY);
             check(s.getWarnings() == null);

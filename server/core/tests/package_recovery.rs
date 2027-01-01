@@ -1265,3 +1265,50 @@ fn and_or_identifiers_and_compound_conditions_survive_wal_and_checkpoint_recover
         );
     });
 }
+
+#[test]
+fn sql_dictionary_matches_catalog_after_replay_and_checkpoint() {
+    use altora_core::Value;
+    fn image(s: &mut Session) -> Vec<Vec<Vec<Value>>> {
+        s.enable_package_dictionary();
+        ["objects", "source", "errors", "procedures", "arguments"]
+            .map(|view| {
+                let sql = format!("select * from user_{view}");
+                let stmt = s.prepare_additional(&sql).unwrap();
+                let cursor = s.execute(stmt, &[]).unwrap();
+                let mut rows = s.fetch(cursor, 1024).unwrap();
+                assert!(s.close_cursor(cursor));
+                assert!(s.release_stmt(stmt));
+                rows.sort();
+                rows
+            })
+            .into()
+    }
+    recovery_cases(|typed, snapshot| {
+        let (db, reopen) = recovery_database(typed, snapshot);
+        let mut s = db.open_session().unwrap();
+        s.execute_ddl(TABLE).unwrap();
+        s.execute_package_ddl(SPEC).unwrap();
+        let bad = s
+            .execute_package_ddl(&BODY.replace("select n", "select missing"))
+            .unwrap();
+        let invalid = image(&mut s);
+        assert_eq!(invalid[2].len(), 1);
+        assert_eq!(invalid[3].len(), 1);
+        assert_eq!(invalid[4].len(), 1);
+        drop(s);
+        let db = reopen(db, 3);
+        let mut s = db.open_session().unwrap();
+        assert_eq!(s.package_info("p").unwrap(), bad);
+        assert!(image(&mut s) == invalid);
+        let good = s.execute_package_ddl(BODY).unwrap();
+        let fixed = image(&mut s);
+        assert!(fixed[2].is_empty());
+        assert!(fixed[1] != invalid[1]);
+        drop(s);
+        let db = reopen(db, 4);
+        let mut s = db.open_session().unwrap();
+        assert_eq!(s.package_info("p").unwrap(), good);
+        assert!(image(&mut s) == fixed);
+    });
+}

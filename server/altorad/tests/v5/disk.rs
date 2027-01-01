@@ -23,7 +23,11 @@ impl Sandbox {
     }
 
     pub(crate) fn start(&self, mode: &str) -> Server {
-        Server::launch(self.command().arg(mode).arg(self.dir()))
+        self.start_with(mode, &[])
+    }
+
+    pub(crate) fn start_with(&self, mode: &str, flags: &[&str]) -> Server {
+        Server::launch(self.command().arg(mode).arg(self.dir()).args(flags))
     }
 }
 
@@ -355,12 +359,17 @@ fn join_needs_read_access_to_each_input() {
 fn v12_package_flag_requires_typed_storage_and_is_not_persistent() {
     let db = Sandbox::new();
     let flag = "--allow-package-ddl";
+    let dict = "--package-dictionary";
     for flags in [
         &[flag][..],
         &["--create", "db", flag],
         &["--open", "db", flag],
         &["--typed-memory", flag, flag],
         &["--create-typed", "db", flag, "extra"],
+        &["--create-typed", "db", dict],
+        &["--typed-memory", dict, flag],
+        &["--typed-memory", flag, dict, dict],
+        &["--create", "db", flag, dict],
     ] {
         assert!(rejected(db.command().args(flags), 2).contains(flag));
     }

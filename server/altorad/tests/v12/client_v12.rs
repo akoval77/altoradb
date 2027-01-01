@@ -198,3 +198,5 @@ fn v12_lookup_reuses_four_slots_and_checks_utf8_byte_limits() {
     assert!(c.call(b'E', &packet(plan, &valid)) == b"\x01NO_STATEMENT");
     c.close();
 }
+
+mod dictionary;
