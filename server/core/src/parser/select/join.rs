@@ -20,7 +20,7 @@ fn check_keys(left: crate::ColumnType, right: crate::ColumnType) -> Result<(), E
 
 pub(super) enum Fields {
     Columns(Vec<(Option<String>, String)>),
-    Totals(super::Totals),
+    Totals(super::Totals, Option<(String, String)>),
 }
 
 impl Parser<'_> {
@@ -118,6 +118,26 @@ impl Parser<'_> {
                 }
             }
         }
+        let group = if let Fields::Totals(_, Some((table, name))) = &fields {
+            self.expect(Word("GROUP"))?;
+            self.expect(Word("BY"))?;
+            let qualifier = self.ddl_name()?;
+            self.expect(Symbol(b'.'))?;
+            let field = self.ddl_name()?;
+            let key = locate(&qualifier, &field)?;
+            if locate(table, name)? != key {
+                return Err(SYNTAX);
+            }
+            if !matches!(
+                tables[key.0].columns[key.1].column_type,
+                crate::ColumnType::Varchar2(_)
+            ) {
+                return Err(crate::TYPE_MISMATCH);
+            }
+            Some(key)
+        } else {
+            None
+        };
         let mut order = Vec::new();
         if matches!(fields, Fields::Columns(_)) && self.consume(Word("ORDER"))? {
             self.expect(Word("BY"))?;
@@ -139,8 +159,8 @@ impl Parser<'_> {
             tables[1].columns[keys[1]].column_type,
         )?;
 
-        let (projection, result) = match fields {
-            Fields::Totals(totals) => totals.resolve(|qualifier, field| {
+        let (projection, mut result) = match fields {
+            Fields::Totals(totals, _) => totals.resolve(|qualifier, field| {
                 let pos = locate(&qualifier.ok_or(SYNTAX)?, field)?;
                 Ok((pos, tables[pos.0].columns[pos.1].column_type))
             })?,
@@ -167,8 +187,18 @@ impl Parser<'_> {
                 (super::Projection::Columns(projection), result)
             }
         };
+        if let Some((side, column)) = group {
+            let key = &tables[side].columns[column];
+            let mut desc = key.descriptor();
+            if left_outer && side == 1 {
+                desc.nullability = crate::Nullability::Nullable;
+            }
+            result.names.insert(0, key.name.clone());
+            result.types.insert(0, key.column_type);
+            result.descriptors.insert(0, desc);
+        }
         Ok(Plan::Join(JoinPlan {
-            group: None,
+            group,
             filter,
             deadline,
             params: std::mem::take(&mut self.params),

@@ -182,7 +182,7 @@ impl<'a> Parser<'a> {
 
     fn table_select(&mut self, context: Context<'_>, typed_select: bool) -> Result<Plan, Error> {
         self.expect(Word("SELECT"))?;
-        let mut columns = Vec::new();
+        let mut columns: Vec<(&str, Option<String>, String)> = Vec::new();
         if !self.consume(Symbol(b'*'))? {
             loop {
                 if columns.len() == 32 {
@@ -192,11 +192,16 @@ impl<'a> Parser<'a> {
                 let start = self.start;
                 let name = self.ddl_name()?;
                 if typed_select
-                    && columns.is_empty()
+                    && columns.len() <= 1
                     && matches!(name.as_str(), "COUNT" | "SUM")
                     && self.consume(Symbol(b'('))?
                 {
-                    return self.aggregate_select(context.session()?, name);
+                    let group = match columns.pop() {
+                        None => None,
+                        Some((_, Some(table), column)) => Some((table, column)),
+                        Some(_) => return Err(SYNTAX),
+                    };
+                    return self.aggregate_select(context.session()?, name, group);
                 }
                 columns.push(if self.consume(Symbol(b'.'))? {
                     (start, Some(name), self.ddl_name()?)
@@ -244,7 +249,12 @@ impl<'a> Parser<'a> {
             .map(Plan::Table)
     }
 
-    fn aggregate_select(&mut self, session: &Session, mut function: String) -> Result<Plan, Error> {
+    fn aggregate_select(
+        &mut self,
+        session: &Session,
+        mut function: String,
+        group: Option<(String, String)>,
+    ) -> Result<Plan, Error> {
         let mut names = Vec::new();
         let mut items = Vec::new();
         loop {
@@ -287,7 +297,10 @@ impl<'a> Parser<'a> {
         }
         let totals = Totals { names, items };
         if self.at_join() {
-            return self.join_select(session, name, join::Fields::Totals(totals), true);
+            return self.join_select(session, name, join::Fields::Totals(totals, group), true);
+        }
+        if group.is_some() {
+            return Err(SYNTAX);
         }
         let table = session.lookup_table(name, crate::Privilege::Select)?;
         let (projection, result) = totals.resolve(|qualifier, name| {
