@@ -261,6 +261,24 @@ def run(work, bundle, env):
     print("PASS busy database, separate JDBC processes, commit, rollback and reopen", flush=True)
 
 
+def journal_test(bundle, jars, timeout=90):
+    # RequestsTest starts nested altorad processes. Neither the database files
+    # nor a listener should outlive the acceptance run if the JVM is killed.
+    command = ["java", "-ea", "-Djava.io.tmpdir=" + str(bundle.parent.resolve()),
+               "-cp", jars + ":../probe", "RequestsTest", "./altorad"]
+    with sp.Popen(command, cwd=bundle, start_new_session=True, stdout=sp.DEVNULL,
+                  stderr=sp.DEVNULL) as process:
+        try:
+            check(process.wait(timeout=timeout) == 0, "journal schema and transactions")
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
+
+
 def main(path):
     with tempfile.TemporaryDirectory(prefix="AltoraDB archive ") as tmp:
         work = Path(tmp)
@@ -270,9 +288,7 @@ def main(path):
                 "-Xlint:all", "-Werror", "-classpath", jars, "-d", "../probe",
                 HERE / "Probe.java", HERE / "RequestsTest.java"],
                cwd=bundle, check=True, capture_output=True)
-        result = sp.run(["java", "-ea", "-cp", jars + ":../probe", "RequestsTest", "./altorad"],
-                        cwd=bundle, capture_output=True, timeout=90)
-        check(result.returncode == 0, "journal schema and transactions")
+        journal_test(bundle, jars)
         print("PASS journal schema, snapshot and status transactions", flush=True)
         bindir = work / "bin"
         bindir.mkdir()
