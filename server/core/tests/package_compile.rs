@@ -761,3 +761,51 @@ fn loop_can_still_start_a_predicate_after_not() {
     );
     s.compile_package_body(&source, &spec).unwrap();
 }
+
+#[test]
+fn lookahead_preserves_position_of_lexical_errors() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    for predicate in ["p_in /*ёж*/ @", "(p_in /*ёж*/ @)", "loop /*ёж*/ @"] {
+        let source = BODY
+            .replace("BEGIN", "loop number; BEGIN")
+            .replace(
+                "p_out := p_in;",
+                &format!("if {predicate} then p_out := 1; end if;"),
+            )
+            .replace('\n', "\r\n");
+        let line = source.lines().nth(3).unwrap();
+        let col = line.split_once('@').unwrap().0.chars().count() + 1;
+        check(
+            s.compile_package_body(&source, &spec).unwrap_err(),
+            Body,
+            "SYNTAX",
+            4,
+            col,
+        );
+    }
+}
+
+#[test]
+fn missing_predicate_before_assignment_to_is_is_a_syntax_error() {
+    let mut s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    s.execute_package_ddl(SPEC).unwrap();
+    for stmt in [
+        "if p_in=1 and then is := 1; end if;",
+        "if p_in=1 or then is := 1; end if;",
+        "while not loop is /* имя */ := 1; end loop;",
+    ] {
+        let source = BODY
+            .replace("BEGIN", "is number; BEGIN")
+            .replace("p_out := p_in;", stmt);
+        assert_eq!(
+            s.compile_package_body(&source, &spec)
+                .unwrap_err()
+                .error
+                .code(),
+            "SYNTAX"
+        );
+        assert_eq!(s.execute_package_ddl(&source).unwrap_err().code(), "SYNTAX");
+    }
+}
