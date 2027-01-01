@@ -78,6 +78,7 @@ impl Parser<'_> {
             session.typed_columns(),
         );
         Ok(Plan::Join(JoinPlan {
+            left_outer: false,
             tables,
             keys,
             result,

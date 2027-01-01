@@ -62,6 +62,10 @@ pub enum MergePolicy {
 /// Массивы следуют порядку FROM. Для цен индекс означает первую сторону метода.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinDecision {
+    /// Сохранять левую строку, даже если справа нет совпадений.
+    pub left_outer: bool,
+    /// Память отметок в порядке выбора внешней стороны циклов.
+    pub nested_bytes: [usize; 2],
     pub method: JoinMethod,
     pub reason: JoinReason,
     pub input_rows: [usize; 2],
@@ -149,6 +153,7 @@ impl JoinDecision {
     pub(crate) fn choose(
         rows: [&Rows; 2],
         keys: [usize; 2],
+        left_outer: bool,
         options: JoinOptions,
         execution: &Execution<'_>,
     ) -> Result<Self, Error> {
@@ -166,7 +171,11 @@ impl JoinDecision {
         let base = counts[0].saturating_add(counts[1]).saturating_add(output);
         let merge_ordered = [0, 1].map(|i| rows[i].secondary_column() == Some(keys[i]));
         let sort_sizes = [0, 1].map(|i| if merge_ordered[i] { 0 } else { counts[i] });
-        let hash_bytes = counts.map(hash_bytes);
+        let marks = if left_outer { counts[0] } else { 0 };
+        let hash_bytes = [
+            hash_bytes(counts[0]).and_then(|n| n.checked_add(marks)),
+            hash_bytes(counts[1]),
+        ];
         // В ALT-176 при нехватке памяти для обоих хешей слияние
         // выиграло от 64 строк меньшей стороны. Ограничиваем Auto
         // двумя готовыми порядками, без риска отказа буфера сортировки.
@@ -186,6 +195,8 @@ impl JoinDecision {
             MergePolicy::Eligible
         };
         let mut plan = Self {
+            left_outer,
+            nested_bytes: [0, marks],
             method: options.method,
             reason: JoinReason::Forced,
             input_rows: counts,
@@ -210,6 +221,18 @@ impl JoinDecision {
             result_bytes: None,
         };
         match options.method {
+            // До сравнения цен для внутренних левых планов безопасен
+            // обход с внешней левой стороной без рабочей памяти.
+            JoinMethod::Auto if left_outer => {
+                plan.method = JoinMethod::NestedLoops(JoinSide::Left);
+                plan.reason = JoinReason::Cost;
+            }
+            JoinMethod::Merge if left_outer => return Err(Error("UNSUPPORTED_JOIN")),
+            JoinMethod::NestedLoops(side)
+                if plan.nested_bytes[side.index()] > plan.memory_limit =>
+            {
+                return Err(MEMORY_LIMIT)
+            }
             JoinMethod::Auto => {
                 plan.reason = JoinReason::Cost;
                 plan.choose_nested();
