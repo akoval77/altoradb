@@ -201,6 +201,7 @@ public final class PeerTest {
     }
 
     private static void values() throws Exception {
+        String limit = "ё".repeat(2000);
         test(socket -> {
             send(socket, hello());
             read(socket, 'P', 1);
@@ -210,13 +211,17 @@ public final class PeerTest {
             check(body.getLong() == 1 && body.getInt() == 1 && body.get() == 1);
             check(body.getLong() == Long.MIN_VALUE && !body.hasRemaining());
             send(socket, ok(2).put((byte) 2).putLong(-1));
-            read(socket, 'C', 3);
-            send(socket, ok(3));
+            var text = read(socket, 'E', 3);
+            check(text.getLong() == 1 && text.getInt() == 1 && text.get() == 2);
+            check(text.getInt() == 4000 && text.equals(StandardCharsets.UTF_8.encode(limit)));
+            send(socket, ok(3).put((byte) 2).putLong(1));
+            read(socket, 'C', 4);
+            send(socket, ok(4));
         }, port -> {
             V6Session session = new V6Session(port, TIMEOUT);
             try (session) {
                 var plan = session.prepare("update");
-                for (String invalid : List.of("ё".repeat(2001), "\ud800", "a\0b")) {
+                for (String invalid : List.of(limit + "a", "ё".repeat(2001), "\ud800", "a\0b")) {
                     try {
                         session.execute(plan, List.of(invalid));
                         throw new AssertionError("Принята недопустимая строка");
@@ -226,6 +231,7 @@ public final class PeerTest {
                 }
                 var result = (V6Session.Count) session.execute(plan, List.of(Long.MIN_VALUE));
                 check(result.rows().equals(BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE)));
+                check(session.execute(plan, List.of(limit)).equals(new V6Session.Count(BigInteger.ONE)));
             }
             session.close();
         });
@@ -478,6 +484,7 @@ public final class PeerTest {
         V10PeerTest.run();
         V11PeerTest.run();
         V12PeerTest.run();
+        CallCodecTest.run();
         CallPeerTest.run();
     }
 }

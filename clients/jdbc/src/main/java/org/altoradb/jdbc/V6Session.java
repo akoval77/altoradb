@@ -45,8 +45,12 @@ public final class V6Session implements AutoCloseable {
         public String code() { return getMessage(); }
     }
 
-    private record Slot(int direction, int width) {}
-    private static final List<Slot> NUMBER_CALL = List.of(new Slot(1, 0), new Slot(2, 0));
+    // В описании P нулевая ширина означает NUMBER, в E его ёмкость равна восьми байтам.
+    record Slot(int direction, int width) {
+        boolean isOut() { return direction == 2; }
+        boolean isText() { return width != 0; }
+        int capacity() { return isText() ? width : Long.BYTES; }
+    }
 
     public final class Plan {
         private final long id;
@@ -72,7 +76,7 @@ public final class V6Session implements AutoCloseable {
                 for (int i = 0; i < parameters.size(); i++) {
                     int direction = in.get();
                     int width = in.getInt();
-                    require(direction >= 1 && direction <= 3 && (width == 0 || width == 32767));
+                    require(direction >= 1 && direction <= 3 && (width == 0 || width == Wire.MAX_CALL_TEXT));
                     binds.add(new Slot(direction, width));
                 }
                 slots = List.copyOf(binds);
@@ -99,6 +103,20 @@ public final class V6Session implements AutoCloseable {
         }
 
         List<Descriptor> descriptors() { return descriptors; }
+        List<Slot> slots() { return slots; }
+
+        private boolean acceptsCall(int count) {
+            if (kind != Kind.OUTPUT || count < 2 || count > 4 || slots.size() != count) return false;
+            int outputs = 0;
+            for (int i = 0; i < count; i++) {
+                Slot slot = slots.get(i);
+                if (!parameters.get(i).equals("P" + (i + 1)) || slot.direction() == 3) return false;
+                if (slot.isOut()) outputs++;
+            }
+            // У прежней двухпозиционной формы только одна допустимая сигнатура.
+            if (count == 2) return slots.equals(List.of(new Slot(1, 0), new Slot(2, 0)));
+            return outputs > 0 && outputs < count;
+        }
 
         int maxBatch() {
             // В ответе F перед строками идут статус, request_id и число строк.
@@ -211,20 +229,21 @@ public final class V6Session implements AutoCloseable {
         return plan;
     }
 
-    synchronized Plan prepareCall(String sql) throws SQLException {
+    synchronized Plan prepareCall(String sql, int count) throws SQLException {
         if (!packages()) throw new SQLFeatureNotSupportedException("Вызов пакета требует v12");
         Plan plan = exchange(Wire.sql('P', sql), null, Plan::new);
-        if (plan.kind != Kind.OUTPUT || !plan.parameters.equals(List.of("P1", "P2"))
-                || !plan.slots.equals(NUMBER_CALL)) {
+        if (!plan.acceptsCall(count)) {
             release(plan);
-            throw JdbcHandle.unsupported("Ожидалась процедура с IN NUMBER и OUT NUMBER");
+            throw JdbcHandle.unsupported("Неподдерживаемая сигнатура процедуры");
         }
         return plan;
     }
 
-    synchronized Long executeCall(Plan plan, Long input) throws SQLException {
+    // Входной список содержит только IN, результат — только OUT, оба в порядке плана.
+    synchronized List<Object> executeCall(Plan plan, List<?> inputs) throws SQLException {
         plan.checkOwner(this);
-        return exchange(Wire.call(plan.id, input), plan, Wire::numberOut);
+        if (plan.kind != Kind.OUTPUT) throw new SQLDataException("Ожидался план вызова");
+        return exchange(Wire.call(plan.id, plan.slots, inputs), plan, in -> Wire.outputs(in, plan.slots));
     }
 
     /** Привязки передаются в порядке Plan.parameters() как Long, String, null, LocalDateTime (запись с v9, фильтр с 0x200) или BigDecimal (с v10). */

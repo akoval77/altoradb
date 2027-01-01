@@ -3,6 +3,7 @@ package org.altoradb.jdbc;
 import java.sql.CallableStatement;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.Collections;
 
 /** Единственная сигнатура v12 — IN NUMBER и OUT NUMBER. Вызов не завершает транзакцию. */
 final class JdbcCall extends JdbcHandle<CallableStatement> {
@@ -18,7 +19,7 @@ final class JdbcCall extends JdbcHandle<CallableStatement> {
     JdbcCall(JdbcConnection connection, String sql) throws SQLException {
         super(connection.session, CallableStatement.class);
         this.connection = connection;
-        plan = session.prepareCall(sql);
+        plan = session.prepareCall(sql, 2);
     }
 
     private static void position(Object key, int expected) throws SQLException {
@@ -60,7 +61,7 @@ final class JdbcCall extends JdbcHandle<CallableStatement> {
                 resetOutput();
                 if (args.length != 0) throw unsupported(method);
                 if (!bound || !registered) throw new SQLException("Задайте IN и зарегистрируйте OUT", "07001");
-                output = session.executeCall(plan, input);
+                output = (Long) session.executeCall(plan, Collections.singletonList(input)).get(0);
                 executed = true;
                 return false;
             case "getLong":
