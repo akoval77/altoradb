@@ -12,7 +12,9 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.ResolverStyle;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Properties;
 
 /** Журнал синтетических заявок. Нужна отдельная типизированная база AltoraDB. */
@@ -26,7 +28,7 @@ public final class Requests {
     private static final Request SECOND = new Request(2, new BigDecimal("120.25"), FIRST.due.plusSeconds(1));
     private static final List<Request> PAIR = List.of(FIRST, SECOND);
 
-    private static Connection connect(int port) throws SQLException {
+    static Connection connect(int port) throws SQLException {
         var options = new Properties();
         options.setProperty("protocolVersion", "11");
         options.setProperty("protocolExtensions", "1536");
@@ -37,27 +39,32 @@ public final class Requests {
         if (!ok) throw new SQLException();
     }
 
-    private static void column(ResultSet columns, String name, String type, int size, int scale)
+    private static void column(ResultSet columns, String name, String type, int size, Integer scale)
             throws SQLException {
         check(columns.next() && name.equals(columns.getString("COLUMN_NAME"))
                 && type.equals(columns.getString("TYPE_NAME"))
-                && size == columns.getInt("COLUMN_SIZE") && scale == columns.getInt("DECIMAL_DIGITS")
+                && size == columns.getInt("COLUMN_SIZE")
+                && Objects.equals(scale, columns.getObject("DECIMAL_DIGITS", Integer.class))
                 && columns.getInt("NULLABLE") == DatabaseMetaData.columnNoNulls);
     }
 
-    private static void openJournal(Connection c) throws SQLException {
+    enum Schema { EMPTY, REQUESTS, STATUSES }
+
+    // Для источника и отчёта проверка каталога не должна создавать таблицы.
+    static Schema schema(Connection c) throws SQLException {
         var md = c.getMetaData();
+        var names = new HashSet<String>();
         try (var tables = md.getTables(null, null, "%", null)) {
-            if (!tables.next()) {
-                try (var statement = c.createStatement()) {
-                    statement.execute("create table app.requests(id number primary key, "
-                            + "amount number(12,2) not null, due date not null)");
-                }
-                return;
+            while (tables.next()) {
+                check("APP".equals(tables.getString("TABLE_SCHEM"))
+                        && names.add(tables.getString("TABLE_NAME")));
             }
-            check("APP".equals(tables.getString("TABLE_SCHEM"))
-                    && "REQUESTS".equals(tables.getString("TABLE_NAME")) && !tables.next());
         }
+        if (names.isEmpty()) return Schema.EMPTY;
+        check(names.remove("REQUESTS"));
+        boolean statuses = names.remove("STATUSES");
+        check(names.isEmpty());
+
         try (var columns = md.getColumns(null, "APP", "REQUESTS", "%");
              var keys = md.getPrimaryKeys(null, "APP", "REQUESTS")) {
             column(columns, "ID", "NUMBER", 19, 0);
@@ -65,6 +72,30 @@ public final class Requests {
             column(columns, "DUE", "DATE", 19, 0);
             check(!columns.next() && keys.next() && "ID".equals(keys.getString("COLUMN_NAME")) && !keys.next());
         }
+        if (!statuses) return Schema.REQUESTS;
+        try (var columns = md.getColumns(null, "APP", "STATUSES", "%");
+             var keys = md.getPrimaryKeys(null, "APP", "STATUSES")) {
+            column(columns, "REQUEST_ID", "NUMBER", 19, 0);
+            column(columns, "STATUS", "VARCHAR2", 12, null);
+            check(!columns.next() && keys.next() && "REQUEST_ID".equals(keys.getString("COLUMN_NAME"))
+                    && !keys.next());
+        }
+        return Schema.STATUSES;
+    }
+
+    static void requireStatuses(Connection c) throws SQLException {
+        check(schema(c) == Schema.STATUSES);
+    }
+
+    static void createRequests(Connection c) throws SQLException {
+        try (var statement = c.createStatement()) {
+            statement.execute("create table app.requests(id number primary key, "
+                    + "amount number(12,2) not null, due date not null)");
+        }
+    }
+
+    private static void openJournal(Connection c) throws SQLException {
+        if (schema(c) == Schema.EMPTY) createRequests(c);
     }
 
     private static void insert(Connection c, Request request) throws SQLException {

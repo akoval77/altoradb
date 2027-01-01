@@ -3,9 +3,9 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.DriverManager;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.Comparator;
-import java.util.Properties;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
@@ -79,9 +79,27 @@ public final class RequestsTest {
         check(run(port, 0, "summary", deadline, "121.001").equals("Заявок 0 · сумма —\n"));
     }
 
-    private static void firstRun(String port) {
+    private static void rejectReport(Connection c) throws SQLException {
+        try {
+            Requests.requireStatuses(c);
+            throw new AssertionError("Принята база без схемы отчёта");
+        } catch (SQLException expected) {
+            // Отказ до выполнения команды.
+        }
+    }
+
+    private static void firstRun(String port) throws SQLException {
         invalid(port);
+        try (var c = Requests.connect(Integer.parseInt(port))) {
+            rejectReport(c);
+            check(Requests.schema(c) == Requests.Schema.EMPTY);
+        }
         check(run(port, 0, "summary").equals("Заявок 0 · сумма —\n"));
+        try (var c = Requests.connect(Integer.parseInt(port))) {
+            rejectReport(c);
+            check(Requests.schema(c) == Requests.Schema.REQUESTS);
+            check(run(port, 0, "list").equals("Заявок нет.\n"));
+        }
         demo(port, false);
         check(run(port, 0, "summary").equals("Заявок 2 · сумма 240.49\n"));
         check(run(port, 0, "summary", "2028-02-29T23:59:58").equals("Заявок 0 · сумма —\n"));
@@ -106,9 +124,7 @@ public final class RequestsTest {
         check(run(port, 0, "due", "2028-02-29T23:59:59").equals(FIRST + MANUAL));
 
         // Имитируем изменение одной демонстрационной записи извне.
-        var options = new Properties();
-        options.setProperty("protocolVersion", "11");
-        try (var c = DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" + port, options);
+        try (var c = Requests.connect(Integer.parseInt(port));
              var update = c.prepareStatement("update app.requests set amount = ? where id = ?")) {
             update.setBigDecimal(1, new java.math.BigDecimal("50.00"));
             update.setLong(2, 2);
@@ -118,7 +134,7 @@ public final class RequestsTest {
         check(run(port, 0, "list").equals(FIRST + "№2  50.00  2028-03-01T00:00:00\n" + MANUAL));
 
         // В базе с посторонней таблицей приложение не должно добавлять строки.
-        try (var c = DriverManager.getConnection("jdbc:altoradb://127.0.0.1:" + port, options);
+        try (var c = Requests.connect(Integer.parseInt(port));
              var statement = c.createStatement()) {
             statement.execute("create table app.other(id number primary key)");
             run(port, 1, "add", "4", "10", "2028-03-02T01:02:03");
@@ -129,7 +145,42 @@ public final class RequestsTest {
         }
     }
 
-    private static void server(String executable, Path db, boolean reopen) throws Exception {
+    private static void extended(String port) throws SQLException {
+        try (var c = Requests.connect(Integer.parseInt(port)); var statement = c.createStatement()) {
+            // Обратный порядок создания. Одна STATUSES не является пустой базой.
+            statement.execute("create table app.statuses (request_id number primary key, status varchar2(12) not null)");
+            check(run(port, 1, "list").isEmpty());
+            Requests.createRequests(c);
+            Requests.requireStatuses(c);
+            check(run(port, 0, "list").equals("Заявок нет.\n"));
+            statement.execute("create table app.extra (id number)");
+            rejectReport(c);
+            rejectAdd(port, c);
+        }
+    }
+
+    private static void rejectAdd(String port, Connection c) throws SQLException {
+        check(run(port, 1, "add", "3", "10", "2028-03-02T01:02:03").isEmpty());
+        try (var statement = c.createStatement(); var rows = statement.executeQuery("select id from app.requests")) {
+            check(!rows.next());
+        }
+    }
+
+    private static void invalidStatuses(String port, String definition) throws SQLException {
+        try (var c = Requests.connect(Integer.parseInt(port)); var statement = c.createStatement()) {
+            Requests.createRequests(c);
+            statement.execute("create table app.statuses (" + definition + ")");
+            rejectReport(c);
+            rejectAdd(port, c);
+        }
+    }
+
+    @FunctionalInterface
+    private interface Scenario {
+        void run(String port) throws Exception;
+    }
+
+    private static void server(String executable, Path db, boolean reopen, Scenario scenario) throws Exception {
         var process = new ProcessBuilder(executable, "--port", "0", reopen ? "--open-typed" : "--create-typed",
                 db.toString()).redirectError(ProcessBuilder.Redirect.DISCARD).start();
         try {
@@ -138,8 +189,7 @@ public final class RequestsTest {
             String line = ready.get(10, TimeUnit.SECONDS);
             check(line != null && line.matches("READY [0-9]{1,5}"));
             String port = line.substring(6);
-            if (reopen) reopen(port);
-            else firstRun(port);
+            scenario.run(port);
         } finally {
             process.destroyForcibly();
             check(process.waitFor(10, TimeUnit.SECONDS));
@@ -150,10 +200,16 @@ public final class RequestsTest {
         Path dir = Files.createTempDirectory("requests-");
         try {
             Path db = dir.resolve("typed database");
-            server(args[0], db, false);
+            server(args[0], db, false, RequestsTest::firstRun);
             System.out.println("ОК · первый запуск и ручные команды");
-            server(args[0], db, true);
+            server(args[0], db, true, RequestsTest::reopen);
             System.out.println("ОК · повторное открытие и сохранность записей");
+            server(args[0], dir.resolve("extended"), false, RequestsTest::extended);
+            server(args[0], dir.resolve("width"), false, port ->
+                    invalidStatuses(port, "request_id number primary key, status varchar2(11) not null"));
+            server(args[0], dir.resolve("key"), false, port ->
+                    invalidStatuses(port, "request_id number not null, status varchar2(12) not null"));
+            System.out.println("ОК · проверка схемы без записи");
         } finally {
             try (var files = Files.walk(dir)) {
                 for (var path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
