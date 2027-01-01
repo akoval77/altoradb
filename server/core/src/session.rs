@@ -232,6 +232,7 @@ impl Instance {
             schema: user.clone(),
             user,
             manual: false,
+            package_dictionary: false,
             #[cfg(any(test, feature = "journal-test"))]
             request: None,
             #[cfg(any(test, feature = "journal-test"))]
@@ -381,6 +382,7 @@ pub struct Session {
     schema: String,
     instance: Arc<Instance>,
     pub(super) manual: bool,
+    pub(crate) package_dictionary: bool,
     #[cfg(any(test, feature = "journal-test"))]
     pub(super) request: Option<(u64, u64)>,
     #[cfg(any(test, feature = "journal-test"))]
@@ -412,6 +414,11 @@ fn result_bytes(cursor: &TypedCursor) -> usize {
 }
 
 impl Session {
+    /// Расширяет OBJECTS только для вновь подготовленных запросов.
+    pub fn enable_package_dictionary(&mut self) {
+        self.package_dictionary = true;
+    }
+
     /// Состояние SYS.DBMS_OUTPUT сохраняется до DISABLE или закрытия сессии.
     pub fn dbms_output(&mut self) -> &mut DbmsOutput {
         &mut self.dbms_output

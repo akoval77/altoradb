@@ -20,6 +20,7 @@ pub(crate) struct View {
     owned_only: bool,
     kind: Kind,
     typed: bool,
+    packages: bool,
 }
 
 impl View {
@@ -38,11 +39,16 @@ impl View {
             owned_only,
             kind,
             typed: false,
+            packages: false,
         })
     }
 
-    pub(crate) fn for_profile(self, typed: bool) -> Self {
-        Self { typed, ..self }
+    pub(crate) fn for_profile(self, typed: bool, packages: bool) -> Self {
+        Self {
+            typed,
+            packages: packages && matches!(self.kind, Kind::Objects),
+            ..self
+        }
     }
 
     pub(crate) fn columns(self) -> Vec<TableColumn> {
@@ -54,6 +60,11 @@ impl View {
         };
         let mut fields = vec![(schema, Varchar2(30))];
         match self.kind {
+            Kind::Objects if self.packages => fields.extend([
+                ("OBJECT_NAME", Varchar2(30)),
+                ("OBJECT_TYPE", Varchar2(12)),
+                ("STATUS", Varchar2(7)),
+            ]),
             Kind::Objects => {
                 fields.extend([("OBJECT_NAME", Varchar2(30)), ("OBJECT_TYPE", Varchar2(5))])
             }
@@ -94,7 +105,12 @@ impl View {
         let mut row = vec![Text(table.schema.clone()), Text(table.name.clone())];
         match self.kind {
             Kind::Tables => {}
-            Kind::Objects => row.push(Text("TABLE".into())),
+            Kind::Objects => {
+                row.push(Text("TABLE".into()));
+                if self.packages {
+                    row.push(Text("VALID".into()));
+                }
+            }
             Kind::Columns => {
                 let column = &table.columns[index];
                 let (ty, length, precision, scale) = match column.column_type {
@@ -149,14 +165,19 @@ impl TablePlan<View> {
         let snapshot = session.tables().dictionary_snapshot(
             session.principal_id(),
             self.table.owned_only,
-            false, // Обычные шесть представлений читают только таблицы.
+            self.table.packages,
             execution,
         )?;
         let count = snapshot
             .tables
             .iter()
             .map(|t| self.table.count(t))
-            .sum::<usize>();
+            .sum::<usize>()
+            + snapshot
+                .packages
+                .iter()
+                .map(|(info, _)| 1 + usize::from(info.body.is_some()))
+                .sum::<usize>();
         let estimate = if self.filter.is_some() {
             count.div_ceil(2)
         } else {
@@ -206,24 +227,44 @@ impl DictionaryPlan<'_> {
         let projection = self.project.op;
         let mut remaining = budget;
         let mut rows = Vec::new();
-        for table in &self.snapshot.tables {
-            for index in 0..view.count(table) {
-                if scan.reads > 0 && scan.reads % BATCH == 0 {
-                    execution.check(Checkpoint::Scan)?;
-                }
-                let row = view.row(table, index)?;
-                scan.reads += 1;
-                scan.rows += 1;
-                if let Some((filter, rhs, stats)) = &mut predicate {
-                    stats.reads += 1;
-                    if !filter.matches(&row, rhs) {
-                        continue;
-                    }
-                    stats.rows += 1;
-                }
-                super::reserve_projection(&mut remaining, projection.iter().map(|&i| &row[i]))?;
-                rows.push(row);
+        let tables = self
+            .snapshot
+            .tables
+            .iter()
+            .flat_map(|table| (0..view.count(table)).map(move |i| view.row(table, i)));
+        let packages = self.snapshot.packages.iter().flat_map(|(info, _)| {
+            std::iter::once(("PACKAGE", &info.specification))
+                .chain(info.body.as_ref().map(|body| ("PACKAGE BODY", body)))
+                .map(move |(kind, part)| {
+                    use crate::PackageStatus::{Invalid, Valid};
+                    let status = match part.status {
+                        Valid => "VALID",
+                        Invalid => "INVALID",
+                    };
+                    Ok(vec![
+                        Value::Text(info.schema.clone()),
+                        Value::Text(info.name.clone()),
+                        Value::Text(kind.into()),
+                        Value::Text(status.into()),
+                    ])
+                })
+        });
+        for item in tables.chain(packages) {
+            if scan.reads > 0 && scan.reads % BATCH == 0 {
+                execution.check(Checkpoint::Scan)?;
             }
+            let row = item?;
+            scan.reads += 1;
+            scan.rows += 1;
+            if let Some((filter, rhs, stats)) = &mut predicate {
+                stats.reads += 1;
+                if !filter.matches(&row, rhs) {
+                    continue;
+                }
+                stats.rows += 1;
+            }
+            super::reserve_projection(&mut remaining, projection.iter().map(|&i| &row[i]))?;
+            rows.push(row);
         }
         if let Some(sort) = &mut self.sort {
             sort.sort(&mut rows, execution)?;

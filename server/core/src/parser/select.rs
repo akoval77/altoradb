@@ -296,7 +296,8 @@ impl<'a> Parser<'a> {
             .collect();
         let typed = context.session().is_ok_and(Session::typed_columns);
         if let Some(view) = name.dictionary() {
-            let view = view.for_profile(typed);
+            let packages = standalone && context.session().is_ok_and(|s| s.package_dictionary);
+            let view = view.for_profile(typed, packages);
             return self
                 .select_columns(view, &view.columns(), columns, typed)
                 .map(Plan::Dictionary);
