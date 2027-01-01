@@ -5,8 +5,8 @@ mod outer_tests;
 use super::{reserve_projection, BATCH};
 use crate::{
     cost::join::MEMORY_LIMIT, rows::PinnedRow, table_catalog::ReadView, Checkpoint, Counters,
-    Error, Execution, JoinDecision, JoinMethod, JoinOptions, JoinReason, Operation, PlanNode,
-    RowSnapshot, Session, Table, Value,
+    Error, Execution, JoinDecision, JoinMethod, JoinOptions, JoinReason, JoinSide, Operation,
+    PlanNode, RowSnapshot, Session, Table, Value,
 };
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -34,6 +34,7 @@ impl Pair {
 }
 
 pub(crate) struct JoinPlan {
+    pub left_outer: bool,
     pub tables: [Arc<Table>; 2],
     pub keys: [usize; 2],
     pub result: crate::result::ResultColumns,
@@ -49,8 +50,13 @@ impl JoinPlan {
         session
             .tables()
             .read_pair(session, &self.tables, |rows, _| {
-                let decision =
-                    JoinDecision::choose(rows, self.keys, options, &Execution::default())?;
+                let decision = JoinDecision::choose(
+                    rows,
+                    self.keys,
+                    self.left_outer,
+                    options,
+                    &Execution::default(),
+                )?;
                 Ok(PhysicalJoin::new(self, decision).report())
             })
     }
@@ -68,7 +74,8 @@ impl JoinPlan {
                 if !values.is_empty() {
                     return Err(Error("BIND_COUNT"));
                 }
-                let decision = JoinDecision::choose(rows, self.keys, options, execution)?;
+                let decision =
+                    JoinDecision::choose(rows, self.keys, self.left_outer, options, execution)?;
                 // Оба источника закрепляются под одной блокировкой. Индекс
                 // пропускает NULL, которые не участвуют в соединении по равенству.
                 let pin = |i: usize| {
@@ -227,7 +234,25 @@ impl<'a> PhysicalJoin<'a> {
         execution: &Execution<'_>,
     ) -> Result<(JoinCursor, usize), Error> {
         execution.check(Checkpoint::Scan)?;
+        let (mut links, mut marks) = match workspace(
+            self.decision.method,
+            self.decision.left_outer,
+            self.decision.input_rows,
+        ) {
+            Ok(v) => v,
+            Err(err) if self.decision.reason == JoinReason::Forced => return Err(err),
+            Err(_) => {
+                if self.decision.left_outer {
+                    self.decision.method = JoinMethod::NestedLoops(JoinSide::Left);
+                } else {
+                    self.decision.choose_nested();
+                }
+                self.decision.reason = JoinReason::AllocationFailed;
+                (Vec::new(), Vec::new())
+            }
+        };
         let mut run = Run {
+            left_outer: self.decision.left_outer,
             keys: self.query.keys,
             snapshots: &snapshots,
             scans: &mut self.scans,
@@ -240,21 +265,21 @@ impl<'a> PhysicalJoin<'a> {
         if self.decision.method == JoinMethod::Merge {
             self.decision.sort_comparisons = Some(run.merge(self.decision.merge_ordered)?);
         }
-        if let JoinMethod::Hash(side) = self.decision.method {
-            let count = snapshots[side.index()].rows.len();
-            // Оба массива в одном блоке. Размер уже проверен в choose.
-            let mut links = Vec::new();
-            if links.try_reserve_exact(2 * count).is_ok() {
-                run.hash(side.index(), &mut links)?;
-            } else if self.decision.reason == JoinReason::Forced {
-                return Err(MEMORY_LIMIT);
-            } else {
-                self.decision.choose_nested();
-                self.decision.reason = JoinReason::AllocationFailed;
+        let reverse = needs_marks(self.decision.method, run.left_outer);
+        if reverse {
+            for _ in 0..snapshots[0].rows.len() {
+                run.step()?;
+                marks.push(0);
             }
         }
+        if let JoinMethod::Hash(side) = self.decision.method {
+            run.hash(side.index(), &mut links, &mut marks)?;
+        }
         if let JoinMethod::NestedLoops(side) = self.decision.method {
-            run.nested(side.index())?;
+            run.nested(side.index(), &mut marks)?;
+        }
+        if reverse {
+            run.finish_left(&marks)?;
         }
         let bytes = budget - run.remaining;
         self.matches = run.cursor.pairs.len();
@@ -264,7 +289,36 @@ impl<'a> PhysicalJoin<'a> {
     }
 }
 
+fn needs_marks(method: JoinMethod, left_outer: bool) -> bool {
+    left_outer
+        && matches!(
+            method,
+            JoinMethod::NestedLoops(JoinSide::Right) | JoinMethod::Hash(JoinSide::Left)
+        )
+}
+
+// Сначала резервируем все рабочие массивы. При отказе ещё нет пар.
+fn workspace(
+    method: JoinMethod,
+    left_outer: bool,
+    counts: [usize; 2],
+) -> Result<(Vec<usize>, Vec<u8>), Error> {
+    let mut marks = Vec::new();
+    let mut links = Vec::new();
+    if needs_marks(method, left_outer) {
+        marks
+            .try_reserve_exact(counts[0])
+            .map_err(|_| MEMORY_LIMIT)?;
+    }
+    if let JoinMethod::Hash(side) = method {
+        let count = counts[side.index()].checked_mul(2).ok_or(MEMORY_LIMIT)?;
+        links.try_reserve_exact(count).map_err(|_| MEMORY_LIMIT)?;
+    }
+    Ok((links, marks))
+}
+
 struct Run<'a> {
+    left_outer: bool,
     keys: [usize; 2],
     snapshots: &'a [RowSnapshot; 2],
     scans: &'a mut [Counters; 2],
@@ -299,28 +353,56 @@ impl Run<'_> {
         self.cursor.append(left, Some(right), &mut self.remaining)
     }
 
-    fn nested(&mut self, outer: usize) -> Result<(), Error> {
-        let inner = 1 - outer;
-        self.scans[outer].starts = 1;
-        for row in &self.snapshots[outer].rows {
-            self.read(outer)?;
-            let key = &row.as_ref()[self.keys[outer]];
-            if *key == Value::Null {
-                continue;
-            }
-            self.scans[inner].starts += 1;
-            for candidate in &self.snapshots[inner].rows {
-                self.read(inner)?;
-                self.comparisons = self.comparisons.saturating_add(1);
-                if key == &candidate.as_ref()[self.keys[inner]] {
-                    self.emit(outer, row, candidate)?;
-                }
+    fn unmatched(&mut self, left: &PinnedRow) -> Result<(), Error> {
+        self.step()?;
+        self.cursor.append(left, None, &mut self.remaining)
+    }
+
+    fn finish_left(&mut self, marks: &[u8]) -> Result<(), Error> {
+        self.scans[0].starts += 1;
+        for (i, &matched) in marks.iter().enumerate() {
+            self.read(0)?;
+            if matched == 0 {
+                self.unmatched(&self.snapshots[0].rows[i])?;
             }
         }
         Ok(())
     }
 
-    fn hash(&mut self, build: usize, links: &mut Vec<usize>) -> Result<(), Error> {
+    fn nested(&mut self, outer: usize, marks: &mut [u8]) -> Result<(), Error> {
+        let inner = 1 - outer;
+        self.scans[outer].starts = 1;
+        for row in &self.snapshots[outer].rows {
+            self.read(outer)?;
+            let key = &row.as_ref()[self.keys[outer]];
+            let mut matched = false;
+            if *key != Value::Null {
+                self.scans[inner].starts += 1;
+                for (index, candidate) in self.snapshots[inner].rows.iter().enumerate() {
+                    self.read(inner)?;
+                    self.comparisons = self.comparisons.saturating_add(1);
+                    if key == &candidate.as_ref()[self.keys[inner]] {
+                        self.emit(outer, row, candidate)?;
+                        matched = true;
+                        if self.left_outer && inner == 0 {
+                            marks[index] = 1;
+                        }
+                    }
+                }
+            }
+            if self.left_outer && outer == 0 && !matched {
+                self.unmatched(row)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn hash(
+        &mut self,
+        build: usize,
+        links: &mut Vec<usize>,
+        marks: &mut [u8],
+    ) -> Result<(), Error> {
         let probe = 1 - build;
         let rows = &self.snapshots[build].rows;
         let end = rows.len();
@@ -346,17 +428,26 @@ impl Run<'_> {
         for row in &self.snapshots[probe].rows {
             self.read(probe)?;
             let key = &row.as_ref()[self.keys[probe]];
-            if end == 0 || *key == Value::Null {
-                continue;
-            }
-            let mut index = heads[bucket(key)];
+            let mut matched = false;
+            let mut index = if end == 0 || *key == Value::Null {
+                end
+            } else {
+                heads[bucket(key)]
+            };
             while index != end {
                 self.step()?;
                 self.comparisons = self.comparisons.saturating_add(1);
                 if key == &rows[index].as_ref()[self.keys[build]] {
                     self.emit(build, &rows[index], row)?;
+                    matched = true;
+                    if self.left_outer && build == 0 {
+                        marks[index] = 1;
+                    }
                 }
                 index = next[index];
+            }
+            if self.left_outer && probe == 0 && !matched {
+                self.unmatched(row)?;
             }
         }
         Ok(())

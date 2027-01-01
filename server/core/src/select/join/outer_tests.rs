@@ -101,3 +101,117 @@ fn reference_and_cursor_keep_unmatched_rows_and_reserve_every_position() {
         assert!(fetch(cursor) == oracle);
     }
 }
+
+use JoinMethod::{Hash, NestedLoops};
+use JoinSide::{Left, Right};
+
+fn execute(
+    q: &JoinPlan,
+    s: &Session,
+    method: JoinMethod,
+    memory_limit: usize,
+    budget: usize,
+    execution: &Execution<'_>,
+) -> Result<(Vec<Vec<Value>>, JoinDecision), Error> {
+    let (mut physical, snapshots) = q.read(
+        s,
+        &[],
+        JoinOptions {
+            method,
+            memory_limit,
+        },
+        execution,
+    )?;
+    let (cursor, _) = physical.execute(snapshots, budget, execution)?;
+    let mut out = fetch(cursor);
+    out.sort_unstable();
+    Ok((out, physical.decision))
+}
+
+#[test]
+fn directions_preserve_left_and_cover_exact_workspace_boundaries() {
+    let a = [Some(0), Some(2), None, Some(2), Some(3)];
+    let b = [None, Some(2), Some(2), Some(8)];
+    let skew = vec![Some(2); 257];
+    for (left, right) in [
+        (&a[..], &b[..]),
+        (&[], &b),
+        (&a, &[]),
+        (&[], &[]),
+        (&skew, &b),
+        (&a, &skew),
+    ] {
+        let (s, mut q) = setup(left, right);
+        q.left_outer = true;
+        let mut oracle = expected(left, right);
+        oracle.sort_unstable();
+        let budget = oracle.len() * (size_of::<Vec<Value>>() + 4 * size_of::<Value>());
+        let marks = left.len();
+        let hash = [
+            2 * left.len() * size_of::<usize>() + marks,
+            2 * right.len() * size_of::<usize>(),
+        ];
+        let e = Execution::default();
+        for (method, need) in [
+            (NestedLoops(Left), 0),
+            (NestedLoops(Right), marks),
+            (Hash(Left), hash[0]),
+            (Hash(Right), hash[1]),
+        ] {
+            for limit in [need, need + 1] {
+                let (rows, d) = execute(&q, &s, method, limit, budget, &e).unwrap();
+                assert!(rows == oracle);
+                assert_eq!(d.method, method);
+                assert!(d.left_outer);
+                assert_eq!(d.hash_bytes, hash.map(Some));
+                assert_eq!(d.nested_bytes, [0, marks]);
+                assert_eq!(d.result_bytes, Some(budget));
+            }
+            if need > 0 {
+                assert!(matches!(
+                    execute(&q, &s, method, need - 1, budget, &e),
+                    Err(MEMORY_LIMIT)
+                ));
+            }
+            if budget > 0 {
+                assert!(matches!(
+                    execute(&q, &s, method, need, budget - 1, &e),
+                    Err(Error("RESULT_LIMIT"))
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn reject_impossible_workspace_and_cancel_the_last_pass() {
+    assert!(matches!(
+        workspace(Hash(Right), true, [0, usize::MAX]),
+        Err(MEMORY_LIMIT)
+    ));
+    assert!(matches!(
+        workspace(NestedLoops(Right), true, [usize::MAX, 0]),
+        Err(MEMORY_LIMIT)
+    ));
+    let (s, mut q) = setup(&vec![None; BATCH], &[]);
+    q.left_outer = true;
+    let scans = std::cell::Cell::new(0);
+    let stop = |p| {
+        if p == Checkpoint::Scan {
+            scans.set(scans.get() + 1);
+        }
+        scans.get() == 3
+    };
+    // Вход в execute, инициализация отметок, проход левой стороны.
+    assert!(matches!(
+        execute(
+            &q,
+            &s,
+            NestedLoops(Right),
+            BATCH,
+            usize::MAX,
+            &Execution::new(&stop, &|| false)
+        ),
+        Err(Error("CANCELLED"))
+    ));
+}
