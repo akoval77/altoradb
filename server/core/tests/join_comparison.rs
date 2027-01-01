@@ -559,3 +559,113 @@ fn ordered_reference_keeps_tied_multisets_across_batches() {
     ids[256] = 0;
     assert!(!tied.matches(&ids, |(i, _)| i));
 }
+
+#[test]
+fn filtered_reference_distinguishes_missing_matches_and_null_names() {
+    use ordered_pairs::{asc, filtered, Kind, Pair};
+
+    let left = [Some(2), Some(1), None, Some(3), Some(9), Some(2)];
+    let due = [Some(32), Some(31), Some(31), Some(30), Some(31), None];
+    let id = [10, 40, 20, 60, 30, 50];
+    let right = [Some(2), Some(1), None, Some(2), Some(3), Some(1)];
+    let status = [
+        None,
+        Some("готов"),
+        None,
+        Some("принят"),
+        None,
+        Some("новый"),
+    ];
+    let by_due = |(i, _): Pair| (asc(due[i]), id[i]);
+    let project = |(i, j): Pair| (id[i], j);
+    let key = |(_, j): Pair| j.and_then(|n| right[n]);
+    let name = |(_, j): Pair| j.and_then(|n| status[n]);
+
+    // NULL в обоих ключах не даёт совпадения. У заявки 40 совпадения
+    // есть, хотя проверку пустого названия не проходит ни одно из них.
+    let missing = filtered(Kind::Left, &left, &right, |p| key(p).is_none(), by_due);
+    assert!(missing.matches(&[(20, None), (30, None)], project));
+    let unnamed = filtered(Kind::Left, &left, &right, |p| name(p).is_none(), by_due);
+    let mut rows = [
+        (60, Some(4)),
+        (20, None),
+        (30, None),
+        (10, Some(0)),
+        (50, Some(0)),
+    ];
+    assert!(unnamed.matches(&rows, project));
+    rows.swap(1, 2);
+    assert!(!unnamed.matches(&rows, project));
+
+    let inner = filtered(Kind::Inner, &left, &right, |p| name(p).is_none(), by_due);
+    assert!(inner.matches(&[(60, Some(4)), (10, Some(0)), (50, Some(0))], project));
+    for kind in [Kind::Inner, Kind::Left] {
+        let named = filtered(kind, &left, &right, |p| name(p).is_some(), by_due);
+        assert!(named.matches(
+            &[(40, Some(5)), (40, Some(1)), (10, Some(3)), (50, Some(3))],
+            project
+        ));
+    }
+
+    // Без сортировки и без проверяемого столбца в проекции.
+    let matched = filtered(Kind::Left, &left, &right, |p| key(p).is_some(), |_| ());
+    assert!(matched.matches(&[40, 10, 50, 60, 40, 50, 10], |(i, _)| id[i]));
+
+    let undated = filtered(Kind::Left, &left, &right, |(i, _)| due[i].is_none(), by_due);
+    assert!(undated.matches(&[(50, Some(0)), (50, Some(3))], project));
+    let dated = filtered(Kind::Left, &left, &right, |(i, _)| due[i].is_some(), by_due);
+    assert!(dated.matches(&[60, 20, 30, 40, 40, 10, 10], |(i, _)| id[i]));
+}
+
+#[test]
+fn filtered_reference_handles_empty_inputs_and_rejected_groups() {
+    use ordered_pairs::{filtered, Kind, Pair};
+
+    let keys = [Some(1), Some(1)];
+    let missing: fn(Pair) -> bool = |(_, j)| j.is_none();
+    let present = |(_, j): Pair| j.is_some();
+    let project = |pair: Pair| pair;
+    let unordered = |_| ();
+    for keep in [missing, present] {
+        for right in [&keys[..], &[]] {
+            for kind in [Kind::Left, Kind::Inner] {
+                assert!(filtered(kind, &[], right, keep, unordered).matches(&[], project));
+            }
+        }
+        assert!(filtered(Kind::Inner, &keys, &[], keep, unordered).matches(&[], project));
+    }
+    let padded = filtered(Kind::Left, &keys, &[], missing, unordered);
+    assert!(padded.matches(&[(1, None), (0, None)], project));
+    assert!(filtered(Kind::Left, &keys, &[], present, unordered).matches(&[], project));
+    assert!(filtered(Kind::Left, &keys, &keys, missing, unordered).matches(&[], project));
+}
+
+#[test]
+fn filtered_reference_preserves_duplicates_across_batches() {
+    use ordered_pairs::{desc, filtered, Kind};
+
+    // После отсева каждой второй строки у каждой заявки остаётся
+    // 257 одинаковых проекций, включая повторы на границах 17 и 256.
+    let left = [Some(7), Some(7)];
+    let right = [Some(7); 514];
+    let status = [Some("готов"), None].repeat(257);
+    let expected = filtered(
+        Kind::Left,
+        &left,
+        &right,
+        |(_, j)| j.and_then(|n| status[n]).is_none(),
+        |(i, _)| desc(Some(i)),
+    );
+    let positions: Vec<_> = [1, 0]
+        .into_iter()
+        .flat_map(|i| (1..514).step_by(2).map(move |j| (i, Some(j))))
+        .collect();
+    assert!(expected.matches(&positions, |pair| pair));
+
+    let mut rows = vec![1; 257];
+    rows.extend([0; 257]);
+    assert!(expected.matches(&rows, |(i, _)| i));
+    assert!(!expected.matches(&rows[1..], |(i, _)| i));
+    rows.swap(256, 257);
+    assert!(!expected.matches(&rows, |(i, _)| i));
+}
