@@ -8,7 +8,7 @@ use crate::{
 mod left_pairs;
 use left_pairs::{pairs, Key};
 
-fn setup(left: &[Key], right: &[Key]) -> (Session, JoinPlan) {
+pub(super) fn setup(left: &[Key], right: &[Key]) -> (Session, JoinPlan) {
     setup_ordered(left, right, [true; 2], true)
 }
 
@@ -62,7 +62,7 @@ fn expected(left: &[Key], right: &[Key]) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn fetch(cursor: ResultCursor) -> Vec<Vec<Value>> {
+pub(super) fn fetch(cursor: ResultCursor) -> Vec<Vec<Value>> {
     let ResultCursor::Join(mut cursor) = cursor else {
         panic!()
     };
@@ -141,7 +141,7 @@ fn reference_and_cursor_keep_unmatched_rows_and_reserve_every_position() {
 use JoinMethod::{Hash, NestedLoops};
 use JoinSide::{Left, Right};
 
-fn execute(
+pub(super) fn execute(
     q: &JoinPlan,
     s: &Session,
     method: JoinMethod,

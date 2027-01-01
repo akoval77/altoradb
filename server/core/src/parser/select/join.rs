@@ -315,6 +315,7 @@ impl Parser<'_> {
             params: std::mem::take(&mut self.params),
             bind_types: self.bind_types.take().unwrap_or_default(),
             left_outer,
+            existence: None,
             tables: sources.tables,
             keys,
             result,
