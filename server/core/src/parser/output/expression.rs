@@ -88,6 +88,14 @@ impl<'a> BlockParser<'a> {
         Ok(ty)
     }
 
+    pub(super) fn check_local_limit(&self) -> Result<(), Error> {
+        let first_local = self.procedure.as_ref().map_or(0, |s| s.first_local);
+        if self.locals.len() - first_local == LOCAL_LIMIT {
+            return Err(Error("LOCAL_LIMIT"));
+        }
+        Ok(())
+    }
+
     pub(super) fn declarations(&mut self, steps: &mut Vec<Step>) -> Result<(), Error> {
         loop {
             let offset = self.offset();
@@ -104,10 +112,7 @@ impl<'a> BlockParser<'a> {
             if self.local(name).is_ok() {
                 return Err(Error("DUPLICATE_NAME"));
             }
-            let first_local = self.procedure.as_ref().map_or(0, |s| s.first_local);
-            if self.locals.len() - first_local == LOCAL_LIMIT {
-                return Err(Error("LOCAL_LIMIT"));
-            }
+            self.check_local_limit()?;
             if self.procedure.is_some() {
                 self.member_name()?;
             } else {
@@ -212,12 +217,13 @@ impl<'a> BlockParser<'a> {
     pub(super) fn target(&mut self) -> Result<usize, Error> {
         if let Word(name) = self.p.current {
             let index = self.local(name)?;
-            if self
-                .procedure
-                .as_ref()
-                .is_some_and(|s| s.read_only.contains(&index))
-            {
-                return Err(Error("WRITE_TO_IN"));
+            if let Some(scope) = &self.procedure {
+                if index >= scope.first_index {
+                    return Err(Error("WRITE_TO_INDEX"));
+                }
+                if scope.read_only.contains(&index) {
+                    return Err(Error("WRITE_TO_IN"));
+                }
             }
             self.p.advance()?;
             Ok(index)

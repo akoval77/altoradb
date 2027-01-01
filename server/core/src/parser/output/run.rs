@@ -70,8 +70,6 @@ impl StepBudget {
     }
 }
 
-// Пока синтаксис FOR не подключён, диапазон доступен только в тестах.
-#[cfg(test)]
 fn iterations(
     lower: &Expr,
     upper: &Expr,
@@ -248,6 +246,18 @@ impl<'a> Frame<'a> {
                     let value = Value::Text(self.lines.get(*index).ok_or(ARRAY_INDEX)?.clone());
                     self.check(*target, &value)?;
                     self.values[*target] = value;
+                }
+                Action::For {
+                    index,
+                    lower,
+                    upper,
+                    reverse,
+                    body,
+                } => {
+                    for i in iterations(lower, upper, *reverse, &self.values)? {
+                        self.values[*index] = Value::Number(i);
+                        self.run(body)?;
+                    }
                 }
                 Action::If {
                     lhs,
