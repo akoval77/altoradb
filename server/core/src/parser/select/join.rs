@@ -2,7 +2,7 @@
 use super::{resolve, Comparison, Error, Parser, Plan, Session, Symbol, Token, Word, SYNTAX};
 use crate::{
     parser::ddl::TableName,
-    select::join::{GroupPlan, JoinPlan, NullFilter},
+    select::join::{GroupPlan, Having, JoinPlan, NullFilter},
     Privilege,
 };
 
@@ -24,6 +24,60 @@ pub(super) enum Fields {
 }
 
 impl Parser<'_> {
+    fn group_options(
+        &mut self,
+        key: (usize, usize),
+        projection: &super::Projection<(usize, usize)>,
+        locate: impl Fn(&str, &str) -> Result<(usize, usize), Error>,
+    ) -> Result<Box<GroupPlan>, Error> {
+        let super::Projection::Aggregates(items) = projection else {
+            return Err(SYNTAX);
+        };
+        // Ключ занимает позицию 0. Псевдоним COUNT и порядок показателей произвольны.
+        let count = items
+            .iter()
+            .position(|i| matches!(i, super::Aggregate::CountStar))
+            .map(|i| i + 1);
+        let having = if self.consume(Word("HAVING"))? {
+            let column = count.ok_or(SYNTAX)?;
+            self.expect(Word("COUNT"))?;
+            self.expect(Symbol(b'('))?;
+            self.expect(Symbol(b'*'))?;
+            self.comparisons = true;
+            self.expect(Symbol(b')'))?;
+            self.comparisons = false;
+            self.expect(Token::Comparison(Comparison::Ge))?;
+            let Token::Number(text) = self.current else {
+                return Err(SYNTAX);
+            };
+            let minimum = text.parse::<i64>().map_err(|_| SYNTAX)?;
+            self.advance()?;
+            Some(Having { column, minimum })
+        } else {
+            None
+        };
+        let mut order = Vec::new();
+        if self.consume(Word("ORDER"))? {
+            self.expect(Word("BY"))?;
+            let mut name = self.ddl_name()?;
+            if name == "COUNT" && self.consume(Symbol(b'('))? {
+                self.expect(Symbol(b'*'))?;
+                self.expect(Symbol(b')'))?;
+                order.push(self.direction(count.ok_or(SYNTAX)?)?);
+                if !self.consume(Symbol(b','))? {
+                    return Ok(Box::new(GroupPlan { key, having, order }));
+                }
+                name = self.ddl_name()?;
+            }
+            self.expect(Symbol(b'.'))?;
+            if locate(&name, &self.ddl_name()?)? != key {
+                return Err(SYNTAX);
+            }
+            order.push(self.direction(0)?);
+        }
+        Ok(Box::new(GroupPlan { key, having, order }))
+    }
+
     pub(super) fn join_select(
         &mut self,
         session: &Session,
@@ -152,8 +206,10 @@ impl Parser<'_> {
                 }
             }
         }
-        self.consume(Symbol(b';'))?;
-        self.expect(Token::End)?;
+        if group.is_none() {
+            self.consume(Symbol(b';'))?;
+            self.expect(Token::End)?;
+        }
         check_keys(
             tables[0].columns[keys[0]].column_type,
             tables[1].columns[keys[1]].column_type,
@@ -187,7 +243,7 @@ impl Parser<'_> {
                 (super::Projection::Columns(projection), result)
             }
         };
-        if let Some((side, column)) = group {
+        let group = if let Some((side, column)) = group {
             let key = &tables[side].columns[column];
             let mut desc = key.descriptor();
             if left_outer && side == 1 {
@@ -196,15 +252,15 @@ impl Parser<'_> {
             result.names.insert(0, key.name.clone());
             result.types.insert(0, key.column_type);
             result.descriptors.insert(0, desc);
-        }
+            let options = self.group_options((side, column), &projection, locate)?;
+            self.consume(Symbol(b';'))?;
+            self.expect(Token::End)?;
+            Some(options)
+        } else {
+            None
+        };
         Ok(Plan::Join(JoinPlan {
-            group: group.map(|key| {
-                Box::new(GroupPlan {
-                    key,
-                    having: None,
-                    order: Vec::new(),
-                })
-            }),
+            group,
             filter,
             deadline,
             params: std::mem::take(&mut self.params),
