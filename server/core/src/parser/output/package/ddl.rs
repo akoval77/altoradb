@@ -124,6 +124,7 @@ impl BlockParser<'_> {
             self.declaration_syntax(false)?;
         }
         self.actions_syntax(0)?;
+        self.handlers(|parser| parser.actions_syntax(0))?;
         self.end_named(&name)
     }
 
@@ -178,7 +179,7 @@ impl BlockParser<'_> {
                 self.value_syntax()?;
             }
             self.p.expect(Symbol(b';'))?;
-            if self.p.at(Word("END")) || self.p.at(Word("ELSE")) {
+            if self.at_action_end() {
                 return Ok(());
             }
         }

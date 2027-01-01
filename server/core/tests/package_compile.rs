@@ -296,7 +296,7 @@ fn declarations_and_protocol_boundaries() {
         "commit;",
         "rollback;",
         "execute immediate 'select 1 from dual';",
-        "p_out := p_in; exception when no_data_found then p_out := 0;",
+        "p_out := p_in; exception when others then p_out := 0;",
     ] {
         assert!(
             s.compile_package_body(&BODY.replace("p_out := p_in;", stmt), &spec)

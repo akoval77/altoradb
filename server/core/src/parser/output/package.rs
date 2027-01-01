@@ -336,6 +336,7 @@ impl BlockParser<'_> {
             .map(|(i, _)| PARAM_LIMIT + private_count + i)
             .collect();
         self.action_count = 0;
+        self.on_error = None;
         let mut actions = Vec::new();
         if !self.p.at(Word("BEGIN")) {
             self.declarations(&mut actions)?;
@@ -344,10 +345,8 @@ impl BlockParser<'_> {
         let scope = self.procedure.get_or_insert_default();
         scope.first_index = PARAM_LIMIT + self.locals.len();
         scope.max_locals = self.locals.len();
-        let body_start = actions.len();
-        actions.extend(self.actions(0)?);
+        let mut code = self.executable(actions)?;
         self.end_named(&procedure.name)?;
-        let mut code = self.code(actions, body_start, Vec::new());
         // В locals уже нет индексов, но кадру нужны слоты до пика вложенности.
         if let Some(scope) = &self.procedure {
             code.local_types.resize(scope.max_locals, Number);
