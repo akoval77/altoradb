@@ -447,3 +447,26 @@ fn skewed_runs_cross_batch_boundaries() {
     }
     .run(false);
 }
+
+#[path = "common/left_pairs.rs"]
+mod left_pairs;
+
+#[test]
+fn left_reference_matches_explicit_positions_across_batches() {
+    use left_pairs::pairs;
+    let a = [Some(2), None, Some(1), Some(2), Some(3)];
+    let b = [Some(2), None, Some(2), Some(3)];
+    assert!(pairs(&[], &b).is_empty());
+    assert!(pairs(&[], &[]).is_empty());
+    assert!(pairs(&a, &[]) == [(0, None), (1, None), (2, None), (3, None), (4, None)]);
+    let skew = vec![Some(2); 257];
+    let expected: Vec<_> = (0..257)
+        .flat_map(|i| [(i, Some(0)), (i, Some(2))])
+        .collect();
+    assert!(pairs(&skew, &b) == expected);
+    let mut expected: Vec<_> = (0..257).map(|j| (0, Some(j))).collect();
+    expected.extend([(1, None), (2, None)]);
+    expected.extend((0..257).map(|j| (3, Some(j))));
+    expected.push((4, None));
+    assert!(pairs(&a, &skew) == expected);
+}

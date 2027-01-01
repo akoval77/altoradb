@@ -1,5 +1,7 @@
 //! Снимки закрепляются вместе. Все методы передают совпавшие версии общему курсору.
 mod merge;
+#[cfg(test)]
+mod outer_tests;
 use super::{reserve_projection, BATCH};
 use crate::{
     cost::join::MEMORY_LIMIT, rows::PinnedRow, table_catalog::ReadView, Checkpoint, Counters,
@@ -12,7 +14,24 @@ use std::{
 };
 
 type Projection = (usize, usize);
-type Pair = [PinnedRow; 2];
+// Отсутствие правой версии отличается от совпадения со строкой,
+// содержащей NULL в одном или нескольких столбцах.
+struct Pair {
+    left: PinnedRow,
+    right: Option<PinnedRow>,
+}
+
+impl Pair {
+    fn cell(&self, view: ReadView, (side, col): Projection) -> &Value {
+        if side == 0 {
+            &self.left.values_at(view)[col]
+        } else {
+            self.right
+                .as_ref()
+                .map_or(&Value::Null, |row| &row.values_at(view)[col])
+        }
+    }
+}
 
 pub(crate) struct JoinPlan {
     pub tables: [Arc<Table>; 2],
@@ -83,6 +102,33 @@ pub(crate) struct JoinCursor {
 }
 
 impl JoinCursor {
+    fn new(view: ReadView, projection: &[Projection]) -> Self {
+        Self {
+            view,
+            projection: projection.into(),
+            pairs: Vec::new(),
+            offset: 0,
+        }
+    }
+
+    fn append(
+        &mut self,
+        left: &PinnedRow,
+        right: Option<&PinnedRow>,
+        remaining: &mut usize,
+    ) -> Result<(), Error> {
+        let pair = Pair {
+            left: left.clone(),
+            right: right.cloned(),
+        };
+        reserve_projection(
+            remaining,
+            self.projection.iter().map(|&p| pair.cell(self.view, p)),
+        )?;
+        self.pairs.push(pair);
+        Ok(())
+    }
+
     pub(crate) fn width(&self) -> usize {
         self.projection.len()
     }
@@ -95,7 +141,7 @@ impl JoinCursor {
             .map(|pair| {
                 self.projection
                     .iter()
-                    .map(|&(side, col)| pair[side].values_at(self.view)[col].clone())
+                    .map(|&p| pair.cell(self.view, p).clone())
                     .collect()
             })
             .collect();
@@ -187,12 +233,7 @@ impl<'a> PhysicalJoin<'a> {
             scans: &mut self.scans,
             comparisons: 0,
             remaining: budget,
-            cursor: JoinCursor {
-                view: snapshots[0].view,
-                pairs: Vec::new(),
-                projection: self.query.projection.as_slice().into(),
-                offset: 0,
-            },
+            cursor: JoinCursor::new(snapshots[0].view, &self.query.projection),
             execution,
             steps: 0,
         };
@@ -254,16 +295,8 @@ impl Run<'_> {
 
     fn emit(&mut self, first: usize, a: &PinnedRow, b: &PinnedRow) -> Result<(), Error> {
         self.step()?;
-        let pair = if first == 0 { [a, b] } else { [b, a] };
-        reserve_projection(
-            &mut self.remaining,
-            self.cursor
-                .projection
-                .iter()
-                .map(|&(side, col)| &pair[side].as_ref()[col]),
-        )?;
-        self.cursor.pairs.push(pair.map(Clone::clone));
-        Ok(())
+        let (left, right) = if first == 0 { (a, b) } else { (b, a) };
+        self.cursor.append(left, Some(right), &mut self.remaining)
     }
 
     fn nested(&mut self, outer: usize) -> Result<(), Error> {
