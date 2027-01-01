@@ -124,9 +124,12 @@ public final class ServerTest {
         }
     }
 
-    private static void serve(String executable, boolean typed) throws Exception {
-        var command = new ProcessBuilder(executable, "--port", "0");
-        if (typed) command.command().add("--typed-memory");
+    @FunctionalInterface
+    interface Scenario {
+        void run(int port) throws Exception;
+    }
+
+    static void serve(ProcessBuilder command, Scenario scenario) throws Exception {
         Process server = command.start();
         try {
             var output = new BufferedReader(new InputStreamReader(server.getInputStream()));
@@ -134,7 +137,16 @@ public final class ServerTest {
             new Thread(ready).start();
             String line = ready.get(10, TimeUnit.SECONDS);
             check(line != null && line.matches("READY [0-9]{1,5}"));
-            int port = Integer.parseInt(line.substring(6));
+            scenario.run(Integer.parseInt(line.substring(6)));
+        } finally {
+            server.destroyForcibly().waitFor();
+        }
+    }
+
+    private static void serve(String executable, boolean typed) throws Exception {
+        var command = new ProcessBuilder(executable, "--port", "0");
+        if (typed) command.command().add("--typed-memory");
+        serve(command, port -> {
             JoinServerTest.run(port, typed);
             if (typed) {
                 V8ServerTest.run(port);
@@ -153,14 +165,13 @@ public final class ServerTest {
             JdbcTest.run(port);
             V7ServerTest.run(port);
             SummaryServerTest.legacy(port);
-        } finally {
-            server.destroyForcibly().waitFor();
-        }
+        });
     }
 
     public static void main(String[] args) throws Exception {
         serve(args[0], false);
         System.out.println("OK altorad v6, две сессии, транзакции и отмена");
         serve(args[0], true);
+        RequestJoinServerTest.run(args[0]);
     }
 }

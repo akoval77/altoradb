@@ -1,0 +1,119 @@
+package org.altoradb.jdbc;
+
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.sql.Connection;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.sql.Types;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
+import static org.altoradb.jdbc.V7PeerTest.connect;
+
+/** Схема журнала из examples/requests. Таблица статусов живёт только в базе теста. */
+final class RequestJoinServerTest {
+    private record Row(long id, BigDecimal amount, LocalDateTime due, String status) {}
+
+    private static final LocalDateTime LEAP = LocalDateTime.of(2028, 2, 29, 23, 59, 59);
+    private static final List<Row> EXPECTED = List.of(
+            new Row(1, new BigDecimal("120.20"), LEAP, "NEW"),
+            new Row(3, new BigDecimal("121.00"), LEAP.plusSeconds(1), "DONE"));
+    private static final String JOIN = "select requests.id,requests.amount,requests.due,statuses.status "
+            + "from app.requests join app.statuses on requests.id=statuses.request_id";
+
+    private static void check(boolean ok) {
+        if (!ok) throw new AssertionError("Неожиданный результат соединения заявок со статусами");
+    }
+
+    private static void seed(int port) throws SQLException {
+        try (var c = connect(port, 11, 1536); var s = c.createStatement()) {
+            s.execute("create table app.requests(id number primary key, "
+                    + "amount number(12,2) not null, due date not null)");
+            s.execute("create table app.statuses(request_id number primary key, status varchar2(12) not null)");
+            c.setAutoCommit(false);
+            try (var add = c.prepareStatement("insert into app.requests values (?,?,?)")) {
+                for (var row : EXPECTED) {
+                    add.setLong(1, row.id);
+                    add.setBigDecimal(2, row.amount);
+                    add.setObject(3, row.due);
+                    check(add.executeUpdate() == 1);
+                }
+                add.setLong(1, 2);
+                add.setBigDecimal(2, new BigDecimal("120.24"));
+                add.setObject(3, LEAP.minusSeconds(1));
+                check(add.executeUpdate() == 1);
+            }
+            check(s.executeUpdate("insert into app.statuses values (3,'DONE')") == 1);
+            check(s.executeUpdate("insert into app.statuses values (1,'NEW')") == 1);
+            c.commit();
+        }
+    }
+
+    private static void describe(ResultSetMetaData md) throws SQLException {
+        check(md != null && md.getColumnCount() == 4);
+        var names = List.of("ID", "AMOUNT", "DUE", "STATUS");
+        for (int i = 1; i <= 4; i++) {
+            check(names.get(i - 1).equals(md.getColumnName(i)) && md.isNullable(i) == ResultSetMetaData.columnNoNulls);
+        }
+        check(md.getColumnType(1) == Types.NUMERIC && md.getPrecision(1) == 19 && md.getScale(1) == 0);
+        check(md.getColumnType(2) == Types.NUMERIC && md.getPrecision(2) == 12 && md.getScale(2) == 2);
+        check(md.getColumnType(3) == Types.TIMESTAMP && md.getPrecision(3) == 19 && md.getScale(3) == 0);
+        check(md.getColumnType(4) == Types.VARCHAR && md.getPrecision(4) == 12);
+    }
+
+    private static void read(Connection c) throws SQLException {
+        // Заявка без статуса должна сохраниться в журнале и отсутствовать в JOIN.
+        try (var s = c.createStatement(); var ids = s.executeQuery("select id from app.requests order by id")) {
+            for (long id = 1; id <= 3; id++) check(ids.next() && ids.getLong(1) == id);
+            check(!ids.next());
+        }
+        try (var q = c.prepareStatement(JOIN)) {
+            describe(q.getMetaData());
+            q.setFetchSize(1);
+            var actual = new ArrayList<Row>();
+            try (var rows = q.executeQuery()) {
+                describe(rows.getMetaData());
+                while (rows.next()) {
+                    actual.add(new Row(rows.getLong("ID"), rows.getBigDecimal("AMOUNT"),
+                            rows.getObject("DUE", LocalDateTime.class), rows.getString("STATUS")));
+                }
+            }
+            actual.sort(Comparator.comparingLong(Row::id));
+            check(EXPECTED.equals(actual));
+        }
+    }
+
+    private static void verify(int port) throws SQLException {
+        for (int version = 8; version <= 10; version++) {
+            try (var c = connect(port, version)) {
+                read(c);
+            }
+        }
+        for (int mask : new int[]{0, 512, 1024, 1536}) {
+            try (var c = connect(port, 11, mask)) {
+                read(c);
+            }
+        }
+    }
+
+    static void run(String executable) throws Exception {
+        var root = Files.createTempDirectory("request-join-");
+        try {
+            String db = root.resolve("journal").toString();
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--create-typed", db), port -> {
+                seed(port);
+                verify(port);
+            });
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", db),
+                    RequestJoinServerTest::verify);
+        } finally {
+            try (var files = Files.walk(root)) {
+                for (var path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
+            }
+        }
+        System.out.println("OK JDBC v8–v11, суммы, сроки и статусы заявок до и после открытия базы");
+    }
+}

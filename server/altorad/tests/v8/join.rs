@@ -1,4 +1,5 @@
-//! Обычный JOIN через TCP. Метод выполнения наблюдаем только в ядре.
+//! JOIN через TCP. Метод выполнения наблюдаем только в ядре.
+use super::super::super::client_v5::disk::Sandbox;
 use super::*;
 
 // Первый числовой набор duplicates_nulls_and_collisions в core/tests/join_comparison.rs.
@@ -131,6 +132,12 @@ fn scenario(server: &Server, mut reader: Multi, version: u8) {
     writer.close();
 }
 
+fn v11_reader(server: &Server, extensions: u32) -> Multi {
+    let mut hello = vec![b'H', 11];
+    hello.extend_from_slice(&extensions.to_le_bytes());
+    Multi::negotiate(server, &hello, 511 | extensions)
+}
+
 #[test]
 fn join_profiles_and_snapshot() {
     for version in 4..=10 {
@@ -144,9 +151,99 @@ fn join_profiles_and_snapshot() {
     }
     for extensions in [0u32, 512, 1024, 1536] {
         let server = typed_server();
-        let mut hello = vec![b'H', 11];
-        hello.extend_from_slice(&extensions.to_le_bytes());
-        let reader = Multi::negotiate(&server, &hello, 511 | extensions);
-        scenario(&server, reader, 11);
+        scenario(&server, v11_reader(&server, extensions), 11);
     }
+}
+
+fn seed_requests(server: &Server) {
+    // В v8 точные значения можно записать константами, без новых входных тегов.
+    let mut c = Multi::handshake(server, 8, 127);
+    let requests = b"create table app.requests(id number primary key,
+        amount number(12,2) not null, due date not null)";
+    let statuses = b"create table app.statuses(request_id number primary key,
+        status varchar2(12) not null)";
+    assert_eq!(c.call(b'D', requests), [0]);
+    assert_eq!(c.call(b'D', statuses), [0]);
+    for (id, amount, due) in [
+        (1, "120.20", "2028-02-29 23:59:59"),
+        (2, "120.24", "2028-02-29 12:00:00"),
+        (3, "121.00", "2028-03-01 00:00:00"),
+    ] {
+        let sql = format!(
+            "insert into app.requests values ({id}, cast({amount} as number(12,2)),
+             to_date('{due}','YYYY-MM-DD HH24:MI:SS'))"
+        );
+        let add = c.plan(&sql, 2, &[], &[]);
+        c.affected(add, &[], 1);
+    }
+    let add = c.plan(
+        "insert into app.statuses values (:id,:s)",
+        2,
+        &[],
+        &["ID", "S"],
+    );
+    c.affected(add, &[Number(3), Text("DONE")], 1);
+    c.affected(add, &[Number(1), Text("NEW")], 1);
+    assert_eq!(c.call(b'T', b"commit"), [0]);
+    c.close();
+}
+
+fn request_row(id: i64, cents: i128, due: [u8; 7], status: &str) -> Vec<u8> {
+    let mut frame = vec![0, 1, 0, 0, 0];
+    encode(&mut frame, &[Number(id)]);
+    frame.push(3);
+    frame.extend_from_slice(&cents.to_le_bytes());
+    frame.push(4);
+    frame.extend_from_slice(&due);
+    encode(&mut frame, &[Text(status)]);
+    frame
+}
+
+fn check_requests(mut c: Multi) {
+    let plan = select(
+        &mut c,
+        "select requests.id,requests.amount,requests.due,statuses.status
+         from app.requests join app.statuses on requests.id=statuses.request_id",
+        &["ID", "AMOUNT", "DUE", "STATUS"],
+        &[],
+        &[
+            [1, 1, 19, 0, 8, 0, 0, 0],
+            [3, 1, 12, 2, 16, 0, 0, 0],
+            DATE,
+            [2, 1, 0, 0, 12, 0, 0, 0],
+        ],
+    );
+    let cursor = c.cursor(plan, &[]);
+    let mut rows = [fetch(&mut c, cursor, 1), fetch(&mut c, cursor, 1)];
+    assert_eq!(fetch(&mut c, cursor, 1), [0; 5]);
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            request_row(1, 12020, [0xec, 7, 2, 29, 23, 59, 59], "NEW"),
+            request_row(3, 12100, [0xec, 7, 3, 1, 0, 0, 0], "DONE"),
+        ]
+    );
+    c.close();
+}
+
+fn request_profiles(server: &Server) {
+    reject_legacy(server);
+    for version in 8..=10 {
+        check_requests(Multi::handshake(server, version, (1 << (version - 1)) - 1));
+    }
+    // Биты H11 управляют сравнениями с параметрами. Выдача сохранена и при нулевой маске.
+    for extensions in [0, 512, 1024, 1536] {
+        check_requests(v11_reader(server, extensions));
+    }
+}
+
+#[test]
+fn join_requests_keeps_typed_output_on_every_profile() {
+    let db = Sandbox::new();
+    let server = db.start("--create-typed");
+    seed_requests(&server);
+    request_profiles(&server);
+    drop(server);
+    request_profiles(&db.start("--open-typed"));
 }
