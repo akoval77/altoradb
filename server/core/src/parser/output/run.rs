@@ -290,12 +290,24 @@ impl<'a> Frame<'a> {
                         self.begin_step(step.offset)?;
                     }
                 }
-                Action::If { condition, yes, no } => {
-                    let branch = if condition.eval(&self.values)? {
-                        yes
+                Action::If {
+                    condition,
+                    yes,
+                    elsif,
+                    no,
+                } => {
+                    let mut branch = no;
+                    if condition.eval(&self.values)? {
+                        branch = yes;
                     } else {
-                        no
-                    };
+                        for arm in elsif {
+                            self.begin_step(arm.offset)?;
+                            if arm.condition.eval(&self.values)? {
+                                branch = &arm.actions;
+                                break;
+                            }
+                        }
+                    }
                     if let Flow::ExitLoop = self.run_steps(branch)? {
                         return Ok(Flow::ExitLoop);
                     }

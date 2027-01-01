@@ -158,9 +158,15 @@ impl BlockParser<'_> {
         }
         loop {
             if self.p.consume(Word("IF"))? {
-                self.condition_syntax()?;
-                self.p.expect(Word("THEN"))?;
-                self.actions_syntax(depth + 1, in_loop)?;
+                loop {
+                    self.condition_syntax()?;
+                    self.p.expect(Word("THEN"))?;
+                    self.actions_syntax(depth + 1, in_loop)?;
+                    if !self.starts_statement("ELSIF")? {
+                        break;
+                    }
+                    self.p.advance()?;
+                }
                 if self.p.consume(Word("ELSE"))? {
                     self.actions_syntax(depth + 1, in_loop)?;
                 }
@@ -200,7 +206,7 @@ impl BlockParser<'_> {
                 self.value_syntax()?;
             }
             self.p.expect(Symbol(b';'))?;
-            if self.at_action_end() {
+            if self.at_action_end() || self.starts_statement("ELSIF")? {
                 return Ok(());
             }
         }

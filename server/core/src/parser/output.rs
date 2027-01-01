@@ -156,6 +156,12 @@ impl Condition {
     }
 }
 
+struct Elsif {
+    offset: usize,
+    condition: Condition,
+    actions: Vec<Step>,
+}
+
 enum Action {
     Enable(Option<Expr>),
     Disable,
@@ -191,6 +197,7 @@ enum Action {
     If {
         condition: Condition,
         yes: Vec<Step>,
+        elsif: Vec<Elsif>,
         no: Vec<Step>,
     },
 }
@@ -567,8 +574,16 @@ impl BlockParser<'_> {
             .any(|word| self.p.at(Word(word)))
     }
 
+    fn count_action(&mut self) -> Result<(), Error> {
+        if self.action_count == 1024 {
+            return Err(Error("ACTION_LIMIT"));
+        }
+        self.action_count += 1;
+        Ok(())
+    }
+
     fn actions(&mut self, depth: usize, in_loop: bool) -> Result<Vec<Step>, Error> {
-        if self.procedure.is_some() && self.at_action_end() {
+        if self.procedure.is_some() && (self.at_action_end() || self.starts_statement("ELSIF")?) {
             return Err(SYNTAX);
         }
         if depth > 32 {
@@ -577,10 +592,7 @@ impl BlockParser<'_> {
         let mut actions = Vec::new();
         loop {
             let offset = self.offset();
-            if self.action_count == 1024 {
-                return Err(Error("ACTION_LIMIT"));
-            }
-            self.action_count += 1;
+            self.count_action()?;
             let action = if self.p.consume(Word("IF"))? {
                 let condition = self.condition()?;
                 self.p.expect(Word("THEN"))?;
@@ -588,18 +600,38 @@ impl BlockParser<'_> {
                 let yes = self.actions(depth + 1, in_loop)?;
                 let after_yes = self.assigned;
                 self.assigned = before;
+                // В процедуре нет анонимных привязок с выводом направления.
+                let mut elsif = Vec::new();
+                while self.procedure.is_some() && self.starts_statement("ELSIF")? {
+                    let offset = self.offset();
+                    self.count_action()?;
+                    self.p.advance()?;
+                    let condition = self.condition()?;
+                    self.p.expect(Word("THEN"))?;
+                    let actions = self.actions(depth + 1, in_loop)?;
+                    elsif.push(Elsif {
+                        offset,
+                        condition,
+                        actions,
+                    });
+                }
                 let no = if self.p.consume(Word("ELSE"))? {
                     self.actions(depth + 1, in_loop)?
                 } else {
                     Vec::new()
                 };
-                // После IF гарантированы только записи, общие для обеих ветвей.
+                // В анонимном блоке после IF гарантированы только записи, общие для обеих ветвей.
                 for (assigned, yes) in self.assigned.iter_mut().zip(after_yes) {
                     *assigned &= yes;
                 }
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("IF"))?;
-                Action::If { condition, yes, no }
+                Action::If {
+                    condition,
+                    yes,
+                    elsif,
+                    no,
+                }
             } else if self.procedure.is_some() && self.starts_statement("EXIT")? {
                 if !in_loop {
                     return Err(SYNTAX);
@@ -630,7 +662,9 @@ impl BlockParser<'_> {
             };
             self.p.expect(Symbol(b';'))?;
             actions.push(Step { offset, action });
-            if self.at_action_end() {
+            if self.at_action_end()
+                || (self.procedure.is_some() && self.starts_statement("ELSIF")?)
+            {
                 return Ok(actions);
             }
         }

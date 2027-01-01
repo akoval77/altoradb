@@ -148,3 +148,138 @@ fn null_predicate_is_local_to_procedure_conditions() {
         }
     }
 }
+
+#[test]
+fn elsif_stops_at_first_true_and_skips_later_overflow() {
+    let mut run = runner(
+        session(),
+        "
+      if n is null then z := 1;
+      elsif n < 0 then z := 2;
+      elsif n <= 0 then z := 3;
+      elsif n > 3 then z := 4;
+      elsif n+1 = 3 then z := 5;
+      else z := 6; end if;",
+    );
+    for (n, want) in [
+        (Null, 1),
+        (Number(-1), 2),
+        (Number(0), 3),
+        (Number(i64::MAX), 4),
+        (Number(2), 5),
+        (Number(1), 6),
+    ] {
+        assert_eq!(run(n, Null).unwrap(), [Number(want)]);
+    }
+    let mut missed = runner(
+        session(),
+        "z := 8; if n=1 then z := 1; elsif n=2 then z := 2; end if;",
+    );
+    assert_eq!(missed(Null, Null).unwrap(), [Number(8)]);
+}
+
+#[test]
+fn elsif_can_exit_an_inner_loop_in_a_handler() {
+    let mut s = session();
+    s.execute_ddl("create table app.items(k number)").unwrap();
+    let mut run = runner(
+        s,
+        "
+        select k into z from app.items;
+        exception when no_data_found then
+        z := 0;
+        for i in 1..2 loop
+          while 1=1 loop
+            if n=1 then z := 1;
+            elsif n is null then
+              if t is null then exit when i > 0; end if;
+            end if;
+            z := -1;
+          end loop;
+          z := z+i;
+        end loop;",
+    );
+    assert_eq!(run(Null, Null).unwrap(), [Number(3)]);
+}
+
+#[test]
+fn elsif_chains_share_depth_and_count_each_condition_once() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    let chain = |n| {
+        format!(
+            "if n=0 then z := 0; {} else z := 2; end if;",
+            "elsif n=1 then z := 1; ".repeat(n)
+        )
+    };
+    let actions = format!("{} z := z+1;", chain(510));
+    let mut run = runner(session(), &actions);
+    assert_eq!(run(Null, Null).unwrap(), [Number(3)]);
+    for extra in ["z := 0;", "exception when no_data_found then z := 0;"] {
+        let source = body(&format!("{actions} {extra}"));
+        assert_eq!(
+            s.compile_package_body(&source, &spec)
+                .unwrap_err()
+                .error
+                .code(),
+            "ACTION_LIMIT"
+        );
+    }
+    let nested = |d| {
+        body(&format!(
+            "{} {} {}",
+            "if n=0 then z := 1; elsif n=2 then ".repeat(d),
+            chain(33),
+            "end if; ".repeat(d)
+        ))
+    };
+    s.compile_package_body(&nested(31), &spec).unwrap();
+    assert_eq!(
+        s.compile_package_body(&nested(32), &spec)
+            .unwrap_err()
+            .error
+            .code(),
+        "NESTING_LIMIT"
+    );
+}
+
+#[test]
+fn elsif_is_contextual_and_procedure_only() {
+    let mut s = session();
+    s.prepare_output(
+        "declare elsif number; begin if 1=1 then elsif := 1; elsif := 2; end if; end;",
+    )
+    .unwrap();
+    assert!(s
+        .prepare_output("begin if 1=1 then :v := 1; elsif 1=2 then :v := 2; end if; end;")
+        .is_err());
+    let source=body("if t is null then z := 1; elsif /* name */ := 2; z := elsif; elsif n is null then z := 3; end if;")
+        .replace("a number;", "elsif number;");
+    s.execute_package_ddl(SPEC).unwrap();
+    assert_eq!(
+        s.execute_package_ddl_status(&source).unwrap().status,
+        PackageStatus::Valid
+    );
+    let plan = s.prepare_output("begin app.p.run(:n,:t,:z); end;").unwrap();
+    assert_eq!(
+        s.execute_output(&plan, &[In(Null), In(Null), Out(8)])
+            .unwrap(),
+        [Number(2)]
+    );
+}
+
+#[test]
+fn empty_if_before_elsif_is_a_syntax_error() {
+    let mut s = session();
+    let source = body("if n is null then elsif n=1 then z := 1; end if;");
+    s.execute_package_ddl(SPEC).unwrap();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    assert_eq!(
+        s.compile_package_body(&source, &spec)
+            .unwrap_err()
+            .error
+            .code(),
+        "SYNTAX"
+    );
+    assert_eq!(s.execute_package_ddl(&source).unwrap_err().code(), "SYNTAX");
+}
