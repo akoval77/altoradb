@@ -18,7 +18,7 @@ final class JdbcConnection extends JdbcHandle<Connection> {
     private final String url;
     // Снимки не владеют ресурсами сервера. Не удерживаем забытые клиентом результаты.
     private final Set<JdbcRows> snapshots = Collections.newSetFromMap(new WeakHashMap<>());
-    private final Set<JdbcStatement> statements = new HashSet<>();
+    private final Set<JdbcHandle<? extends Statement>> statements = new HashSet<>();
     private final List<Point> points = new ArrayList<>();
     private int nextId;
     private boolean autoCommit = true;
@@ -56,6 +56,13 @@ final class JdbcConnection extends JdbcHandle<Connection> {
                 JdbcStatement statement = new JdbcStatement(this, sql);
                 statements.add(statement);
                 return statement.jdbc;
+            }
+            case "prepareCall": {
+                if (!session.packages()) throw unsupported(method);
+                checkOptions(args, 1);
+                JdbcCall call = new JdbcCall(this, JdbcSql.call((String) args[0]));
+                statements.add(call);
+                return call.jdbc;
             }
             case "getMetaData": return new JdbcMetadata(this, url).jdbc;
             // Сервер вызывает open_session() с начальной схемой ALTORA. В TCP v6–v12 нет смены схемы.
@@ -204,7 +211,7 @@ final class JdbcConnection extends JdbcHandle<Connection> {
         return null;
     }
 
-    void forget(JdbcStatement statement) { statements.remove(statement); }
+    void forget(JdbcHandle<? extends Statement> statement) { statements.remove(statement); }
 
     @Override void close() throws SQLException {
         if (closed) return;
@@ -214,7 +221,7 @@ final class JdbcConnection extends JdbcHandle<Connection> {
         try (session) {
             for (JdbcRows rows : List.copyOf(snapshots)) rows.close();
             SQLException failure = null;
-            for (JdbcStatement statement : List.copyOf(statements)) {
+            for (var statement : List.copyOf(statements)) {
                 try {
                     statement.close();
                 } catch (SQLException e) {

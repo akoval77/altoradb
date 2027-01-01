@@ -110,6 +110,23 @@ final class Wire {
         return body;
     }
 
+    static ByteBuffer call(long plan, Long input) {
+        // План, два слота, направление IN и его ячейка, направление OUT и ёмкость.
+        var body = request('E', 8 + 4 + 1 + 9 + 1 + 4);
+        body.putLong(plan).putInt(2).put((byte) 1);
+        if (input == null) body.put((byte) 0);
+        else body.put((byte) 1).putLong(input);
+        return body.put((byte) 2).putInt(8);
+    }
+
+    static Long numberOut(ByteBuffer in) throws ProtocolException {
+        require(in.get() == 3 && in.getInt() == 1);
+        int tag = in.get();
+        if (tag == 0) return null;
+        require(tag == 1);
+        return in.getLong();
+    }
+
     static void send(Socket socket, ByteBuffer body) throws IOException {
         int size = body.position();
         require(size > 0 && size <= MAX_FRAME);

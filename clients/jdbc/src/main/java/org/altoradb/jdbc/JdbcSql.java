@@ -6,9 +6,21 @@ import java.sql.SQLSyntaxErrorException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /** Лексический проход до отправки SQL. Грамматику и права доступа проверяет сервер. */
 record JdbcSql(String text, List<String> words, List<String> parameters, boolean packageDdl) {
+    private static final String NAME = "[A-Z][A-Z0-9_$]{0,29}";
+    private static final Pattern CALL = Pattern.compile(
+            "\\s*BEGIN\\s+(?:" + NAME + "\\s*\\.\\s*)?" + NAME + "\\s*\\.\\s*" + NAME
+            + "\\s*\\(\\s*\\?\\s*,\\s*\\?\\s*\\)\\s*;\\s*END\\s*;\\s*", Pattern.CASE_INSENSITIVE);
+
+    static String call(String sql) throws SQLException {
+        if (sql == null || sql.length() > 65536) throw new SQLDataException("Недопустимый текст SQL");
+        if (!CALL.matcher(sql).matches()) throw JdbcHandle.unsupported("Форма вызова процедуры");
+        return parse(sql, true).text();
+    }
+
     boolean ddl() { return packageDdl || words.get(0).equals("CREATE") || words.get(0).equals("DROP"); }
 
     private static boolean packagePrefix(List<String> words) {

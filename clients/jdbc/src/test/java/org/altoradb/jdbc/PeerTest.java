@@ -478,5 +478,6 @@ public final class PeerTest {
         V10PeerTest.run();
         V11PeerTest.run();
         V12PeerTest.run();
+        CallPeerTest.run();
     }
 }
