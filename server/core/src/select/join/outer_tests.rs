@@ -296,3 +296,143 @@ fn cancel_sort_equal_run_and_unmatched_merge_tail() {
         ));
     }
 }
+
+#[test]
+fn estimates_count_matched_pairs_unmatched_left_and_nulls() {
+    let a = [Some(1), None, Some(2), Some(3), Some(1), None];
+    let b = [Some(1), Some(1), None, Some(1), Some(2)];
+    let (mut s, mut q) = setup(&a, &b);
+    q.left_outer = true;
+    let e = Execution::default();
+    let mut oracle = expected(&a, &b);
+    oracle.sort_unstable();
+    assert_eq!(oracle.len(), 10);
+    for collected in 0..=2 {
+        if collected > 0 {
+            let table = s.table(["a", "b"][collected - 1]).unwrap();
+            s.collect_stats(&table).unwrap();
+        }
+        for limit in [
+            0,
+            5,
+            6,
+            10 * size_of::<usize>(),
+            12 * size_of::<usize>() + 6,
+        ] {
+            let options = JoinOptions {
+                method: JoinMethod::Auto,
+                memory_limit: limit,
+            };
+            let report = q.explain(&s, options).unwrap();
+            let (actual, d) = execute(&q, &s, JoinMethod::Auto, limit, usize::MAX, &e).unwrap();
+            assert!(actual == oracle);
+            let out = if collected == 2 { 10 } else { 6 };
+            assert_eq!(d.estimated_rows, out);
+            let base = 11 + out;
+            let valid_a = if collected > 0 { 4 } else { 6 };
+            let valid_b = if collected == 2 { 4 } else { 5 };
+            let nl = [base + 6 + valid_a * 5, base + 5 + valid_b * 6 + 12];
+            let hash = [base + 3 * 6 + 2 * 5 + 12, base + 3 * 5 + 2 * 6];
+            assert_eq!(d.nested_cost, nl);
+            assert_eq!(d.hash_cost, hash);
+            let candidates = [
+                (nl[0], 0, NestedLoops(Left)),
+                (nl[1], 6, NestedLoops(Right)),
+                (hash[0], 12 * size_of::<usize>() + 6, Hash(Left)),
+                (hash[1], 10 * size_of::<usize>(), Hash(Right)),
+            ];
+            let best = candidates
+                .iter()
+                .filter(|(_, bytes, _)| *bytes <= limit)
+                .min_by_key(|(cost, _, _)| *cost)
+                .unwrap();
+            assert_eq!(d.method, best.2);
+            assert_eq!(
+                d.reason,
+                if candidates.iter().any(|c| c.0 < best.0) {
+                    JoinReason::MemoryLimit
+                } else {
+                    JoinReason::Cost
+                }
+            );
+            assert!(report.iter().any(|n|matches!(&n.operation,Operation::Join(plan) if plan.method==d.method && plan.estimated_rows==out && n.actual.is_none())));
+        }
+    }
+    s.execute_insert("insert into b values(9,3,null)", &[])
+        .unwrap();
+    let (rows, d) = execute(&q, &s, JoinMethod::Auto, 0, usize::MAX, &e).unwrap();
+    assert_eq!(d.statistics, [true, false]);
+    assert_eq!(d.estimated_rows, a.len());
+    assert_eq!(rows.len(), 10);
+}
+
+#[test]
+fn auto_merge_only_with_two_safe_orders_and_no_hash() {
+    let a: Vec<_> = (0..64).map(Some).collect();
+    let b: Vec<_> = (32..96).map(Some).collect();
+    for nullable in [true, false] {
+        let (s, mut q) = setup_ordered(&a, &b, [true; 2], nullable);
+        q.left_outer = true;
+        for name in ["a", "b"] {
+            s.collect_stats(&s.table(name).unwrap()).unwrap();
+        }
+        let (actual, d) = execute(
+            &q,
+            &s,
+            JoinMethod::Auto,
+            0,
+            usize::MAX,
+            &Execution::default(),
+        )
+        .unwrap();
+        assert!(actual == expected(&a, &b));
+        assert_eq!(
+            d.method,
+            if nullable {
+                NestedLoops(Left)
+            } else {
+                JoinMethod::Merge
+            }
+        );
+        assert_eq!(d.merge_ordered, [!nullable, true]);
+        assert_eq!(d.estimated_rows, 64);
+        assert_eq!(d.reason, JoinReason::MemoryLimit);
+    }
+}
+
+#[test]
+fn reverse_loops_respect_marks_even_when_cheaper() {
+    let a = vec![Some(1); 64];
+    let b = vec![None; 64];
+    let (s, mut q) = setup(&a, &b);
+    q.left_outer = true;
+    s.collect_stats(&s.table("b").unwrap()).unwrap();
+    for limit in [0, 63, 64] {
+        let (out, d) = execute(
+            &q,
+            &s,
+            JoinMethod::Auto,
+            limit,
+            usize::MAX,
+            &Execution::default(),
+        )
+        .unwrap();
+        assert!(out == expected(&a, &b));
+        assert_eq!(
+            d.method,
+            if limit < 64 {
+                NestedLoops(Left)
+            } else {
+                NestedLoops(Right)
+            }
+        );
+        assert_eq!(
+            d.reason,
+            if limit < 64 {
+                JoinReason::MemoryLimit
+            } else {
+                JoinReason::Cost
+            }
+        );
+    }
+}

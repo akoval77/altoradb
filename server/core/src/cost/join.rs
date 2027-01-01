@@ -98,7 +98,12 @@ impl Distribution {
     }
 
     // Слияние префиксов. При пропуске ключа также сдвигаем базу его частоты.
-    fn matches(&self, other: &Self, execution: &Execution<'_>) -> Result<usize, Error> {
+    fn matches(
+        &self,
+        other: &Self,
+        mut unmatched: usize,
+        execution: &Execution<'_>,
+    ) -> Result<usize, Error> {
         let (mut a, mut b) = (0, 0);
         let (mut before_a, mut before_b) = (0, 0);
         let mut total = 0usize;
@@ -110,6 +115,9 @@ impl Distribution {
             steps += 1;
             let order = ka.cmp(kb);
             if order.is_eq() {
+                // Каждая левая частота снимается один раз независимо
+                // от количества совпадений справа. Для INNER запас нулевой.
+                unmatched = unmatched.saturating_sub(ca - before_a);
                 total = total.saturating_add((ca - before_a).saturating_mul(cb - before_b));
             }
             if !order.is_gt() {
@@ -121,7 +129,7 @@ impl Distribution {
                 b += 1;
             }
         }
-        Ok(total)
+        Ok(total.saturating_add(unmatched))
     }
 }
 
@@ -165,7 +173,10 @@ impl JoinDecision {
                 .filter(|_| rows[i].secondary_column() == Some(keys[i]))
         });
         let output = match stats {
-            [Some(a), Some(b)] => a.matches(b, execution)?,
+            [Some(a), Some(b)] => {
+                a.matches(b, if left_outer { counts[0] } else { 0 }, execution)?
+            }
+            _ if left_outer => counts[0],
             _ => counts[0].min(counts[1]),
         };
         let non_null = [0, 1].map(|i| stats[i].map_or(counts[i], Distribution::non_null));
@@ -178,6 +189,8 @@ impl JoinDecision {
         }
         let sort_sizes = [0, 1].map(|i| if merge_ordered[i] { 0 } else { counts[i] });
         let marks = if left_outer { counts[0] } else { 0 };
+        // Инициализация отметок и завершающий проход левого входа.
+        let extra = marks.saturating_mul(2);
         let hash_bytes = [
             hash_bytes(counts[0]).and_then(|n| n.checked_add(marks)),
             hash_bytes(counts[1]),
@@ -209,11 +222,13 @@ impl JoinDecision {
             statistics: stats.map(|s| s.is_some()),
             estimated_rows: output,
             nested_cost: [0, 1].map(|i| {
-                base.saturating_add(counts[i])
+                base.saturating_add([0, extra][i])
+                    .saturating_add(counts[i])
                     .saturating_add(non_null[i].saturating_mul(counts[1 - i]))
             }),
             hash_cost: [0, 1].map(|i| {
-                base.saturating_add(counts[i].saturating_mul(3))
+                base.saturating_add([extra, 0][i])
+                    .saturating_add(counts[i].saturating_mul(3))
                     .saturating_add(counts[1 - i].saturating_mul(2))
             }),
             hash_bytes,
@@ -227,12 +242,6 @@ impl JoinDecision {
             result_bytes: None,
         };
         match options.method {
-            // До сравнения цен для внутренних левых планов безопасен
-            // обход с внешней левой стороной без рабочей памяти.
-            JoinMethod::Auto if left_outer => {
-                plan.method = JoinMethod::NestedLoops(JoinSide::Left);
-                plan.reason = JoinReason::Cost;
-            }
             JoinMethod::NestedLoops(side)
                 if plan.nested_bytes[side.index()] > plan.memory_limit =>
             {
@@ -240,8 +249,7 @@ impl JoinDecision {
             }
             JoinMethod::Auto => {
                 plan.reason = JoinReason::Cost;
-                plan.choose_nested();
-                let mut cost = *plan.nested_cost.iter().min().unwrap();
+                let mut cost = plan.choose_nested();
                 for side in [JoinSide::Left, JoinSide::Right] {
                     let candidate = plan.hash_cost[side.index()];
                     if candidate < cost && plan.fits(side) {
@@ -253,7 +261,12 @@ impl JoinDecision {
                     plan.method = JoinMethod::Merge;
                     cost = plan.merge_cost;
                 }
-                if plan.hash_cost.iter().any(|&c| c < cost) {
+                if plan
+                    .hash_cost
+                    .iter()
+                    .chain(&plan.nested_cost)
+                    .any(|&c| c < cost)
+                {
                     plan.reason = JoinReason::MemoryLimit;
                 }
             }
@@ -270,18 +283,35 @@ impl JoinDecision {
         self.hash_bytes[side.index()].is_some_and(|bytes| bytes <= self.memory_limit)
     }
 
-    pub(crate) fn choose_nested(&mut self) {
-        self.method = JoinMethod::NestedLoops(if self.nested_cost[0] <= self.nested_cost[1] {
-            JoinSide::Left
-        } else {
+    pub(crate) fn choose_nested(&mut self) -> usize {
+        let side = if self.nested_cost[1] < self.nested_cost[0]
+            && self.nested_bytes[1] <= self.memory_limit
+        {
             JoinSide::Right
-        });
+        } else {
+            JoinSide::Left
+        };
+        self.method = JoinMethod::NestedLoops(side);
+        self.nested_cost[side.index()]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn left_output_saturates_for_products_and_unmatched_rows() {
+        let group = |n| Distribution {
+            prefix: vec![(crate::Value::Number(1), n)],
+        };
+        let e = Execution::default();
+        assert_eq!(
+            group(usize::MAX).matches(&group(2), usize::MAX, &e),
+            Ok(usize::MAX)
+        );
+        assert_eq!(group(1).matches(&group(usize::MAX), 2, &e), Ok(usize::MAX));
+    }
 
     #[test]
     fn cost_saturates_without_wrapping() {
