@@ -26,7 +26,7 @@ mod storage;
 mod table_catalog;
 #[cfg(test)]
 mod transaction;
-pub use cost::join::{JoinDecision, JoinMethod, JoinOptions, JoinReason, JoinSide};
+pub use cost::join::{JoinDecision, JoinMethod, JoinOptions, JoinReason, JoinSide, MergePolicy};
 pub use cost::{AccessDecision, AccessReason, TableStats};
 pub use date::Date;
 pub use dbms_output::DbmsOutput;

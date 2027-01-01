@@ -235,6 +235,11 @@ impl Case {
                             d.hash_cost,
                             [0, 1].map(|k| base + 3 * sizes[k] + 2 * sizes[1 - k])
                         );
+                        // Обе стороны индексированы. При обычном лимите в этой
+                        // матрице помещается хеш хотя бы одной стороны.
+                        assert_eq!(d.merge_cost, base + 3 * (sizes[0] + sizes[1]));
+                        assert!(d.hash_bytes.iter().flatten().any(|&b| b <= d.memory_limit));
+                        assert_ne!(d.merge_policy, altora_core::MergePolicy::Eligible);
                         if method == Auto {
                             assert_eq!(d.reason, JoinReason::Cost);
                             let costs = [d.nested_cost, d.hash_cost].concat();
