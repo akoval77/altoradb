@@ -545,3 +545,39 @@ fn prepare_diagnostics_point_at_builtin_names_and_oversized_numbers() {
         );
     }
 }
+
+#[test]
+fn handlers_match_once_regardless_of_order() {
+    let (_, mut s) = setup();
+    let missing = "when no_data_found then :v := 10;";
+    let many = "when too_many_rows then :v := 20;";
+    let block = |handlers: &str| {
+        format!("begin select id into :v from app.t where id=:k; exception {handlers} end;")
+    };
+    let args = |key| [Out(8), In(Number(key))];
+    for (first, second, key, code) in [
+        (missing, many, 2, "TOO_MANY_ROWS"),
+        (many, missing, 0, "NO_DATA_FOUND"),
+    ] {
+        let one = s.prepare_output(&block(first)).unwrap();
+        assert_eq!(s.execute_output(&one, &args(key)).unwrap_err().code(), code);
+        let both = s
+            .prepare_output(&block(&format!("{first} {second}")))
+            .unwrap();
+        for (id, value) in [(0, 10), (2, 20), (1, 1)] {
+            assert_eq!(s.execute_output(&both, &args(id)).unwrap(), [Number(value)]);
+        }
+    }
+
+    let plan = s.prepare_output(&block(
+        "when too_many_rows then\n  select id into :v from app.t where id=0;\nwhen no_data_found then :v := 10;"
+    )).unwrap();
+    let error = s
+        .execute_output_with_diagnostics(&plan, &args(2), &Execution::default())
+        .unwrap_err();
+    assert_eq!(
+        (error.error.code(), error.line, error.column),
+        ("NO_DATA_FOUND", 2, 3)
+    );
+    assert_eq!(s.execute_output(&plan, &args(0)).unwrap(), [Number(10)]);
+}

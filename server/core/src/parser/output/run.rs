@@ -35,18 +35,13 @@ impl Session {
         if plan.params.len() != binds.len() {
             return Err(initial(Error("BIND_COUNT")));
         }
-        let (code, handlers) = match &plan.program {
+        let code = match &plan.program {
             Program::Call(call) => return call.execute(self, plan, binds, execution),
-            Program::Block { code, handlers } => (code, handlers),
+            Program::Block(code) => code,
         };
         let mut frame = Frame::new(self, plan, code, binds, execution)?;
-        let result = frame.run(&code.actions).or_else(|error| {
-            let Some((_, steps)) = handlers.iter().find(|h| h.0 == error) else {
-                return Err(error);
-            };
-            frame.run(steps)
-        });
-        result
+        frame
+            .run_block()
             .and_then(|_| execution.check(Checkpoint::Publish))
             .map_err(|e| BlockError::at(&plan.sql, frame.offset, e))?;
         let Frame { values, output, .. } = frame;
@@ -119,7 +114,7 @@ impl<'a> Frame<'a> {
         for (i, (param, bind)) in plan.params.iter().zip(binds).enumerate() {
             values.push(bind.initial(param).map_err(|error| {
                 let offset = match &plan.program {
-                    Program::Block { .. } => 0,
+                    Program::Block(_) => 0,
                     Program::Call(call) => call.slot_offsets[i],
                 };
                 BlockError::at(&plan.sql, offset, error)
@@ -186,6 +181,19 @@ impl<'a> Frame<'a> {
             self.values[target] = value;
         }
         Ok(())
+    }
+
+    fn run_block(&mut self) -> Result<(), Error> {
+        let (initializers, body) = self.code.actions.split_at(self.code.body_start);
+        self.run(initializers)?;
+        let Err(error) = self.run(body) else {
+            return Ok(());
+        };
+        let Some((_, steps)) = self.code.handlers.iter().find(|h| h.0 == error) else {
+            return Err(error);
+        };
+        // Ошибка обработчика выходит наружу, соседние WHEN её не перехватывают.
+        self.run(steps)
     }
 
     fn run(&mut self, steps: &[Step]) -> Result<(), Error> {
@@ -314,7 +322,7 @@ impl call::Call {
                 frame.values[first + i] = value;
             }
         }
-        if let Err(error) = frame.run(&code.actions) {
+        if let Err(error) = frame.run_block() {
             // При гонке с DROP/REVOKE запрос мог первым заметить изменение.
             if matches!(error, Error("STALE_TABLE" | "ACCESS_DENIED")) {
                 session.package_code(&self.package).map_err(at_call)?;

@@ -88,10 +88,7 @@ pub struct OutputPlan {
 }
 
 enum Program {
-    Block {
-        code: BlockCode,
-        handlers: Vec<(Error, Vec<Step>)>,
-    },
+    Block(BlockCode),
     Call(call::Call),
 }
 
@@ -99,6 +96,9 @@ enum Program {
 struct BlockCode {
     local_types: Vec<ColumnType>,
     actions: Vec<Step>,
+    // Инициализаторы занимают начало массива и выполняются вне EXCEPTION.
+    body_start: usize,
+    handlers: Vec<(Error, Vec<Step>)>,
 }
 
 impl std::fmt::Debug for OutputPlan {
@@ -227,10 +227,17 @@ impl<'a> BlockParser<'a> {
         )
     }
 
-    fn code(&self, actions: Vec<Step>) -> BlockCode {
+    fn code(
+        &self,
+        actions: Vec<Step>,
+        body_start: usize,
+        handlers: Vec<(Error, Vec<Step>)>,
+    ) -> BlockCode {
         BlockCode {
             local_types: self.locals.iter().map(|l| l.1).collect(),
             actions,
+            body_start,
+            handlers,
         }
     }
 }
@@ -264,7 +271,7 @@ impl BlockParser<'_> {
         let program = if !declared && self.starts_package_call() {
             Program::Call(self.package_call(session)?)
         } else {
-            self.block(actions)?
+            Program::Block(self.executable(actions)?)
         };
         self.p.expect(Word("END"))?;
         self.p.expect(Symbol(b';'))?;
@@ -279,36 +286,44 @@ impl BlockParser<'_> {
         })
     }
 
-    fn block(&mut self, mut actions: Vec<Step>) -> Result<Program, Error> {
+    fn executable(&mut self, mut actions: Vec<Step>) -> Result<BlockCode, Error> {
+        let body_start = actions.len();
         actions.extend(self.actions(0)?);
+        let handler_input = self.on_error.unwrap_or_default();
+        let handlers = self.handlers(|parser| {
+            parser.assigned = handler_input;
+            parser.actions(0)
+        })?;
+        Ok(self.code(actions, body_start, handlers))
+    }
+
+    fn handlers<T>(
+        &mut self,
+        branch: impl Fn(&mut Self) -> Result<T, Error>,
+    ) -> Result<Vec<(Error, T)>, Error> {
         let mut handlers = Vec::new();
-        if self.array.is_none() && self.p.consume(Word("EXCEPTION"))? {
-            let handler_input = self.on_error.unwrap_or_default();
-            loop {
-                self.p.expect(Word("WHEN"))?;
-                let code = if self.p.at(Word("NO_DATA_FOUND")) {
-                    Error("NO_DATA_FOUND")
-                } else if self.p.at(Word("TOO_MANY_ROWS")) {
-                    Error("TOO_MANY_ROWS")
-                } else {
-                    return Err(SYNTAX);
-                };
-                if handlers.iter().any(|(e, _)| *e == code) {
-                    return Err(SYNTAX);
-                }
-                self.p.advance()?;
-                self.p.expect(Word("THEN"))?;
-                self.assigned = handler_input;
-                handlers.push((code, self.actions(0)?));
-                if !self.p.at(Word("WHEN")) {
-                    break;
-                }
+        if self.array.is_some() || !self.p.consume(Word("EXCEPTION"))? {
+            return Ok(handlers);
+        }
+        loop {
+            self.p.expect(Word("WHEN"))?;
+            let code = if self.p.at(Word("NO_DATA_FOUND")) {
+                Error("NO_DATA_FOUND")
+            } else if self.p.at(Word("TOO_MANY_ROWS")) {
+                Error("TOO_MANY_ROWS")
+            } else {
+                return Err(SYNTAX);
+            };
+            if handlers.iter().any(|(e, _)| *e == code) {
+                return Err(SYNTAX);
+            }
+            self.p.advance()?;
+            self.p.expect(Word("THEN"))?;
+            handlers.push((code, branch(self)?));
+            if !self.p.at(Word("WHEN")) {
+                return Ok(handlers);
             }
         }
-        Ok(Program::Block {
-            code: self.code(actions),
-            handlers,
-        })
     }
 
     fn package(&mut self) -> Result<(), Error> {
