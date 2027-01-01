@@ -71,7 +71,7 @@ fn serve_pair(
                     &mut stream,
                     session,
                     &control,
-                    false,
+                    PackageMode::Disabled,
                     READ_TIMEOUTS,
                     send,
                     |point| {

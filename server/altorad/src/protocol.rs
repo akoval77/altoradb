@@ -70,17 +70,24 @@ fn request_error(id: u64, code: &'static str) -> Vec<u8> {
     reply
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PackageMode {
+    Disabled,
+    Ddl,
+    Dictionary,
+}
+
 pub fn serve(
     stream: &mut TcpStream,
     session: Session,
     control: &Control,
-    allow_package_ddl: bool,
+    packages: PackageMode,
 ) -> io::Result<()> {
     serve_with(
         stream,
         session,
         control,
-        allow_package_ddl,
+        packages,
         READ_TIMEOUTS,
         send,
         |_| {},
@@ -98,7 +105,7 @@ fn serve_with(
     stream: &mut TcpStream,
     session: Session,
     control: &Control,
-    allow_package_ddl: bool,
+    packages: PackageMode,
     timeouts: ReadTimeouts,
     mut send: impl FnMut(&mut TcpStream, &[u8]) -> io::Result<()>,
     observe: impl Fn(Progress),
@@ -106,7 +113,7 @@ fn serve_with(
     stream.set_read_timeout(Some(timeouts.frame))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     stream.set_nodelay(true)?;
-    let mut connection = Connection::new(session, allow_package_ddl, &observe);
+    let mut connection = Connection::new(session, packages, &observe);
     loop {
         let idle = timeouts.header(&connection);
         if idle != timeouts.frame {
@@ -239,7 +246,7 @@ fn read_length<R: Read>(
 struct Connection<'a> {
     observe: &'a dyn Fn(Progress),
     session: Session,
-    allow_package_ddl: bool,
+    packages: PackageMode,
     version: u8,
     extensions: u32,
     legacy: Option<StatementId>,
@@ -248,11 +255,11 @@ struct Connection<'a> {
 }
 
 impl<'a> Connection<'a> {
-    fn new(session: Session, allow_package_ddl: bool, observe: &'a dyn Fn(Progress)) -> Self {
+    fn new(session: Session, packages: PackageMode, observe: &'a dyn Fn(Progress)) -> Self {
         Self {
             observe,
             session,
-            allow_package_ddl,
+            packages,
             version: 0,
             extensions: 0,
             legacy: None,
@@ -282,7 +289,7 @@ impl<'a> Connection<'a> {
                         }
                         (V11, requested)
                     }
-                    (true, [V12]) if self.allow_package_ddl => {
+                    (true, [V12]) if self.packages != PackageMode::Disabled => {
                         (V12, DATE_PREDICATES | NUMBER_PREDICATES | PACKAGE_DDL)
                     }
                     _ => return Err("BAD_VERSION"),
@@ -317,6 +324,9 @@ impl<'a> Connection<'a> {
                     reply.extend_from_slice(&self.session.id().number().to_le_bytes());
                     reply.extend_from_slice(&port.to_le_bytes());
                     reply.extend_from_slice(&self.secret);
+                }
+                if version == V12 && self.packages == PackageMode::Dictionary {
+                    self.session.enable_package_dictionary();
                 }
                 self.version = version;
                 self.extensions = extensions;

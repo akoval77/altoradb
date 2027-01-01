@@ -1050,3 +1050,87 @@ fn unreachable_select_under_compound_condition_still_requires_select() {
     failed_body(&denied, source, spec + 1, "NO_TABLE", 33);
     check_skipped_select(source);
 }
+
+#[test]
+fn dictionary_tracks_republication_and_invalidation_without_a_new_generation() {
+    use altora_core::Value::{self, Text};
+    fn read(s: &mut Session, sql: &str) -> Vec<Vec<Value>> {
+        let id = s.prepare_additional(sql).unwrap();
+        let cursor = s.execute(id, &[]).unwrap();
+        let rows = s.fetch(cursor, 1024).unwrap();
+        assert!(s.close_cursor(cursor));
+        assert!(s.release_stmt(id));
+        rows
+    }
+    fn text(t: &str) -> Value {
+        Text(t.into())
+    }
+    fn verify(s: &mut Session, arg: &str) -> u64 {
+        let info = s.package_info("p").unwrap();
+        let body = info.body.as_ref().unwrap();
+        let status = match body.status {
+            Valid => "VALID",
+            Invalid => "INVALID",
+        };
+        let objects = read(s, "select object_name,object_type,status from all_objects");
+        assert!(objects.contains(&vec![text("P"), text("PACKAGE BODY"), text(status)]));
+        let source = read(s, "select name,type,text from user_source order by line");
+        let lines: String = source
+            .iter()
+            .filter(|row| row[0] == text("P") && row[1] == text("PACKAGE BODY"))
+            .map(|row| match &row[2] {
+                Text(line) => line.as_str(),
+                _ => panic!(),
+            })
+            .collect();
+        assert!(lines == *body.source);
+        let args = read(s, "select package_name, argument_name from user_arguments");
+        assert!(args
+            .iter()
+            .filter(|row| row[0] == text("P"))
+            .eq([&vec![text("P"), text(arg)]]));
+        let errors = read(s, "select name,type,line,position,text from all_errors");
+        let expected: Vec<_> = body
+            .diagnostic
+            .into_iter()
+            .map(|d| {
+                vec![
+                    text("P"),
+                    text("PACKAGE BODY"),
+                    Number(d.line as i64),
+                    Number(d.column as i64),
+                    text(d.error.code()),
+                ]
+            })
+            .collect();
+        assert!(errors == expected);
+        body.generation
+    }
+    let mut f = installed();
+    f.peer.enable_package_dictionary();
+    let before = verify(&mut f.peer, "V");
+    let t = f.admin.table("app.t").unwrap();
+    f.admin.revoke(&t, "ADA", &[Select]).unwrap();
+    assert_eq!(
+        f.peer
+            .package_info("p")
+            .unwrap()
+            .body
+            .as_ref()
+            .unwrap()
+            .invalidation,
+        Some(SelectRevoked)
+    );
+    assert_eq!(verify(&mut f.peer, "V"), before);
+    f.admin.grant(&t, "ADA", &[Select]).unwrap();
+    f.ada.execute_package_ddl(COMPILE).unwrap();
+    assert!(verify(&mut f.peer, "V") > before);
+    f.ada.execute_package_ddl(&bad_column()).unwrap();
+    verify(&mut f.peer, "V");
+    f.ada.execute_package_ddl(&replace(BODY)).unwrap();
+    let repaired = verify(&mut f.peer, "V");
+    f.ada
+        .execute_package_ddl(&replace(SPEC).replace("v OUT", "w OUT"))
+        .unwrap();
+    assert_eq!(verify(&mut f.peer, "W"), repaired);
+}

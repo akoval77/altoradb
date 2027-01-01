@@ -5,6 +5,7 @@ mod protocol;
 
 use altora_core::{Database, Instance};
 use control::Control;
+use protocol::PackageMode;
 
 use std::env;
 use std::io::{self, ErrorKind, Write};
@@ -25,7 +26,7 @@ enum Storage {
     OpenTyped(PathBuf),
 }
 
-fn options() -> Option<(u16, Storage, bool)> {
+fn options() -> Option<(u16, Storage, PackageMode)> {
     let mut args = env::args_os().skip(1);
     if args.next()? != "--port" {
         return None;
@@ -56,17 +57,19 @@ fn options() -> Option<(u16, Storage, bool)> {
         storage,
         Storage::TypedMemory | Storage::CreateTyped(_) | Storage::OpenTyped(_)
     );
-    let allow_package_ddl = match args.next() {
-        None => false,
-        Some(flag) if typed && flag == "--allow-package-ddl" => true,
+    let packages = match args.next() {
+        None => PackageMode::Disabled,
+        Some(flag) if typed && flag == "--allow-package-ddl" => match args.next() {
+            None => PackageMode::Ddl,
+            Some(flag) if flag == "--package-dictionary" => PackageMode::Dictionary,
+            _ => return None,
+        },
         _ => return None,
     };
-    args.next()
-        .is_none()
-        .then_some((port, storage, allow_package_ddl))
+    args.next().is_none().then_some((port, storage, packages))
 }
 
-fn run(port: u16, storage: Storage, allow_package_ddl: bool) -> io::Result<()> {
+fn run(port: u16, storage: Storage, packages: PackageMode) -> io::Result<()> {
     let database = match storage {
         Storage::Memory => Database::new(),
         Storage::TypedMemory => Database::new_typed(),
@@ -95,7 +98,7 @@ fn run(port: u16, storage: Storage, allow_package_ddl: bool) -> io::Result<()> {
         let session = instance
             .open_session()
             .map_err(|e| io::Error::other(e.code()))?;
-        protocol::serve(stream, session, &control, allow_package_ddl)
+        protocol::serve(stream, session, &control, packages)
     })
 }
 
@@ -144,14 +147,14 @@ fn accept(
 }
 
 fn main() -> ExitCode {
-    let Some((port, storage, allow_package_ddl)) = options() else {
+    let Some((port, storage, packages)) = options() else {
         eprintln!(
             "usage: altorad --port <0..65535> [--create DIR | --open DIR | \
-             (--typed-memory | --create-typed DIR | --open-typed DIR) [--allow-package-ddl]]"
+             (--typed-memory | --create-typed DIR | --open-typed DIR) [--allow-package-ddl [--package-dictionary]]]"
         );
         return ExitCode::from(2);
     };
-    match run(port, storage, allow_package_ddl) {
+    match run(port, storage, packages) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("altorad: {e}");
