@@ -470,3 +470,92 @@ fn left_reference_matches_explicit_positions_across_batches() {
     expected.push((4, None));
     assert!(pairs(&a, &skew) == expected);
 }
+
+#[path = "common/ordered_pairs.rs"]
+mod ordered_pairs;
+
+#[test]
+fn ordered_reference_matches_manual_journal() {
+    use ordered_pairs::{asc, desc, ordered, Kind, Pair};
+
+    // Сроки в пределах одной минуты. ID не совпадают с порядком вставки.
+    let due = [Some(32), Some(31), None, Some(31), Some(31), Some(30)];
+    let id = [10, 40, 20, 30, 50, 60];
+    let left = [Some(2), Some(1), Some(2), Some(9), None, Some(3)];
+    let right = [Some(1), None, Some(2), Some(3)];
+    let status = [Some("готов"), Some("черновик"), None, Some("принят")];
+    let name = |j: Option<usize>| j.and_then(|n| status[n]);
+    // Позиция справа отличает совпадение с пустым названием от отсутствия статуса.
+    let project = |(i, j): Pair| (id[i], j, name(j));
+    let by_due = |(i, _): Pair| (asc(due[i]), asc(Some(id[i])));
+    let mut journal = [
+        (60, Some(3), Some("принят")),
+        (30, None, None),
+        (40, Some(0), Some("готов")),
+        (50, None, None),
+        (10, Some(2), None),
+        (20, Some(2), None),
+    ];
+    let expected = ordered(Kind::Left, &left, &right, by_due);
+    assert!(expected.matches(&journal, project));
+    let inner = [journal[0], journal[2], journal[4], journal[5]];
+    assert!(ordered(Kind::Inner, &left, &right, by_due).matches(&inner, project));
+    journal.swap(1, 2);
+    assert!(!expected.matches(&journal, project));
+
+    let by_name = ordered(Kind::Left, &left, &right, |(i, j)| {
+        (desc(name(j)), asc(Some(id[i])))
+    });
+    assert!(by_name.matches(&[10, 20, 30, 50, 60, 40], |(i, _)| id[i]));
+    let by_time = ordered(Kind::Left, &left, &right, |(i, _)| desc(due[i]));
+    assert!(by_time.matches(&[20, 10, 50, 30, 40, 60], |(i, _)| id[i]));
+}
+
+#[test]
+fn ordered_reference_handles_empty_inputs() {
+    use ordered_pairs::{asc, ordered, Kind, Pair};
+
+    let keys = [Some(2), None, Some(1)];
+    let key = |(i, _): Pair| asc(keys[i]);
+    let project = |pair: Pair| pair;
+    for kind in [Kind::Inner, Kind::Left] {
+        assert!(ordered(kind, &[], &keys, key).matches(&[], project));
+    }
+    assert!(ordered(Kind::Left, &[], &[], key).matches(&[], project));
+    assert!(ordered(Kind::Inner, &[], &[], key).matches(&[], project));
+    assert!(ordered(Kind::Inner, &keys, &[], key).matches(&[], project));
+    let expected = ordered(Kind::Left, &keys, &[], key);
+    assert!(expected.matches(&[(2, None), (0, None), (1, None)], project));
+}
+
+#[test]
+fn ordered_reference_keeps_tied_multisets_across_batches() {
+    use ordered_pairs::{asc, ordered, Kind, Pair};
+
+    // Каждая группа пересекает границы порций по 17 и по 256 строк.
+    let left = [Some(7), Some(7)];
+    let right = [Some(7); 257];
+    let due = [Some(5), Some(4)];
+    let expected = ordered(Kind::Inner, &left, &right, |(i, _)| {
+        (asc(due[i]), asc(left[i]))
+    });
+    let mut rows: Vec<_> = [1, 0]
+        .into_iter()
+        .flat_map(|i| (0..257).rev().map(move |j| (i, Some(j))))
+        .collect();
+    let project = |pair: Pair| pair;
+    assert!(expected.matches(&rows, project));
+    assert!(!expected.matches(&rows[1..], project));
+    rows.swap(256, 257);
+    assert!(!expected.matches(&rows, project));
+
+    // При полном равенстве ключей допускаем произвольное чередование.
+    // Проекция скрывает правую позицию, сохраняя кратность каждого ID.
+    let tied = ordered(Kind::Left, &left, &right, |(i, j)| {
+        (asc(left[i]), asc(j.and_then(|n| right[n])))
+    });
+    let mut ids = [1, 0].repeat(257);
+    assert!(tied.matches(&ids, |(i, _)| i));
+    ids[256] = 0;
+    assert!(!tied.matches(&ids, |(i, _)| i));
+}
