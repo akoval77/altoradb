@@ -7,6 +7,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLDataException;
 import java.sql.SQLException;
+import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.sql.Types;
 import java.time.LocalDateTime;
@@ -21,6 +22,7 @@ final class JdbcStatement extends JdbcHandle<Statement> {
     private volatile V6Session.Plan plan;
     private JdbcRows rows;
     private BigInteger count = NO_COUNT;
+    private SQLWarning warning;
     private int fetchSize;
 
     JdbcStatement(JdbcConnection connection, JdbcSql prepared) throws SQLException {
@@ -59,7 +61,10 @@ final class JdbcStatement extends JdbcHandle<Statement> {
             case "setFetchSize":
                 fetchSize = checkedSize((int) args[0]);
                 return null;
-            case "getWarnings", "clearWarnings": return null;
+            case "getWarnings": return warning;
+            case "clearWarnings":
+                warning = null;
+                return null;
             case "getResultSet": return rows == null ? null : rows.jdbc;
             case "getUpdateCount": return updateCount();
             case "getLargeUpdateCount": return largeUpdateCount();
@@ -156,6 +161,7 @@ final class JdbcStatement extends JdbcHandle<Statement> {
     }
 
     private Object run(String method, Object[] args) throws SQLException {
+        warning = null;
         if (prepared != null && args.length != 0) throw unsupported("Замена SQL подготовленного оператора");
         if (args.length > 1 && !Integer.valueOf(Statement.NO_GENERATED_KEYS).equals(args[1])) {
             throw unsupported("Возврат ключей");
@@ -163,7 +169,7 @@ final class JdbcStatement extends JdbcHandle<Statement> {
         reset();
         JdbcSql sql = prepared;
         if (sql == null) {
-            sql = JdbcSql.parse((String) args[0]);
+            sql = JdbcSql.parse((String) args[0], session.packages());
             if (!sql.parameters().isEmpty()) throw new SQLException("Параметрам нужен PreparedStatement", "07001");
             prepare(sql);
         }
@@ -176,7 +182,7 @@ final class JdbcStatement extends JdbcHandle<Statement> {
                 if (value == UNSET) throw new SQLException("Не задан параметр", "07001");
             }
             if (plan == null) {
-                connection.command(sql);
+                warning = connection.command(sql);
                 count = BigInteger.ZERO;
             } else {
                 V6Session.Result result = session.execute(plan, Arrays.asList(values));

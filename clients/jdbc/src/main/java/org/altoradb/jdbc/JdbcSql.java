@@ -7,9 +7,27 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-/** Лексический проход до P. Грамматику и права доступа проверяет сервер. */
-record JdbcSql(String text, List<String> words, List<String> parameters) {
-    boolean ddl() { return words.get(0).equals("CREATE") || words.get(0).equals("DROP"); }
+/** Лексический проход до отправки SQL. Грамматику и права доступа проверяет сервер. */
+record JdbcSql(String text, List<String> words, List<String> parameters, boolean packageDdl) {
+    boolean ddl() { return packageDdl || words.get(0).equals("CREATE") || words.get(0).equals("DROP"); }
+
+    private static boolean packagePrefix(List<String> words) {
+        return words.equals(List.of("CREATE", "PACKAGE"))
+                || words.equals(List.of("ALTER", "PACKAGE"))
+                || words.equals(List.of("CREATE", "OR", "REPLACE", "PACKAGE"));
+    }
+
+    int packagePart() {
+        if (words.get(0).equals("ALTER")) {
+            // COMPILE SPECIFICATION или COMPILE BODY, в том числе с именем схемы.
+            return words.get(words.size() - 1).equals("BODY") ? 2 : 1;
+        }
+        int target = words.indexOf("PACKAGE") + 1;
+        // В CREATE PACKAGE BODY.p токен BODY обозначает схему.
+        boolean body = target < words.size() && words.get(target).equals("BODY")
+                && (target + 1 == words.size() || !words.get(target + 1).equals("."));
+        return body ? 2 : 1;
+    }
 
     boolean transaction() {
         return switch (words.get(0)) {
@@ -18,11 +36,12 @@ record JdbcSql(String text, List<String> words, List<String> parameters) {
         };
     }
 
-    static JdbcSql parse(String sql) throws SQLException {
+    static JdbcSql parse(String sql, boolean packages) throws SQLException {
         if (sql == null || sql.length() > 65536) throw new SQLDataException("Недопустимый текст SQL");
         List<String> words = new ArrayList<>(4);
         List<String> parameters = new ArrayList<>();
         StringBuilder out = new StringBuilder();
+        boolean packageDdl = false;
         for (int i = 0; i < sql.length();) {
             int begin = i;
             char ch = sql.charAt(i++);
@@ -44,20 +63,29 @@ record JdbcSql(String text, List<String> words, List<String> parameters) {
                 parameters.add(name);
                 continue;
             } else if (ch == ':') {
-                throw JdbcHandle.unsupported("Именованные привязки");
+                if (!packageDdl || i == sql.length() || sql.charAt(i) != '=') {
+                    throw JdbcHandle.unsupported("Именованные привязки");
+                }
+                i++;
+            } else if (ch == '.' && packageDdl && words.size() < 7) {
+                words.add(".");
             } else if (Character.isLetter(ch)) {
                 while (i < sql.length()) {
                     char c = sql.charAt(i);
                     if (c != '$' && c != '_' && !Character.isLetterOrDigit(c)) break;
                     i++;
                 }
-                // Для маршрутизации и ROLLBACK TO SAVEPOINT достаточно четырёх слов.
-                if (words.size() < 4) words.add(sql.substring(begin, i).toUpperCase(Locale.ROOT));
+                // Самый длинный заголовок пакета — ALTER PACKAGE schema . name COMPILE BODY.
+                if (words.size() < (packageDdl ? 7 : 4)) {
+                    String word = sql.substring(begin, i).toUpperCase(Locale.ROOT);
+                    words.add(word);
+                    if (packages && word.equals("PACKAGE") && packagePrefix(words)) packageDdl = true;
+                }
             }
             out.append(sql, begin, i);
         }
         if (words.isEmpty()) throw new SQLSyntaxErrorException("Нет команды SQL");
-        JdbcSql result = new JdbcSql(out.toString(), List.copyOf(words), List.copyOf(parameters));
+        JdbcSql result = new JdbcSql(out.toString(), List.copyOf(words), List.copyOf(parameters), packageDdl);
         if ((result.ddl() || result.transaction()) && !parameters.isEmpty()) {
             throw JdbcHandle.unsupported("Параметры в DDL и управлении транзакциями");
         }

@@ -58,13 +58,13 @@ final class V7PeerTest {
             var info = driver.getPropertyInfo(url, null);
             check(info.length == 1 && "protocolVersion".equals(info[0].name));
             check(!info[0].required && "6".equals(info[0].value));
-            check(Arrays.equals(info[0].choices, new String[]{"6", "7", "8", "9", "10", "11"}));
+            check(Arrays.equals(info[0].choices, new String[]{"6", "7", "8", "9", "10", "11", "12"}));
             var options = new Properties();
             options.setProperty("protocolVersion", "7");
             check("7".equals(driver.getPropertyInfo(url, options)[0].value));
             // Ограничиваем ожидание и при регрессии, когда драйвер всё же пытается читать H.
             var attempts = new FutureTask<Void>(() -> {
-                for (Object value : List.of("", "5", "12", "011", "11 ", 11, "010", "10 ", 10, "09", "9 ", 9, "07", "7 ", 7, "08", "8 ", 8, "7")) {
+                for (Object value : List.of("", "5", "13", "012", "12 ", 12, "011", "11 ", 11, "010", "10 ", 10, "09", "9 ", 9, "07", "7 ", 7, "08", "8 ", 8, "7")) {
                     options.put("protocolVersion", value);
                     if (value.equals("7")) options.setProperty("unknown", "x");
                     invalidProperties(driver, url, listener, options);
@@ -72,7 +72,7 @@ final class V7PeerTest {
                 options.clear();
                 options.setProperty("protocolExtensions", "0");
                 invalidProperties(driver, url, listener, options);
-                for (int version = 6; version <= 10; version++) {
+                for (int version : List.of(6, 7, 8, 9, 10, 12)) {
                     options.setProperty("protocolVersion", Integer.toString(version));
                     invalidProperties(driver, url, listener, options);
                 }

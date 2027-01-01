@@ -268,11 +268,11 @@ public final class PeerTest {
         });
     }
 
-    private static ByteBuffer error(long request, String code) {
+    static ByteBuffer error(long request, String code) {
         return ok(request).put(0, (byte) 1).put(code.getBytes(StandardCharsets.US_ASCII));
     }
 
-    private static void transaction(Socket socket, long request, String command) throws Exception {
+    static void transaction(Socket socket, long request, String command) throws Exception {
         check(StandardCharsets.US_ASCII.decode(read(socket, 'T', request)).toString().equalsIgnoreCase(command));
     }
 
@@ -477,5 +477,6 @@ public final class PeerTest {
         V9PeerTest.run();
         V10PeerTest.run();
         V11PeerTest.run();
+        V12PeerTest.run();
     }
 }

@@ -11,6 +11,7 @@ import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLWarning;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -18,7 +19,7 @@ import java.util.List;
 
 import static org.altoradb.jdbc.Wire.require;
 
-/** Одна локальная сессия v6–v11. Только cancel обходит очередь основного канала. */
+/** Одна локальная сессия v6–v12. Только cancel обходит очередь основного канала. */
 public final class V6Session implements AutoCloseable {
     private static final int DATE_FILTER = 0x200;
     private static final int NUMBER_FILTER = 0x400;
@@ -141,7 +142,7 @@ public final class V6Session implements AutoCloseable {
     V6Session(int port, int timeoutMillis, int version, int extensions) throws SQLException {
         int allowed = version == 11 ? DATE_FILTER | NUMBER_FILTER : 0;
         if ((extensions & ~allowed) != 0) throw new SQLDataException("Недопустимые расширения протокола");
-        this.extensions = extensions;
+        this.extensions = version == 12 ? DATE_FILTER | NUMBER_FILTER : extensions;
         int mask = switch (version) {
             case 6 -> 31;
             case 7 -> 63;
@@ -149,6 +150,7 @@ public final class V6Session implements AutoCloseable {
             case 9 -> 255;
             case 10 -> 511;
             case 11 -> 511 | extensions;
+            case 12 -> 4095;
             default -> throw new SQLDataException("Недопустимая версия протокола");
         };
         this.version = version;
@@ -187,6 +189,7 @@ public final class V6Session implements AutoCloseable {
     }
 
     boolean typedTables() { return version >= 8; }
+    boolean packages() { return version == 12; }
     public long sessionId() { return sessionId; }
     public boolean isClosed() { return socket.isClosed(); }
 
@@ -233,6 +236,12 @@ public final class V6Session implements AutoCloseable {
 
     public synchronized void ddl(String sql) throws SQLException {
         command(Wire.sql('D', sql));
+    }
+
+    synchronized SQLWarning packageDdl(JdbcSql sql) throws SQLException {
+        if (!packages()) throw new SQLFeatureNotSupportedException("DDL пакетов требует v12");
+        int part = sql.packagePart();
+        return exchange(Wire.sql('G', sql.text()), null, in -> Wire.packageWarning(in, part));
     }
 
     public synchronized void transaction(String sql) throws SQLException {

@@ -3,6 +3,7 @@ package org.altoradb.jdbc;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLWarning;
 import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -51,12 +52,13 @@ final class JdbcConnection extends JdbcHandle<Connection> {
             case "createStatement", "prepareStatement": {
                 boolean prepared = method.equals("prepareStatement");
                 checkOptions(args, prepared ? 1 : 0);
-                JdbcStatement statement = new JdbcStatement(this, prepared ? JdbcSql.parse((String) args[0]) : null);
+                JdbcSql sql = prepared ? JdbcSql.parse((String) args[0], session.packages()) : null;
+                JdbcStatement statement = new JdbcStatement(this, sql);
                 statements.add(statement);
                 return statement.jdbc;
             }
             case "getMetaData": return new JdbcMetadata(this, url).jdbc;
-            // Сервер вызывает open_session() с начальной схемой ALTORA. В TCP v6–v11 нет смены схемы.
+            // Сервер вызывает open_session() с начальной схемой ALTORA. В TCP v6–v12 нет смены схемы.
             case "getSchema": return "ALTORA";
             case "getAutoCommit": return autoCommit;
             case "setAutoCommit":
@@ -169,20 +171,22 @@ final class JdbcConnection extends JdbcHandle<Connection> {
         try {
             session.transaction(sql);
         } catch (V6Session.ServerError e) {
-            // После отказа D в новой транзакции уже могли появиться другие точки.
+            // После отказа D или G в новой транзакции уже могли появиться другие точки.
             if (index >= 0 && e.code().equals("NO_SAVEPOINT")) points.remove(index);
             throw e;
         }
         points.subList(index + 1, points.size()).clear();
     }
 
-    void command(JdbcSql sql) throws SQLException {
+    SQLWarning command(JdbcSql sql) throws SQLException {
         if (sql.ddl()) {
-            // Один и тот же отказ D возможен до и после неявного COMMIT.
+            // Один и тот же отказ D или G возможен до и после неявного COMMIT.
             // В случае ошибки оставляем проверку точек серверу при ROLLBACK TO.
-            session.ddl(sql.text());
+            SQLWarning warning = null;
+            if (sql.packageDdl()) warning = session.packageDdl(sql);
+            else session.ddl(sql.text());
             points.clear();
-            return;
+            return warning;
         }
         var words = sql.words();
         if (words.size() == 1) {
@@ -197,6 +201,7 @@ final class JdbcConnection extends JdbcHandle<Connection> {
                 rollbackTo(sql.text(), key);
             }
         }
+        return null;
     }
 
     void forget(JdbcStatement statement) { statements.remove(statement); }
