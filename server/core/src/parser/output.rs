@@ -126,6 +126,20 @@ struct Step {
     action: Action,
 }
 
+struct Condition {
+    lhs: Expr,
+    op: Comparison,
+    rhs: Expr,
+}
+
+impl Condition {
+    fn eval(&self, values: &[Value]) -> Result<bool, Error> {
+        Ok(self
+            .op
+            .matches(&self.lhs.eval(values)?, &self.rhs.eval(values)?))
+    }
+}
+
 enum Action {
     Enable(Option<Expr>),
     Disable,
@@ -153,10 +167,12 @@ enum Action {
         reverse: bool,
         body: Vec<Step>,
     },
+    While {
+        condition: Condition,
+        body: Vec<Step>,
+    },
     If {
-        lhs: Expr,
-        op: Comparison,
-        rhs: Expr,
+        condition: Condition,
         yes: Vec<Step>,
         no: Vec<Step>,
     },
@@ -467,10 +483,20 @@ impl BlockParser<'_> {
         }
     }
 
-    fn starts_for(&self) -> Result<bool, Error> {
-        // FOR остаётся допустимым именем цели присваивания.
+    fn condition(&mut self) -> Result<Condition, Error> {
+        let lhs = self.input(Number)?;
+        let Token::Comparison(op) = self.p.current else {
+            return Err(SYNTAX);
+        };
+        self.p.advance()?;
+        let rhs = self.input(Number)?;
+        Ok(Condition { lhs, op, rhs })
+    }
+
+    fn starts_statement(&self, keyword: &'static str) -> Result<bool, Error> {
+        // Контекстное слово остаётся допустимым именем цели присваивания.
         let mut tail = self.p.rest;
-        Ok(self.p.at(Word("FOR")) && super::scan(&mut tail, true)?.0 != Token::Assign)
+        Ok(self.p.at(Word(keyword)) && super::scan(&mut tail, true)?.0 != Token::Assign)
     }
 
     fn for_action(&mut self, depth: usize) -> Result<Action, Error> {
@@ -521,12 +547,7 @@ impl BlockParser<'_> {
             }
             self.action_count += 1;
             let action = if self.p.consume(Word("IF"))? {
-                let lhs = self.input(Number)?;
-                let Token::Comparison(op) = self.p.current else {
-                    return Err(SYNTAX);
-                };
-                self.p.advance()?;
-                let rhs = self.input(Number)?;
+                let condition = self.condition()?;
                 self.p.expect(Word("THEN"))?;
                 let before = self.assigned;
                 let yes = self.actions(depth + 1)?;
@@ -543,14 +564,16 @@ impl BlockParser<'_> {
                 }
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("IF"))?;
-                Action::If {
-                    lhs,
-                    op,
-                    rhs,
-                    yes,
-                    no,
-                }
-            } else if self.procedure.is_some() && self.starts_for()? {
+                Action::If { condition, yes, no }
+            } else if self.procedure.is_some() && self.starts_statement("WHILE")? {
+                self.p.advance()?;
+                let condition = self.condition()?;
+                self.p.expect(Word("LOOP"))?;
+                let body = self.actions(depth + 1)?;
+                self.p.expect(Word("END"))?;
+                self.p.expect(Word("LOOP"))?;
+                Action::While { condition, body }
+            } else if self.procedure.is_some() && self.starts_statement("FOR")? {
                 self.for_action(depth)?
             } else if self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")) {
                 self.call()?

@@ -92,7 +92,7 @@ fn both_passes_reject_bad_ranges_empty_bodies_and_unsupported_loops() {
         "for i in 1..2 loop z := i; end loop i;",
         "for i in (select id from app.t) loop z := 1; end loop;",
         "loop z := 1; end loop;",
-        "while n > 0 loop z := n; end loop;",
+        "while n > 0 loop z := n; end loop named;",
     ] {
         let source = body("", actions);
         assert_eq!(s.execute_package_ddl(&source).unwrap_err().code(), "SYNTAX");
