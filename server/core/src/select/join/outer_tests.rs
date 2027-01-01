@@ -1153,6 +1153,7 @@ fn grouped_plan() -> (Session, JoinPlan) {
     q.group = Some(Box::new(GroupPlan {
         key: (1, 1),
         having: None,
+        order: Vec::new(),
     }));
     (s, q)
 }
@@ -1541,5 +1542,108 @@ fn having_charges_only_surviving_rows_and_counts_all_groups() {
                 rows: n
             })
         );
+    }
+}
+
+#[test]
+fn grouped_order_uses_filtered_rows_and_checks_interrupts() {
+    let (mut s, mut q) = grouped_plan();
+    s.execute_insert("insert into a values(1,null)", &[])
+        .unwrap();
+    let n = BATCH + 1;
+    for i in 0..n {
+        s.execute_insert(
+            "insert into b values(1,:k)",
+            &[Value::Text(format!("{i:04}"))],
+        )
+        .unwrap();
+    }
+    let limit = groups::group_bytes(6 * BATCH, BATCH, 4 * BATCH);
+    let bytes = n * (size_of::<Vec<Value>>() + 3 * size_of::<Value>() + 4);
+    let run = |q: &JoinPlan, memory_limit, budget, e: &Execution<'_>| {
+        let options = JoinOptions {
+            method: NestedLoops(Left),
+            memory_limit,
+        };
+        let (mut plan, input) = q.read(&s, [].as_slice().into(), options, e)?;
+        let (ResultCursor::Materialized(c), used) = plan.execute(input, budget, e)? else {
+            panic!()
+        };
+        Ok::<_, Error>((c.rows, used, plan.report()))
+    };
+    let group = q.group.as_mut().unwrap();
+    group.order = vec![
+        crate::Order {
+            column: 1,
+            descending: true,
+        },
+        crate::Order {
+            column: 0,
+            descending: false,
+        },
+    ];
+    group.having = Some(Having {
+        column: 1,
+        minimum: 2,
+    });
+    let e = Execution::default();
+    assert!(matches!(run(&q, limit - 1, 0, &e), Err(MEMORY_LIMIT)));
+    let (empty, used, nodes) = run(&q, limit, 0, &e).unwrap();
+    assert_eq!((empty.len(), used), (0, 0));
+    let [.., join, _, filter, sort] = nodes.as_slice() else {
+        panic!()
+    };
+    let Operation::Join(d) = &join.operation else {
+        panic!()
+    };
+    assert_eq!(d.result_bytes, Some(0));
+    assert_eq!(
+        filter.actual,
+        Some(Counters {
+            starts: 1,
+            reads: n,
+            rows: 0
+        })
+    );
+    assert!(sort.operation == Operation::Sort);
+    assert_eq!(
+        sort.actual,
+        Some(Counters {
+            starts: 1,
+            reads: 0,
+            rows: 0
+        })
+    );
+    q.group.as_mut().unwrap().having = None;
+    assert!(matches!(
+        run(&q, limit, bytes - 1, &e),
+        Err(Error("RESULT_LIMIT"))
+    ));
+    for disconnected in [false, true] {
+        let polls = std::cell::Cell::new(0);
+        let check = |p| {
+            if p == Checkpoint::Sort {
+                polls.set(polls.get() + 1);
+            }
+            !disconnected && polls.get() >= 3
+        };
+        let stop = || disconnected && polls.get() >= 3;
+        assert!(matches!(
+            run(&q, limit, bytes, &Execution::new(&check, &stop)),
+            Err(Error("CANCELLED"))
+        ));
+        let (rows, used, nodes) = run(&q, limit, bytes, &e).unwrap();
+        assert_eq!((rows.len(), used), (n, bytes));
+        assert_eq!(
+            nodes.last().unwrap().actual,
+            Some(Counters {
+                starts: 1,
+                reads: n,
+                rows: n
+            })
+        );
+        for (i, row) in rows.enumerate() {
+            assert_eq!(row[0], Value::Text(format!("{i:04}")));
+        }
     }
 }

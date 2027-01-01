@@ -53,6 +53,8 @@ pub(crate) struct Having {
 pub(crate) struct GroupPlan {
     pub key: CellPosition,
     pub having: Option<Having>,
+    // В отличие от сортировки пар, колонки относятся к готовой строке.
+    pub order: Vec<crate::Order>,
 }
 
 pub(crate) struct JoinPlan {
@@ -305,21 +307,29 @@ impl<'a> PhysicalJoin<'a> {
                     ..project
                 },
             ));
-            if self
-                .query
-                .group
-                .as_ref()
-                .is_some_and(|g| g.having.is_some())
-            {
-                report.push(node(
-                    Operation::Filter,
-                    estimate,
-                    Counters {
-                        starts: 1,
-                        reads: self.groups,
-                        rows: self.emitted,
-                    },
-                ));
+            if let Some(group) = &self.query.group {
+                if group.having.is_some() {
+                    report.push(node(
+                        Operation::Filter,
+                        estimate,
+                        Counters {
+                            starts: 1,
+                            reads: self.groups,
+                            rows: self.emitted,
+                        },
+                    ));
+                }
+                if !group.order.is_empty() {
+                    report.push(node(
+                        Operation::Sort,
+                        estimate,
+                        Counters {
+                            starts: 1,
+                            reads: self.emitted,
+                            rows: self.emitted,
+                        },
+                    ));
+                }
             }
             return report;
         }
@@ -410,10 +420,22 @@ impl<'a> PhysicalJoin<'a> {
                 ResultCursor::Join(cursor)
             }
             Output::Groups(groups) => {
-                let (total, result) = groups.finish(
-                    &mut run.remaining,
-                    self.query.group.as_ref().and_then(|g| g.having),
-                )?;
+                let group = self
+                    .query
+                    .group
+                    .as_ref()
+                    .ok_or(crate::result::INVALID_PLAN)?;
+                let (total, mut result) = groups.finish(&mut run.remaining, group.having)?;
+                if !group.order.is_empty() {
+                    order::sort(result.rows.as_mut_slice(), execution, |a, b| {
+                        group
+                            .order
+                            .iter()
+                            .map(|o| o.compare(a, b))
+                            .find(|c| !c.is_eq())
+                            .is_some_and(|c| c.is_lt())
+                    })?;
+                }
                 self.groups = total;
                 self.emitted = result.rows.len();
                 ResultCursor::Materialized(result)
