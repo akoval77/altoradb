@@ -163,13 +163,17 @@ fn check_cursor(
 }
 
 fn query(c: &mut Multi, version: u8, sql: &str, outer: bool) -> u64 {
+    named_query(c, version, sql, outer, &["ID"; 2])
+}
+
+fn named_query(c: &mut Multi, version: u8, sql: &str, outer: bool, names: &[&str; 2]) -> u64 {
     let keys = match version {
-        4..=6 => return prepare(c, sql, 1, &["ID"; 2], &[], &[0; 8]),
+        4..=6 => return prepare(c, sql, 1, names, &[], &[0; 8]),
         7 => [NUM; 2],
         _ if outer => [KEY, OPTIONAL_KEY],
         _ => [KEY; 2],
     };
-    prepare(c, sql, 1, &["ID"; 2], &[], keys.as_flattened())
+    prepare(c, sql, 1, names, &[], keys.as_flattened())
 }
 
 fn scenario(server: &Server, mut reader: Multi, version: u8, outer: bool, ordered: bool) {
@@ -319,6 +323,81 @@ fn join_profiles_and_snapshot() {
 fn left_join_profiles_and_snapshot() {
     profiles_and_snapshot(true, false);
     profiles_and_snapshot(true, true);
+}
+
+fn seed_staff(server: &Server, version: u8) {
+    // В v4 запись выполняет отдельный клиент v5.
+    let mut c = Multi::handshake(server, version, (1 << (version - 1)) - 1);
+    let ddl = b"create table app.staff(id number primary key, manager_id number)";
+    assert!(c.call(b'D', ddl) == [0]);
+    let insert = prepare(
+        &mut c,
+        "insert into app.staff values (:id,:manager)",
+        2,
+        &[],
+        &["ID", "MANAGER"],
+        &[],
+    );
+    for (id, manager) in [(1, Null), (2, Number(1)), (3, Number(1)), (4, Number(9))] {
+        affected(&mut c, insert, &[Number(id), manager], 1);
+    }
+    assert!(c.call(b'T', b"commit") == [0]);
+    c.close();
+}
+
+fn staff_pairs(mut c: Multi, version: u8) {
+    let rows = [(1, None), (2, Some(1)), (3, Some(1)), (4, None)];
+    let missing = [rows[0], rows[3]];
+    let fields = "select e.id as employee_id, m.id as manager_id";
+    let left = " from app.staff e left join app.staff m on e.manager_id=m.id";
+    let inner = " from app.staff e inner join app.staff m on e.manager_id=m.id";
+    for (join, filter, expected) in [
+        (left, "", &rows[..]),
+        (inner, "", &rows[1..3]),
+        (left, " where m.id is null", &missing[..]),
+    ] {
+        let sql = format!("{fields}{join}{filter} order by e.id");
+        let plan = named_query(
+            &mut c,
+            version,
+            &sql,
+            join == left,
+            &["EMPLOYEE_ID", "MANAGER_ID"],
+        );
+        check_cursor(&mut c, plan, 1, expected, true, |_| {});
+    }
+    let sql = format!("select e.id,m.id{left} order by e.id");
+    let plan = query(&mut c, version, &sql, true);
+    check_cursor(&mut c, plan, 1, &rows, true, |_| {});
+    if version < 8 {
+        let error: &[u8] = if version == 7 {
+            b"\x01TYPE_MISMATCH"
+        } else {
+            b"\x01SYNTAX"
+        };
+        let total = format!("select count(*),sum(e.manager_id){left}");
+        assert!(c.call(b'P', total.as_bytes()) == b"\x01SYNTAX");
+        for (rhs, expected) in [(MIDNIGHT_LITERAL, error), (":cutoff", b"\x01SYNTAX")] {
+            let sql = format!("{fields}{left} where e.manager_id <= {rhs}");
+            assert!(c.call(b'P', sql.as_bytes()) == expected);
+        }
+    }
+    c.close();
+}
+
+#[test]
+fn staff_aliases_and_duplicate_ids() {
+    let server = Server::start();
+    seed_staff(&server, 5);
+    for version in 4..=7 {
+        staff_pairs(
+            Multi::handshake(&server, version, (1 << (version - 1)) - 1),
+            version,
+        );
+    }
+    let typed = typed_server();
+    seed_staff(&typed, 8);
+    typed_readers(&typed, |reader, _| staff_pairs(reader, 8));
 }
 
 fn status_insert(c: &mut Multi) -> u64 {
@@ -1286,4 +1365,78 @@ fn join_group_profiles_snapshot_rollback_and_reopen() {
         drop(server);
         group_profiles(&db.start("--open-typed"), true, ranked);
     }
+}
+
+#[test]
+fn staff_groups_after_reopen() {
+    let db = Sandbox::new();
+    {
+        let server = db.start("--create-typed");
+        let mut c = Multi::handshake(&server, 8, 127);
+        let ddl = b"create table app.staff(id number primary key, manager_id number,
+                     dept varchar2(12), pay number(12,2), hired date)";
+        assert!(c.call(b'D', ddl) == [0]);
+        for (id, manager, dept, pay, hired) in [
+            (1, "null", "HQ", "10.25", "2024-02-29 23:59:59"),
+            (2, "1", "DEV", "2.75", "2024-02-29 23:59:59"),
+            (3, "1", "OPS", "5.00", "2024-03-01 00:00:00"),
+            (4, "9", "OPS", "1.20", "2024-02-29 23:59:59"),
+            (5, "1", "DEV", "99.99", "2024-03-01 00:00:01"),
+            (6, "2", "OPS", "4.75", "2024-02-29 23:59:59"),
+        ] {
+            let sql = format!(
+                "insert into app.staff values ({id},{manager},'{dept}',cast({pay} as number(12,2)),
+                 to_date('{hired}','YYYY-MM-DD HH24:MI:SS'))"
+            );
+            let add = prepare(&mut c, &sql, 2, &[], &[], &[]);
+            affected(&mut c, add, &[], 1);
+        }
+        assert!(c.call(b'T', b"commit") == [0]);
+        c.close();
+    }
+    // 1 и 4 входят в общую группу NULL, у руководителя 2 лишь один сотрудник.
+    let midnight = [(Some("HQ"), 2, Some(775)), (None, 2, Some(1145))];
+    let sql = |rhs: &str| {
+        format!(
+            "select m.dept,count(*),sum(e.pay) from app.staff e left join app.staff m
+          on e.manager_id=m.id where e.hired <= {rhs} group by m.dept
+          having count(*) >= 2 order by count(*) desc, m.dept"
+        )
+    };
+    let names = ["DEPT", "COUNT", "SUM"];
+    let descriptors = [[2, 2, 0, 0, 12, 0, 0, 0], KEY, SUM];
+    typed_readers(&db.start("--open-typed"), |mut c, dates| {
+        let plan = prepare(
+            &mut c,
+            &sql(MIDNIGHT_LITERAL),
+            1,
+            &names,
+            &[],
+            descriptors.as_flattened(),
+        );
+        let id = cursor(&mut c, plan);
+        read_groups(&mut c, id, &midnight, false, true, || {});
+        let bound = sql(":cutoff");
+        if dates {
+            let plan = prepare(
+                &mut c,
+                &bound,
+                1,
+                &names,
+                &["CUTOFF"],
+                descriptors.as_flattened(),
+            );
+            for (cutoff, expected) in [
+                (Cutoff::Bound(MIDNIGHT), &midnight[..]),
+                (Cutoff::Bound(JUST_BEFORE), &midnight[1..]),
+                (Cutoff::Absent, &[]),
+            ] {
+                let id = cutoff.open(&mut c, plan);
+                read_groups(&mut c, id, expected, false, true, || {});
+            }
+        } else {
+            assert!(c.call(b'P', bound.as_bytes()) == b"\x01TYPE_MISMATCH");
+        }
+        c.close();
+    });
 }
