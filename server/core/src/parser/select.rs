@@ -157,6 +157,28 @@ impl<'a> Parser<'a> {
         self.at(Word("JOIN")) || self.at(Word("INNER")) || self.at(Word("LEFT"))
     }
 
+    fn source_alias(&mut self) -> Result<Option<String>, Error> {
+        if !matches!(self.current, Word(_))
+            || [
+                "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "ON", "WHERE", "ORDER",
+                "GROUP", "HAVING",
+            ]
+            .iter()
+            .any(|word| self.at(Word(word)))
+        {
+            return Ok(None);
+        }
+        self.ddl_name().map(Some)
+    }
+
+    fn left_alias(&mut self) -> Result<Option<String>, Error> {
+        let alias = self.source_alias()?;
+        if alias.is_some() && !self.at_join() {
+            return Err(SYNTAX);
+        }
+        Ok(alias)
+    }
+
     fn column_index(&mut self, fields: &[TableColumn]) -> Result<usize, Error> {
         self.record_reference();
         let start = self.start;
@@ -216,11 +238,13 @@ impl<'a> Parser<'a> {
         self.expect(Word("FROM"))?;
         let source = self.start;
         let name = self.table_name()?;
+        let alias = self.left_alias()?;
         if self.at_join() {
             let columns = columns.into_iter().map(|(_, q, name)| (q, name)).collect();
             return self.join_select(
                 context.session()?,
                 name,
+                alias,
                 join::Fields::Columns(columns),
                 typed_select,
             );
@@ -296,8 +320,15 @@ impl<'a> Parser<'a> {
             return Err(SYNTAX);
         }
         let totals = Totals { names, items };
+        let alias = self.left_alias()?;
         if self.at_join() {
-            return self.join_select(session, name, join::Fields::Totals(totals, group), true);
+            return self.join_select(
+                session,
+                name,
+                alias,
+                join::Fields::Totals(totals, group),
+                true,
+            );
         }
         if group.is_some() {
             return Err(SYNTAX);

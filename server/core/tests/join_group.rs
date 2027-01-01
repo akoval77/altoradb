@@ -561,6 +561,56 @@ fn descriptors_preserve_width_scale_and_outer_nullability() {
 }
 
 #[test]
+fn group_and_total_resolve_only_visible_source_names() {
+    let (_, mut s) = fixture();
+    let mut rows = |sql: &str| {
+        let id = s.prepare(sql).unwrap();
+        let cursor = s.execute_result(id, &[]).unwrap();
+        read(&mut s, cursor, true)
+    };
+    let expected = rows(&format!(
+        "select {FIELDS} from {SOURCE} where {DUE}
+         group by statuses.label having count(*) >= 1 order by count(*) desc,statuses.label"
+    ));
+    assert!(expected.len() > 1);
+    let aliased = format!(
+        "select st.label, count(*) as qty, sum(r.amount) as total
+         from altora.requests R left join statuses St on ST.request_id=r.id
+         where {} group by st.label having count(*) >= 1 order by count(*) desc,st.label",
+        DUE.replace("requests.", "R.")
+    );
+    assert!(rows(&aliased) == expected);
+    let total = rows(&format!(
+        "select count(*), sum(requests.amount) from {SOURCE}"
+    ));
+    assert!(
+        rows(
+            "select count(*), sum(r.amount) from requests R
+                  left join statuses on r.id=statuses.request_id"
+        ) == total
+    );
+
+    for hidden in [
+        aliased.replace("select st.label", "select statuses.label"),
+        aliased.replace("r.amount", "requests.amount"),
+        aliased.replace("R.due", "requests.due"),
+        aliased.replace("group by st.label", "group by statuses.label"),
+        aliased.replace("desc,st.label", "desc,statuses.label"),
+    ] {
+        rejected(s.prepare(&hidden), "UNKNOWN_NAME");
+    }
+    for sql in [
+        "select count(*) from requests r",
+        "select sum(amount) from requests r",
+        "select count(*) from requests as r join statuses st on r.id=st.request_id",
+        "select count(*) from requests r join statuses as st on r.id=st.request_id",
+        "select sum(amount) from requests r join statuses st on r.id=st.request_id",
+    ] {
+        rejected(s.prepare(sql), "SYNTAX");
+    }
+}
+
+#[test]
 fn count_as_table_qualifier_does_not_require_a_count_metric() {
     let (_, mut s) = fixture();
     s.execute_ddl("create table count (id number, tag varchar2(7))")

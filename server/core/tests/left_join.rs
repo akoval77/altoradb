@@ -386,6 +386,34 @@ fn commit_after_pinning_changes_only_the_next_execution() {
 }
 
 #[test]
+fn aliases_preserve_left_join_null_filter_and_projection() {
+    let (_, mut s) = fixture();
+    let mut rows = |sql: &str| {
+        let id = s.prepare(sql).unwrap();
+        let cursor = s.execute_result(id, &[]).unwrap();
+        let result = s.fetch_result(cursor, 3).unwrap();
+        assert!(s.close_cursor(cursor));
+        result
+    };
+    let expected = rows("select b.id,a.id from a left join b on a.k=b.k where b.id is null");
+    assert!(expected.len() == 1 && expected[0][0] == Null);
+    for sql in [
+        "select b.id,x.id from a X left join b on x.k=b.k where b.id is null",
+        "select y.id,a.id from a left outer join b Y on y.k=a.k where Y.id is null",
+        "select y.id,x.id from a X left join b Y on x.k=Y.k where y.id is null",
+    ] {
+        assert!(rows(sql) == expected);
+    }
+    for sql in [
+        "select a.id from a x left join b on x.k=b.k",
+        "select x.id from a x left join b y on a.k=y.k",
+        "select x.id from a x left join b y on x.k=y.k where b.id is null",
+    ] {
+        rejected(s.prepare(sql), "UNKNOWN_NAME");
+    }
+}
+
+#[test]
 fn grammar_still_requires_two_distinct_tables_and_one_qualified_equality() {
     let (_, mut s) = fixture();
     let id = s
@@ -414,7 +442,6 @@ fn grammar_still_requires_two_distinct_tables_and_one_qualified_equality() {
     for sql in [
         "select * from a left join b on a.k=b.k",
         "select id from a left outer join b on a.k=b.k",
-        "select a.id from a x left join b on x.k=b.k",
         "select a.id from a left join a on a.k=a.id",
         "select a.id from a left join b",
         "select a.id from a left outer join b using(k)",
