@@ -184,6 +184,16 @@ fn scenario(server: &Server, mut reader: Multi, version: u8, outer: bool, ordere
     let writer_version = if version < 8 { 5 } else { 8 };
     let mut writer = Multi::handshake(server, writer_version, (1 << (writer_version - 1)) - 1);
     seed(&mut writer);
+    if version < 8 && !ordered {
+        let join = if outer { "left join" } else { "inner join" };
+        for fields in ["count(*)", "sum(a.k)", "count(*),sum(a.k)"] {
+            let sql = format!("select {fields} from a {join} b on b.k=a.k where b.k is null");
+            assert!(
+                reader.call(b'P', sql.as_bytes()) == b"\x01SYNTAX",
+                "Прежний профиль принял итог или вернул другую ошибку"
+            );
+        }
+    }
     let initial = pairs(A, B, outer);
     let suffix = if ordered {
         " order by b.id desc, a.id"
@@ -283,6 +293,17 @@ fn left_join_profiles_and_snapshot() {
     profiles_and_snapshot(true, true);
 }
 
+fn status_insert(c: &mut Multi) -> u64 {
+    prepare(
+        c,
+        "insert into app.statuses values (:id,:s)",
+        2,
+        &[],
+        &["ID", "S"],
+        &[],
+    )
+}
+
 fn seed_requests(server: &Server) {
     // В v8 точные значения можно записать константами, без новых входных тегов.
     let mut c = Multi::handshake(server, 8, 127);
@@ -312,14 +333,7 @@ fn seed_requests(server: &Server) {
         let add = prepare(&mut c, &sql, 2, &[], &[], &[]);
         affected(&mut c, add, &[], 1);
     }
-    let add = prepare(
-        &mut c,
-        "insert into app.statuses values (:id,:s)",
-        2,
-        &[],
-        &["ID", "S"],
-        &[],
-    );
+    let add = status_insert(&mut c);
     affected(&mut c, add, &[Number(4), Text("WAIT")], 1);
     affected(&mut c, add, &[Number(3), Text("DONE")], 1);
     affected(&mut c, add, &[Number(1), Text("NEW")], 1);
@@ -588,13 +602,14 @@ fn check_requests(server: &Server, mut reader: Multi, reopened: bool) {
         assert!(expected.iter().all(|row| rows.contains(row)));
     }
     check_labels(server, &mut reader, reopened);
+    label_totals(&mut reader);
     reader.close();
 }
 
-fn request_profiles(server: &Server, reopened: bool) {
+fn request_profiles(server: &Server, reopened: bool, check: fn(&Server, Multi, bool)) {
     reject_legacy(server);
     for version in 8..=10 {
-        check_requests(
+        check(
             server,
             Multi::handshake(server, version, (1 << (version - 1)) - 1),
             reopened,
@@ -602,7 +617,7 @@ fn request_profiles(server: &Server, reopened: bool) {
     }
     // Биты H11 управляют сравнениями с параметрами. Выдача сохранена и при нулевой маске.
     for extensions in [0, 512, 1024, 1536] {
-        check_requests(server, v11_reader(server, extensions), reopened);
+        check(server, v11_reader(server, extensions), reopened);
     }
 }
 
@@ -611,7 +626,121 @@ fn join_requests_keeps_typed_output_on_every_profile() {
     let db = Sandbox::new();
     let server = db.start("--create-typed");
     seed_requests(&server);
-    request_profiles(&server, false);
+    request_profiles(&server, false, check_requests);
     drop(server);
-    request_profiles(&db.start("--open-typed"), true);
+    request_profiles(&db.start("--open-typed"), true, check_requests);
+}
+
+const SUM: [u8; 8] = [3, 2, 38, 2, 16, 0, 0, 0];
+const MISSING: &str = "select count(*),sum(requests.amount)
+    from app.requests left join app.statuses on requests.id=statuses.request_id
+    where statuses.request_id is null";
+
+fn totals_plan(c: &mut Multi, sql: &str) -> u64 {
+    prepare(c, sql, 1, &["COUNT", "SUM"], &[], [KEY, SUM].as_flattened())
+}
+
+fn read_total(c: &mut Multi, id: u64, count: i64, cents: Option<i128>, sum_first: bool) {
+    let mut row = vec![0, 1, 0, 0, 0];
+    if !sum_first {
+        encode(&mut row, &[Number(count)]);
+    }
+    if let Some(value) = cents {
+        row.push(3);
+        row.extend_from_slice(&value.to_le_bytes());
+    } else {
+        encode(&mut row, &[Null]);
+    }
+    if sum_first {
+        encode(&mut row, &[Number(count)]);
+    }
+    assert!(fetch(c, id, 1) == row, "Неверная строка итога");
+    assert!(fetch(c, id, 1) == [0; 5], "Лишняя строка итога");
+}
+
+fn total(c: &mut Multi, plan: u64, count: i64, cents: Option<i128>) {
+    let id = cursor(c, plan);
+    read_total(c, id, count, cents, false);
+}
+
+fn label_totals(c: &mut Multi) {
+    // Нет метки у четвёртой заявки, у первой есть метка без названия.
+    for (field, count, cents) in [("request_id", 1, 12021), ("status", 2, 24041)] {
+        let sql = format!(
+            "select count(*),sum(requests.amount) from app.requests left outer join app.labels
+             on labels.request_id=requests.id where labels.{field} is null"
+        );
+        let plan = totals_plan(c, &sql);
+        total(c, plan, count, Some(cents));
+    }
+    // Слагаемые справа, имена и порядок обоих столбцов заданы явно.
+    let plan = prepare(
+        c,
+        "select sum(requests.amount) as total,count(*) as n
+        from app.labels inner join app.requests on labels.request_id=requests.id",
+        1,
+        &["TOTAL", "N"],
+        &[],
+        [SUM, KEY].as_flattened(),
+    );
+    let id = cursor(c, plan);
+    read_total(c, id, 3, Some(36144), true);
+}
+
+fn check_totals(server: &Server, mut reader: Multi, reopened: bool) {
+    // Проверяем и совпадения: утрата журнала тоже дала бы ноль пропусков.
+    let matched = totals_plan(
+        &mut reader,
+        "select count(*),sum(requests.amount)
+        from app.requests inner join app.statuses on requests.id=statuses.request_id",
+    );
+    total(&mut reader, matched, 4, Some(48165));
+    let plan = totals_plan(&mut reader, MISSING);
+    total(&mut reader, plan, 0, None);
+    if !reopened {
+        let mut writer = Multi::handshake(server, 8, 127);
+        let remove = prepare(
+            &mut writer,
+            "delete from app.statuses where request_id=2",
+            4,
+            &[],
+            &[],
+            &[],
+        );
+        let add = status_insert(&mut writer);
+        let own = totals_plan(&mut writer, MISSING);
+        // Перед каждым профилем оставляем одну заявку без статуса.
+        affected(&mut writer, remove, &[], 1);
+        assert!(writer.call(b'T', b"commit") == [0]);
+        let opened = cursor(&mut reader, plan);
+        affected(&mut writer, add, &[Number(2), Text("READY")], 1);
+        total(&mut writer, own, 0, None);
+        assert!(writer.call(b'T', b"commit") == [0]);
+        read_total(&mut reader, opened, 1, Some(12024), false);
+        total(&mut reader, plan, 0, None);
+
+        affected(&mut writer, remove, &[], 1);
+        total(&mut writer, own, 1, Some(12024));
+        total(&mut reader, plan, 0, None);
+        assert!(writer.call(b'T', b"rollback") == [0]);
+        total(&mut writer, own, 0, None);
+        total(&mut reader, plan, 0, None);
+        writer.close();
+    }
+    reader.close();
+}
+
+#[test]
+fn join_total_snapshot_rollback_and_reopen() {
+    let db = Sandbox::new();
+    let server = db.start("--create-typed");
+    seed_requests(&server);
+    let mut writer = Multi::handshake(&server, 8, 127);
+    let add = status_insert(&mut writer);
+    affected(&mut writer, add, &[Number(2), Text("READY")], 1);
+    assert!(writer.call(b'T', b"commit") == [0]);
+    writer.close();
+    request_profiles(&server, false, check_totals);
+    drop(server);
+    request_profiles(&db.start("--open-typed"), true, check_totals);
 }
