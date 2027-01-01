@@ -13,6 +13,8 @@ mod package;
 enum Kind {
     Source,
     Errors,
+    Procedures,
+    Arguments,
     Objects,
     Tables,
     Columns,
@@ -40,6 +42,10 @@ impl View {
             "ALL_SOURCE" if packages => ("SYS.ALL_SOURCE", false, Kind::Source),
             "USER_ERRORS" if packages => ("SYS.USER_ERRORS", true, Kind::Errors),
             "ALL_ERRORS" if packages => ("SYS.ALL_ERRORS", false, Kind::Errors),
+            "USER_PROCEDURES" if packages => ("SYS.USER_PROCEDURES", true, Kind::Procedures),
+            "ALL_PROCEDURES" if packages => ("SYS.ALL_PROCEDURES", false, Kind::Procedures),
+            "USER_ARGUMENTS" if packages => ("SYS.USER_ARGUMENTS", true, Kind::Arguments),
+            "ALL_ARGUMENTS" if packages => ("SYS.ALL_ARGUMENTS", false, Kind::Arguments),
             _ => return None,
         };
         Some(Self {
@@ -80,6 +86,19 @@ impl View {
                     fields.extend([("POSITION", Number), ("TEXT", Varchar2(64))]);
                 }
             }
+            Kind::Procedures => fields.extend([
+                ("OBJECT_NAME", Varchar2(30)),
+                ("PROCEDURE_NAME", Varchar2(30)),
+            ]),
+            Kind::Arguments => fields.extend([
+                ("PACKAGE_NAME", Varchar2(30)),
+                ("OBJECT_NAME", Varchar2(30)),
+                ("ARGUMENT_NAME", Varchar2(30)),
+                ("POSITION", Number),
+                ("IN_OUT", Varchar2(6)),
+                ("DATA_TYPE", Varchar2(8)),
+                ("DATA_LENGTH", Number),
+            ]),
             Kind::Objects if self.packages => fields.extend([
                 ("OBJECT_NAME", Varchar2(30)),
                 ("OBJECT_TYPE", Varchar2(12)),
@@ -116,7 +135,7 @@ impl View {
     fn count(self, table: &Table) -> usize {
         match self.kind {
             Kind::Columns => table.columns.len(),
-            Kind::Source | Kind::Errors => 0,
+            Kind::Source | Kind::Errors | Kind::Procedures | Kind::Arguments => 0,
             Kind::Objects | Kind::Tables => 1,
         }
     }
@@ -125,7 +144,9 @@ impl View {
         use Value::{Null, Number, Text};
         let mut row = vec![Text(table.schema.clone()), Text(table.name.clone())];
         match self.kind {
-            Kind::Source | Kind::Errors => return Err(crate::result::INVALID_PLAN),
+            Kind::Source | Kind::Errors | Kind::Procedures | Kind::Arguments => {
+                return Err(crate::result::INVALID_PLAN)
+            }
             Kind::Tables => {}
             Kind::Objects => {
                 row.push(Text("TABLE".into()));
