@@ -18,12 +18,17 @@ fn check_keys(left: crate::ColumnType, right: crate::ColumnType) -> Result<(), E
     }
 }
 
+pub(super) enum Fields {
+    Columns(Vec<(Option<String>, String)>),
+    Totals(super::Totals),
+}
+
 impl Parser<'_> {
     pub(super) fn join_select(
         &mut self,
         session: &Session,
         left: TableName,
-        fields: Vec<(Option<String>, String)>,
+        fields: Fields,
     ) -> Result<Plan, Error> {
         let left_outer = self.consume(Word("LEFT"))?;
         if left_outer {
@@ -33,7 +38,10 @@ impl Parser<'_> {
         }
         self.expect(Word("JOIN"))?;
         let right = self.table_name()?;
-        if fields.is_empty() || left.dictionary().is_some() || right.dictionary().is_some() {
+        if matches!(&fields,Fields::Columns(cols) if cols.is_empty())
+            || left.dictionary().is_some()
+            || right.dictionary().is_some()
+        {
             return Err(SYNTAX);
         }
         let tables = [
@@ -84,7 +92,7 @@ impl Parser<'_> {
             None
         };
         let mut order = Vec::new();
-        if self.consume(Word("ORDER"))? {
+        if matches!(fields, Fields::Columns(_)) && self.consume(Word("ORDER"))? {
             self.expect(Word("BY"))?;
             loop {
                 let qualifier = self.ddl_name()?;
@@ -104,32 +112,41 @@ impl Parser<'_> {
             tables[1].columns[keys[1]].column_type,
         )?;
 
-        let mut projection = Vec::new();
-        for (qualifier, field) in fields {
-            projection.push(locate(&qualifier.ok_or(SYNTAX)?, &field)?);
-        }
-        let mut result = crate::result::ResultColumns::projection(
-            projection
-                .iter()
-                .map(|&(side, column)| &tables[side].columns[column]),
-            session.typed_columns(),
-        );
-        // Отсутствующая правая строка даёт NULL даже для ключа
-        // с ограничением NOT NULL. Обычная база сохраняет Unknown.
-        if left_outer && session.typed_columns() {
-            for (&(side, _), column) in projection.iter().zip(&mut result.descriptors) {
-                if side == 1 {
-                    column.nullability = crate::Nullability::Nullable;
+        let (projection, result) = match fields {
+            Fields::Totals(totals) => totals.resolve(|qualifier, field| {
+                let pos = locate(&qualifier.ok_or(SYNTAX)?, field)?;
+                Ok((pos, tables[pos.0].columns[pos.1].column_type))
+            })?,
+            Fields::Columns(fields) => {
+                let mut projection = Vec::new();
+                for (qualifier, field) in fields {
+                    projection.push(locate(&qualifier.ok_or(SYNTAX)?, &field)?);
                 }
+                let mut result = crate::result::ResultColumns::projection(
+                    projection
+                        .iter()
+                        .map(|&(side, column)| &tables[side].columns[column]),
+                    session.typed_columns(),
+                );
+                // Отсутствующая правая строка даёт NULL даже для ключа
+                // с ограничением NOT NULL. Обычная база сохраняет Unknown.
+                if left_outer && session.typed_columns() {
+                    for (&(side, _), column) in projection.iter().zip(&mut result.descriptors) {
+                        if side == 1 {
+                            column.nullability = crate::Nullability::Nullable;
+                        }
+                    }
+                }
+                (super::Projection::Columns(projection), result)
             }
-        }
+        };
         Ok(Plan::Join(JoinPlan {
             filter,
             left_outer,
             tables,
             keys,
             result,
-            projection: super::Projection::Columns(projection),
+            projection,
             order,
         }))
     }

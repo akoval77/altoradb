@@ -110,7 +110,53 @@ fn resolve(fields: &[TableColumn], name: &str) -> Result<usize, Error> {
         .ok_or(Error("UNKNOWN_NAME"))
 }
 
+enum Item {
+    CountStar,
+    Sum(Option<String>, String),
+}
+
+struct Totals {
+    names: Vec<String>,
+    items: Vec<Item>,
+}
+
+impl Totals {
+    fn resolve<C: Copy>(
+        self,
+        locate: impl Fn(Option<String>, &str) -> Result<(C, ColumnType), Error>,
+    ) -> Result<(Projection<C>, crate::result::ResultColumns), Error> {
+        let mut aggregates = Vec::new();
+        for item in self.items {
+            aggregates.push(match item {
+                Item::CountStar => Aggregate::CountStar,
+                Item::Sum(qualifier, name) => {
+                    let (column, ty) = locate(qualifier, &name)?;
+                    let ColumnType::Decimal(ty) = ty else {
+                        return Err(TYPE_MISMATCH);
+                    };
+                    Aggregate::Sum {
+                        column,
+                        result: crate::DecimalType::new(38, ty.scale().into())?,
+                    }
+                }
+            });
+        }
+        let mut result = crate::result::ResultColumns::new(
+            self.names,
+            aggregates.iter().map(|a| a.describe().0).collect(),
+        );
+        for (desc, aggregate) in result.descriptors.iter_mut().zip(&aggregates) {
+            desc.nullability = aggregate.describe().1;
+        }
+        Ok((Projection::Aggregates(aggregates), result))
+    }
+}
+
 impl<'a> Parser<'a> {
+    fn at_join(&self) -> bool {
+        self.at(Word("JOIN")) || self.at(Word("INNER")) || self.at(Word("LEFT"))
+    }
+
     fn column_index(&mut self, fields: &[TableColumn]) -> Result<usize, Error> {
         self.record_reference();
         let start = self.start;
@@ -165,9 +211,9 @@ impl<'a> Parser<'a> {
         self.expect(Word("FROM"))?;
         let source = self.start;
         let name = self.table_name()?;
-        if self.at(Word("JOIN")) || self.at(Word("INNER")) || self.at(Word("LEFT")) {
+        if self.at_join() {
             let columns = columns.into_iter().map(|(_, q, name)| (q, name)).collect();
-            return self.join_select(context.session()?, name, columns);
+            return self.join_select(context.session()?, name, join::Fields::Columns(columns));
         }
         if let Some(&(start, _, _)) = columns.iter().find(|(_, q, _)| q.is_some()) {
             self.start = start;
@@ -194,10 +240,6 @@ impl<'a> Parser<'a> {
     }
 
     fn aggregate_select(&mut self, session: &Session, mut function: String) -> Result<Plan, Error> {
-        enum Item {
-            CountStar,
-            Sum(String),
-        }
         let mut names = Vec::new();
         let mut items = Vec::new();
         loop {
@@ -206,7 +248,14 @@ impl<'a> Parser<'a> {
                     self.expect(Symbol(b'*'))?;
                     Item::CountStar
                 }
-                "SUM" => Item::Sum(self.ddl_name()?),
+                "SUM" => {
+                    let first = self.ddl_name()?;
+                    if self.consume(Symbol(b'.'))? {
+                        Item::Sum(Some(first), self.ddl_name()?)
+                    } else {
+                        Item::Sum(None, first)
+                    }
+                }
                 _ => return Err(SYNTAX),
             };
             self.expect(Symbol(b')'))?;
@@ -231,37 +280,25 @@ impl<'a> Parser<'a> {
         if name.dictionary().is_some() {
             return Err(SYNTAX);
         }
-        let table = session.lookup_table(name, crate::Privilege::Select)?;
-        let mut aggregates = Vec::new();
-        for item in items {
-            aggregates.push(match item {
-                Item::CountStar => Aggregate::CountStar,
-                Item::Sum(name) => {
-                    let column = resolve(&table.columns, &name)?;
-                    let ColumnType::Decimal(ty) = table.columns[column].column_type else {
-                        return Err(TYPE_MISMATCH);
-                    };
-                    Aggregate::Sum {
-                        column,
-                        result: crate::DecimalType::new(38, ty.scale().into())?,
-                    }
-                }
-            });
+        let totals = Totals { names, items };
+        if self.at_join() {
+            return self.join_select(session, name, join::Fields::Totals(totals));
         }
+        let table = session.lookup_table(name, crate::Privilege::Select)?;
+        let (projection, result) = totals.resolve(|qualifier, name| {
+            if qualifier.is_some() {
+                return Err(SYNTAX);
+            }
+            let i = resolve(&table.columns, name)?;
+            Ok((i, table.columns[i].column_type))
+        })?;
         let filter = self.table_filter(&table.columns, true)?;
         self.consume(Symbol(b';'))?;
         self.expect(Token::End)?;
-        let mut result = crate::result::ResultColumns::new(
-            names,
-            aggregates.iter().map(|a| a.describe().0).collect(),
-        );
-        for (desc, aggregate) in result.descriptors.iter_mut().zip(&aggregates) {
-            desc.nullability = aggregate.describe().1;
-        }
         Ok(Plan::Table(TablePlan {
             table,
             result,
-            projection: Projection::Aggregates(aggregates),
+            projection,
             params: std::mem::take(&mut self.params),
             bind_types: self.bind_types.take().unwrap_or_default(),
             filter,
