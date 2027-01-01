@@ -186,6 +186,31 @@ fn diagnostics_use_original_tokens_in_skipped_branches_and_queries() {
             44,
         ),
         ("IF 1 = 0 THEN p_in := 1; END IF;", "WRITE_TO_IN", 19),
+        (
+            "WHILE /*ёж*/ absent <= p_in LOOP p_out := 0; END LOOP;",
+            "UNKNOWN_NAME",
+            18,
+        ),
+        (
+            "WHILE p_in < /*ёж*/ 'нет' LOOP p_out := 0; END LOOP;",
+            "TYPE_MISMATCH",
+            25,
+        ),
+        (
+            "WHILE 1 = 0 LOOP EXIT WHEN 1 = /*ёж*/ absent; END LOOP;",
+            "UNKNOWN_NAME",
+            43,
+        ),
+        (
+            "WHILE 1 = 0 LOOP EXIT WHEN /*ёж*/ 'да' = 1; END LOOP;",
+            "TYPE_MISMATCH",
+            39,
+        ),
+        (
+            "WHILE 1 = 0 LOOP /*ёж*/ p_out := 'нет'; END LOOP;",
+            "TYPE_MISMATCH",
+            38,
+        ),
         ("SELECT id INTO p_in FROM app.t;", "WRITE_TO_IN", 20),
         (
             "FOR i IN 2..1 LOOP /*ёж*/ I := 0; END LOOP;",
@@ -591,6 +616,27 @@ fn distinguish_sort_directions_from_names_in_select_into() {
                 5 + sql.find(direction).unwrap(),
             );
         }
+    }
+}
+
+#[test]
+fn while_requires_a_body_and_exit_when_requires_an_enclosing_loop() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    for statement in [
+        "while 1 = 0 loop end loop;",
+        "while 1 = 0 p_out := 1; end loop;",
+        "while 1 = 0 loop p_out := 1; end;",
+        "while 1 = 0 loop exit; end loop;",
+        "while 1 = 0 loop exit 1 = 1; end loop;",
+        "exit when 1 = 1;",
+        "if 1 = 0 then exit when 1 = 1; end if;",
+        "while 1 = 0 loop p_out := 1; end loop; exception when no_data_found then exit when 1 = 1;",
+        "p_out := 0; exception when no_data_found then for i in 1..2 loop exit when i = 1; end loop; when too_many_rows then exit when 1 = 1;",
+    ] {
+        let source = BODY.replace("p_out := p_in;", statement);
+        let error = s.compile_package_body(&source, &spec).unwrap_err();
+        assert_eq!((error.part, error.error.code()), (Body, "SYNTAX"));
     }
 }
 

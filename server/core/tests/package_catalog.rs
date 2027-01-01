@@ -493,10 +493,19 @@ fn complete_syntax_check_precedes_commit_even_after_a_signature_mismatch() {
 }
 
 #[test]
-fn malformed_handlers_keep_the_savepoint_and_previous_body() {
+fn malformed_loops_and_handlers_keep_the_savepoint_and_previous_body() {
     let mut f = installed();
     let old = f.peer.package_info("p").unwrap();
     for statement in [
+        "while 1 = 0 loop end loop;",
+        "while 1 = 0 v := 1; end loop;",
+        "while 1 = 0 loop v := 1; end;",
+        "while 1 = 0 loop exit; end loop;",
+        "while 1 = 0 loop exit 1 = 1; end loop;",
+        "exit when 1 = 1;",
+        "if 1 = 0 then exit when 1 = 1; end if;",
+        "while 1 = 0 loop v := 1; end loop; exception when no_data_found then exit when 1 = 1;",
+        "v := 0; exception when no_data_found then for i in 1..2 loop exit when i = 1; end loop; when too_many_rows then exit when 1 = 1;",
         "v := 1; exception",
         "v := 1; exception when no_data_found then",
         "v := 1; exception when no_data_found then when too_many_rows then v := 2;",
@@ -607,15 +616,70 @@ fn write_to_loop_index_publishes_invalid_body_after_commit() {
     rejected(f.ada.rollback_to("S"), "NO_SAVEPOINT");
 }
 
+fn loop_source(statement: &str) -> String {
+    format!(
+        "CREATE OR REPLACE PACKAGE BODY p AS\r\n\
+         PROCEDURE read_n(v OUT NUMBER) AS\r\n\
+         BEGIN\r\n\
+         v := 7;\r\n    /*ёж*/ {statement}\r\n\
+         END read_n;\r\n\
+         END p;"
+    )
+}
+
+#[test]
+fn loop_binding_errors_publish_invalid_body_after_commit() {
+    for (statement, code, column) in [
+        (
+            "WHILE absent > 0 LOOP v := 1; END LOOP;",
+            "UNKNOWN_NAME",
+            18,
+        ),
+        (
+            "WHILE 1 = 0 LOOP EXIT WHEN absent > 0; END LOOP;",
+            "UNKNOWN_NAME",
+            39,
+        ),
+        (
+            "WHILE 1 = 0 LOOP EXIT WHEN 0 = 'нет'; END LOOP;",
+            "TYPE_MISMATCH",
+            43,
+        ),
+        (
+            "WHILE 1 = 0 LOOP v := 'нет'; END LOOP;",
+            "TYPE_MISMATCH",
+            34,
+        ),
+    ] {
+        let mut f = installed();
+        let old = f.peer.package_info("p").unwrap();
+        let before = old.body.as_ref().unwrap().generation;
+        pending(&mut f.ada, "ada.u");
+        let source = loop_source(statement);
+        let info = f.ada.execute_package_ddl(&source).unwrap();
+        failed_body(&info, &source, before + 2, code, column);
+        assert_eq!(f.peer.package_info("p").unwrap(), info);
+        assert!(visible(&f.peer, "ada.u"));
+        rejected(f.ada.rollback_to("S"), "NO_SAVEPOINT");
+    }
+}
+
 #[test]
 fn empty_loop_still_requires_select_and_recompilation_after_regrant() {
+    check_skipped_loop_select(EMPTY_RANGE);
+    let skipped =
+        loop_source("WHILE v < 7 LOOP SELECT n INTO v FROM app.t; EXIT WHEN v > 0; END LOOP;");
+    check_skipped_loop_select(&skipped);
+}
+
+fn check_skipped_loop_select(source: &str) {
     let mut f = installed();
     let t = f.admin.table("app.t").unwrap();
-    let info = f.ada.execute_package_ddl(EMPTY_RANGE).unwrap();
+    let info = f.ada.execute_package_ddl(source).unwrap();
     let generation = info.body.as_ref().unwrap().generation;
     let spec = info.specification.generation;
     let dependencies = &[("APP", "T", t.version)];
-    bound_body(&info, EMPTY_RANGE, generation, spec, dependencies, None);
+    bound_body(&info, source, generation, spec, dependencies, None);
     let call = "BEGIN ada.p.read_n(:v); END;";
     let args = [OutputBind::Out(8)];
     let old = f.peer.prepare_output(call).unwrap();
@@ -625,7 +689,7 @@ fn empty_loop_still_requires_select_and_recompilation_after_regrant() {
     let revoked = f.peer.package_info("p").unwrap();
     bound_body(
         &revoked,
-        EMPTY_RANGE,
+        source,
         generation,
         spec,
         dependencies,
@@ -638,14 +702,7 @@ fn empty_loop_still_requires_select_and_recompilation_after_regrant() {
     rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
 
     let repaired = f.ada.execute_package_ddl(COMPILE).unwrap();
-    bound_body(
-        &repaired,
-        EMPTY_RANGE,
-        generation + 3,
-        spec,
-        dependencies,
-        None,
-    );
+    bound_body(&repaired, source, generation + 3, spec, dependencies, None);
     rejected(f.peer.execute_output(&old, &args), "STALE_PACKAGE");
     let new = f.peer.prepare_output(call).unwrap();
     assert_eq!(f.peer.execute_output(&new, &args).unwrap(), [Number(7)]);
