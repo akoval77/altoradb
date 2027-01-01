@@ -225,7 +225,11 @@ fn repeated_text_is_reserved_before_each_pair_and_released() {
         )
         .unwrap();
     }
-    for method in [NestedLoops(Left), Hash(Right)] {
+    for method in [
+        NestedLoops(Left),
+        Hash(Right),
+        altora_core::JoinMethod::Merge,
+    ] {
         assert_eq!(
             s.analyze_with_join(
                 second,

@@ -868,6 +868,17 @@ impl Session {
         values: &[i64],
         options: JoinOptions,
     ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
+        self.analyze_join_with(id, values, options, &Execution::default())
+    }
+
+    /// Анализ выбранного соединения с отменой в пределах этого выполнения.
+    pub fn analyze_join_with(
+        &mut self,
+        id: StatementId,
+        values: &[i64],
+        options: JoinOptions,
+        execution: &Execution<'_>,
+    ) -> Result<(CursorId, Vec<crate::PlanNode>), Error> {
         let index = self.begin_execute(id)?;
         if !matches!(
             self.prepared[index].plan,
@@ -879,7 +890,7 @@ impl Session {
             index,
             values.into(),
             SelectMode::Analyze(AccessPath::Auto, options),
-            &Execution::default(),
+            execution,
         )
     }
 
