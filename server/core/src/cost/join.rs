@@ -69,8 +69,10 @@ pub struct JoinDecision {
     pub method: JoinMethod,
     pub reason: JoinReason,
     pub input_rows: [usize; 2],
-    /// Если отсутствует хотя бы одно распределение, выход оценивается по меньшему входу.
+    /// Наличие актуального распределения ключа на каждой стороне.
     pub statistics: [bool; 2],
+    /// Без одного или обоих распределений оценка для INNER равна размеру
+    /// меньшего входа, а для LEFT — размеру левого входа.
     pub estimated_rows: usize,
     pub nested_cost: [usize; 2],
     pub hash_cost: [usize; 2],

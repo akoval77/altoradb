@@ -324,9 +324,37 @@ fn estimates_count_matched_pairs_unmatched_left_and_nulls() {
                 memory_limit: limit,
             };
             let report = q.explain(&s, options).unwrap();
-            let (actual, d) = execute(&q, &s, JoinMethod::Auto, limit, usize::MAX, &e).unwrap();
+            let (mut physical, snapshots) = q.read(&s, &[], options, &e).unwrap();
+            let (cursor, _) = physical.execute(snapshots, usize::MAX, &e).unwrap();
+            let mut actual = fetch(cursor);
+            actual.sort_unstable();
             assert!(actual == oracle);
             let out = if collected == 2 { 10 } else { 6 };
+            let analyzed = physical.report();
+            let [.., join, project] = analyzed.as_slice() else {
+                panic!()
+            };
+            let Operation::Join(d) = &join.operation else {
+                panic!()
+            };
+            assert!(matches!(project.operation, Operation::Project));
+            for node in [join, project] {
+                assert_eq!(node.estimated_rows, out);
+                let counters = node.actual.as_ref().unwrap();
+                assert_eq!(counters.starts, 1);
+                assert_eq!(counters.rows, oracle.len());
+            }
+            assert_eq!(project.actual.as_ref().unwrap().reads, oracle.len());
+            assert_eq!(d.memory_limit, limit);
+            assert_eq!(d.nested_bytes, [0, a.len()]);
+            assert_eq!(
+                d.hash_bytes,
+                [
+                    Some(12 * size_of::<usize>() + 6),
+                    Some(10 * size_of::<usize>())
+                ]
+            );
+            assert!(d.result_bytes.is_some());
             assert_eq!(d.estimated_rows, out);
             let base = 11 + out;
             let valid_a = if collected > 0 { 4 } else { 6 };
