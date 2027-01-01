@@ -677,3 +677,48 @@ fn exception_syntax_and_handler_diagnostics_use_the_original_body() {
         12,
     );
 }
+
+#[test]
+fn null_predicates_and_elsif_require_complete_nonempty_branches() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    for stmt in [
+        "if p_in is not then p_out := 1; end if;",
+        "while p_in is not loop p_out := 1; end loop;",
+        "for i in 1..2 loop exit when i is not; end loop;",
+        "if p_in is null p_out := 1; end if;",
+        "if 1=1 then p_out := 1; elsif p_in is not null p_out := 2; end if;",
+        "if 1=1 then elsif p_in is null then p_out := 2; end if;",
+        "if 1=1 then p_out := 1; elsif p_in is null then end if;",
+        "if 1=1 then p_out := 1; elsif 1=0 then else p_out := 2; end if;",
+        "if 1=1 then p_out := 1; elsif 1=0 then p_out := 2; else end if;",
+        "if 1=1 then p_out := 1; else p_out := 2; elsif 1=0 then p_out := 3; end if;",
+    ] {
+        let source = BODY.replace("p_out := p_in;", stmt);
+        let e = s.compile_package_body(&source, &spec).unwrap_err();
+        assert_eq!((e.part, e.error.code()), (Body, "SYNTAX"), "{stmt}");
+    }
+}
+
+#[test]
+fn skipped_elsif_conditions_use_original_body_coordinates() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    let template = BODY
+        .replace("BEGIN", "msg VARCHAR2(16); BEGIN")
+        .replace(
+            "p_out := p_in;",
+            "IF NULL IS NULL THEN p_out := 1;\n    /*ёж*/ ELSIF expr IS NOT NULL THEN p_out := 2; END IF;",
+        )
+        .replace('\n', "\r\n");
+    for (expr, code) in [("absent", "UNKNOWN_NAME"), ("msg + 1", "TYPE_MISMATCH")] {
+        let source = template.replace("expr", expr);
+        check(
+            s.compile_package_body(&source, &spec).unwrap_err(),
+            Body,
+            code,
+            5,
+            18,
+        );
+    }
+}
