@@ -154,6 +154,7 @@ impl JoinDecision {
         rows: [&Rows; 2],
         keys: [usize; 2],
         left_outer: bool,
+        left_nullable: bool,
         options: JoinOptions,
         execution: &Execution<'_>,
     ) -> Result<Self, Error> {
@@ -169,7 +170,12 @@ impl JoinDecision {
         };
         let non_null = [0, 1].map(|i| stats[i].map_or(counts[i], Distribution::non_null));
         let base = counts[0].saturating_add(counts[1]).saturating_add(output);
-        let merge_ordered = [0, 1].map(|i| rows[i].secondary_column() == Some(keys[i]));
+        // Индекс не содержит NULL. Для левого соединения такой ключ
+        // должен сохранить строку, даже если сейчас в таблице нет пропусков.
+        let mut merge_ordered = [0, 1].map(|i| rows[i].secondary_column() == Some(keys[i]));
+        if left_outer && left_nullable {
+            merge_ordered[0] = false;
+        }
         let sort_sizes = [0, 1].map(|i| if merge_ordered[i] { 0 } else { counts[i] });
         let marks = if left_outer { counts[0] } else { 0 };
         let hash_bytes = [
@@ -227,7 +233,6 @@ impl JoinDecision {
                 plan.method = JoinMethod::NestedLoops(JoinSide::Left);
                 plan.reason = JoinReason::Cost;
             }
-            JoinMethod::Merge if left_outer => return Err(Error("UNSUPPORTED_JOIN")),
             JoinMethod::NestedLoops(side)
                 if plan.nested_bytes[side.index()] > plan.memory_limit =>
             {

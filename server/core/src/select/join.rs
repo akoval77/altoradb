@@ -42,6 +42,10 @@ pub(crate) struct JoinPlan {
 }
 
 impl JoinPlan {
+    fn left_nullable(&self) -> bool {
+        self.tables[0].columns[self.keys[0]].nullable
+    }
+
     pub(crate) fn explain(
         &self,
         session: &Session,
@@ -54,6 +58,7 @@ impl JoinPlan {
                     rows,
                     self.keys,
                     self.left_outer,
+                    self.left_nullable(),
                     options,
                     &Execution::default(),
                 )?;
@@ -74,8 +79,14 @@ impl JoinPlan {
                 if !values.is_empty() {
                     return Err(Error("BIND_COUNT"));
                 }
-                let decision =
-                    JoinDecision::choose(rows, self.keys, self.left_outer, options, execution)?;
+                let decision = JoinDecision::choose(
+                    rows,
+                    self.keys,
+                    self.left_outer,
+                    self.left_nullable(),
+                    options,
+                    execution,
+                )?;
                 // Оба источника закрепляются под одной блокировкой. Индекс
                 // пропускает NULL, которые не участвуют в соединении по равенству.
                 let pin = |i: usize| {

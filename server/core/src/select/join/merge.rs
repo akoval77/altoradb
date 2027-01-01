@@ -134,7 +134,12 @@ impl Run<'_> {
                 break;
             }
             match self.compare(left.key(i), right.key(j))? {
-                Ordering::Less => i += 1,
+                Ordering::Less => {
+                    if self.left_outer {
+                        self.unmatched(left.row(i))?;
+                    }
+                    i += 1;
+                }
                 Ordering::Greater => j += 1,
                 Ordering::Equal => {
                     let hi = left.end_of_group(i, self)?;
@@ -146,6 +151,13 @@ impl Run<'_> {
                     }
                     (i, j) = (hi, hj);
                 }
+            }
+        }
+        // Справа больше нет подходящих ключей. Это включает случай
+        // пустого входа и оставшиеся левые NULL в конце сортировки.
+        if self.left_outer {
+            for k in i..counts[0] {
+                self.unmatched(left.row(k))?;
             }
         }
         Ok(comparisons)

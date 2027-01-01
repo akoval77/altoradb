@@ -9,16 +9,35 @@ mod left_pairs;
 use left_pairs::{pairs, Key};
 
 fn setup(left: &[Key], right: &[Key]) -> (Session, JoinPlan) {
-    let mut s = Instance::new(Database::new().unwrap())
+    setup_ordered(left, right, [true; 2], true)
+}
+
+fn setup_ordered(
+    left: &[Key],
+    right: &[Key],
+    indexed: [bool; 2],
+    nullable: bool,
+) -> (Session, JoinPlan) {
+    let mut s = Instance::new(Database::new_typed().unwrap())
         .unwrap()
         .open_session()
         .unwrap();
-    for (table, values) in [("a", left), ("b", right)] {
+    for (side, (table, values)) in [("a", left), ("b", right)].into_iter().enumerate() {
+        let constraint = if side == 0 && !nullable {
+            " not null"
+        } else {
+            ""
+        };
+        let (cols, args) = if indexed[side] {
+            (format!("k number{constraint},note varchar2(8)"), ":k,null")
+        } else {
+            (format!("note varchar2(8),k number{constraint}"), "null,:k")
+        };
         s.execute_ddl(&format!(
-            "create table {table}(id number primary key, k number, note varchar2(8))"
+            "create table {table}(id number primary key,{cols})"
         ))
         .unwrap();
-        let insert = format!("insert into {table} values(:id,:k,null)");
+        let insert = format!("insert into {table} values(:id,{args})");
         for (i, k) in values.iter().enumerate() {
             s.execute_insert(&insert, &[Number(i as i64), k.map_or(Null, Number)])
                 .unwrap();
@@ -214,4 +233,66 @@ fn reject_impossible_workspace_and_cancel_the_last_pass() {
         ),
         Err(Error("CANCELLED"))
     ));
+}
+
+#[test]
+fn merge_keeps_left_nulls_gaps_tail_and_equal_runs() {
+    let plain = [Some(5), Some(2), Some(-1), Some(2), Some(9)];
+    let nullable = [None, Some(5), None, Some(-1), Some(9), Some(2)];
+    let right = [Some(2), Some(2), Some(1), None, Some(7)];
+    let skew = vec![Some(2); 257];
+    let e = Execution::default();
+    for a in [&plain[..], &nullable, &skew, &[]] {
+        for b in [&right[..], &[]] {
+            let mut oracle = expected(a, b);
+            oracle.sort_unstable();
+            let may_null = a.contains(&None);
+            for indexed in [[true, true], [false, true], [true, false], [false, false]] {
+                let (s, mut q) = setup_ordered(a, b, indexed, may_null);
+                q.left_outer = true;
+                let ordered = [indexed[0] && !may_null, indexed[1]];
+                let count = usize::from(!ordered[0]) * a.len() + usize::from(!ordered[1]) * b.len();
+                let bytes = count * size_of::<usize>();
+                let run = |limit| execute(&q, &s, JoinMethod::Merge, limit, usize::MAX, &e);
+                if bytes > 0 {
+                    assert!(matches!(run(bytes - 1), Err(MEMORY_LIMIT)));
+                }
+                let (out, d) = run(bytes).unwrap();
+                assert!(out == oracle);
+                assert_eq!(d.merge_ordered, ordered);
+                assert_eq!(d.merge_bytes, Some(bytes));
+            }
+        }
+    }
+}
+
+#[test]
+fn cancel_sort_equal_run_and_unmatched_merge_tail() {
+    let a = vec![Some(2); BATCH + 1];
+    for (right, point) in [
+        (&[][..], Checkpoint::Sort),
+        (&[][..], Checkpoint::Scan),
+        (&[Some(2), Some(2)][..], Checkpoint::Scan),
+    ] {
+        let (s, mut q) = setup(&a, right);
+        q.left_outer = true;
+        let merging = std::cell::Cell::new(false);
+        let stop = |p| {
+            if p == Checkpoint::Merge {
+                merging.set(true);
+            }
+            p == point && (point == Checkpoint::Sort || merging.get())
+        };
+        assert!(matches!(
+            execute(
+                &q,
+                &s,
+                JoinMethod::Merge,
+                usize::MAX,
+                usize::MAX,
+                &Execution::new(&stop, &|| false)
+            ),
+            Err(Error("CANCELLED"))
+        ));
+    }
 }
