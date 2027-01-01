@@ -33,7 +33,15 @@ final class RequestJoinServerTest {
             s.execute("create table app.requests(id number primary key, "
                     + "amount number(12,2) not null, due date not null)");
             s.execute("create table app.statuses(request_id number primary key, status varchar2(12) not null)");
+            s.execute("create table app.targets(id number primary key, price number(8,2), moment date)");
             c.setAutoCommit(false);
+            // Один ориентир соответствует разным заявкам по сумме и времени.
+            try (var t = c.prepareStatement("insert into app.targets values (?,?,?)")) {
+                t.setLong(1, 1);
+                t.setBigDecimal(2, EXPECTED.get(0).amount);
+                t.setObject(3, LEAP.plusSeconds(1));
+                check(t.executeUpdate() == 1);
+            }
             try (var add = c.prepareStatement("insert into app.requests values (?,?,?)")) {
                 for (var row : EXPECTED) {
                     add.setLong(1, row.id);
@@ -64,7 +72,16 @@ final class RequestJoinServerTest {
         check(md.getColumnType(4) == Types.VARCHAR && md.getPrecision(4) == 12);
     }
 
+    private static void match(Connection c, String key, long id) throws SQLException {
+        try (var q = c.prepareStatement("select requests.id from app.requests join app.targets on " + key);
+             var rows = q.executeQuery()) {
+            check(rows.next() && rows.getLong(1) == id && !rows.next());
+        }
+    }
+
     private static void read(Connection c) throws SQLException {
+        match(c, "requests.amount=targets.price", 1);
+        match(c, "targets.moment=requests.due", 3);
         // Заявка без статуса должна сохраниться в журнале и отсутствовать в JOIN.
         try (var s = c.createStatement(); var ids = s.executeQuery("select id from app.requests order by id")) {
             for (long id = 1; id <= 3; id++) check(ids.next() && ids.getLong(1) == id);
