@@ -206,6 +206,40 @@ public final class Requests {
         }
     }
 
+    private static void statuses(Connection c, PrintStream out, LocalDateTime deadline, long minimum)
+            throws SQLException {
+        // HAVING принимает литерал. В запрос попадает только запись проверенного числа.
+        String sql = "select statuses.status, count(*) as hits, sum(requests.amount) as total"
+                + " from app.requests left join app.statuses on requests.id = statuses.request_id"
+                + " where requests.due <= ? group by statuses.status"
+                + " having count(*) >= " + Long.toString(minimum)
+                + " order by count(*) desc, statuses.status asc";
+        try (var query = c.prepareStatement(sql)) {
+            query.setObject(1, deadline);
+            try (var rows = query.executeQuery()) {
+                boolean found = false;
+                while (rows.next()) {
+                    String status = rows.getString(1);
+                    if (rows.wasNull()) status = "Без статуса";
+                    long count = rows.getLong(2);
+                    check(!rows.wasNull() && count >= minimum);
+                    var total = rows.getBigDecimal(3);
+                    check(!rows.wasNull() && total.scale() == 2);
+                    out.println(status + " · заявок " + count + " · сумма " + total.toPlainString());
+                    found = true;
+                }
+                if (!found) out.println("Подходящих групп нет.");
+            }
+        }
+    }
+
+    private static long minimumCount(String value) {
+        if (!value.matches("[0-9]+")) throw new IllegalArgumentException();
+        long minimum = Long.parseLong(value);
+        if (minimum < 1) throw new IllegalArgumentException();
+        return minimum;
+    }
+
     private static void show(PrintStream out, List<Request> rows) {
         if (rows.isEmpty()) out.println("Заявок нет.");
         for (var row : rows) {
@@ -303,6 +337,11 @@ public final class Requests {
                 out.println("Статус сохранён.");
             };
         }
+        if ((args.length == 3 || args.length == 4) && args[1].equals("statuses")) {
+            var deadline = time(args[2]);
+            long minimum = args.length == 4 ? minimumCount(args[3]) : 2;
+            return (c, out) -> statuses(c, out, deadline, minimum);
+        }
         if (args.length == 2 && args[1].equals("summary")) {
             return (c, out) -> summary(c, out, new Filter(""));
         }
@@ -343,15 +382,16 @@ public final class Requests {
             err.println("Requests ПОРТ [list | add НОМЕР СУММА СРОК | above ПОРОГ | due СРОК [МИНИМУМ] | summary [СРОК [МИНИМУМ]]]");
             err.println("Requests ПОРТ init-statuses [ПОРТ_ИСТОЧНИКА]");
             err.println("Requests ПОРТ set-status НОМЕР NEW|WAIT|DONE. Можно выбрать заявку 1 или 2.");
+            err.println("Requests ПОРТ statuses СРОК [МИНИМУМ_ЗАЯВОК]. Целое от 1, по умолчанию 2.");
             err.println("Для add номер от 3. Сумма с точкой до сотых. Срок в формате ГГГГ-ММ-ДДTчч:мм:сс.");
-            err.println("Минимум включается. Порог и минимум задайте без экспоненты, до 38 значащих цифр.");
+            err.println("Для due и summary минимум включается. Денежные порог и минимум задайте без экспоненты, до 38 значащих цифр.");
             return 2;
         }
         String operation = args.length > 1 ? args[1] : "";
         try (var c = connect(port)) {
             switch (operation) {
                 case "init-statuses" -> { } // Проверяет пустую цель до DDL.
-                case "set-status" -> requireStatuses(c);
+                case "set-status", "statuses" -> requireStatuses(c);
                 default -> openJournal(c);
             }
             c.setAutoCommit(false);
