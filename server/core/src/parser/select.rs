@@ -152,6 +152,12 @@ impl Totals {
     }
 }
 
+struct SelectedColumn {
+    qualifier: Option<String>,
+    name: String,
+    alias: Option<String>,
+}
+
 impl<'a> Parser<'a> {
     fn at_join(&self) -> bool {
         self.at(Word("JOIN")) || self.at(Word("INNER")) || self.at(Word("LEFT"))
@@ -204,7 +210,7 @@ impl<'a> Parser<'a> {
 
     fn table_select(&mut self, context: Context<'_>, typed_select: bool) -> Result<Plan, Error> {
         self.expect(Word("SELECT"))?;
-        let mut columns: Vec<(&str, Option<String>, String)> = Vec::new();
+        let mut columns: Vec<(&str, SelectedColumn)> = Vec::new();
         if !self.consume(Symbol(b'*'))? {
             loop {
                 if columns.len() == 32 {
@@ -220,16 +226,36 @@ impl<'a> Parser<'a> {
                 {
                     let group = match columns.pop() {
                         None => None,
-                        Some((_, Some(table), column)) => Some((table, column)),
+                        Some((
+                            _,
+                            SelectedColumn {
+                                qualifier: Some(table),
+                                name,
+                                alias: None,
+                            },
+                        )) => Some((table, name)),
                         Some(_) => return Err(SYNTAX),
                     };
                     return self.aggregate_select(context.session()?, name, group);
                 }
-                columns.push(if self.consume(Symbol(b'.'))? {
-                    (start, Some(name), self.ddl_name()?)
+                let (qualifier, name) = if self.consume(Symbol(b'.'))? {
+                    (Some(name), self.ddl_name()?)
                 } else {
-                    (start, None, name)
-                });
+                    (None, name)
+                };
+                let alias = if qualifier.is_some() && self.consume(Word("AS"))? {
+                    Some(self.ddl_name()?)
+                } else {
+                    None
+                };
+                columns.push((
+                    start,
+                    SelectedColumn {
+                        qualifier,
+                        name,
+                        alias,
+                    },
+                ));
                 if !self.consume(Symbol(b','))? {
                     break;
                 }
@@ -240,7 +266,7 @@ impl<'a> Parser<'a> {
         let name = self.table_name()?;
         let alias = self.left_alias()?;
         if self.at_join() {
-            let columns = columns.into_iter().map(|(_, q, name)| (q, name)).collect();
+            let columns = columns.into_iter().map(|(_, column)| column).collect();
             return self.join_select(
                 context.session()?,
                 name,
@@ -249,13 +275,16 @@ impl<'a> Parser<'a> {
                 typed_select,
             );
         }
-        if let Some(&(start, _, _)) = columns.iter().find(|(_, q, _)| q.is_some()) {
+        if let Some(&(start, _)) = columns
+            .iter()
+            .find(|(_, column)| column.qualifier.is_some())
+        {
             self.start = start;
             return Err(SYNTAX);
         }
         let columns = columns
             .into_iter()
-            .map(|(start, _, name)| (start, name))
+            .map(|(start, column)| (start, column.name))
             .collect();
         let typed = context.session().is_ok_and(Session::typed_columns);
         if let Some(view) = name.dictionary() {

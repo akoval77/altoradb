@@ -314,3 +314,94 @@ fn each_role_rechecks_its_grant_and_original_table_id() {
         assert!(s.fetch(c, 1).unwrap().is_empty());
     }
 }
+
+#[test]
+fn aliases_change_only_the_projected_names() {
+    use altora_core::{
+        Nullability::{NotNull, Nullable, Unknown},
+        ResultType,
+    };
+    let (_, mut s) = staff();
+    let source = "from app.staff e left join app.staff m on e.manager_id=m.id";
+    let sql = format!("select e.id as employee_id,m.id as manager_id {source} order by e.id");
+    let id = s.prepare(&sql).unwrap();
+    let d = s.describe(id).unwrap();
+    assert_eq!(d.columns, ["EMPLOYEE_ID", "MANAGER_ID"]);
+    assert_eq!(d.descriptors[0].nullability, NotNull);
+    assert_eq!(d.descriptors[1].nullability, Nullable);
+    let r = s.describe_result(id).unwrap();
+    assert_eq!(r.columns, d.columns);
+    assert_eq!(r.descriptors, d.descriptors);
+    let c = s.execute(id, &[]).unwrap();
+    assert_eq!(
+        s.fetch(c, 4).unwrap(),
+        [
+            [Number(1), Null],
+            [Number(2), Number(1)],
+            [Number(3), Number(1)],
+            [Number(4), Null]
+        ]
+    );
+    let id = s
+        .prepare(&format!(
+            "select e.id,m.id,m.pay as rate,e.pay as rate {source}"
+        ))
+        .unwrap();
+    let d = s.describe_result(id).unwrap();
+    assert_eq!(d.columns, ["ID", "ID", "RATE", "RATE"]);
+    for field in &d.descriptors[2..] {
+        assert_eq!(
+            field.data_type,
+            ResultType::Decimal {
+                precision: 12,
+                scale: 2
+            }
+        );
+        assert_eq!(field.nullability, Nullable);
+    }
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table staff(id number primary key,manager_id number)")
+        .unwrap();
+    let id = s.prepare(&sql.replace("app.staff", "staff")).unwrap();
+    let d = s.describe_result(id).unwrap();
+    assert_eq!(d.columns, ["EMPLOYEE_ID", "MANAGER_ID"]);
+    assert!(d.descriptors.iter().all(|f| f.nullability == Unknown));
+}
+
+#[test]
+fn result_names_are_not_source_names() {
+    let (_, mut s) = staff();
+    let source = "from staff e join staff m on e.manager_id=m.id";
+    for tail in [
+        source.replace("m.id", "m.boss"),
+        format!("{source} where m.boss is null"),
+        format!("{source} order by m.boss"),
+    ] {
+        assert_eq!(
+            s.prepare(&format!("select m.id as boss {tail}"))
+                .unwrap_err()
+                .code(),
+            "UNKNOWN_NAME"
+        );
+    }
+    for sql in [
+        format!("select m.id as boss {source} order by boss"),
+        format!("select m.id boss {source}"),
+        format!("select id as boss {source}"),
+        format!("select m.dept as division,count(*) {source} group by m.dept"),
+        "select id as boss from staff".into(),
+        "select staff.id as boss from staff".into(),
+    ] {
+        assert!(s.prepare(&sql).is_err());
+    }
+    let fields = vec!["e.id as employee"; 32].join(",");
+    let id = s.prepare(&format!("select {fields} {source}")).unwrap();
+    assert_eq!(s.describe(id).unwrap().columns.len(), 32);
+    assert_eq!(
+        s.prepare(&format!("select {fields},e.id as lastcol {source}"))
+            .unwrap_err()
+            .code(),
+        "COLUMN_LIMIT"
+    );
+}
