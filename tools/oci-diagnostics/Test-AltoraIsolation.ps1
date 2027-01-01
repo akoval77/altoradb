@@ -231,6 +231,7 @@ function Set-SessionMode($info,[bool]$enabled,[int]$port=0) {
     [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_BLOCK_MAP')
     [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_TEST_PORT')
     [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_PROTOCOL')
+    [void]$info.EnvironmentVariables.Remove('ALTORA_OCI_EXTENSIONS')
     if ($port) {
         if (!$enabled -or !$Sql -or $port -lt 1 -or $port -gt 65535) {throw 'invalid port'}
         $info.EnvironmentVariables['ALTORA_OCI_TEST_PORT']=[string]$port

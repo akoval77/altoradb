@@ -16,7 +16,7 @@
 #error The pilot encodes little-endian Win32 integers.
 #endif
 
-enum { V2=2, V3=3, V6=6, V7=7, V8=8, V9=9, V10=10, V11=11, DATE_FILTER=0x200,
+enum { V2=2, V3=3, V6=6, V7=7, V8=8, V9=9, V10=10, V11=11,
        MAX_FRAME=1<<20, MAX_TEXT=4000, MAX_BLOCK_TEXT=32767,
        IO_TIMEOUT=5000, EXECUTE_TIMEOUT=30000,
        CELL_NULL=0, CELL_NUMBER=1, CELL_TEXT=2, CELL_DECIMAL_INPUT=5,
@@ -25,6 +25,7 @@ enum { V2=2, V3=3, V6=6, V7=7, V8=8, V9=9, V10=10, V11=11, DATE_FILTER=0x200,
 struct AltoraConnection {
     SOCKET socket;
     unsigned char version;
+    uint32_t extensions;
     uint64_t last_request;
     SRWLOCK control;
     CONDITION_VARIABLE sent;
@@ -390,7 +391,7 @@ AltoraReason altora_break_send(AltoraConnection *source,AltoraBreak *copy) {
     return result;
 }
 
-static int valid_features(unsigned char version,uint32_t features) {
+static int valid_features(unsigned char version,uint32_t features,uint32_t extensions) {
     switch (version) {
     case V3: return (features&3)==3;
     case V6: return features==31;
@@ -398,15 +399,16 @@ static int valid_features(unsigned char version,uint32_t features) {
     case V8: return features==127;
     case V9: return features==255;
     case V10: return features==511;
-    case V11: return features==(511 | DATE_FILTER);
+    case V11: return features==(511 | extensions);
     default: return 0;
     }
 }
 
-static AltoraReason open_connection(AltoraConnection **out,uint16_t port,unsigned char version) {
+static AltoraReason open_connection(AltoraConnection **out,uint16_t port,unsigned char version,
+                                     uint32_t extensions) {
     if (!out) return AR_INPUT;
     *out=NULL;
-    if (!port) return AR_INPUT;
+    if (!port || (extensions & ~(ALTORA_DATE_FILTER | ALTORA_NUMBER_FILTER))) return AR_INPUT;
     WSADATA w;
     if (WSAStartup(MAKEWORD(2,2),&w)) return AR_WSA;
     AltoraConnection *c=calloc(1,sizeof(*c));
@@ -420,7 +422,6 @@ static AltoraReason open_connection(AltoraConnection **out,uint16_t port,unsigne
     uint32_t n;
     uint32_t expected=version>=V3 ? sizeof(hello) : 1;
     unsigned char request[5]={version};
-    uint32_t extensions=DATE_FILTER;
     if (version==V11) memcpy(request+1,&extensions,sizeof(extensions));
     err=rpc(c,'H',0,request,version==V11 ? sizeof(request) : 1,hello,expected,&n);
     if (!err && (n!=expected || hello[0]!=version)) err=AR_VERSION;
@@ -429,13 +430,14 @@ static AltoraReason open_connection(AltoraConnection **out,uint16_t port,unsigne
         memcpy(&features,hello+1,4);
         memcpy(&c->active.session,hello+5,8);
         memcpy(&c->active.port,hello+13,2);
-        if (!valid_features(version,features) || !c->active.session || !c->active.port) err=AR_VERSION;
+        if (!valid_features(version,features,extensions) || !c->active.session || !c->active.port) err=AR_VERSION;
         else if (version>=V6) memcpy(c->active.secret,hello+15,sizeof(c->active.secret));
         else altora_forget_control(c);
     }
     SecureZeroMemory(hello,sizeof(hello));
     if (err) goto fail;
     c->version=version;
+    c->extensions=extensions;
     *out=c;
     return AR_OK;
 fail:
@@ -444,31 +446,35 @@ fail:
 }
 
 AltoraReason altora_connect(AltoraConnection **out,uint16_t port) {
-    return open_connection(out,port,V3);
+    return open_connection(out,port,V3,0);
 }
 
 AltoraReason altora_connect_v6(AltoraConnection **out,uint16_t port) {
-    return open_connection(out,port,V6);
+    return open_connection(out,port,V6,0);
 }
 
 AltoraReason altora_connect_v7(AltoraConnection **out,uint16_t port) {
-    return open_connection(out,port,V7);
+    return open_connection(out,port,V7,0);
 }
 
 AltoraReason altora_connect_v8(AltoraConnection **out,uint16_t port) {
-    return open_connection(out,port,V8);
+    return open_connection(out,port,V8,0);
 }
 
 AltoraReason altora_connect_v9(AltoraConnection **out,uint16_t port) {
-    return open_connection(out,port,V9);
+    return open_connection(out,port,V9,0);
 }
 
 AltoraReason altora_connect_v10(AltoraConnection **out,uint16_t port) {
-    return open_connection(out,port,V10);
+    return open_connection(out,port,V10,0);
+}
+
+AltoraReason altora_connect_v11_extensions(AltoraConnection **out,uint16_t port,uint32_t extensions) {
+    return open_connection(out,port,V11,extensions);
 }
 
 AltoraReason altora_connect_v11(AltoraConnection **out,uint16_t port) {
-    return open_connection(out,port,V11);
+    return altora_connect_v11_extensions(out,port,ALTORA_DATE_FILTER);
 }
 
 static int valid_id(const AltoraConnection *connection,uint64_t id,int cursor) {
@@ -575,7 +581,7 @@ AltoraReason altora_prepare_typed(AltoraClient **out,uint16_t port,const unsigne
     *out=NULL;
     if (!sql || !bytes || bytes>65536 || !meta) return AR_INPUT;
     AltoraConnection *connection;
-    AltoraReason err=open_connection(&connection,port,V2);
+    AltoraReason err=open_connection(&connection,port,V2,0);
     if (err) return err;
     err=altora_prepare_on(out,connection,sql,bytes,meta);
     if (err) altora_disconnect(connection);
@@ -731,7 +737,7 @@ static AltoraReason execute_inputs(AltoraClient *c,const AltoraCell *values,uint
 
     unsigned char *buf;
     uint32_t size;
-    bool allow_date=altora_date_input(connection->version,c->meta.kind);
+    bool allow_date=altora_date_input_enabled(connection->version,connection->extensions,c->meta.kind);
     AltoraReason err=count!=c->meta.nparams ? AR_BIND_COUNT :
                      encode_inputs(values,count,allow_date,connection->version>=V10,&buf,&size);
     if (err) return affected ? err : reject_select(c,err);

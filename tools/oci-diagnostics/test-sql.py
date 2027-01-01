@@ -84,10 +84,13 @@ def check_typed(command, invoke):
             assert invoke(port, 'legacy', test='sql-v10', protocol=protocol) == ['PASS SQL decimal binds x86']
         for protocol in ('10', '11'):
             assert invoke(port, test='sql-v10', protocol=protocol) == ['PASS SQL decimal binds x86']
+        expected = ['PASS SQL DATE and NUMBER predicates x86']
         for protocol in ('8', '9', '10'):
-            assert invoke(port, 'legacy', test='sql-v11', protocol=protocol) == ['PASS SQL DATE predicates x86']
-        assert invoke(port, test='sql-v11', protocol='11') == ['PASS SQL DATE predicates x86']
-        print('PASS v11 OCI x86 ->', command[-1].name, 'DATE filters, NULL, retry, snapshot and rollback')
+            assert invoke(port, 'legacy', test='sql-v11', protocol=protocol) == expected
+        for mask, args in [(None, ()), ('0', ('legacy',)), ('512', ()),
+                           ('1024', ('numbers',)), ('1536', ('both',))]:
+            assert invoke(port, *args, test='sql-v11', protocol='11', extensions=mask) == expected
+        print('PASS v11 OCI x86 ->', command[-1].name, 'DATE and NUMBER filters, NULL, retry, snapshot and rollback')
         print('PASS v10 OCI x86 ->', command[-1].name, 'decimal binds, NULL, retry and prior profiles')
         print('PASS v9 OCI x86 ->', command[-1].name, 'DATE binds, NULL, retry, rollback and v8 isolation')
         print('PASS v8 OCI x86 ->', command[-1].name, 'typed table, snapshot, metadata, NULL, batches and retry')
@@ -180,6 +183,32 @@ def check_date_binds(invoke):
                       interact=dates) == ['PASS SQL DATE binds x86']
 
 
+def check_number_filter(invoke):
+    def decimal(coefficient, scale):
+        return b'\x05' + coefficient.to_bytes(16, 'little', signed=True) + u32(scale)
+
+    def verify(child):
+        with listener.accept()[0] as conn, conn.makefile('rb') as reader:
+            conn.settimeout(5)
+            assert reader.read(10) == frame(b'H\x0b' + u32(1024))
+            conn.sendall(frame(b'\0\x0b' + u32(1535) + u64(1) + b'\x01\0' + bytes(16)))
+            peer = Peer(conn, reader)
+            plan = u64(47)
+            peer.rpc(b'Pdelete from measures where qty >= :cutoff',
+                     plan + b'\x04' + u32(0) + u32(1) + b'\x06CUTOFF')
+            # Each local failure leaves the next request ID available.
+            for cell, rows in [(b'\0', 0), (decimal(1249, 3), 2), (b'\0', 0), (decimal(-125, 2), 4)]:
+                peer.rpc(b'E' + plan + u32(1) + cell, b'\x02' + u64(rows))
+            peer.finish(plan)
+
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        listener.settimeout(20)
+        assert invoke(str(listener.getsockname()[1]), 'peer', test='sql-v11', protocol='11',
+                      extensions='1024', interact=verify) == ['PASS SQL DATE and NUMBER predicates x86']
+
+
 def check_affected(invoke):
     def overflow(child):
         plan = u64(47)
@@ -226,13 +255,17 @@ def run():
                         '-lws2_32', '-o', client], check=True)
         path = subprocess.check_output(['winepath', '-w', tmp], text=True).strip()
 
-        def invoke(port, *args, test='sql-check', interact=None, protocol=None):
+        def invoke(port, *args, test='sql-check', interact=None, protocol=None, extensions=None):
             env = dict(os.environ, ALTORA_OCI_TEST_PORT=port, ALTORA_OCI_LOCAL_ATTACH='1',
                        ALTORA_OCI_LOCAL_SESSION='1', ALTORA_OCI_PROBE_DIR=path)
             if protocol is None:
                 env.pop('ALTORA_OCI_PROTOCOL', None)
             else:
                 env['ALTORA_OCI_PROTOCOL'] = protocol
+            if extensions is None:
+                env.pop('ALTORA_OCI_EXTENSIONS', None)
+            else:
+                env['ALTORA_OCI_EXTENSIONS'] = extensions
             library = 'barrier.dll' if test == 'sql-session' and args == ('send_barrier',) else dll
             with subprocess.Popen(['wine', work / (test+'.exe'), path+'\\'+library, *args],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -255,6 +288,7 @@ def run():
             if test == 'sql-v11':
                 assert not any(token in trace.lower() for token in (
                     'ticks', 'cutoff', 'stamp', 'insert into', 'update ', 'delete from',
+                    'measures', 'qty', '1.249', '1.251', '1.25',
                     '2000-02-29', '2000-03-01', '23:59:59', '00:00:00', '00:00:01'))
             if test == 'sql-v10':
                 assert not any(token in trace.lower() for token in (
@@ -312,6 +346,7 @@ def run():
 
         invoke('', 'local', test='sql-diagnostics')
         check_date_binds(invoke)
+        check_number_filter(invoke)
         check_affected(invoke)
         probe_peer(invoke)
         print('PASS SQL x86 D/T/K barriers, UPDATE send and lost COMMIT replies')
@@ -330,6 +365,8 @@ def run():
             env = dict(os.environ, ALTORA_OCI_TEST_PORT=port, ALTORA_OCI_LOCAL_ATTACH='1',
                        ALTORA_OCI_LOCAL_SESSION='1')
             env.pop('ALTORA_OCI_PROBE_DIR', None)
+            env.pop('ALTORA_OCI_EXTENSIONS', None)
+            env.pop('ALTORA_OCI_PROTOCOL', None)
             with subprocess.Popen(['wine', work / 'sql-check.exe', path+'\\'+dll, '--disconnect'],
                                   env=env, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   text=True) as caller:

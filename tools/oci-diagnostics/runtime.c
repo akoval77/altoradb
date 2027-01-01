@@ -45,6 +45,7 @@ typedef struct Login {
     void *volatile break_source; // Published once, stable until the last drop_login.
     uint16_t port;
     uint8_t protocol;
+    uint32_t extensions;
 } Login;
 
 typedef struct Query {
@@ -75,6 +76,7 @@ typedef struct Handle {
     uint32_t id,execution,name_bytes,pending;
     AltoraColumn column;
     uint8_t protocol;
+    uint32_t extensions;
     uint16_t port;
     bool wide, local_attach, local_session, attached, test_user, busy;
     uint8_t error_code;
@@ -268,6 +270,23 @@ typedef void *(__cdecl *Alloc)(void *,size_t);
 typedef void *(__cdecl *Resize)(void *,void *,size_t);
 typedef void (__cdecl *Free)(void *,void *);
 
+static bool read_extensions(uint8_t version,uint32_t *extensions) {
+    WCHAR text[5];
+    SetLastError(ERROR_SUCCESS);
+    DWORD n=GetEnvironmentVariableW(L"ALTORA_OCI_EXTENSIONS",text,ARRAYSIZE(text));
+    if (!n && GetLastError()==ERROR_ENVVAR_NOT_FOUND) {
+        *extensions=version==11 ? ALTORA_DATE_FILTER : 0;
+        return true;
+    }
+    if (version!=11 || !n || n>=ARRAYSIZE(text)) return false;
+    if (!wcscmp(text,L"0")) *extensions=0;
+    else if (!wcscmp(text,L"512")) *extensions=ALTORA_DATE_FILTER;
+    else if (!wcscmp(text,L"1024")) *extensions=ALTORA_NUMBER_FILTER;
+    else if (!wcscmp(text,L"1536")) *extensions=ALTORA_DATE_FILTER | ALTORA_NUMBER_FILTER;
+    else return false;
+    return true;
+}
+
 static int environment(const char *fn,void **out,uint32_t mode,bool custom,
                        size_t extra,void **user,bool wide) {
     if (out) *out=NULL;
@@ -283,12 +302,15 @@ static int environment(const char *fn,void **out,uint32_t mode,bool custom,
     else if (length==1 && protocol[0]>=L'6' && protocol[0]<=L'9') version=protocol[0]-L'0';
     else if (length==2 && protocol[0]==L'1' && (protocol[1]==L'0' || protocol[1]==L'1'))
         version=10+(protocol[1]-L'0');
-    int rc=custom || !version ? ERROR_STATUS : create(NULL,H_ENV,extra,user,out,wide);
+    uint32_t extensions;
+    int rc=custom || !version || !read_extensions(version,&extensions)
+           ? ERROR_STATUS : create(NULL,H_ENV,extra,user,out,wide);
     if (rc==OK) {
         WCHAR flag[2];
         DWORD n=GetEnvironmentVariableW(L"ALTORA_OCI_LOCAL_ATTACH",flag,ARRAYSIZE(flag));
         Handle *env=*out;
         env->protocol=version;
+        env->extensions=extensions;
         env->local_attach=n==1 && flag[0]==L'1';
         n=GetEnvironmentVariableW(L"ALTORA_OCI_LOCAL_SESSION",flag,ARRAYSIZE(flag));
         env->local_session=env->local_attach && n==1 && flag[0]==L'1';
@@ -614,6 +636,7 @@ static int start_login(Handle *svc,Handle *usr,Handle *err) {
         login->refs=1;
         login->port=svc->env->port;
         login->protocol=svc->env->protocol;
+        login->extensions=svc->env->extensions;
         svc->login=login;
         invalidate_queries(svc->env,NULL);
     }
@@ -864,14 +887,15 @@ static uint16_t statement_type(const Query *q,const SqlShape *shape) {
     }
 }
 
-static AltoraReason connect_protocol(AltoraConnection **out,uint16_t port,uint8_t protocol) {
+static AltoraReason connect_protocol(AltoraConnection **out,uint16_t port,uint8_t protocol,
+                                     uint32_t extensions) {
     switch (protocol) {
     case 6: return altora_connect_v6(out,port);
     case 7: return altora_connect_v7(out,port);
     case 8: return altora_connect_v8(out,port);
     case 9: return altora_connect_v9(out,port);
     case 10: return altora_connect_v10(out,port);
-    case 11: return altora_connect_v11(out,port);
+    case 11: return altora_connect_v11_extensions(out,port,extensions);
     default: return AR_VERSION;
     }
 }
@@ -880,7 +904,7 @@ static AltoraReason connect_protocol(AltoraConnection **out,uint16_t port,uint8_
 // that later operations fail closed until a new OCISessionBegin.
 static AltoraReason ensure_connection(Login *login) {
     if (!login->connection) {
-        AltoraReason reason=connect_protocol(&login->connection,login->port,login->protocol);
+        AltoraReason reason=connect_protocol(&login->connection,login->port,login->protocol,login->extensions);
         if (reason) return reason;
         InterlockedExchangePointer(&login->break_source,login->connection);
     }
@@ -906,7 +930,7 @@ static AltoraReason direct_sql(Login *login,SqlDirect command,const unsigned cha
 // can only describe the statement, never execute it.
 static AltoraReason temporary_description(Query *q,const Handle *env,const unsigned char *sql,uint32_t bytes) {
     AltoraConnection *connection;
-    AltoraReason reason=connect_protocol(&connection,env->port,env->protocol);
+    AltoraReason reason=connect_protocol(&connection,env->port,env->protocol,env->extensions);
     if (reason) return reason;
     AltoraClient *client;
     reason=altora_prepare_on(&client,connection,sql,bytes,&q->meta);
@@ -1150,7 +1174,7 @@ static AltoraReason set_buffer(Handle *stmt,uint32_t type,void **out,uint32_t po
         if (dtype==SQLT_NUM && !buffer.length) return AR_DATA;
         if (bytes<(dtype==SQLT_NUM ? 1 : 2) || bytes>UINT16_MAX) return AR_SIZE;
     } else if (dtype==SQLT_DAT) {
-        if (!altora_date_input(stmt->env->protocol,q->meta.kind)) return AR_TYPE;
+        if (!altora_date_input_enabled(stmt->env->protocol,stmt->env->extensions,q->meta.kind)) return AR_TYPE;
         if (bytes!=7) return AR_SIZE;
     } else {
         if (q->meta.direction[pos-1]!=ALTORA_IN && !buffer.indicator) return AR_DATA;

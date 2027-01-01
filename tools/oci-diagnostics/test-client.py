@@ -209,20 +209,21 @@ def write_cases():
                               (request(b'R', 8, plan), ok(8)), (request(b'C', 9), ok(9))]
 
 
-def exact_cases(version):
+def exact_cases(version, extensions=None):
     def column(tag, nullable, precision, scale, size):
         return struct.pack('<4BI', tag, nullable, precision, scale, size)
 
-    masks = {6: 31, 7: 63, 8: 127, 9: 255, 10: 511, 11: 1023}
+    requested = 0x200 if extensions is None else extensions
+    masks = {6: 31, 7: 63, 8: 127, 9: 255, 10: 511, 11: 511 | requested}
 
     def hello(v=version, mask=masks[version], session=2**32, port=256):
         return struct.pack('<BIQH16x', v, mask, session, port)
 
-    handshake = b'H' + bytes([version]) + (u32(0x200) if version == 11 else b'')
+    handshake = b'H' + bytes([version]) + (u32(requested) if version == 11 else b'')
     for bad in (hello()[:-1], hello(version-1), hello(version-1, masks[version-1]),
                 hello(session=0), hello(port=0)):
         yield 'hello', [(handshake, b'\0' + bad)]
-    for mask in (*masks.values(), masks[version] & ~1, masks[version] | 512, masks[version] | 1024):
+    for mask in (*masks.values(), masks[version] & ~1, 1023, 1535, 2047, masks[version] | 2048):
         if mask != masks[version]:
             yield 'hello', [(handshake, b'\0' + hello(mask=mask))]
     yield 'bad-frame-hello', [(handshake, b'\0' + hello() + b'!')]
@@ -354,10 +355,13 @@ def run():
         exe = Path(tmp) / 'client-v7.exe'
         subprocess.run([CC, *FLAGS, SRC/'client-v7.c', SRC/'altora_client.c',
                         '-lws2_32', '-o', exe], check=True)
-        for version in (7, 8, 9, 10, 11):
-            tests = list(exact_cases(version))
+        profiles = [(v, None) for v in (7, 8, 9, 10, 11)]
+        profiles.extend((11, mask) for mask in (0, 512, 1024, 1536))
+        for version, extensions in profiles:
+            tests = list(exact_cases(version, extensions))
+            profile = str(version) if extensions is None else f'{version}/{extensions}'
             names = [name for name, _ in tests]
-            with subprocess.Popen(['wine', exe, str(version), *names], env=env, cwd=tmp) as child:
+            with subprocess.Popen(['wine', exe, profile, *names], env=env, cwd=tmp) as child:
                 try:
                     for name, steps in tests:
                         serve_shared(listener, name, steps)
