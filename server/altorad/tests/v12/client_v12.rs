@@ -122,3 +122,79 @@ fn v12_keeps_table_ddl_both_filters_and_block_frames() {
     assert!(c.call(b'E', &packet(plan, &slots)) == b"\x01NO_STATEMENT");
     c.close();
 }
+
+fn prepare_lookup(c: &mut Multi) -> u64 {
+    let table = b"create table altora.stock(id number, qty number, label varchar2(16))";
+    assert!(c.call(b'D', table) == [0]);
+    let header = "procedure lookup(p_id in number, p_qty out number,
+                                   p_empty in varchar2(16), p_text out varchar2(16))";
+    let spec = format!("create package altora.inventory as {header}; end;");
+    let body = format!(
+        "create package body altora.inventory as
+            {header} as
+                v_qty number;
+                v_label varchar2(16);
+            begin
+                select qty, label into v_qty, v_label from altora.stock where id = p_id;
+                p_qty := v_qty;
+                if v_qty = 0 then p_text := p_empty; else p_text := v_label; end if;
+            end;
+        end;"
+    );
+    assert!(c.call(b'G', spec.as_bytes()) == [0, 1, 0]);
+    assert!(c.call(b'G', body.as_bytes()) == [0, 2, 0]);
+    let insert = c.plan(
+        "insert into altora.stock values (:id, :qty, :label)",
+        2,
+        &[],
+        &["ID", "QTY", "LABEL"],
+    );
+    for row in [
+        [Number(1), Number(7), Text("чай")],
+        [Number(2), Number(0), Text("кофе")],
+        [Number(3), Null, Text("сок")],
+    ] {
+        c.affected(insert, &row, 1);
+    }
+    assert!(c.call(b'R', &insert.to_le_bytes()) == [0]);
+    assert!(c.call(b'T', b"commit") == [0]);
+    c.block(
+        "begin altora.inventory.lookup(:p1, :p2, :p3, :p4); end;",
+        &[("P1", 1, 0), ("P2", 2, 0), ("P3", 1, LINE), ("P4", 2, LINE)],
+    )
+}
+
+#[test]
+fn v12_lookup_reuses_four_slots_and_checks_utf8_byte_limits() {
+    let server = enabled();
+    let mut c = Multi::handshake(&server, 12, 4095);
+    let plan = prepare_lookup(&mut c);
+    let slots = |id, message, capacity| [In(Number(id)), Out(8), message, Out(capacity)];
+    for (id, message, expected) in [
+        (1, "нет", [Number(7), Text("чай")]),
+        (2, "нет", [Number(0), Text("нет")]),
+        (3, "нет", [Null, Text("сок")]),
+        (2, "", [Number(0), Null]),
+    ] {
+        c.run_block(plan, &slots(id, In(Text(message)), 16), &expected);
+    }
+
+    let exact = "я".repeat(8);
+    let too_long = format!("{exact}x");
+    let valid = slots(2, In(Text(&exact)), 16);
+    for (invalid, code) in [
+        (slots(2, In(Text(&exact)), 15), "OUT_CAPACITY"),
+        (slots(2, In(Text(&too_long)), 16), "STRING_LENGTH"),
+        (slots(2, Out(16), 16), "BAD_REQUEST"),
+        (slots(2, In(Number(1)), 16), "TYPE_MISMATCH"),
+    ] {
+        assert!(
+            c.call(b'E', &packet(plan, &invalid)) == format!("\x01{code}").as_bytes(),
+            "{code}"
+        );
+        c.run_block(plan, &valid, &[Number(0), Text(&exact)]);
+    }
+    assert!(c.call(b'R', &plan.to_le_bytes()) == [0]);
+    assert!(c.call(b'E', &packet(plan, &valid)) == b"\x01NO_STATEMENT");
+    c.close();
+}
