@@ -1380,3 +1380,91 @@ fn groups_charge_resize_peak_and_check_interrupts_until_the_last_batch() {
         }
     }
 }
+
+#[test]
+fn grouped_plans_rebind_date_in_every_direction() {
+    use crate::parser::{statement, PredicateOptions, PrepareMode, StatementPlan};
+    let mut s = Instance::new(Database::new_typed().unwrap())
+        .unwrap()
+        .open_session()
+        .unwrap();
+    s.execute_ddl("create table a(id number, due date)")
+        .unwrap();
+    s.execute_ddl("create table b(id number, label varchar2(12) not null)")
+        .unwrap();
+    let stamp = |second| Value::Date(crate::Date::new(2024, 3, 1, 0, 0, second).unwrap());
+    for i in 0..3 {
+        s.execute_insert("insert into a values(:id,:d)", &[Number(i), stamp(i as u8)])
+            .unwrap();
+    }
+    for _ in 0..2 {
+        s.execute_insert("insert into b values(0,'ok')", &[])
+            .unwrap();
+    }
+    let mode = PrepareMode::Predicates(PredicateOptions {
+        date: true,
+        number: false,
+    });
+    let sql="select b.label,count(*) from a left join b on b.id=a.id where a.due<=:deadline group by b.label";
+    let StatementPlan::Select(Plan::Join(q)) = statement(&s, sql, mode).unwrap() else {
+        panic!()
+    };
+    for method in [
+        NestedLoops(Left),
+        NestedLoops(Right),
+        Hash(Left),
+        Hash(Right),
+        JoinMethod::Merge,
+        JoinMethod::Auto,
+    ] {
+        let options = JoinOptions {
+            method,
+            ..Default::default()
+        };
+        let e = Execution::default();
+        for (date, n) in [(stamp(1), 1), (Null, 0), (stamp(2), 2), (stamp(1), 1)] {
+            let (mut plan, rows) = q.read(&s, date_input(&date), options, &e).unwrap();
+            let (ResultCursor::Materialized(c), _) = plan.execute(rows, usize::MAX, &e).unwrap()
+            else {
+                panic!()
+            };
+            let mut rows = c.rows.collect::<Vec<_>>();
+            rows.sort_unstable();
+            let (accepted, groups) = if n == 0 {
+                assert!(rows.is_empty());
+                (0, 0)
+            } else {
+                assert!(
+                    rows == [
+                        vec![Value::Text("ok".into()), Number(2)],
+                        vec![Null, Number(n)]
+                    ]
+                );
+                (2 + n as usize, 2)
+            };
+            let report = plan.report();
+            let [.., join, filter, last] = report.as_slice() else {
+                panic!()
+            };
+            assert!(matches!(join.operation, Operation::Join(_)));
+            assert_eq!(join.actual.unwrap().rows, 4);
+            assert_eq!(
+                filter.actual,
+                Some(Counters {
+                    starts: 1,
+                    reads: 4,
+                    rows: accepted
+                })
+            );
+            assert_eq!(
+                last.actual,
+                Some(Counters {
+                    starts: 1,
+                    reads: accepted,
+                    rows: groups
+                })
+            );
+            assert_eq!(last.estimated_rows, join.estimated_rows);
+        }
+    }
+}
