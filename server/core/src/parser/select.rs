@@ -54,7 +54,7 @@ impl<'a> Context<'a> {
 }
 
 pub(super) fn prepare_parser(session: &Session, p: &mut Parser<'_>) -> Result<Plan, Error> {
-    prepare_select(Context::Session(session), p, session.typed_columns())
+    prepare_select(Context::Session(session), p, true)
 }
 
 pub(super) fn prepare_context(context: Context<'_>, p: &mut Parser<'_>) -> Result<Plan, Error> {
@@ -65,7 +65,7 @@ pub(super) fn prepare_context(context: Context<'_>, p: &mut Parser<'_>) -> Resul
 fn prepare_select(
     context: Context<'_>,
     p: &mut Parser<'_>,
-    typed_select: bool,
+    standalone: bool,
 ) -> Result<Plan, Error> {
     // После успешного просмотра вернёмся к SELECT. При ошибке оставим
     // позицию токена, на котором остановился сканер.
@@ -73,7 +73,7 @@ fn prepare_select(
     let table = p.at(Word("SELECT")) && user_table(p)?;
     (p.current, p.start, p.rest) = cursor;
     if table {
-        p.table_select(context, typed_select)
+        p.table_select(context, standalone)
     } else {
         p.query(context.session()?.user()).map(Plan::Builtin)
     }
@@ -208,7 +208,8 @@ impl<'a> Parser<'a> {
         Ok((column, op))
     }
 
-    fn table_select(&mut self, context: Context<'_>, typed_select: bool) -> Result<Plan, Error> {
+    fn table_select(&mut self, context: Context<'_>, standalone: bool) -> Result<Plan, Error> {
+        let typed_select = standalone && context.session()?.typed_columns();
         self.expect(Word("SELECT"))?;
         let mut columns: Vec<(&str, SelectedColumn)> = Vec::new();
         if !self.consume(Symbol(b'*'))? {
@@ -264,7 +265,7 @@ impl<'a> Parser<'a> {
         self.expect(Word("FROM"))?;
         let source = self.start;
         let name = self.table_name()?;
-        let alias = self.left_alias()?;
+        let alias = self.source_alias()?;
         if self.at_join() {
             let columns = columns.into_iter().map(|(_, column)| column).collect();
             return self.join_select(
@@ -274,6 +275,13 @@ impl<'a> Parser<'a> {
                 join::Fields::Columns(columns),
                 typed_select,
             );
+        }
+        if let Some(alias) = alias {
+            if !standalone {
+                return Err(SYNTAX);
+            }
+            let columns = columns.into_iter().map(|(_, column)| column).collect();
+            return self.exists_select(context.session()?, name, alias, columns);
         }
         if let Some(&(start, _)) = columns
             .iter()
