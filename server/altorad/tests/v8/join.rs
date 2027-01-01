@@ -197,10 +197,15 @@ fn scenario(server: &Server, mut reader: Multi, version: u8, outer: bool, ordere
         } else {
             b"\x01SYNTAX"
         };
+        let groups = format!("select b.k,count(*) from a {join} b on b.k=a.k");
+        let plain = format!("{groups} group by b.k");
+        assert!(reader.call(b'P', plain.as_bytes()) == b"\x01SYNTAX");
         for (rhs, error) in [
             (MIDNIGHT_LITERAL, literal_error),
             (":cutoff", b"\x01SYNTAX"),
         ] {
+            let grouped = format!("{groups} where a.k <= {rhs} group by b.k");
+            assert!(reader.call(b'P', grouped.as_bytes()) == error);
             let sql = format!("{forward_sql} where a.k <= {rhs}");
             assert!(
                 reader.call(b'P', sql.as_bytes()) == error,
@@ -669,20 +674,24 @@ fn totals_plan(c: &mut Multi, sql: &str) -> u64 {
     prepare(c, sql, 1, &["COUNT", "SUM"], &[], [KEY, SUM].as_flattened())
 }
 
-fn read_total(c: &mut Multi, id: u64, count: i64, cents: Option<i128>, sum_first: bool) {
-    let mut row = vec![0, 1, 0, 0, 0];
+fn encode_total(row: &mut Vec<u8>, count: i64, cents: Option<i128>, sum_first: bool) {
     if !sum_first {
-        encode(&mut row, &[Number(count)]);
+        encode(row, &[Number(count)]);
     }
     if let Some(value) = cents {
         row.push(3);
         row.extend_from_slice(&value.to_le_bytes());
     } else {
-        encode(&mut row, &[Null]);
+        encode(row, &[Null]);
     }
     if sum_first {
-        encode(&mut row, &[Number(count)]);
+        encode(row, &[Number(count)]);
     }
+}
+
+fn read_total(c: &mut Multi, id: u64, count: i64, cents: Option<i128>, sum_first: bool) {
+    let mut row = vec![0, 1, 0, 0, 0];
+    encode_total(&mut row, count, cents, sum_first);
     assert!(fetch(c, id, 1) == row, "Неверная строка итога");
     assert!(fetch(c, id, 1) == [0; 5], "Лишняя строка итога");
 }
@@ -972,4 +981,204 @@ fn join_deadline_profiles_snapshot_rollback_and_reopen() {
     deadline_profiles(&server, false);
     drop(server);
     deadline_profiles(&db.start("--open-typed"), true);
+}
+
+fn seed_groups(server: &Server) {
+    let mut c = Multi::handshake(server, 8, 127);
+    for ddl in [
+        "create table app.requests(id number primary key, k number, amount number(12,2), due date)",
+        "create table app.statuses(id number primary key, k number, status varchar2(12) not null)",
+    ] {
+        assert!(c.call(b'D', ddl.as_bytes()) == [0]);
+    }
+    for row in [
+        "1,1,cast(10.25 as number(12,2)),to_date('2024-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS')",
+        "2,1,cast(2.75 as number(12,2)),to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+        "3,1,cast(5.00 as number(12,2)),to_date('2024-03-01 00:00:01','YYYY-MM-DD HH24:MI:SS')",
+        "4,1,cast(8.00 as number(12,2)),null",
+        "5,2,null,to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+        "6,3,cast(1.20 as number(12,2)),to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+    ] {
+        let sql = format!("insert into app.requests values ({row})");
+        let insert = prepare(&mut c, &sql, 2, &[], &[], &[]);
+        affected(&mut c, insert, &[], 1);
+    }
+    let add = prepare(
+        &mut c,
+        "insert into app.statuses values (:id,:k,:s)",
+        2,
+        &[],
+        &["ID", "K", "S"],
+        &[],
+    );
+    for (id, key, status) in [
+        (1, 1, "ACCEPT"),
+        (2, 1, "ACCEPT"),
+        (3, 1, "REFUSE"),
+        (4, 2, "HOLD"),
+    ] {
+        affected(&mut c, add, &[Number(id), Number(key), Text(status)], 1);
+    }
+    assert!(c.call(b'T', b"commit") == [0]);
+    c.close();
+}
+
+// При смене одного статуса в другую группу переходят две пары. Порядок групп не задан.
+type Group = (Option<&'static str>, i64, Option<i128>);
+const INITIAL_GROUPS: &[Group] = &[
+    (Some("ACCEPT"), 4, Some(2600)),
+    (Some("REFUSE"), 2, Some(1300)),
+    (Some("HOLD"), 1, None),
+    (None, 1, Some(120)),
+];
+const COMMITTED_GROUPS: &[Group] = &[
+    (Some("ACCEPT"), 2, Some(1300)),
+    (Some("REFUSE"), 4, Some(2600)),
+    (Some("HOLD"), 1, None),
+    (None, 1, Some(120)),
+];
+
+fn group_sql(rhs: &str) -> String {
+    format!(
+        "select statuses.status,count(*),sum(requests.amount)
+             from app.requests left outer join app.statuses on requests.k=statuses.k
+             where requests.due <= {rhs} and requests.id is not null group by statuses.status"
+    )
+}
+
+fn group_plan(c: &mut Multi, bound: bool) -> u64 {
+    let rhs = if bound { ":cutoff" } else { MIDNIGHT_LITERAL };
+    prepare(
+        c,
+        &group_sql(rhs),
+        1,
+        &["STATUS", "COUNT", "SUM"],
+        if bound { &["CUTOFF"] } else { &[] },
+        [[2, 2, 0, 0, 12, 0, 0, 0], KEY, SUM].as_flattened(),
+    )
+}
+
+fn read_groups(
+    c: &mut Multi,
+    id: u64,
+    expected: &[Group],
+    sum_first: bool,
+    after_first: impl FnOnce(),
+) {
+    let mut frames = Vec::new();
+    for &(status, count, cents) in expected {
+        let mut row = vec![0, 1, 0, 0, 0];
+        encode(&mut row, &[status.map_or(Null, Text)]);
+        encode_total(&mut row, count, cents, sum_first);
+        frames.push(row);
+    }
+    let mut change = Some(after_first);
+    while !frames.is_empty() {
+        let row = fetch(c, id, 1);
+        let index = frames
+            .iter()
+            .position(|frame| *frame == row)
+            .expect("Неожиданная строка группы");
+        frames.swap_remove(index);
+        if let Some(apply) = change.take() {
+            apply();
+        }
+    }
+    assert!(fetch(c, id, 1) == [0; 5], "Лишняя группа");
+}
+
+fn groups(c: &mut Multi, plan: u64, cutoff: Cutoff, expected: &[Group]) {
+    let id = cutoff.open(c, plan);
+    read_groups(c, id, expected, false, || {});
+}
+
+fn group_profiles(server: &Server, reopened: bool) {
+    typed_readers(server, |mut reader, dates| {
+        let mut writer = Multi::handshake(server, 8, 127);
+        let update = prepare(
+            &mut writer,
+            "update app.statuses set status=:s where id=2",
+            3,
+            &[],
+            &["S"],
+            &[],
+        );
+        if !reopened {
+            affected(&mut writer, update, &[Text("ACCEPT")], 1);
+            assert!(writer.call(b'T', b"commit") == [0]);
+        }
+        let expected = if reopened {
+            COMMITTED_GROUPS
+        } else {
+            INITIAL_GROUPS
+        };
+        let literal = group_plan(&mut reader, false);
+        groups(&mut reader, literal, Cutoff::Literal, expected);
+        // Ключ слева в INNER остаётся обязательным, слагаемые справа.
+        let sql = format!(
+            "select statuses.status,sum(requests.amount) as total,count(*) as n
+             from app.statuses inner join app.requests on requests.k=statuses.k
+             where statuses.id is not null and requests.due <= {MIDNIGHT_LITERAL} group by statuses.status"
+        );
+        let inner = prepare(
+            &mut reader,
+            &sql,
+            1,
+            &["STATUS", "TOTAL", "N"],
+            &[],
+            [[2, 1, 0, 0, 12, 0, 0, 0], SUM, KEY].as_flattened(),
+        );
+        let id = cursor(&mut reader, inner);
+        read_groups(&mut reader, id, &expected[..3], true, || {});
+        let (plan, cutoff) = if dates {
+            let plan = group_plan(&mut reader, true);
+            groups(&mut reader, plan, Cutoff::Bound(MIDNIGHT), expected);
+            let earlier = if reopened {
+                [
+                    (Some("ACCEPT"), 1, Some(1025)),
+                    (Some("REFUSE"), 2, Some(2050)),
+                ]
+            } else {
+                [
+                    (Some("ACCEPT"), 2, Some(2050)),
+                    (Some("REFUSE"), 1, Some(1025)),
+                ]
+            };
+            groups(&mut reader, plan, Cutoff::Bound(JUST_BEFORE), &earlier);
+            groups(&mut reader, plan, Cutoff::Absent, &[]);
+            groups(&mut reader, plan, Cutoff::Bound(MIDNIGHT), expected);
+            (plan, Cutoff::Bound(MIDNIGHT))
+        } else {
+            assert!(reader.call(b'P', group_sql(":cutoff").as_bytes()) == b"\x01TYPE_MISMATCH");
+            (literal, Cutoff::Literal)
+        };
+        if !reopened {
+            let own = group_plan(&mut writer, false);
+            let id = cutoff.open(&mut reader, plan);
+            read_groups(&mut reader, id, INITIAL_GROUPS, false, || {
+                affected(&mut writer, update, &[Text("REFUSE")], 1);
+                groups(&mut writer, own, Cutoff::Literal, COMMITTED_GROUPS);
+                assert!(writer.call(b'T', b"commit") == [0]);
+            });
+            groups(&mut reader, plan, cutoff, COMMITTED_GROUPS);
+            affected(&mut writer, update, &[Text("ACCEPT")], 1);
+            groups(&mut writer, own, Cutoff::Literal, INITIAL_GROUPS);
+            groups(&mut reader, plan, cutoff, COMMITTED_GROUPS);
+            assert!(writer.call(b'T', b"rollback") == [0]);
+            groups(&mut writer, own, Cutoff::Literal, COMMITTED_GROUPS);
+            groups(&mut reader, plan, cutoff, COMMITTED_GROUPS);
+        }
+        writer.close();
+        reader.close();
+    });
+}
+
+#[test]
+fn join_group_profiles_snapshot_rollback_and_reopen() {
+    let db = Sandbox::new();
+    let server = db.start("--create-typed");
+    seed_groups(&server);
+    group_profiles(&server, false);
+    drop(server);
+    group_profiles(&db.start("--open-typed"), true);
 }
