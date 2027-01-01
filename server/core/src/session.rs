@@ -1134,6 +1134,8 @@ mod fixture {
 }
 
 #[cfg(test)]
+mod combined_paths;
+#[cfg(test)]
 mod date_predicates;
 #[cfg(test)]
 mod number_predicates;
