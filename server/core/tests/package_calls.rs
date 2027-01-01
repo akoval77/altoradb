@@ -1732,4 +1732,233 @@ mod while_calls {
         }
         lines(&mut s, &["m", &tail]);
     }
+
+    #[test]
+    fn compound_conditions_share_command_depth_and_local_limits_with_handlers() {
+        let s = stock();
+        let spec = s.compile_package_specification(SPEC).unwrap();
+        let compile = |code: &str| s.compile_package_body(&body(code), &spec);
+
+        // IF и 509 ELSIF с присваиваниями, ELSE и три команды обработчиков.
+        let actions = format!(
+            "begin
+                if p_id=1 or p_id=2 then p_n:=1;
+                {}
+                else p_n:=2; end if;
+             exception when no_data_found then
+                if not (p_id=0 and p_n=0) then p_n:=3; end if;
+             when too_many_rows then p_n:=4;",
+            "elsif p_id=0 and not (p_id=1 or p_n>0) then p_n:=0; ".repeat(509)
+        );
+        compile(&actions).unwrap();
+        assert_eq!(
+            compile(&format!("{actions} p_n:=5;"))
+                .unwrap_err()
+                .error
+                .code(),
+            "ACTION_LIMIT"
+        );
+
+        let nested = |depth, locals| {
+            let vars = (0..locals)
+                .map(|i| format!("v{i} number;"))
+                .collect::<String>();
+            format!(
+                "{vars} begin p_n:=0;
+                 exception when no_data_found then
+                    {} for i in 1..2 loop
+                        while i>0 and not (p_id is null or p_id=0) loop
+                            exit when i=1 or i=2;
+                        end loop;
+                    end loop; {}",
+                "if p_n=0 or p_n is null then ".repeat(depth),
+                "end if; ".repeat(depth)
+            )
+        };
+        compile(&nested(30, 63)).unwrap();
+        for (depth, locals, code) in [(31, 63, "NESTING_LIMIT"), (30, 64, "LOCAL_LIMIT")] {
+            assert_eq!(
+                compile(&nested(depth, locals)).unwrap_err().error.code(),
+                code
+            );
+        }
+    }
+
+    fn without_initializers(s: &mut Session, actions: &str) -> OutputPlan {
+        install(
+            s,
+            SPEC,
+            &format!(
+                "create package body app.counter_pkg as
+                    procedure take(p_id in number, p_n out number, p_text out varchar2(16)) as
+                    begin {actions} end;
+                 end;"
+            ),
+        );
+        s.prepare_output(CALL).unwrap()
+    }
+
+    #[test]
+    fn compound_exit_and_if_cost_one_step_each_in_for() {
+        // 1 + 1365 × (EXIT WHEN + IF + присваивание) = 4096.
+        for extra in ["", "p_text:='extra';"] {
+            let mut s = stock();
+            let p = without_initializers(
+                &mut s,
+                &format!(
+                    "for i in 1..p_id loop
+                         exit when i<1 or not (i<=p_id and p_text is null);
+                         if i>0 and (i<=p_id or 1/0=0) then p_n:=i; end if;
+                     end loop; {extra}"
+                ),
+            );
+            let result = s.execute_output(&p, &binds(1365));
+            if extra.is_empty() {
+                assert_eq!(result.unwrap(), [Number(1365), Null]);
+            } else {
+                rejected(result, "STEP_LIMIT");
+                take(&mut s, &p, 1364, 1364, "extra");
+            }
+        }
+    }
+
+    #[test]
+    fn only_exit_skips_the_final_false_or_unknown_while_test() {
+        let mut s = stock();
+        let p = without_initializers(
+            &mut s,
+            "p_n:=0;
+             while p_n<1365 or p_id=1365 loop
+                p_n:=p_n+1;
+                exit when p_n=1365 and p_id=1365;
+             end loop;",
+        );
+        // На шаге 4096 EXIT WHEN даёт ложь, неизвестность или истину.
+        for id in [Number(0), Null] {
+            rejected(
+                s.execute_output(&p, &[In(id), Out(8), Out(16)]),
+                "STEP_LIMIT",
+            );
+        }
+        assert_eq!(
+            s.execute_output(&p, &binds(1365)).unwrap(),
+            [Number(1365), Null]
+        );
+    }
+
+    // 72 шага по SELECT включительно, в обработчике 6 + p_id.
+    // Предикаты ELSIF читают один и тот же длинный текст при точном
+    // заполнении бюджета: 64 × 32767 + 1 + 2 + 61 байт.
+    const FULL_LOGIC: i64 = 4096 - 72 - 6;
+    const TEXT_TESTS: usize = 1024;
+
+    fn logic_plan(s: &mut Session, tail: &str) -> OutputPlan {
+        let chunk = "x".repeat(32767);
+        let tests = "tmp is not null and ".repeat(TEXT_TESTS);
+        counter(
+            s,
+            &format!(
+                "tmp varchar2(32767);
+                 begin
+                    calls:=calls+1;
+                    dbms_output.put_line('m');
+                    while p_n is null and not (p_id is null) loop
+                        exit when p_id is null or p_id+1 is null;
+                        p_n:=calls;
+                    end loop;
+                    for i in 1..64 loop tmp:='{chunk}'; end loop;
+                    select qty into p_n from altora.stock where id=5;
+                 exception when no_data_found then
+                    calls:=calls+10;
+                    if tmp is null or p_id<0 then
+                        select qty into p_n from altora.stock where id=4;
+                    elsif not (tmp is null or p_id=0) and {tests} (p_id-1)/(p_id-1)=1 then
+                        for j in 1..p_id loop p_n:=calls; end loop;
+                    else
+                        dbms_output.put_line('x');
+                    end if;
+                    p_text:='ok';
+                    dbms_output.put_line('{tail}');"
+            ),
+        )
+    }
+
+    #[track_caller]
+    fn retry_logic(s: &mut Session, p: &OutputPlan, tail: &str, next: i64) {
+        s.dbms_output().put_line("end").unwrap();
+        lines(s, &["m", tail, "startend"]);
+        take(s, p, FULL_LOGIC, next, "ok");
+    }
+
+    #[test]
+    fn failed_compound_conditions_restore_state_lines_and_both_budgets() {
+        let mut s = stock();
+        let tail = format!("{}!", "я".repeat(30));
+        let p = logic_plan(&mut s, &tail);
+        take(&mut s, &p, FULL_LOGIC, 11, "ok");
+        let mut short = binds(FULL_LOGIC);
+        short[2] = Out(1);
+        let mut next = 11;
+        for (args, code) in [
+            (binds(i64::MAX), "NUMERIC_OVERFLOW"),
+            (binds(1), "DIVISION_BY_ZERO"),
+            (binds(-1), "TOO_MANY_ROWS"),
+            (binds(FULL_LOGIC + 1), "STEP_LIMIT"),
+            (binds(0), "OUTPUT_LIMIT"),
+            (short, "OUT_CAPACITY"),
+        ] {
+            s.dbms_output().put("start").unwrap();
+            rejected(s.execute_output(&p, &args), code);
+            next += 11;
+            retry_logic(&mut s, &p, &tail, next);
+        }
+        lines(&mut s, &["m", &tail]);
+    }
+
+    #[test]
+    fn cancel_between_predicates_during_scan_or_at_publication_then_reuse_plan() {
+        let mut s = stock();
+        for _ in 0..300 {
+            add(&mut s, 0, Number(0));
+        }
+        let tail = format!("{}!", "я".repeat(30));
+        let p = logic_plan(&mut s, &tail);
+        let mut next = 11;
+        take(&mut s, &p, FULL_LOGIC, next, "ok");
+
+        // Считаем проверки отмены Output, а не шаги. На повторном WHILE
+        // после ложного первого предиката второй уже не достигается.
+        let checks = 4096 + 2 + 1 + 2 + TEXT_TESTS;
+        for (target, at, id) in [
+            (Checkpoint::Output, 3, FULL_LOGIC), // WHILE
+            (Checkpoint::Output, 5, i64::MAX),   // EXIT WHEN
+            (Checkpoint::Output, 6, i64::MAX),   // до переполнения
+            (Checkpoint::Output, 8, FULL_LOGIC), // повторный WHILE
+            (Checkpoint::Scan, 74, FULL_LOGIC),
+            (Checkpoint::Output, 76, FULL_LOGIC), // IF обработчика
+            (Checkpoint::Output, 78, FULL_LOGIC), // ELSIF
+            (Checkpoint::Output, 79 + TEXT_TESTS / 2, 1),
+            (Checkpoint::Output, 80 + TEXT_TESTS, 1), // до деления на ноль
+            (Checkpoint::Publish, checks, FULL_LOGIC),
+            (Checkpoint::Apply, checks, FULL_LOGIC),
+        ] {
+            s.dbms_output().put("start").unwrap();
+            let seen = Cell::new(0);
+            let cancel = |point| {
+                if point == Checkpoint::Output {
+                    seen.set(seen.get() + 1);
+                }
+                point == target && seen.get() == at
+            };
+            let execution = Execution::new(&cancel, &|| false);
+            let err = s
+                .execute_output_with_diagnostics(&p, &binds(id), &execution)
+                .unwrap_err();
+            assert_eq!(err.error.code(), "CANCELLED", "{target:?} {at}");
+            assert_eq!(seen.get(), at);
+            next += 11;
+            retry_logic(&mut s, &p, &tail, next);
+        }
+        lines(&mut s, &["m", &tail]);
+    }
 }
