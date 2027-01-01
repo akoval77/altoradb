@@ -1,4 +1,6 @@
 //! Снимки закрепляются вместе. Методы соединения используют общий отбор и вывод пар.
+#[cfg(test)]
+mod exists_tests;
 mod groups;
 mod merge;
 mod order;
@@ -65,6 +67,7 @@ pub(crate) struct JoinPlan {
     pub params: Vec<String>,
     pub bind_types: Vec<crate::ColumnType>,
     pub left_outer: bool,
+    pub existence: Option<crate::Existence>,
     pub tables: [Arc<Table>; 2],
     pub keys: [usize; 2],
     pub result: crate::result::ResultColumns,
@@ -91,6 +94,7 @@ impl JoinPlan {
                     self.keys,
                     self.left_outer,
                     self.left_nullable(),
+                    self.existence,
                     options,
                     &Execution::default(),
                 )?;
@@ -126,6 +130,7 @@ impl JoinPlan {
                     self.keys,
                     self.left_outer,
                     self.left_nullable(),
+                    self.existence,
                     options,
                     execution,
                 )?;
@@ -280,7 +285,9 @@ impl<'a> PhysicalJoin<'a> {
         ));
         // Пока не оцениваем селективность WHERE на результате
         // соединения. Оценка и выбор метода остаются прежними.
-        if self.query.filter.is_some() || self.query.deadline.is_some() {
+        if self.query.existence.is_none()
+            && (self.query.filter.is_some() || self.query.deadline.is_some())
+        {
             report.push(node(
                 Operation::Filter,
                 estimate,
@@ -408,7 +415,9 @@ impl<'a> PhysicalJoin<'a> {
         if let JoinMethod::Hash(side) = self.decision.method {
             run.hash(side.index(), &mut links, &mut marks)?;
         }
-        if let JoinMethod::NestedLoops(side) = self.decision.method {
+        if let Some(mode) = self.query.existence {
+            run.nested_exists(mode)?;
+        } else if let JoinMethod::NestedLoops(side) = self.decision.method {
             run.nested(side.index(), &mut marks)?;
         }
         if reverse {
@@ -573,6 +582,37 @@ impl Run<'_> {
             self.read(0)?;
             if matched == 0 {
                 self.unmatched(&self.snapshots[0].rows[i])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn nested_exists(&mut self, mode: crate::Existence) -> Result<(), Error> {
+        // Граница относится к строкам подзапроса. Применять её к уже
+        // отобранной внешней строке нельзя, у неё нет правой части.
+        let deadline = self.deadline.take();
+        self.scans[0].starts = 1;
+        for row in &self.snapshots[0].rows {
+            self.read(0)?;
+            let key = &row.as_ref()[self.keys[0]];
+            let mut found = false;
+            if *key != Value::Null {
+                self.scans[1].starts += 1;
+                for candidate in &self.snapshots[1].rows {
+                    self.read(1)?;
+                    self.comparisons = self.comparisons.saturating_add(1);
+                    let values = candidate.as_ref();
+                    if key == &values[self.keys[1]]
+                        && deadline
+                            .is_none_or(|((_, col), predicate)| predicate.matches(&values[*col]))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found == (mode == crate::Existence::Exists) {
+                self.offer(row, None)?;
             }
         }
         Ok(())

@@ -15,6 +15,13 @@ impl JoinSide {
     }
 }
 
+/// Условие отбора внешней строки по наличию совпадения в подзапросе.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Existence {
+    Exists,
+    NotExists,
+}
+
 /// У вложенных циклов задаётся внешняя сторона, у хеш-соединения — построение.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinMethod {
@@ -62,6 +69,8 @@ pub enum MergePolicy {
 /// Массивы следуют порядку FROM. Для цен индекс означает первую сторону метода.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinDecision {
+    /// Для подзапроса выдаётся только внешняя сторона, без повторов от правой.
+    pub existence: Option<Existence>,
     /// Сохранять левую строку, даже если справа нет совпадений.
     pub left_outer: bool,
     /// Память отметок в порядке выбора внешней стороны циклов.
@@ -165,6 +174,7 @@ impl JoinDecision {
         keys: [usize; 2],
         left_outer: bool,
         left_nullable: bool,
+        existence: Option<Existence>,
         options: JoinOptions,
         execution: &Execution<'_>,
     ) -> Result<Self, Error> {
@@ -216,6 +226,7 @@ impl JoinDecision {
             MergePolicy::Eligible
         };
         let mut plan = Self {
+            existence,
             left_outer,
             nested_bytes: [0, marks],
             method: options.method,
@@ -243,6 +254,21 @@ impl JoinDecision {
             comparisons: None,
             result_bytes: None,
         };
+        if let Some(mode) = existence {
+            let present = output.min(counts[0]);
+            plan.estimated_rows = match mode {
+                Existence::Exists => present,
+                Existence::NotExists => counts[0] - present,
+            };
+            let method = JoinMethod::NestedLoops(JoinSide::Left);
+            if options.method == JoinMethod::Auto {
+                plan.reason = JoinReason::Cost;
+            } else if options.method != method {
+                return Err(Error("UNSUPPORTED_JOIN_METHOD"));
+            }
+            plan.method = method;
+            return Ok(plan);
+        }
         match options.method {
             JoinMethod::NestedLoops(side)
                 if plan.nested_bytes[side.index()] > plan.memory_limit =>
