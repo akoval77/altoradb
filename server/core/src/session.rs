@@ -798,38 +798,13 @@ impl Session {
         if matches!(select, Plan::Dual(_)) && !matches!(mode, SelectMode::Extended) {
             return Err(TYPE_MISMATCH);
         }
-        if self.describe_result(id)?.params.len() != values.len() {
-            return Err(Error("BIND_COUNT"));
-        }
         let types = match select {
             Plan::Builtin(statement) => statement.bind_types.as_slice(),
             Plan::Dual(plan) => &plan.bind_types,
-            _ => &[],
+            Plan::Table(plan) => &plan.bind_types,
+            Plan::Dictionary(_) | Plan::Join(_) => &[],
         };
-        let exact = select.exact_parameter();
-        let mut numbers = vec![0; values.len()];
-        for (i, number) in numbers.iter_mut().enumerate() {
-            if exact == Some(i) {
-                // TablePlan::read проверит границу после проверки прав и версии таблицы.
-                continue;
-            }
-            match (
-                types.get(i).copied().unwrap_or(ColumnType::Number),
-                values.operand(i)?.as_ref(),
-            ) {
-                (ColumnType::Number, Value::Number(n)) => *number = *n,
-                (ColumnType::Varchar2(_), Value::Null) => (),
-                (ColumnType::Varchar2(width), Value::Text(s)) => {
-                    if s.len() > width {
-                        return Err(Error("STRING_LENGTH"));
-                    }
-                    if s.contains('\0') {
-                        return Err(Error("BAD_ENCODING"));
-                    }
-                }
-                _ => return Err(TYPE_MISMATCH),
-            }
-        }
+        let numbers = values.select_numbers(self.describe_result(id)?.params.len(), types)?;
         self.run_select(
             index,
             Inputs {

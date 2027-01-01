@@ -28,16 +28,6 @@ pub(crate) enum Plan {
 }
 
 impl Plan {
-    pub(crate) fn exact_parameter(&self) -> Option<usize> {
-        let Self::Table(plan) = self else {
-            return None;
-        };
-        match &plan.filter.as_ref()?.rhs {
-            Operand::ExactParam(param) => Some(param.slot),
-            _ => None,
-        }
-    }
-
     pub(crate) fn describe(&self) -> Result<Description<'_>, Error> {
         match self {
             Self::Dual(_) => Err(crate::TYPE_MISMATCH),
@@ -68,6 +58,8 @@ pub(crate) struct TablePlan<T = Arc<Table>> {
     pub table: T,
     pub result: crate::result::ResultColumns,
     pub params: Vec<String>,
+    // В профилях без типизации параметров все слоты целочисленные.
+    pub bind_types: Vec<crate::ColumnType>,
     pub projection: Projection,
     pub filter: Option<Filter>,
     pub order: Option<Order>,

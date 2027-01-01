@@ -1,5 +1,5 @@
 //! Входы подготовленного оператора. Масштаб параметра не зависит от столбца.
-use crate::{DecimalInput, Error, Value, TYPE_MISMATCH};
+use crate::{ColumnType, DecimalInput, Error, Value, TYPE_MISMATCH};
 use std::borrow::Cow;
 
 /// Для точного числа передавайте исходный коэффициент вместе с масштабом.
@@ -60,5 +60,38 @@ impl<'a> Binds<'a> {
             Some(n) => Ok(Cow::Owned(Value::Number(n.integer()?))),
             None => self.value(i).map(Cow::Borrowed),
         }
+    }
+
+    /// Числовые выражения используют те же позиции, что и исходные параметры.
+    pub(crate) fn select_numbers(
+        self,
+        count: usize,
+        types: &[ColumnType],
+    ) -> Result<Vec<i64>, Error> {
+        if self.len() != count {
+            return Err(Error("BIND_COUNT"));
+        }
+        let mut numbers = vec![0; count];
+        for (i, number) in numbers.iter_mut().enumerate() {
+            let ty = types.get(i).copied().unwrap_or(ColumnType::Number);
+            if ty.is_exact() {
+                // TablePlan::read проверит границу после проверки прав и версии таблицы.
+                continue;
+            }
+            match (ty, self.operand(i)?.as_ref()) {
+                (ColumnType::Number, Value::Number(n)) => *number = *n,
+                (ColumnType::Varchar2(_), Value::Null) => (),
+                (ColumnType::Varchar2(width), Value::Text(s)) => {
+                    if s.len() > width {
+                        return Err(Error("STRING_LENGTH"));
+                    }
+                    if s.contains('\0') {
+                        return Err(Error("BAD_ENCODING"));
+                    }
+                }
+                _ => return Err(TYPE_MISMATCH),
+            }
+        }
+        Ok(numbers)
     }
 }
