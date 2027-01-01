@@ -6,6 +6,8 @@ mod client_v10;
 mod client_v11;
 #[path = "../v9/client_v9.rs"]
 mod client_v9;
+#[path = "join.rs"]
+mod join;
 
 fn typed_server() -> Server {
     Server::launch(Command::new(BIN).args(["--port", "0", "--typed-memory"]))

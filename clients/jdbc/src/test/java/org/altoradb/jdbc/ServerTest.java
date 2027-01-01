@@ -135,6 +135,7 @@ public final class ServerTest {
             String line = ready.get(10, TimeUnit.SECONDS);
             check(line != null && line.matches("READY [0-9]{1,5}"));
             int port = Integer.parseInt(line.substring(6));
+            JoinServerTest.run(port, typed);
             if (typed) {
                 V8ServerTest.run(port);
                 V9ServerTest.run(port);

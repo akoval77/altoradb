@@ -306,3 +306,47 @@ fn snapshot_plus_journal_with_non_unicode_directory() {
     );
     a.close();
 }
+
+#[test]
+fn join_needs_read_access_to_each_input() {
+    use altora_core::{Database, Instance, Privilege};
+
+    // Протокол не меняет пользователя. Готовим права до запуска процесса.
+    let db = Sandbox::new();
+    {
+        let instance = Instance::new(Database::create(db.dir()).unwrap()).unwrap();
+        instance.create_principal("owner").unwrap();
+        let mut owner = instance.open_session_as("owner").unwrap();
+        for name in ["a", "b", "hidden"] {
+            owner
+                .execute_ddl(&format!("create table {name}(k number)"))
+                .unwrap();
+            owner
+                .execute_insert(&format!("insert into {name} values(1)"), &[])
+                .unwrap();
+            if name != "hidden" {
+                owner
+                    .grant(&owner.table(name).unwrap(), "altora", &[Privilege::Select])
+                    .unwrap();
+            }
+        }
+    }
+    let server = db.start("--open");
+    let mut c = Multi::open_v5(&server);
+    let both = c.plan(
+        "select a.k from owner.a join owner.b on a.k=b.k",
+        1,
+        &[("K", 0)],
+        &[],
+    );
+    let cursor = c.cursor(both, &[]);
+    for sql in [
+        "select a.k from owner.a join owner.hidden on a.k=hidden.k",
+        "select a.k from owner.hidden join owner.a on a.k=hidden.k",
+    ] {
+        assert!(c.call(b'P', sql.as_bytes()) == b"\x01NO_TABLE");
+    }
+    c.fetch_typed(cursor, 1, &[[Number(1)]]);
+    c.fetch_typed::<1>(cursor, 1, &[]);
+    c.close();
+}

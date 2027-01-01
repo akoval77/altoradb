@@ -247,6 +247,15 @@ impl Case {
                                 d.method,
                                 METHODS[(0..4).min_by_key(|&k| costs[k]).unwrap()]
                             );
+                            // Те же две таблицы используются в приёмке TCP и JDBC.
+                            // На проводе нет указателя физического метода.
+                            if !self.text && stats == [false; 2] && expected.len() == 7 {
+                                match sizes {
+                                    [5, 8] => assert_eq!(d.method, Hash(Left)),
+                                    [8, 5] => assert_eq!(d.method, Hash(Right)),
+                                    _ => {}
+                                }
+                            }
                             assert_eq!(explain, s.explain(sql).unwrap());
                         } else {
                             assert_eq!(d.reason, JoinReason::Forced);
