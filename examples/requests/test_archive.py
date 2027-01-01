@@ -117,6 +117,14 @@ def run(work, bundle, env):
         expected = f"Заявок {len(included)} · сумма {total}"
         check(demo("summary", *bounds)[1:] == [expected], "server summary")
 
+    demo("init-statuses", fail=True)
+    demo("--db", "fresh", "init-statuses", "0", fail=True)
+    check(not (work / "fresh").exists(), "invalid source port")
+    demo("--db", "fresh", "init-statuses")
+    demo("--db", "fresh", "init-statuses", fail=True)
+    demo("--db", "fresh", "init-statuses", "65535", fail=True)
+    check(len(demo("--db", "fresh", "list")[1:]) == 2, "preserve existing journal")
+    print("PASS status journal initialization", flush=True)
     first = demo()
     for step in ("изоляция", "фиксация", "сумма", "срок", "откат"):
         check(f"ОК · {step}" in first, "first run " + step)
