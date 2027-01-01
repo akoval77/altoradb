@@ -1,5 +1,7 @@
 package org.altoradb.jdbc;
 
+import org.altoradb.jdbc.JoinServerTest.Change;
+
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.sql.Connection;
@@ -14,6 +16,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 
+import static org.altoradb.jdbc.JoinServerTest.readIds;
 import static org.altoradb.jdbc.V7PeerTest.connect;
 
 /** Схема журнала из examples/requests. Таблица статусов живёт только в базе теста. */
@@ -169,11 +172,6 @@ final class RequestJoinServerTest {
                 check(actual.size() == expected.size() && actual.containsAll(expected));
             }
         }
-    }
-
-    @FunctionalInterface
-    private interface Change {
-        void apply() throws SQLException;
     }
 
     private static void ordered(PreparedStatement q, boolean outer, List<Row> expected, Change afterFirst)
@@ -530,6 +528,98 @@ final class RequestJoinServerTest {
         });
     }
 
+    private static final String ADD_REVIEW = "insert into app.reviews values (?,?,?)";
+    private static final String REVIEW_LIMIT = "to_date('2028-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS')";
+
+    private static void addReview(PreparedStatement add, int id, Integer request, LocalDateTime date)
+            throws SQLException {
+        add.setInt(1, id);
+        if (request == null) add.setNull(2, Types.NUMERIC);
+        else add.setInt(2, request);
+        if (date == null) add.setNull(3, Types.TIMESTAMP);
+        else add.setObject(3, date);
+        check(add.executeUpdate() == 1);
+    }
+
+    private static void seedReviews(int port) throws SQLException {
+        try (var c = connect(port, 9); var ddl = c.createStatement()) {
+            ddl.execute("create table app.requests(id number primary key)");
+            ddl.execute("create table app.reviews(id number primary key,request_id number,checked_at date)");
+            c.setAutoCommit(false);
+            try (var request = c.prepareStatement("insert into app.requests values (?)");
+                 var review = c.prepareStatement(ADD_REVIEW)) {
+                for (int id : List.of(4, 1, 3, 2)) {
+                    request.setInt(1, id);
+                    check(request.executeUpdate() == 1);
+                }
+                addReview(review, 1, 1, LEAP.minusSeconds(1));
+                addReview(review, 2, 1, LEAP);
+                addReview(review, 3, 2, LEAP.plusSeconds(1));
+                addReview(review, 4, 3, null);
+                addReview(review, 5, null, LEAP);
+                // Перед каждым профилем снимаем последнюю проверку, затем возвращаем между порциями.
+                addReview(review, 6, 4, LEAP);
+            }
+            c.commit();
+        }
+    }
+
+    private static void reviewSnapshot(int port, PreparedStatement missing) throws SQLException {
+        try (var writer = connect(port, 9); var add = writer.prepareStatement(ADD_REVIEW)) {
+            writer.setAutoCommit(false);
+            readIds(missing, List.of(2, 3, 4), () -> {
+                addReview(add, 6, 4, LEAP);
+                writer.commit();
+            });
+            readIds(missing, List.of(2, 3), () -> {});
+        }
+    }
+
+    private static void reviewProfiles(int port, boolean reopened) throws SQLException {
+        typedReaders(port, (reader, dates) -> {
+            reader.setAutoCommit(false);
+            if (!reopened) {
+                try (var remove = reader.prepareStatement("delete from app.reviews where id=6")) {
+                    check(remove.executeUpdate() == 1);
+                    reader.commit();
+                }
+            }
+            record Case(boolean negated, List<Integer> any, List<Integer> timely, List<Integer> absent) {}
+            var all = List.of(1, 2, 3, 4);
+            for (var test : List.of(
+                    new Case(false, reopened ? all : List.of(1, 2, 3),
+                            reopened ? List.of(1, 4) : List.of(1), List.of()),
+                    new Case(true, reopened ? List.of() : List.of(4),
+                            reopened ? List.of(2, 3) : List.of(2, 3, 4), all))) {
+                String sql = "select r.id from app.requests r where " + (test.negated ? "not " : "")
+                        + "exists (select 1 from app.reviews v where v.request_id=r.id%s) order by r.id";
+                String bound = sql.formatted(" and v.checked_at <= ?");
+                boolean snapshot = !reopened && test.negated;
+                try (var any = reader.prepareStatement(sql.formatted(""));
+                     var absent = reader.prepareStatement(sql.formatted(" and v.checked_at <= null"));
+                     var literal = reader.prepareStatement(sql.formatted(" and v.checked_at <= " + REVIEW_LIMIT))) {
+                    readIds(any, test.any, () -> {});
+                    readIds(absent, test.absent, () -> {});
+                    readIds(literal, test.timely, () -> {});
+                    if (!dates) {
+                        JoinServerTest.rejectPrepare(reader, bound, "TYPE_MISMATCH");
+                        if (snapshot) reviewSnapshot(port, literal);
+                        continue;
+                    }
+                }
+                try (var query = reader.prepareStatement(bound)) {
+                    query.setObject(1, LEAP.minusSeconds(1));
+                    readIds(query, test.negated ? List.of(2, 3, 4) : List.of(1), () -> {});
+                    query.setNull(1, Types.TIMESTAMP);
+                    readIds(query, test.absent, () -> {});
+                    query.setObject(1, LEAP);
+                    readIds(query, test.timely, () -> {});
+                    if (snapshot) reviewSnapshot(port, query);
+                }
+            }
+        });
+    }
+
     private static final String GROUPS = "select statuses.status,count(*),sum(requests.amount)"
             + " from app.requests left outer join app.statuses on requests.k=statuses.k"
             + " where requests.due <= %s and requests.id is not null group by statuses.status";
@@ -845,6 +935,14 @@ final class RequestJoinServerTest {
             });
             ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", deadlines),
                     port -> deadlineProfiles(port, true));
+
+            String reviews = root.resolve("reviews").toString();
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--create-typed", reviews), port -> {
+                seedReviews(port);
+                reviewProfiles(port, false);
+            });
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", reviews),
+                    port -> reviewProfiles(port, true));
 
             for (var test : List.of(UNORDERED, RANKED)) {
                 String groups = root.resolve(test.ordered() ? "ranked" : "groups").toString();

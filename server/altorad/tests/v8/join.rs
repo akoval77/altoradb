@@ -345,7 +345,65 @@ fn seed_staff(server: &Server, version: u8) {
     c.close();
 }
 
+fn read_ids(
+    reader: &mut Multi,
+    plan: u64,
+    cutoff: Cutoff,
+    expected: &[i64],
+    after_first: impl FnOnce(),
+) {
+    let id = cutoff.open(reader, plan);
+    let mut change = Some(after_first);
+    for &key in expected {
+        let mut frame = vec![0, 1, 0, 0, 0];
+        encode(&mut frame, &[Number(key)]);
+        assert!(
+            fetch(reader, id, 1) == frame,
+            "Неверная строка внешней таблицы"
+        );
+        if let Some(action) = change.take() {
+            action();
+        }
+    }
+    assert!(
+        fetch(reader, id, 1) == [0; 5],
+        "Лишние строки внешней таблицы"
+    );
+}
+
+fn staff_exists(c: &mut Multi, version: u8) {
+    let descriptor: &[u8] = match version {
+        4..=6 => &[0; 4],
+        7 => &NUM,
+        _ => &KEY,
+    };
+    for (prefix, expected) in [("", &[1][..]), ("not ", &[2, 3, 4][..])] {
+        let query = format!(
+            "select m.id from app.staff m where {prefix}exists \
+             (select 1 from app.staff e where m.id=e.manager_id"
+        );
+        let sql = format!("{query}) order by m.id");
+        let plan = prepare(c, &sql, 1, &["ID"], &[], descriptor);
+        read_ids(c, plan, Cutoff::Literal, expected, || {});
+        if version < 8 {
+            let literal_error: &[u8] = if version == 7 {
+                b"\x01TYPE_MISMATCH"
+            } else {
+                b"\x01SYNTAX"
+            };
+            for (rhs, error) in [
+                (MIDNIGHT_LITERAL, literal_error),
+                (":cutoff", b"\x01SYNTAX"),
+            ] {
+                let sql = format!("{query} and e.id <= {rhs}) order by m.id");
+                assert!(c.call(b'P', sql.as_bytes()) == error);
+            }
+        }
+    }
+}
+
 fn staff_pairs(mut c: Multi, version: u8) {
+    staff_exists(&mut c, version);
     let rows = [(1, None), (2, Some(1)), (3, Some(1)), (4, None)];
     let missing = [rows[0], rows[3]];
     let fields = "select e.id as employee_id, m.id as manager_id";
@@ -1062,6 +1120,122 @@ fn join_deadline_profiles_snapshot_rollback_and_reopen() {
     deadline_profiles(&server, false);
     drop(server);
     deadline_profiles(&db.start("--open-typed"), true);
+}
+
+const REVIEW_LIMIT: &str = "to_date('2028-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS')";
+
+fn insert_review(c: &mut Multi, id: i64, request: Cell<'_>, date: &str) {
+    let sql = format!("insert into app.reviews values (:id,:request_id,{date})");
+    let insert = prepare(c, &sql, 2, &[], &["ID", "REQUEST_ID"], &[]);
+    affected(c, insert, &[Number(id), request], 1);
+}
+
+fn seed_reviews(server: &Server) {
+    let mut c = Multi::handshake(server, 8, 127);
+    for ddl in [
+        "create table app.requests(id number primary key)",
+        "create table app.reviews(id number primary key, request_id number, checked_at date)",
+    ] {
+        assert!(c.call(b'D', ddl.as_bytes()) == [0]);
+    }
+    let add = prepare(
+        &mut c,
+        "insert into app.requests values (:id)",
+        2,
+        &[],
+        &["ID"],
+        &[],
+    );
+    for id in [4, 1, 3, 2] {
+        affected(&mut c, add, &[Number(id)], 1);
+    }
+    let before = "to_date('2028-02-29 23:59:58','YYYY-MM-DD HH24:MI:SS')";
+    let after = "to_date('2028-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')";
+    insert_review(&mut c, 1, Number(1), before);
+    insert_review(&mut c, 2, Number(1), REVIEW_LIMIT);
+    insert_review(&mut c, 3, Number(2), after);
+    insert_review(&mut c, 4, Number(3), "null");
+    insert_review(&mut c, 5, Null, REVIEW_LIMIT);
+    // Перед каждым профилем удаляем эту проверку и возвращаем её между порциями.
+    insert_review(&mut c, 6, Number(4), REVIEW_LIMIT);
+    assert!(c.call(b'T', b"commit") == [0]);
+    c.close();
+}
+
+fn review_sql(prefix: &str, filter: &str) -> String {
+    format!(
+        "select r.id from app.requests r where {prefix}exists \
+         (select 1 from app.reviews v where v.request_id=r.id{filter}) order by r.id"
+    )
+}
+
+fn review_profiles(server: &Server, reopened: bool) {
+    typed_readers(server, |mut c, dates| {
+        if !reopened {
+            let remove = prepare(
+                &mut c,
+                "delete from app.reviews where id=6",
+                4,
+                &[],
+                &[],
+                &[],
+            );
+            affected(&mut c, remove, &[], 1);
+            assert!(c.call(b'T', b"commit") == [0]);
+        }
+        let all: &[i64] = &[1, 2, 3, 4];
+        for negated in [false, true] {
+            let prefix = if negated { "not " } else { "" };
+            let (any, timely, absent): (&[i64], &[i64], &[i64]) = match (negated, reopened) {
+                (false, false) => (&[1, 2, 3], &[1], &[]),
+                (false, true) => (all, &[1, 4], &[]),
+                (true, false) => (&[4], &[2, 3, 4], all),
+                (true, true) => (&[], &[2, 3], all),
+            };
+            let unbounded = prepare(&mut c, &review_sql(prefix, ""), 1, &["ID"], &[], &KEY);
+            read_ids(&mut c, unbounded, Cutoff::Literal, any, || {});
+            let sql = review_sql(prefix, &format!(" and v.checked_at <= {REVIEW_LIMIT}"));
+            let literal = prepare(&mut c, &sql, 1, &["ID"], &[], &KEY);
+            read_ids(&mut c, literal, Cutoff::Literal, timely, || {});
+            let sql = review_sql(prefix, " and v.checked_at <= null");
+            let null = prepare(&mut c, &sql, 1, &["ID"], &[], &KEY);
+            read_ids(&mut c, null, Cutoff::Literal, absent, || {});
+            let sql = review_sql(prefix, " and v.checked_at <= :cutoff");
+            let (plan, cutoff) = if dates {
+                let bound = prepare(&mut c, &sql, 1, &["ID"], &["CUTOFF"], &KEY);
+                // У первой заявки только одна проверка на этой границе.
+                let earlier = Cutoff::Bound([0xec, 7, 2, 29, 23, 59, 58]);
+                let expected: &[i64] = if negated { &[2, 3, 4] } else { &[1] };
+                read_ids(&mut c, bound, earlier, expected, || {});
+                read_ids(&mut c, bound, Cutoff::Absent, absent, || {});
+                read_ids(&mut c, bound, Cutoff::Bound(TIED), timely, || {});
+                (bound, Cutoff::Bound(TIED))
+            } else {
+                assert!(c.call(b'P', sql.as_bytes()) == b"\x01TYPE_MISMATCH");
+                (literal, Cutoff::Literal)
+            };
+            if !reopened && negated {
+                read_ids(&mut c, plan, cutoff, timely, || {
+                    let mut writer = Multi::handshake(server, 8, 127);
+                    insert_review(&mut writer, 6, Number(4), REVIEW_LIMIT);
+                    assert!(writer.call(b'T', b"commit") == [0]);
+                    writer.close();
+                });
+                read_ids(&mut c, plan, cutoff, &[2, 3], || {});
+            }
+        }
+        c.close();
+    });
+}
+
+#[test]
+fn exists_profiles_snapshot_and_reopen() {
+    let db = Sandbox::new();
+    let server = db.start("--create-typed");
+    seed_reviews(&server);
+    review_profiles(&server, false);
+    drop(server);
+    review_profiles(&db.start("--open-typed"), true);
 }
 
 fn seed_groups(server: &Server, ranked: bool) {

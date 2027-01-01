@@ -74,7 +74,7 @@ final class JoinServerTest {
     }
 
     @FunctionalInterface
-    private interface Change {
+    interface Change {
         void apply() throws SQLException;
     }
 
@@ -135,6 +135,36 @@ final class JoinServerTest {
         rejectPrepare(reader, groups + " where a.k <= ? group by b.k" + ranking, "SYNTAX");
     }
 
+    static void readIds(PreparedStatement query, List<Integer> expected, Change afterFirst) throws SQLException {
+        var md = query.getMetaData();
+        check(md.getColumnCount() == 1 && "ID".equals(md.getColumnLabel(1)));
+        check(md.getColumnType(1) == Types.NUMERIC);
+        query.setFetchSize(1);
+        try (var rows = query.executeQuery()) {
+            check(rows.getFetchSize() == 1 && rows.getMetaData().getColumnCount() == 1);
+            for (int i = 0; i < expected.size(); i++) {
+                check(rows.next() && rows.getLong("ID") == expected.get(i) && !rows.wasNull());
+                if (i == 0) afterFirst.apply();
+            }
+            check(!rows.next());
+        }
+    }
+
+    private static void staffExists(Connection reader, int version) throws SQLException {
+        for (boolean negated : new boolean[]{false, true}) {
+            String sql = "select m.id from app.staff m where " + (negated ? "not " : "")
+                    + "exists (select 1 from app.staff e where m.id=e.manager_id%s) order by m.id";
+            try (var query = reader.prepareStatement(sql.formatted(""))) {
+                readIds(query, negated ? List.of(2, 3, 4) : List.of(1), () -> {});
+            }
+            if (version < 8) {
+                String date = " and e.id <= to_date('2028-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS')";
+                rejectPrepare(reader, sql.formatted(date), version == 7 ? "TYPE_MISMATCH" : "SYNTAX");
+                rejectPrepare(reader, sql.formatted(" and e.id <= ?"), "SYNTAX");
+            }
+        }
+    }
+
     private static void staffPairs(Connection reader, int version) throws SQLException {
         boolean typed = version >= 8;
         var names = List.of("EMPLOYEE_ID", "MANAGER_ID");
@@ -180,6 +210,7 @@ final class JoinServerTest {
             c.setAutoCommit(false);
             seed(c, "app.staff", "manager_id", new Integer[]{null, 1, 1, 9});
             staffPairs(c, version);
+            staffExists(c, version);
             ddl.executeUpdate("drop table app.staff");
         }
         for (boolean ordered : new boolean[]{false, true}) {
