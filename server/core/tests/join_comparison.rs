@@ -837,3 +837,166 @@ mod deadline_reference {
         }
     }
 }
+
+#[path = "common/group_pairs.rs"]
+mod group_pairs;
+
+mod group_reference {
+    use super::{
+        deadline_pairs::{compare, expected, Calendar},
+        group_pairs::{groups, Group},
+        left_pairs::Key,
+        ordered_pairs::{Kind, Pair},
+    };
+
+    const BEFORE: Calendar = (2024, 2, 29, 23, 59, 59);
+    const DEADLINE: Calendar = (2024, 3, 1, 0, 0, 0);
+    const AFTER: Calendar = (2024, 3, 1, 0, 0, 1);
+
+    #[track_caller]
+    fn check<'a>(
+        kind: Kind,
+        (left, right): (&[Key], &[Key]),
+        keep: impl Fn(Pair) -> bool,
+        key: impl Fn(Pair) -> Option<&'a str>,
+        cents: impl Fn(Pair) -> Option<i128>,
+        positions: &[Pair],
+        manual: &[Group<'_>],
+    ) {
+        let mut actual = groups(&kind, left, right, &keep, key, &cents);
+        let (list, summary) = expected(kind, left, right, keep, |_| (), cents);
+        assert!(list.matches(positions, |pair| pair));
+
+        let mut rows = manual.to_vec();
+        rows.sort_unstable();
+        actual.sort_unstable();
+        assert!(actual == rows);
+
+        let count = actual.iter().map(|row| row.1).sum::<i64>();
+        let sum = actual.iter().filter_map(|row| row.2).reduce(|a, b| a + b);
+        assert!((count, sum) == summary);
+    }
+
+    #[test]
+    fn repeated_statuses_keep_every_pair_up_to_the_deadline() {
+        let left = [Some(7); 2];
+        let right = [Some(7); 3];
+        let due = [Some(BEFORE), Some(DEADLINE)];
+        let amount = [Some(1025), Some(275)];
+        let names = ["принято", "принято", "отказ"];
+        let in_time = |(i, _): Pair| compare(due[i], "<=", Some(DEADLINE));
+        let status = |(_, j): Pair| j.map(|n| names[n]);
+        let cents = |(i, _): Pair| amount[i];
+        for kind in [Kind::Inner, Kind::Left] {
+            check(
+                kind,
+                (&left, &right),
+                in_time,
+                status,
+                cents,
+                &[
+                    (0, Some(0)),
+                    (0, Some(1)),
+                    (0, Some(2)),
+                    (1, Some(0)),
+                    (1, Some(1)),
+                    (1, Some(2)),
+                ],
+                &[
+                    (Some("принято"), 4, Some(2600)),
+                    (Some("отказ"), 2, Some(1300)),
+                ],
+            );
+        }
+
+        // После отсева всех совпадений LEFT не дополняет заявки повторно.
+        check(
+            Kind::Left,
+            (&left, &right),
+            |p| in_time(p) && p.1.is_none(),
+            status,
+            cents,
+            &[],
+            &[],
+        );
+    }
+
+    #[test]
+    fn missing_matches_and_unnamed_statuses_share_one_null_group() {
+        let left = [Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)];
+        let right = [Some(2), Some(3), Some(4), Some(5), Some(6)];
+        let names = [
+            None,
+            Some(""),
+            Some("новый"),
+            Some("позже"),
+            Some("без даты"),
+        ];
+        let due = [
+            Some(BEFORE),
+            Some(DEADLINE),
+            Some(DEADLINE),
+            Some(BEFORE),
+            Some(AFTER),
+            None,
+        ];
+        let amount = [Some(100), Some(-125), Some(25), None, Some(500), Some(30)];
+        let status = |(_, j): Pair| j.and_then(|n| names[n]);
+        let cents = |(i, _): Pair| amount[i];
+        let in_time = |(i, _): Pair| compare(due[i], "<=", Some(DEADLINE));
+        let missing = |(_, j): Pair| j.and_then(|n| right[n]).is_none();
+        let unnamed = |p| status(p).is_none_or(str::is_empty);
+        let verify =
+            |kind, predicate: &dyn Fn(Pair) -> bool, positions: &[Pair], rows: &[Group<'_>]| {
+                check(
+                    kind,
+                    (&left, &right),
+                    |p| in_time(p) && predicate(p),
+                    status,
+                    cents,
+                    positions,
+                    rows,
+                );
+            };
+        verify(Kind::Left, &missing, &[(0, None)], &[(None, 1, Some(100))]);
+        verify(
+            Kind::Inner,
+            &unnamed,
+            &[(1, Some(0)), (2, Some(1))],
+            &[(None, 2, Some(-100))],
+        );
+        verify(
+            Kind::Left,
+            &unnamed,
+            &[(0, None), (1, Some(0)), (2, Some(1))],
+            &[(None, 3, Some(0))],
+        );
+        verify(
+            Kind::Left,
+            &|_| true,
+            &[(0, None), (1, Some(0)), (2, Some(1)), (3, Some(2))],
+            &[(Some("новый"), 1, None), (None, 3, Some(0))],
+        );
+    }
+
+    #[test]
+    fn left_keys_preserve_case_and_right_sums_ignore_nulls() {
+        let left = [Some(1), Some(2), Some(3)];
+        let right = [Some(1), Some(1), Some(2)];
+        let names = ["А", "а", "А "];
+        let fees = [None, Some(25), Some(-25)];
+        check(
+            Kind::Left,
+            (&left, &right),
+            |_| true,
+            |(i, _)| Some(names[i]),
+            |(_, j)| j.and_then(|n| fees[n]),
+            &[(0, Some(0)), (0, Some(1)), (1, Some(2)), (2, None)],
+            &[
+                (Some("А"), 2, Some(25)),
+                (Some("А "), 1, None),
+                (Some("а"), 1, Some(-25)),
+            ],
+        );
+    }
+}
