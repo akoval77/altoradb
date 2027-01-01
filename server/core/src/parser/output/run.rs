@@ -196,11 +196,15 @@ impl<'a> Frame<'a> {
         self.run(steps)
     }
 
+    fn begin_step(&mut self, offset: usize) -> Result<(), Error> {
+        self.offset = offset;
+        self.execution.check(Checkpoint::Output)?;
+        self.steps.take()
+    }
+
     fn run(&mut self, steps: &[Step]) -> Result<(), Error> {
         for step in steps {
-            self.offset = step.offset;
-            self.execution.check(Checkpoint::Output)?;
-            self.steps.take()?;
+            self.begin_step(step.offset)?;
             match &step.action {
                 Action::Assign { target, expr } => {
                     let value = expr.eval(&self.values)?;
@@ -267,15 +271,21 @@ impl<'a> Frame<'a> {
                         self.run(body)?;
                     }
                 }
-                Action::If {
-                    lhs,
-                    op,
-                    rhs,
-                    yes,
-                    no,
-                } => {
-                    let condition = op.matches(&lhs.eval(&self.values)?, &rhs.eval(&self.values)?);
-                    self.run(if condition { yes } else { no })?;
+                Action::While { condition, body } => {
+                    // Первый шаг уже учтён. После тела заново проверяем
+                    // отмену и расходуем один шаг даже на ложное условие.
+                    while condition.eval(&self.values)? {
+                        self.run(body)?;
+                        self.begin_step(step.offset)?;
+                    }
+                }
+                Action::If { condition, yes, no } => {
+                    let branch = if condition.eval(&self.values)? {
+                        yes
+                    } else {
+                        no
+                    };
+                    self.run(branch)?;
                 }
             }
         }

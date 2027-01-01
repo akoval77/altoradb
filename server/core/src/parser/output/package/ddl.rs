@@ -159,7 +159,15 @@ impl BlockParser<'_> {
                 }
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("IF"))?;
-            } else if self.starts_for()? {
+            } else if self.starts_statement("WHILE")? {
+                self.p.advance()?;
+                self.value_syntax()?;
+                self.comparison_syntax()?;
+                self.p.expect(Word("LOOP"))?;
+                self.actions_syntax(depth + 1)?;
+                self.p.expect(Word("END"))?;
+                self.p.expect(Word("LOOP"))?;
+            } else if self.starts_statement("FOR")? {
                 self.for_header(Self::value_syntax)?;
                 self.actions_syntax(depth + 1)?;
                 self.p.expect(Word("END"))?;
