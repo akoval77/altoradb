@@ -25,7 +25,7 @@ enum Storage {
     OpenTyped(PathBuf),
 }
 
-fn options() -> Option<(u16, Storage)> {
+fn options() -> Option<(u16, Storage, bool)> {
     let mut args = env::args_os().skip(1);
     if args.next()? != "--port" {
         return None;
@@ -35,30 +35,38 @@ fn options() -> Option<(u16, Storage)> {
         return None;
     }
     let port = value.parse().ok()?;
-    let Some(mode) = args.next() else {
-        return Some((port, Storage::Memory));
+    let storage = match args.next() {
+        None => Storage::Memory,
+        Some(mode) if mode == "--typed-memory" => Storage::TypedMemory,
+        Some(mode) => {
+            let dir = args.next()?;
+            if dir.is_empty() || dir.as_encoded_bytes().starts_with(b"-") {
+                return None;
+            }
+            match mode.to_str()? {
+                "--create" => Storage::Create(dir.into()),
+                "--open" => Storage::Open(dir.into()),
+                "--create-typed" => Storage::CreateTyped(dir.into()),
+                "--open-typed" => Storage::OpenTyped(dir.into()),
+                _ => return None,
+            }
+        }
     };
-    if mode == "--typed-memory" {
-        return args
-            .next()
-            .is_none()
-            .then_some((port, Storage::TypedMemory));
-    }
-    let dir = args.next()?;
-    if dir.is_empty() || dir.as_encoded_bytes().starts_with(b"-") || args.next().is_some() {
-        return None;
-    }
-    let storage = match mode.to_str()? {
-        "--create" => Storage::Create(dir.into()),
-        "--open" => Storage::Open(dir.into()),
-        "--create-typed" => Storage::CreateTyped(dir.into()),
-        "--open-typed" => Storage::OpenTyped(dir.into()),
+    let typed = matches!(
+        storage,
+        Storage::TypedMemory | Storage::CreateTyped(_) | Storage::OpenTyped(_)
+    );
+    let allow_package_ddl = match args.next() {
+        None => false,
+        Some(flag) if typed && flag == "--allow-package-ddl" => true,
         _ => return None,
     };
-    Some((port, storage))
+    args.next()
+        .is_none()
+        .then_some((port, storage, allow_package_ddl))
 }
 
-fn run(port: u16, storage: Storage) -> io::Result<()> {
+fn run(port: u16, storage: Storage, allow_package_ddl: bool) -> io::Result<()> {
     let database = match storage {
         Storage::Memory => Database::new(),
         Storage::TypedMemory => Database::new_typed(),
@@ -87,7 +95,7 @@ fn run(port: u16, storage: Storage) -> io::Result<()> {
         let session = instance
             .open_session()
             .map_err(|e| io::Error::other(e.code()))?;
-        protocol::serve(stream, session, &control)
+        protocol::serve(stream, session, &control, allow_package_ddl)
     })
 }
 
@@ -136,14 +144,14 @@ fn accept(
 }
 
 fn main() -> ExitCode {
-    let Some((port, storage)) = options() else {
+    let Some((port, storage, allow_package_ddl)) = options() else {
         eprintln!(
-            "usage: altorad --port <0..65535> [--typed-memory | --create DIR | --open DIR | \
-             --create-typed DIR | --open-typed DIR]"
+            "usage: altorad --port <0..65535> [--create DIR | --open DIR | \
+             (--typed-memory | --create-typed DIR | --open-typed DIR) [--allow-package-ddl]]"
         );
         return ExitCode::from(2);
     };
-    match run(port, storage) {
+    match run(port, storage, allow_package_ddl) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("altorad: {e}");

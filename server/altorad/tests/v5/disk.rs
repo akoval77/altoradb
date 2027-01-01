@@ -350,3 +350,26 @@ fn join_needs_read_access_to_each_input() {
     c.fetch_typed::<1>(cursor, 1, &[]);
     c.close();
 }
+
+#[test]
+fn v12_package_flag_requires_typed_storage_and_is_not_persistent() {
+    let db = Sandbox::new();
+    let flag = "--allow-package-ddl";
+    for flags in [
+        &[flag][..],
+        &["--create", "db", flag],
+        &["--open", "db", flag],
+        &["--typed-memory", flag, flag],
+        &["--create-typed", "db", flag, "extra"],
+    ] {
+        assert!(rejected(db.command().args(flags), 2).contains(flag));
+    }
+    assert_eq!(fs::read_dir(&db.0).unwrap().count(), 0);
+    for mode in ["--create-typed", "--open-typed"] {
+        let server = Server::launch(db.command().arg(mode).arg(db.dir()).arg(flag));
+        Multi::handshake(&server, 12, 4095).close();
+    }
+    let server = db.start("--open-typed");
+    assert!(server.connect().call(b"H\x0c") == b"\x01BAD_VERSION");
+    Multi::handshake(&server, 8, 127).close();
+}
