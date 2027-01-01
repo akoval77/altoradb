@@ -2,6 +2,18 @@
 use super::{resolve, Comparison, Error, Parser, Plan, Session, Symbol, Token, Word, SYNTAX};
 use crate::{parser::ddl::TableName, select::join::JoinPlan, Privilege};
 
+// В Value::Decimal хранится только коэффициент. Прямое сравнение,
+// хеширование и статистика корректны при одинаковом масштабе.
+// Для соединения преобразовывать значения к общему типу не нужно.
+fn check_keys(left: crate::ColumnType, right: crate::ColumnType) -> Result<(), Error> {
+    use crate::ColumnType::{Date, Decimal};
+    match (left, right) {
+        (Date, Date) => Ok(()),
+        (Decimal(a), Decimal(b)) if a.scale() == b.scale() => Ok(()),
+        _ => left.merge(right).map(|_| ()),
+    }
+}
+
 impl Parser<'_> {
     pub(super) fn join_select(
         &mut self,
@@ -50,9 +62,10 @@ impl Parser<'_> {
         }
         self.consume(Symbol(b';'))?;
         self.expect(Token::End)?;
-        tables[0].columns[keys[0]]
-            .column_type
-            .merge(tables[1].columns[keys[1]].column_type)?;
+        check_keys(
+            tables[0].columns[keys[0]].column_type,
+            tables[1].columns[keys[1]].column_type,
+        )?;
 
         let mut projection = Vec::new();
         for (qualifier, field) in fields {
