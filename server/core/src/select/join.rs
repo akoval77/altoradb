@@ -365,7 +365,7 @@ impl<'a> PhysicalJoin<'a> {
             Ok(v) => v,
             Err(err) if self.decision.reason == JoinReason::Forced => return Err(err),
             Err(_) => {
-                if self.decision.left_outer {
+                if self.decision.left_outer || self.query.existence.is_some() {
                     self.decision.method = JoinMethod::NestedLoops(JoinSide::Left);
                 } else {
                     self.decision.choose_nested();
@@ -413,9 +413,8 @@ impl<'a> PhysicalJoin<'a> {
             }
         }
         if let JoinMethod::Hash(side) = self.decision.method {
-            run.hash(side.index(), &mut links, &mut marks)?;
-        }
-        if let Some(mode) = self.query.existence {
+            run.hash(side.index(), &mut links, &mut marks, self.query.existence)?;
+        } else if let Some(mode) = self.query.existence {
             run.nested_exists(mode)?;
         } else if let JoinMethod::NestedLoops(side) = self.decision.method {
             run.nested(side.index(), &mut marks)?;
@@ -651,7 +650,13 @@ impl Run<'_> {
         build: usize,
         links: &mut Vec<usize>,
         marks: &mut [u8],
+        existence: Option<crate::Existence>,
     ) -> Result<(), Error> {
+        let inner_deadline = if existence.is_some() {
+            self.deadline.take()
+        } else {
+            None
+        };
         let probe = 1 - build;
         let rows = &self.snapshots[build].rows;
         let end = rows.len();
@@ -669,7 +674,10 @@ impl Run<'_> {
         for (index, row) in rows.iter().enumerate() {
             self.read(build)?;
             let key = &row.as_ref()[self.keys[build]];
-            if *key != Value::Null {
+            if *key != Value::Null
+                && inner_deadline
+                    .is_none_or(|((_, col), predicate)| predicate.matches(&row.as_ref()[*col]))
+            {
                 next[index] = std::mem::replace(&mut heads[bucket(key)], index);
             }
         }
@@ -687,15 +695,22 @@ impl Run<'_> {
                 self.step()?;
                 self.comparisons = self.comparisons.saturating_add(1);
                 if key == &rows[index].as_ref()[self.keys[build]] {
-                    self.emit(build, &rows[index], row)?;
                     matched = true;
+                    if existence.is_some() {
+                        break;
+                    }
+                    self.emit(build, &rows[index], row)?;
                     if self.left_outer && build == 0 {
                         marks[index] = 1;
                     }
                 }
                 index = next[index];
             }
-            if self.left_outer && probe == 0 && !matched {
+            if let Some(mode) = existence {
+                if matched == (mode == crate::Existence::Exists) {
+                    self.offer(row, None)?;
+                }
+            } else if self.left_outer && probe == 0 && !matched {
                 self.unmatched(row)?;
             }
         }
