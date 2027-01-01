@@ -12,15 +12,15 @@ use altora_core::{
     JoinOptions,
     JoinSide::{Left, Right},
     Nullability::{NotNull, Nullable},
-    Operation, Outcome, Parameter, PredicateOptions,
+    Operation, Outcome, Parameter, PlanNode, PredicateOptions,
     Privilege::Select,
     ResultType,
     ResultValue::{self, Decimal, Null, Number, Text},
     Session, Value,
 };
-use group_pairs::groups;
+use group_pairs::{groups, Group};
 use left_pairs::Key;
-use ordered_pairs::{Kind, Pair};
+use ordered_pairs::{asc, desc, Kind, Pair};
 use std::sync::Arc;
 
 const DUE: &str = "requests.due <= to_date('2024-03-01 00:00:01','YYYY-MM-DD HH24:MI:SS')";
@@ -151,17 +151,28 @@ enum Projection {
 use Projection::*;
 
 impl Projection {
-    fn sql(self, source: &str, filter: &str) -> String {
-        let (fields, key) = match self {
-            LabelTotals => (FIELDS, "statuses.label"),
-            FeesByRequestTag => ("requests.tag, sum(statuses.fee), count(*)", "requests.tag"),
-            CountByStatusTag => ("statuses.tag, count(*)", "statuses.tag"),
-            AmountByLabel => ("statuses.label, sum(requests.amount)", "statuses.label"),
-        };
-        format!("select {fields} from {source} {filter} group by {key}")
+    fn key(self) -> &'static str {
+        match self {
+            LabelTotals | AmountByLabel => "statuses.label",
+            FeesByRequestTag => "requests.tag",
+            CountByStatusTag => "statuses.tag",
+        }
     }
 
-    fn expected(self, kind: &Kind, keep: impl Fn(Pair) -> bool) -> Rows {
+    fn sql(self, source: &str, filter: &str) -> String {
+        let fields = match self {
+            LabelTotals => FIELDS,
+            FeesByRequestTag => "requests.tag, sum(statuses.fee), count(*)",
+            CountByStatusTag => "statuses.tag, count(*)",
+            AmountByLabel => "statuses.label, sum(requests.amount)",
+        };
+        format!(
+            "select {fields} from {source} {filter} group by {}",
+            self.key()
+        )
+    }
+
+    fn grouped(self, kind: &Kind, keep: impl Fn(Pair) -> bool) -> Vec<Group<'static>> {
         groups(
             kind,
             &REQUESTS.map(|r| r.0),
@@ -178,18 +189,24 @@ impl Projection {
                 LabelTotals | AmountByLabel => REQUESTS[i].1,
             },
         )
-        .into_iter()
-        .map(|(key, count, sum)| {
-            let key = key.map_or(Null, |k| Text(k.into()));
-            let sum = sum.map_or(Null, Decimal);
-            match self {
-                LabelTotals => vec![key, Number(count), sum],
-                FeesByRequestTag => vec![key, sum, Number(count)],
-                CountByStatusTag => vec![key, Number(count)],
-                AmountByLabel => vec![key, sum],
-            }
-        })
-        .collect()
+    }
+
+    fn row(self, (key, count, sum): Group<'_>) -> Vec<ResultValue> {
+        let key = key.map_or(Null, |k| Text(k.into()));
+        let sum = sum.map_or(Null, Decimal);
+        match self {
+            LabelTotals => vec![key, Number(count), sum],
+            FeesByRequestTag => vec![key, sum, Number(count)],
+            CountByStatusTag => vec![key, Number(count)],
+            AmountByLabel => vec![key, sum],
+        }
+    }
+
+    fn expected(self, kind: &Kind, keep: impl Fn(Pair) -> bool) -> Rows {
+        self.grouped(kind, keep)
+            .into_iter()
+            .map(|g| self.row(g))
+            .collect()
     }
 }
 
@@ -204,7 +221,7 @@ fn check(mut actual: Rows, expected: &Rows) {
     }
 }
 
-fn analyzed(s: &mut Session, sql: &str, kind: &Kind, expected: &Rows) {
+fn analyzed(s: &mut Session, sql: &str, kind: &Kind, verify: impl Fn(&[PlanNode], Rows)) {
     let id = s.prepare(sql).unwrap();
     for method in [
         Auto,
@@ -228,8 +245,10 @@ fn analyzed(s: &mut Session, sql: &str, kind: &Kind, expected: &Rows) {
         };
         assert!(decision.left_outer == matches!(kind, Kind::Left));
         assert!(method == Auto || decision.method == method);
-        assert!(plan.last().unwrap().operation == Operation::Aggregate);
-        let mut sorts = plan.iter().filter(|n| n.operation == Operation::Sort);
+        let mut sorts = plan[..pos]
+            .iter()
+            .filter(|n| n.operation == Operation::Sort);
+        assert!(decision.sort_comparisons.is_some() == (decision.method == Merge));
         if decision.method == Merge {
             for rows in [REQUESTS.len(), STATUSES.len()] {
                 let sort = sorts.next().unwrap();
@@ -245,7 +264,9 @@ fn analyzed(s: &mut Session, sql: &str, kind: &Kind, expected: &Rows) {
             }
         }
         assert!(sorts.next().is_none());
-        check(read(s, cursor, false), expected);
+        let rows = read(s, cursor, false);
+        assert!((decision.result_bytes.unwrap() == 0) == rows.is_empty());
+        verify(&plan[pos..], rows);
     }
     assert!(s.release_stmt(id));
 }
@@ -270,7 +291,12 @@ fn both_keys_and_filter_orders_match_pairs_in_all_methods() {
         ] {
             let mut run = |filter: &str, keep: &dyn Fn(Pair) -> bool| {
                 let sql = projection.sql(&source, filter);
-                analyzed(&mut s, &sql, &kind, &projection.expected(&kind, keep));
+                let expected = projection.expected(&kind, keep);
+                analyzed(&mut s, &sql, &kind, |plan, rows| {
+                    assert!(plan.iter().all(|n| n.operation != Operation::Sort));
+                    assert!(plan.last().unwrap().operation == Operation::Aggregate);
+                    check(rows, &expected);
+                });
             };
             run("", &|_| true);
             run(&format!("where {DUE}"), &|(i, _)| in_time(i, Some(1)));
@@ -291,6 +317,128 @@ fn both_keys_and_filter_orders_match_pairs_in_all_methods() {
                         in_time(i, Some(1)) && j.is_none() == missing
                     });
                 }
+            }
+        }
+    }
+}
+
+fn group_case<K: Ord>(
+    s: &mut Session,
+    kind: &Kind,
+    projection: Projection,
+    minimum: Option<i64>,
+    order: &str,
+    key: impl Fn(Group<'static>) -> K,
+) {
+    let join = match kind {
+        Kind::Inner => "inner join",
+        Kind::Left => "left outer join",
+    };
+    let source = format!("requests {join} statuses on requests.id = statuses.request_id");
+    let joined = left_pairs::pairs(&REQUESTS.map(|r| r.0), &STATUSES.map(|r| r.0))
+        .into_iter()
+        .filter(|(_, j)| matches!(kind, Kind::Left) || j.is_some())
+        .count();
+    for filter in [String::new(), format!("where {DUE}")] {
+        let mut sql = projection.sql(&source, &filter);
+        if let Some(n) = minimum {
+            sql.push_str(&format!(" having count(*)>={n}"));
+        }
+        if !order.is_empty() {
+            sql.push_str(&format!(" order by {order}"));
+        }
+
+        let mut expected =
+            projection.grouped(kind, |(i, _)| filter.is_empty() || in_time(i, Some(1)));
+        let pairs = expected.iter().map(|g| g.1 as usize).sum();
+        let groups = expected.len();
+        if let Some(n) = minimum {
+            expected.retain(|g| g.1 >= n);
+        }
+        expected.sort_by_key(|&g| key(g));
+
+        analyzed(s, &sql, kind, |plan, rows| {
+            let join = &plan[0];
+            assert!(join.actual.unwrap().rows == joined);
+            let mut tail = plan[1..].iter();
+            let mut step = |operation, reads, rows| {
+                let node = tail.next().unwrap();
+                assert!(node.operation == operation && node.estimated_rows == join.estimated_rows);
+                assert!(
+                    node.actual
+                        == Some(Counters {
+                            starts: 1,
+                            reads,
+                            rows
+                        })
+                );
+            };
+            if !filter.is_empty() {
+                step(Operation::Filter, joined, pairs);
+            }
+            step(Operation::Aggregate, pairs, groups);
+            if minimum.is_some() {
+                step(Operation::Filter, groups, expected.len());
+            }
+            if !order.is_empty() {
+                step(Operation::Sort, expected.len(), expected.len());
+            }
+            assert!(tail.next().is_none());
+
+            // Перестановки допустимы только внутри одинаковых ключей сортировки.
+            let mut rows = rows.into_iter();
+            for tied in expected.chunk_by(|&a, &b| key(a) == key(b)) {
+                let want = tied.iter().map(|&g| projection.row(g)).collect();
+                check(rows.by_ref().take(tied.len()).collect(), &want);
+            }
+            assert!(rows.next().is_none());
+        });
+    }
+}
+
+#[test]
+fn having_and_order_match_finished_groups_in_all_methods() {
+    let (_, mut s) = fixture();
+    for kind in [Kind::Inner, Kind::Left] {
+        for p in [
+            LabelTotals,
+            FeesByRequestTag,
+            CountByStatusTag,
+            AmountByLabel,
+        ] {
+            let name = p.key();
+            group_case(&mut s, &kind, p, None, name, |(k, _, _)| asc(k));
+            group_case(
+                &mut s,
+                &kind,
+                p,
+                None,
+                &format!("{name} desc"),
+                |(k, _, _)| desc(k),
+            );
+            if matches!(p, AmountByLabel) {
+                continue;
+            }
+            group_case(&mut s, &kind, p, Some(2), "", |_| ());
+            group_case(&mut s, &kind, p, None, "count(*)", |(_, n, _)| n);
+            group_case(&mut s, &kind, p, Some(2), "count(*) desc", |(_, n, _)| -n);
+            group_case(
+                &mut s,
+                &kind,
+                p,
+                Some(0),
+                &format!("count(*) asc, {name} desc"),
+                |(k, n, _)| (n, desc(k)),
+            );
+            for minimum in [2, 3, 4, 5, i64::MAX] {
+                group_case(
+                    &mut s,
+                    &kind,
+                    p,
+                    Some(minimum),
+                    &format!("count(*) desc, {name} asc"),
+                    |(k, n, _)| (-n, asc(k)),
+                );
             }
         }
     }
@@ -400,8 +548,32 @@ fn descriptors_preserve_width_scale_and_outer_nullability() {
             };
             let want = projection.expected(&kind, |_| true);
             check(rows, &want);
+            if !matches!(projection, AmountByLabel) {
+                let sql = format!("{sql} having count(*) >= {} order by count(*)", i64::MAX);
+                let id = s.prepare(&sql).unwrap();
+                let cursor = s.execute_result(id, &[]).unwrap();
+                let desc = s.describe_cursor_result(cursor).unwrap();
+                assert!(desc.columns == names && desc.descriptors == descriptors);
+                assert!(read(&mut s, cursor, true).is_empty());
+            }
         }
     }
+}
+
+#[test]
+fn count_as_table_qualifier_does_not_require_a_count_metric() {
+    let (_, mut s) = fixture();
+    s.execute_ddl("create table count (id number, tag varchar2(7))")
+        .unwrap();
+    let id = s
+        .prepare(
+            "select count.tag, sum(requests.amount) from requests
+        left join count on requests.id = count.id group by count.tag order by count.tag",
+        )
+        .unwrap();
+    let cursor = s.execute_result(id, &[]).unwrap();
+    let sum = REQUESTS.iter().filter_map(|r| r.1).sum();
+    assert!(read(&mut s, cursor, true) == [vec![Null, Decimal(sum)]]);
 }
 
 #[test]
@@ -417,7 +589,6 @@ fn rejects_invalid_keys_and_unsupported_group_syntax() {
         ("requests.tag, count(*)", "group by statuses.tag"),
         (FIELDS, "group by label"),
         (FIELDS, "group by statuses.label, requests.tag"),
-        (FIELDS, "group by statuses.label order by statuses.label"),
         (FIELDS, "group by statuses.label having count(*) > 0"),
         ("count(*)", "group by statuses.label"),
         ("statuses.label", "group by statuses.label"),
@@ -457,6 +628,62 @@ fn rejects_invalid_keys_and_unsupported_group_syntax() {
     }
     let bad = format!("select {FIELDS} from {SOURCE} group by statuses.unknown_field");
     rejected(s.prepare(&bad), "UNKNOWN_NAME");
+}
+
+#[test]
+fn rejects_invalid_having_and_group_order() {
+    let (_, mut s) = fixture();
+    for tail in [
+        "having sum(requests.amount) >= 1",
+        "having count(statuses.label) >= 1",
+        "having count(*) = 1",
+        "having count(*) <= 1",
+        "having count(*) >= -1",
+        "having count(*) >= +1",
+        "having count(*) >= 1.0",
+        "having count(*) >= :n",
+        "having count(*) >= 9223372036854775808",
+        "having count(*) >= 1 having count(*) >= 2",
+        "order by label",
+        "order by qty",
+        "order by 1",
+        "order by statuses.tag",
+        "order by sum(requests.amount)",
+        "order by count(statuses.label)",
+        "order by count(*), requests.tag",
+        "order by count(*), count(*)",
+        "order by statuses.label, count(*)",
+        "order by count(*), statuses.label, statuses.label",
+        "order by statuses.label having count(*) >= 1",
+    ] {
+        let sql = format!("{} {tail}", LabelTotals.sql(SOURCE, ""));
+        rejected(s.prepare(&sql), "SYNTAX");
+    }
+    // Одноимённый столбец другой стороны не является ключом группы.
+    let by_tag = FeesByRequestTag.sql(SOURCE, "");
+    rejected(
+        s.prepare(&format!("{by_tag} order by statuses.tag")),
+        "SYNTAX",
+    );
+    rejected(
+        s.prepare(&format!("{by_tag} order by requests.unknown_field")),
+        "UNKNOWN_NAME",
+    );
+    for base in [
+        AmountByLabel.sql(SOURCE, ""),
+        format!("select count(*) from {SOURCE}"),
+        format!("select requests.tag from {SOURCE}"),
+    ] {
+        for tail in ["having count(*) >= 1", "order by count(*)"] {
+            rejected(s.prepare(&format!("{base} {tail}")), "SYNTAX");
+        }
+    }
+    rejected(
+        s.prepare(&format!(
+            "select count(*) from {SOURCE} order by requests.tag"
+        )),
+        "SYNTAX",
+    );
 }
 
 #[test]
