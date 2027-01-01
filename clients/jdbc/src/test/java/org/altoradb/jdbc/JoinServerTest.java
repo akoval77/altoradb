@@ -119,10 +119,15 @@ final class JoinServerTest {
             rejectPrepare(reader, sql, "SYNTAX");
         }
         // В v7 TO_DATE вне DUAL отклоняется до разбора JOIN.
+        String groups = "select b.k,count(*) from a " + join + " b on b.k=a.k";
+        rejectPrepare(reader, groups + " group by b.k", "SYNTAX");
+        String cutoff = "to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')";
+        String literalError = version == 7 ? "TYPE_MISMATCH" : "SYNTAX";
         String query = (outer ? LEFT : FORWARD) + " where a.k <= ";
-        rejectPrepare(reader, query + "to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
-                version == 7 ? "TYPE_MISMATCH" : "SYNTAX");
+        rejectPrepare(reader, query + cutoff, literalError);
         rejectPrepare(reader, query + "?", "SYNTAX");
+        rejectPrepare(reader, groups + " where a.k <= " + cutoff + " group by b.k", literalError);
+        rejectPrepare(reader, groups + " where a.k <= ? group by b.k", "SYNTAX");
     }
 
     private static void scenario(int port, int version, Integer extensions) throws SQLException {

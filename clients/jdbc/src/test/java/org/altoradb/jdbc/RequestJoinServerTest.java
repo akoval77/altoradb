@@ -303,10 +303,16 @@ final class RequestJoinServerTest {
 
     private static void describeTotal(ResultSetMetaData md, boolean sumFirst) throws SQLException {
         check(md != null && md.getColumnCount() == 2);
+        describeMetrics(md, sumFirst, 0);
+    }
+
+    private static void describeMetrics(ResultSetMetaData md, boolean sumFirst, int offset) throws SQLException {
         var names = sumFirst ? List.of("TOTAL", "N") : List.of("COUNT", "SUM");
-        for (int i = 1; i <= 2; i++) {
-            boolean sum = i == (sumFirst ? 1 : 2);
-            check(names.get(i - 1).equals(md.getColumnName(i)) && names.get(i - 1).equals(md.getColumnLabel(i)));
+        for (int metric = 1; metric <= 2; metric++) {
+            int i = metric + offset;
+            boolean sum = metric == (sumFirst ? 1 : 2);
+            String name = names.get(metric - 1);
+            check(name.equals(md.getColumnName(i)) && name.equals(md.getColumnLabel(i)));
             check(md.getColumnType(i) == Types.NUMERIC && "NUMBER".equals(md.getColumnTypeName(i)));
             check(BigDecimal.class.getName().equals(md.getColumnClassName(i)));
             check(md.getPrecision(i) == (sum ? 38 : 19) && md.getScale(i) == (sum ? 2 : 0));
@@ -524,6 +530,157 @@ final class RequestJoinServerTest {
         });
     }
 
+    private static final String GROUPS = "select statuses.status,count(*),sum(requests.amount)"
+            + " from app.requests left outer join app.statuses on requests.k=statuses.k"
+            + " where requests.due <= %s and requests.id is not null group by statuses.status";
+    private static final String INNER_GROUPS = "select statuses.status,sum(requests.amount) as total,count(*) as n"
+            + " from app.statuses inner join app.requests on requests.k=statuses.k"
+            + " where statuses.id is not null and requests.due <= " + CUTOFF + " group by statuses.status";
+    private static final String MOVE_STATUS = "update app.statuses set status=? where id=2";
+
+    private record Group(String status, BigDecimal count, BigDecimal amount) {
+        Group(String status, long count, String amount) {
+            this(status, BigDecimal.valueOf(count), amount == null ? null : new BigDecimal(amount));
+        }
+    }
+
+    // Две строки с одним ключом. Смена одного статуса переносит обе пары.
+    private static final List<Group> INITIAL_GROUPS = List.of(
+            new Group("ACCEPT", 4, "26.00"), new Group("REFUSE", 2, "13.00"),
+            new Group("HOLD", 1, null), new Group(null, 1, "1.20"));
+    private static final List<Group> COMMITTED_GROUPS = List.of(
+            new Group("ACCEPT", 2, "13.00"), new Group("REFUSE", 4, "26.00"),
+            new Group("HOLD", 1, null), new Group(null, 1, "1.20"));
+
+    private static void seedGroups(int port) throws SQLException {
+        try (var c = connect(port, 11, 1536); var ddl = c.createStatement()) {
+            ddl.execute("create table app.requests(id number primary key, k number, amount number(12,2), due date)");
+            ddl.execute("create table app.statuses(id number primary key, k number, status varchar2(12) not null)");
+            c.setAutoCommit(false);
+            try (var request = c.prepareStatement("insert into app.requests values (?,?,?,?)");
+                 var add = c.prepareStatement("insert into app.statuses values (?,?,?)")) {
+                record Item(int id, int key, BigDecimal amount, LocalDateTime due) {}
+                for (var item : List.of(new Item(1, 1, BEFORE.amount, BEFORE.due), new Item(2, 1, AT.amount, AT.due),
+                        new Item(3, 1, AFTER.amount, AFTER.due), new Item(4, 1, new BigDecimal("8.00"), null),
+                        new Item(5, 2, null, MIDNIGHT), new Item(6, 3, new BigDecimal("1.20"), MIDNIGHT))) {
+                    request.setLong(1, item.id);
+                    request.setLong(2, item.key);
+                    if (item.amount == null) request.setNull(3, Types.NUMERIC);
+                    else request.setBigDecimal(3, item.amount);
+                    if (item.due == null) request.setNull(4, Types.TIMESTAMP);
+                    else request.setObject(4, item.due);
+                    check(request.executeUpdate() == 1);
+                }
+                record Status(int id, int key, String name) {}
+                for (var status : List.of(new Status(1, 1, "ACCEPT"), new Status(2, 1, "ACCEPT"),
+                        new Status(3, 1, "REFUSE"), new Status(4, 2, "HOLD"))) {
+                    add.setLong(1, status.id);
+                    add.setLong(2, status.key);
+                    add.setString(3, status.name);
+                    check(add.executeUpdate() == 1);
+                }
+            }
+            c.commit();
+        }
+    }
+
+    private static void describeGroups(ResultSetMetaData md, boolean outer) throws SQLException {
+        check(md != null && md.getColumnCount() == 3);
+        check("STATUS".equals(md.getColumnName(1)) && "STATUS".equals(md.getColumnLabel(1)));
+        check(md.getColumnType(1) == Types.VARCHAR && "VARCHAR2".equals(md.getColumnTypeName(1)));
+        check(String.class.getName().equals(md.getColumnClassName(1)));
+        check(md.getPrecision(1) == 12 && md.getScale(1) == 0);
+        check(md.isNullable(1) == (outer ? ResultSetMetaData.columnNullable : ResultSetMetaData.columnNoNulls));
+        describeMetrics(md, !outer, 1);
+    }
+
+    private static void readGroups(PreparedStatement q, boolean outer, List<Group> expected, Change afterFirst)
+            throws SQLException {
+        describeGroups(q.getMetaData(), outer);
+        q.setFetchSize(1);
+        try (var rows = q.executeQuery()) {
+            describeGroups(rows.getMetaData(), outer);
+            check(rows.getFetchSize() == 1);
+            var remaining = new ArrayList<>(expected);
+            while (rows.next()) {
+                String status = rows.getString("STATUS");
+                check(rows.wasNull() == (status == null));
+                var count = rows.getBigDecimal(outer ? "COUNT" : "N");
+                check(!rows.wasNull() && count != null && count.scale() == 0);
+                var amount = rows.getBigDecimal(outer ? "SUM" : "TOTAL");
+                check(rows.wasNull() == (amount == null) && (amount == null || amount.scale() == 2));
+                check(remaining.remove(new Group(status, count, amount)));
+                if (remaining.size() == expected.size() - 1) afterFirst.apply();
+            }
+            check(remaining.isEmpty() && !rows.next());
+        }
+    }
+
+    private static void groups(PreparedStatement q, List<Group> expected) throws SQLException {
+        readGroups(q, true, expected, () -> {});
+    }
+
+    private static void moveStatus(PreparedStatement update, String status) throws SQLException {
+        update.setString(1, status);
+        check(update.executeUpdate() == 1);
+    }
+
+    private static void groupSnapshot(int port, PreparedStatement q) throws SQLException {
+        try (var writer = connect(port, 8);
+             var update = writer.prepareStatement(MOVE_STATUS);
+             var own = writer.prepareStatement(GROUPS.formatted(CUTOFF))) {
+            writer.setAutoCommit(false);
+            readGroups(q, true, INITIAL_GROUPS, () -> {
+                moveStatus(update, "REFUSE");
+                groups(own, COMMITTED_GROUPS);
+                writer.commit();
+            });
+            groups(q, COMMITTED_GROUPS);
+            moveStatus(update, "ACCEPT");
+            groups(own, INITIAL_GROUPS);
+            groups(q, COMMITTED_GROUPS);
+            writer.rollback();
+            groups(own, COMMITTED_GROUPS);
+            groups(q, COMMITTED_GROUPS);
+        }
+    }
+
+    private static void groupProfiles(int port, boolean reopened) throws SQLException {
+        typedReaders(port, (reader, dates) -> {
+            reader.setAutoCommit(false);
+            if (!reopened) {
+                try (var update = reader.prepareStatement(MOVE_STATUS)) {
+                    moveStatus(update, "ACCEPT");
+                    reader.commit();
+                }
+            }
+            var expected = reopened ? COMMITTED_GROUPS : INITIAL_GROUPS;
+            try (var literal = reader.prepareStatement(GROUPS.formatted(CUTOFF));
+                 var inner = reader.prepareStatement(INNER_GROUPS)) {
+                groups(literal, expected);
+                readGroups(inner, false, expected.subList(0, 3), () -> {});
+                if (!dates) {
+                    JoinServerTest.rejectPrepare(reader, GROUPS.formatted("?"), "TYPE_MISMATCH");
+                    if (!reopened) groupSnapshot(port, literal);
+                    return;
+                }
+            }
+            try (var bound = reader.prepareStatement(GROUPS.formatted("?"))) {
+                bound.setObject(1, MIDNIGHT);
+                groups(bound, expected);
+                bound.setObject(1, BEFORE.due);
+                groups(bound, reopened
+                        ? List.of(new Group("ACCEPT", 1, "10.25"), new Group("REFUSE", 2, "20.50"))
+                        : List.of(new Group("ACCEPT", 2, "20.50"), new Group("REFUSE", 1, "10.25")));
+                bound.setNull(1, Types.TIMESTAMP);
+                groups(bound, List.of());
+                bound.setObject(1, MIDNIGHT);
+                groups(bound, expected);
+                if (!reopened) groupSnapshot(port, bound);
+            }
+        });
+    }
+
     static void run(String executable) throws Exception {
         var root = Files.createTempDirectory("request-join-");
         try {
@@ -555,6 +712,14 @@ final class RequestJoinServerTest {
             });
             ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", deadlines),
                     port -> deadlineProfiles(port, true));
+
+            String groups = root.resolve("groups").toString();
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--create-typed", groups), port -> {
+                seedGroups(port);
+                groupProfiles(port, false);
+            });
+            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", groups),
+                    port -> groupProfiles(port, true));
         } finally {
             try (var files = Files.walk(root)) {
                 for (var path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
