@@ -206,6 +206,11 @@ impl Case {
                         let mut planned = d.clone();
                         planned.comparisons = None;
                         planned.sort_comparisons = None;
+                        if d.method == JoinMethod::Merge {
+                            assert_eq!(d.merge_bytes, Some(0));
+                            assert_eq!(d.merge_ordered, [true; 2]);
+                            assert_eq!(d.sort_comparisons, Some([0; 2]));
+                        }
                         planned.result_bytes = None;
                         assert_eq!(join(&explain).1, &planned);
                         assert_eq!(d.input_rows, sizes);
@@ -248,13 +253,22 @@ impl Case {
                             starts[1 - outer] = valid[outer];
                             assert_eq!(d.comparisons, Some(starts[1 - outer] * sizes[1 - outer]));
                         }
-                        let reads = [0, 1].map(|k| starts[k] * sizes[k]);
+                        let reads = [0, 1].map(|k| {
+                            if d.method == JoinMethod::Merge {
+                                valid[k]
+                            } else {
+                                starts[k] * sizes[k]
+                            }
+                        });
                         for k in 0..2 {
                             let name = ["ALTORA.A", "ALTORA.B"][order[k]];
-                            let scan = unique_node(
-                                &report,
-                                |op| matches!(op, Operation::TableScan(t) if t == name),
-                            );
+                            let scan = unique_node(&report, |op| {
+                                if d.method == JoinMethod::Merge {
+                                    matches!(op, Operation::IndexRange{table,column} if table==name && column=="K")
+                                } else {
+                                    matches!(op, Operation::TableScan(t) if t == name)
+                                }
+                            });
                             assert_eq!(scan.estimated_rows, sizes[k]);
                             assert_eq!(
                                 scan.actual,

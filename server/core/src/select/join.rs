@@ -50,9 +50,26 @@ impl JoinPlan {
                     return Err(Error("BIND_COUNT"));
                 }
                 let decision = JoinDecision::choose(rows, self.keys, options, execution)?;
-                let a = rows[0].pin_all(self.tables[0].id, view, execution)?;
+                // Оба источника закрепляются под одной блокировкой. Индекс
+                // пропускает NULL, которые не участвуют в соединении по равенству.
+                let pin = |i: usize| {
+                    let table = &self.tables[i];
+                    if decision.method == JoinMethod::Merge && decision.merge_ordered[i] {
+                        use std::ops::Bound::Unbounded;
+                        rows[i].pin_range(
+                            table,
+                            view,
+                            self.keys[i],
+                            (Unbounded, Unbounded),
+                            execution,
+                        )
+                    } else {
+                        rows[i].pin_all(table.id, view, execution)
+                    }
+                };
+                let a = pin(0)?;
                 execution.check_flag(Checkpoint::Pin)?;
-                let b = rows[1].pin_all(self.tables[1].id, view, execution)?;
+                let b = pin(1)?;
                 Ok((PhysicalJoin::new(self, decision), [a, b]))
             })
     }
@@ -115,7 +132,14 @@ impl<'a> PhysicalJoin<'a> {
         let scans = [0, 1].map(|i| {
             let table = &self.query.tables[i];
             node(
-                Operation::TableScan(format!("{}.{}", table.schema, table.name)),
+                if self.decision.method == JoinMethod::Merge && self.decision.merge_ordered[i] {
+                    Operation::IndexRange {
+                        table: format!("{}.{}", table.schema, table.name),
+                        column: table.columns[self.query.keys[i]].name.clone(),
+                    }
+                } else {
+                    Operation::TableScan(format!("{}.{}", table.schema, table.name))
+                },
                 self.decision.input_rows[i],
                 self.scans[i],
             )
@@ -123,7 +147,7 @@ impl<'a> PhysicalJoin<'a> {
         let mut report = Vec::new();
         for (i, scan) in scans.into_iter().enumerate() {
             report.push(scan);
-            if self.decision.method == JoinMethod::Merge {
+            if self.decision.method == JoinMethod::Merge && !self.decision.merge_ordered[i] {
                 report.push(node(
                     Operation::Sort,
                     self.decision.input_rows[i],
@@ -173,7 +197,7 @@ impl<'a> PhysicalJoin<'a> {
             steps: 0,
         };
         if self.decision.method == JoinMethod::Merge {
-            self.decision.sort_comparisons = Some(run.merge()?);
+            self.decision.sort_comparisons = Some(run.merge(self.decision.merge_ordered)?);
         }
         if let JoinMethod::Hash(side) = self.decision.method {
             let count = snapshots[side.index()].rows.len();

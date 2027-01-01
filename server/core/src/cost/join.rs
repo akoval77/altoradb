@@ -64,6 +64,8 @@ pub struct JoinDecision {
     pub hash_bytes: [Option<usize>; 2],
     /// Рабочая память слияния, None при переполнении размера.
     pub merge_bytes: Option<usize>,
+    /// Входы, для которых слияние использует порядок вторичного ключа.
+    pub merge_ordered: [bool; 2],
     /// Сравнения при сортировке каждой стороны только после исполнения слияния.
     pub sort_comparisons: Option<[usize; 2]>,
     pub memory_limit: usize,
@@ -136,6 +138,8 @@ impl JoinDecision {
         };
         let non_null = [0, 1].map(|i| stats[i].map_or(counts[i], Distribution::non_null));
         let base = counts[0].saturating_add(counts[1]).saturating_add(output);
+        let merge_ordered = [0, 1].map(|i| rows[i].secondary_column() == Some(keys[i]));
+        let sort_sizes = [0, 1].map(|i| if merge_ordered[i] { 0 } else { counts[i] });
         let mut plan = Self {
             method: options.method,
             reason: JoinReason::Forced,
@@ -151,7 +155,8 @@ impl JoinDecision {
                     .saturating_add(counts[1 - i].saturating_mul(2))
             }),
             hash_bytes: counts.map(hash_bytes),
-            merge_bytes: merge_bytes(counts),
+            merge_bytes: merge_bytes(sort_sizes),
+            merge_ordered,
             sort_comparisons: None,
             memory_limit: options.memory_limit,
             comparisons: None,
