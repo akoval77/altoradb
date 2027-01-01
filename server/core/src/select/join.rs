@@ -237,6 +237,11 @@ impl<'a> PhysicalJoin<'a> {
             estimate,
             join,
         ));
+        // Сортировка выдачи читает уже собранные пары. Не смешивать
+        // её со входными сортировками соединения слиянием.
+        if !self.query.order.is_empty() {
+            report.push(node(Operation::Sort, estimate, project));
+        }
         report.push(node(Operation::Project, estimate, project));
         report
     }
