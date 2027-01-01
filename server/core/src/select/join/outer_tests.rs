@@ -104,7 +104,12 @@ fn reference_and_cursor_keep_unmatched_rows_and_reserve_every_position() {
     ] {
         let (s, q) = setup(a, b);
         let (_, data) = q
-            .read(&s, &[], JoinOptions::default(), &Execution::default())
+            .read(
+                &s,
+                [].as_slice().into(),
+                JoinOptions::default(),
+                &Execution::default(),
+            )
             .unwrap();
         let oracle = expected(a, b);
         let build = |mut budget: usize| -> Result<JoinCursor, Error> {
@@ -146,7 +151,7 @@ fn execute(
 ) -> Result<(Vec<Vec<Value>>, JoinDecision), Error> {
     let (mut physical, snapshots) = q.read(
         s,
-        &[],
+        [].as_slice().into(),
         JoinOptions {
             method,
             memory_limit,
@@ -336,7 +341,7 @@ fn estimates_count_matched_pairs_unmatched_left_and_nulls() {
                 memory_limit: limit,
             };
             let report = q.explain(&s, options).unwrap();
-            let (mut physical, snapshots) = q.read(&s, &[], options, &e).unwrap();
+            let (mut physical, snapshots) = q.read(&s, [].as_slice().into(), options, &e).unwrap();
             let (cursor, _) = physical.execute(snapshots, usize::MAX, &e).unwrap();
             let mut actual = fetch(cursor);
             actual.sort_unstable();
@@ -515,7 +520,7 @@ fn sort_pairs_uses_the_same_workspace_and_projection_budget() {
         let run = |limit, bytes| {
             let (mut plan, rows) = q.read(
                 &s,
-                &[],
+                [].as_slice().into(),
                 JoinOptions {
                     method,
                     memory_limit: limit,
@@ -592,7 +597,7 @@ fn filter_after_join_before_reservation_and_order() {
             let run = |memory_limit, bytes| {
                 let (mut physical, rows) = q.read(
                     &s,
-                    &[],
+                    [].as_slice().into(),
                     JoinOptions {
                         method,
                         memory_limit,
@@ -712,7 +717,7 @@ fn aggregate_budget_and_plan_count_pairs_but_reserve_one_row() {
             assert!(last.operation == Operation::Aggregate && last.actual.is_none());
             assert_eq!(last.estimated_rows, 1);
             let run = |bytes| {
-                let (mut plan, rows) = q.read(&s, &[], options, &e)?;
+                let (mut plan, rows) = q.read(&s, [].as_slice().into(), options, &e)?;
                 let (cursor, used) = plan.execute(rows, bytes, &e)?;
                 Ok::<_, Error>((cursor, used, plan.report()))
             };
@@ -785,7 +790,7 @@ fn total_reserves_decimal_only_if_present_and_keeps_hash_limit() {
         let run = |memory_limit, budget| {
             let (mut plan, rows) = q.read(
                 &s,
-                &[],
+                [].as_slice().into(),
                 JoinOptions {
                     method: Hash(Right),
                     memory_limit,
@@ -812,4 +817,81 @@ fn total_reserves_decimal_only_if_present_and_keeps_hash_limit() {
         };
         assert!(cursor.rows.as_slice() == [vec![value]]);
     }
+}
+
+fn dated_plan() -> (Session, JoinPlan) {
+    use crate::{
+        exact::{ExactParam, ExactType},
+        parser::select::Comparison,
+        select::{Condition, Operand},
+    };
+    let mut s = Instance::new(Database::new_typed().unwrap())
+        .unwrap()
+        .open_session()
+        .unwrap();
+    s.execute_ddl("create table a(id number, due date)")
+        .unwrap();
+    s.execute_ddl("create table b(id number, due date)")
+        .unwrap();
+    let Plan::Join(mut q) =
+        crate::parser::select::prepare(&s, "select a.id,b.id from a left join b on a.id=b.id")
+            .unwrap()
+    else {
+        panic!()
+    };
+    q.deadline = Some((
+        0,
+        Condition {
+            column: 1,
+            op: Comparison::Le,
+            rhs: Operand::ExactParam(ExactParam {
+                slot: 0,
+                ty: ExactType::Date,
+            }),
+        },
+    ));
+    q.params.push("DEADLINE".into());
+    q.bind_types.push(crate::ColumnType::Date);
+    (s, q)
+}
+
+#[test]
+fn bind_date_before_pinning_even_when_both_inputs_are_empty() {
+    use crate::{builtin::Inputs, parameter::Binds};
+    let (s, q) = dated_plan();
+    let options = JoinOptions::default();
+    let e = Execution::default();
+    assert!(q.explain(&s, options).is_ok());
+    for numbers in [&[][..], &[0, 0][..]] {
+        assert!(matches!(
+            q.read(&s, numbers.into(), options, &e),
+            Err(Error("BIND_COUNT"))
+        ));
+    }
+    assert!(matches!(
+        q.read(&s, [0].as_slice().into(), options, &e),
+        Err(crate::TYPE_MISMATCH)
+    ));
+    let bind = |value: Value| {
+        let inputs = Inputs {
+            numbers: &[0],
+            typed: Binds::Legacy(std::slice::from_ref(&value)),
+        };
+        let (physical, _) = q.read(&s, inputs, options, &e)?;
+        Ok::<_, Error>(physical.deadline.unwrap())
+    };
+    assert!(matches!(bind(Number(1)), Err(crate::TYPE_MISMATCH)));
+    let stamp = Value::Date(crate::Date::new(2024, 3, 1, 0, 0, 0).unwrap());
+    // Фиксируем левую дату, чтобы прежняя граница при привязке NULL
+    // не могла дать тот же ответ, что и заново вычисленное условие.
+    let later = Value::Date(crate::Date::new(2024, 3, 1, 0, 0, 1).unwrap());
+    for (value, expected) in [(stamp.clone(), true), (Null, false), (stamp.clone(), true)] {
+        let (column, predicate) = bind(value).unwrap();
+        assert_eq!(column, (0, 1));
+        assert_eq!(predicate.matches(&stamp), expected);
+        assert!(!predicate.matches(&later));
+        assert!(!predicate.matches(&Null));
+    }
+    let plan = Plan::Join(q);
+    assert_eq!(plan.describe().unwrap().params, ["DEADLINE"]);
 }

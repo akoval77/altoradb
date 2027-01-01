@@ -142,6 +142,9 @@ impl Parser<'_> {
         };
         Ok(Plan::Join(JoinPlan {
             filter,
+            deadline: None,
+            params: std::mem::take(&mut self.params),
+            bind_types: self.bind_types.take().unwrap_or_default(),
             left_outer,
             tables,
             keys,
