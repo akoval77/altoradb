@@ -43,8 +43,20 @@ pub(crate) struct NullFilter {
     pub is_null: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Having {
+    // Позиция COUNT(*) в готовой строке, включая ключ.
+    pub column: usize,
+    pub minimum: i64,
+}
+
+pub(crate) struct GroupPlan {
+    pub key: CellPosition,
+    pub having: Option<Having>,
+}
+
 pub(crate) struct JoinPlan {
-    pub group: Option<CellPosition>,
+    pub group: Option<Box<GroupPlan>>,
     pub filter: Option<NullFilter>,
     // Сторона и условие хранятся в плане. Значение параметра живёт один запуск.
     pub deadline: Option<(usize, super::Condition)>,
@@ -195,6 +207,7 @@ pub(crate) struct PhysicalJoin<'a> {
     deadline: Option<(CellPosition, super::Predicate)>,
     scans: [Counters; 2],
     groups: usize,
+    emitted: usize,
     joined: usize,
     accepted: usize,
 }
@@ -207,6 +220,7 @@ impl<'a> PhysicalJoin<'a> {
             deadline: None,
             scans: Default::default(),
             groups: 0,
+            emitted: 0,
             joined: 0,
             accepted: 0,
         }
@@ -291,6 +305,22 @@ impl<'a> PhysicalJoin<'a> {
                     ..project
                 },
             ));
+            if self
+                .query
+                .group
+                .as_ref()
+                .is_some_and(|g| g.having.is_some())
+            {
+                report.push(node(
+                    Operation::Filter,
+                    estimate,
+                    Counters {
+                        starts: 1,
+                        reads: self.groups,
+                        rows: self.emitted,
+                    },
+                ));
+            }
             return report;
         }
         // Сортировка выдачи читает уже собранные пары. Не смешивать
@@ -342,9 +372,9 @@ impl<'a> PhysicalJoin<'a> {
                 super::Projection::Columns(cols) => {
                     Output::Rows(JoinCursor::new(snapshots[0].view, cols))
                 }
-                super::Projection::Aggregates(items) => match self.query.group {
-                    Some(key) => Output::Groups(groups::Groups::new(
-                        key,
+                super::Projection::Aggregates(items) => match &self.query.group {
+                    Some(group) => Output::Groups(groups::Groups::new(
+                        group.key,
                         items,
                         groups::budget(&self.decision)?,
                         execution,
@@ -380,8 +410,12 @@ impl<'a> PhysicalJoin<'a> {
                 ResultCursor::Join(cursor)
             }
             Output::Groups(groups) => {
-                let result = groups.finish(&mut run.remaining)?;
-                self.groups = result.rows.len();
+                let (total, result) = groups.finish(
+                    &mut run.remaining,
+                    self.query.group.as_ref().and_then(|g| g.having),
+                )?;
+                self.groups = total;
+                self.emitted = result.rows.len();
                 ResultCursor::Materialized(result)
             }
             Output::Totals(states) => {

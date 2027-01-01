@@ -2,7 +2,7 @@
 use super::{resolve, Comparison, Error, Parser, Plan, Session, Symbol, Token, Word, SYNTAX};
 use crate::{
     parser::ddl::TableName,
-    select::join::{JoinPlan, NullFilter},
+    select::join::{GroupPlan, JoinPlan, NullFilter},
     Privilege,
 };
 
@@ -198,7 +198,7 @@ impl Parser<'_> {
             result.descriptors.insert(0, desc);
         }
         Ok(Plan::Join(JoinPlan {
-            group,
+            group: group.map(|key| Box::new(GroupPlan { key, having: None })),
             filter,
             deadline,
             params: std::mem::take(&mut self.params),
