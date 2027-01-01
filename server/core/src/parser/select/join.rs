@@ -106,6 +106,7 @@ impl Parser<'_> {
             }
         }
         Ok(Plan::Join(JoinPlan {
+            filter: None,
             left_outer,
             tables,
             keys,

@@ -107,7 +107,12 @@ fn reference_and_cursor_keep_unmatched_rows_and_reserve_every_position() {
         let build = |mut budget: usize| -> Result<JoinCursor, Error> {
             let mut cursor = JoinCursor::new(data[0].view, &q.projection);
             for (i, j) in pairs(a, b) {
-                cursor.append(&data[0].rows[i], j.map(|k| &data[1].rows[k]), &mut budget)?;
+                cursor.append(
+                    &data[0].rows[i],
+                    j.map(|k| &data[1].rows[k]),
+                    q.filter,
+                    &mut budget,
+                )?;
             }
             Ok(cursor)
         };
@@ -529,5 +534,103 @@ fn sort_pairs_uses_the_same_workspace_and_projection_budget() {
                 .all(|k| pair.iter().any(|r| r[2] == Number(k))));
         }
         assert!(rows[4][2] == Number(2) && rows[5][2] == Null);
+    }
+}
+
+#[test]
+fn filter_after_join_before_reservation_and_order() {
+    // Два совпадения, два пропуска и ещё одно совпадение.
+    let (s, mut q) = setup(
+        &[Some(1), None, Some(2), Some(3)],
+        &[Some(1), Some(1), Some(3)],
+    );
+    q.left_outer = true;
+    q.order.push((
+        0,
+        crate::Order {
+            column: 0,
+            descending: true,
+        },
+    ));
+    let e = Execution::default();
+    let word = size_of::<usize>();
+    let width = size_of::<Vec<Value>>() + 4 * size_of::<Value>();
+    for (method, need) in [
+        (NestedLoops(Left), 0),
+        (NestedLoops(Right), 4),
+        (Hash(Left), 8 * word + 4),
+        (Hash(Right), 6 * word),
+        (JoinMethod::Merge, 4 * word),
+    ] {
+        let options = JoinOptions {
+            method,
+            memory_limit: need,
+        };
+        q.filter = None;
+        let plain = q.explain(&s, options).unwrap();
+        assert!(!plain.iter().any(|n| n.operation == Operation::Filter));
+        for (column, is_null, ids) in [
+            ((1, 0), true, &[2, 1][..]),
+            ((1, 0), false, &[3, 0, 0]),
+            ((0, 1), true, &[1]),
+            ((1, 2), false, &[]),
+            ((1, 2), true, &[3, 2, 1, 0, 0]),
+        ] {
+            q.filter = Some(NullFilter { column, is_null });
+            let mut explain = q.explain(&s, options).unwrap();
+            let index = explain.len() - 3;
+            assert!(explain.remove(index).operation == Operation::Filter);
+            assert!(plain == explain);
+            let run = |memory_limit, bytes| {
+                let (mut physical, rows) = q.read(
+                    &s,
+                    &[],
+                    JoinOptions {
+                        method,
+                        memory_limit,
+                    },
+                    &e,
+                )?;
+                let (cursor, used) = physical.execute(rows, bytes, &e)?;
+                Ok::<_, Error>((fetch(cursor), used, physical.report()))
+            };
+            let budget = ids.len() * width;
+            if need > 0 {
+                assert!(matches!(run(need - 1, budget), Err(MEMORY_LIMIT)));
+            }
+            if budget > 0 {
+                assert!(matches!(run(need, budget - 1), Err(Error("RESULT_LIMIT"))));
+            }
+            let (rows, used, report) = run(need, budget).unwrap();
+            assert_eq!(used, budget);
+            assert_eq!(rows.len(), ids.len());
+            for (row, id) in rows.iter().zip(ids) {
+                assert!(row[1] == Number(*id));
+            }
+            let [.., join, filter, sort, project] = report.as_slice() else {
+                panic!()
+            };
+            let Operation::Join(d) = &join.operation else {
+                panic!()
+            };
+            assert_eq!(d.result_bytes, Some(budget));
+            assert_eq!(join.actual.unwrap().rows, 5);
+            for (node, op, reads) in [
+                (filter, Operation::Filter, 5),
+                (sort, Operation::Sort, ids.len()),
+                (project, Operation::Project, ids.len()),
+            ] {
+                assert!(node.operation == op);
+                assert_eq!(node.estimated_rows, join.estimated_rows);
+                assert_eq!(
+                    node.actual,
+                    Some(Counters {
+                        starts: 1,
+                        reads,
+                        rows: ids.len()
+                    })
+                );
+            }
+        }
     }
 }
