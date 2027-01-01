@@ -1,6 +1,6 @@
 //! Независимый эталон и воспроизводимые замеры AC-021. Время не влияет на успех.
 use altora_core::{
-    Counters, CursorId, Database, Instance, JoinDecision, JoinMethod,
+    ColumnType, Counters, CursorId, Database, Instance, JoinDecision, JoinMethod,
     JoinMethod::{Auto, Hash, NestedLoops},
     JoinOptions, JoinReason,
     JoinSide::{Left, Right},
@@ -28,11 +28,54 @@ fn fetch(session: &mut Session, cursor: CursorId) -> Vec<Vec<Value>> {
     }
 }
 
-fn decision(plan: &[PlanNode]) -> &JoinDecision {
-    let Operation::Join(d) = &plan[2].operation else {
-        panic!("{plan:?}")
+fn unique_node(plan: &[PlanNode], matches: impl Fn(&Operation) -> bool) -> &PlanNode {
+    let mut nodes = plan.iter().filter(|node| matches(&node.operation));
+    let node = nodes.next().expect("нет ожидаемого оператора");
+    assert!(nodes.next().is_none(), "оператор неоднозначен");
+    node
+}
+
+fn join(plan: &[PlanNode]) -> (&PlanNode, &JoinDecision) {
+    let node = unique_node(plan, |op| matches!(op, Operation::Join(_)));
+    let Operation::Join(d) = &node.operation else {
+        unreachable!()
     };
-    d
+    (node, d)
+}
+
+// Только входные значения и позиции. Не используем план, индексы или результат метода.
+fn present(value: &Value) -> bool {
+    !matches!(value, Null) && !matches!(value, Text(t) if t.is_empty())
+}
+
+fn reference([a, b]: &[Vec<Value>; 2]) -> Vec<(i64, i64)> {
+    let mut pairs = vec![];
+    for (i, x) in a.iter().enumerate() {
+        if !present(x) {
+            continue;
+        }
+        for (j, y) in b.iter().enumerate() {
+            let equal = match (x, y) {
+                (Number(x), Number(y)) => x == y,
+                (Text(x), Text(y)) => x == y,
+                _ => false,
+            };
+            if equal {
+                pairs.push((i as i64 + 1, j as i64 + 1));
+            }
+        }
+    }
+    pairs
+}
+
+fn check_rows(mut rows: Vec<Vec<Value>>, expected: &[Vec<Value>]) {
+    rows.sort();
+    assert!(
+        rows == expected,
+        "мультимножества различаются, получено {}, ожидалось {}",
+        rows.len(),
+        expected.len()
+    );
 }
 
 fn summary(mut ns: Vec<u128>) -> [u128; 3] {
@@ -47,17 +90,11 @@ struct Case {
 }
 
 impl Case {
-    fn run(self, timed: bool) {
+    fn setup(&self) -> Session {
         let mut s = Instance::new(Database::new().unwrap())
             .unwrap()
             .open_session()
             .unwrap();
-        let counts = self.keys.each_ref().map(Vec::len);
-        let non_null = self.keys.each_ref().map(|keys| {
-            keys.iter()
-                .filter(|k| !matches!(k, Null) && !matches!(k,Text(t) if t.is_empty()))
-                .count()
-        });
         for (i, name) in ["a", "b"].into_iter().enumerate() {
             let ty = if self.text {
                 ["varchar2(8)", "varchar2(20)"][i]
@@ -74,31 +111,75 @@ impl Case {
                     .unwrap();
             }
         }
-        let mut expected: Vec<_> = self
-            .expected
-            .into_iter()
-            .map(|(a, b)| vec![Number(a), Number(b)])
+        s
+    }
+
+    fn run(self, timed: bool) {
+        let mut s = self.setup();
+        let counts = self.keys.each_ref().map(Vec::len);
+        let non_null = self
+            .keys
+            .each_ref()
+            .map(|keys| keys.iter().filter(|k| present(k)).count());
+        let mut pairs = reference(&self.keys);
+        pairs.sort_unstable();
+        let mut literal = self.expected;
+        literal.sort_unstable();
+        assert!(pairs == literal, "эталон расходится с ручным подсчётом");
+        let ids: Vec<_> = pairs
+            .iter()
+            .map(|&(a, b)| vec![Number(a), Number(b)])
             .collect();
-        expected.sort();
-        let statements = [
-            "select a.id,b.id from a inner join b on b.k=a.k",
-            "select a.id,b.id from b join a on b.k=a.k",
-        ]
-        .map(|sql| (sql, s.prepare_additional(sql).unwrap()));
-        for stats in [false, true] {
-            if stats {
-                for table in ["a", "b"] {
-                    s.collect_stats(&s.table(table).unwrap()).unwrap();
-                }
+        // При нескольких совпадениях справа проекция создаёт одинаковые строки.
+        let mut projected = vec![];
+        if !timed {
+            for &(a, b) in &pairs {
+                projected.push(vec![
+                    self.keys[1][b as usize - 1].clone(),
+                    Number(a),
+                    self.keys[0][a as usize - 1].clone(),
+                ]);
             }
-            for (reverse, (sql, id)) in statements.into_iter().enumerate() {
+            projected.sort();
+        }
+        let mut statements = Vec::new();
+        for (reverse, from) in ["a inner join b on b.k=a.k", "b join a on b.k=a.k"]
+            .into_iter()
+            .enumerate()
+        {
+            let sql = format!("select a.id,b.id from {from}");
+            let id = s.prepare_additional(&sql).unwrap();
+            statements.push((reverse, sql, id, &ids));
+            if !timed {
+                let sql = format!("select b.k,a.id,a.k from {from}");
+                let id = s.prepare_additional(&sql).unwrap();
+                let description = s.describe(id).unwrap();
+                assert_eq!(description.columns, ["K", "ID", "K"]);
+                let types = if self.text {
+                    [
+                        ColumnType::Varchar2(20),
+                        ColumnType::Number,
+                        ColumnType::Varchar2(8),
+                    ]
+                } else {
+                    [ColumnType::Number; 3]
+                };
+                assert_eq!(description.column_types, types);
+                statements.push((reverse, sql, id, &projected));
+            }
+        }
+        for collected in 0..=2 {
+            if collected > 0 {
+                let table = ["a", "b"][collected - 1];
+                s.collect_stats(&s.table(table).unwrap()).unwrap();
+            }
+            for &(reverse, ref sql, id, expected) in &statements {
                 let order = [reverse, 1 - reverse];
+                let stats = order.map(|i| i < collected);
                 let sizes = order.map(|i| counts[i]);
                 let valid = order.map(|i| non_null[i]);
                 let ordinary = s.execute(id, &[]).unwrap();
-                let mut actual = fetch(&mut s, ordinary);
-                actual.sort();
-                assert_eq!(actual, expected);
+                check_rows(fetch(&mut s, ordinary), expected);
                 assert!(s.close_cursor(ordinary));
                 let mut samples = METHODS.map(|_| vec![]);
                 for round in 0..=if timed { 6 } else { 0 } {
@@ -114,19 +195,20 @@ impl Case {
                         let start = Instant::now();
                         let (cursor, report) = s.analyze_with_join(id, &[], options).unwrap();
                         let analyze = start.elapsed().as_nanos();
-                        let mut actual = fetch(&mut s, cursor);
+                        let actual = fetch(&mut s, cursor);
                         let full = start.elapsed().as_nanos();
                         assert!(s.close_cursor(cursor));
-                        actual.sort();
-                        assert_eq!(actual, expected);
-                        let d = decision(&report);
+                        check_rows(actual, expected);
+                        let (join_node, d) = join(&report);
+                        assert!(d.comparisons.is_some());
+                        assert!(d.result_bytes.is_some());
                         let mut planned = d.clone();
                         planned.comparisons = None;
                         planned.result_bytes = None;
-                        assert_eq!(decision(&explain), &planned);
+                        assert_eq!(join(&explain).1, &planned);
                         assert_eq!(d.input_rows, sizes);
-                        assert_eq!(d.statistics, [stats; 2]);
-                        let j = if stats {
+                        assert_eq!(d.statistics, stats);
+                        let j = if stats == [true; 2] {
                             expected.len()
                         } else {
                             sizes[0].min(sizes[1])
@@ -137,7 +219,7 @@ impl Case {
                             sizes.map(|n| Some(2 * n * size_of::<usize>()))
                         );
                         let base = sizes[0] + sizes[1] + j;
-                        let outer = if stats { valid } else { sizes };
+                        let outer = [0, 1].map(|k| if stats[k] { valid[k] } else { sizes[k] });
                         assert_eq!(
                             d.nested_cost,
                             [0, 1].map(|k| base + sizes[k] + outer[k] * sizes[1 - k])
@@ -166,13 +248,14 @@ impl Case {
                         }
                         let reads = [0, 1].map(|k| starts[k] * sizes[k]);
                         for k in 0..2 {
-                            assert_eq!(
-                                report[k].operation,
-                                Operation::TableScan(["ALTORA.A", "ALTORA.B"][order[k]].into())
+                            let name = ["ALTORA.A", "ALTORA.B"][order[k]];
+                            let scan = unique_node(
+                                &report,
+                                |op| matches!(op, Operation::TableScan(t) if t == name),
                             );
-                            assert_eq!(report[k].estimated_rows, sizes[k]);
+                            assert_eq!(scan.estimated_rows, sizes[k]);
                             assert_eq!(
-                                report[k].actual,
+                                scan.actual,
                                 Some(Counters {
                                     starts: starts[k],
                                     rows: reads[k],
@@ -181,25 +264,28 @@ impl Case {
                             );
                         }
                         assert_eq!(
-                            report[2].actual,
+                            join_node.actual,
                             Some(Counters {
                                 starts: 1,
                                 rows: expected.len(),
                                 reads: reads.iter().sum()
                             })
                         );
-                        assert_eq!(report[3].operation, Operation::Project);
+                        assert_eq!(join_node.estimated_rows, j);
+                        let project = unique_node(&report, |op| matches!(op, Operation::Project));
                         assert_eq!(
-                            report[3].actual,
+                            project.actual,
                             Some(Counters {
                                 starts: 1,
                                 rows: expected.len(),
                                 reads: expected.len()
                             })
                         );
-                        assert_eq!(report[3].estimated_rows, j);
+                        assert_eq!(project.estimated_rows, j);
                         if timed && round == 0 {
-                            println!("план {sizes:?} {stats} {method:?} {report:?}");
+                            println!(
+                                "план {sizes:?} {stats:?} {method:?} {d:?} {starts:?} {reads:?}"
+                            );
                         } else if timed {
                             samples[i].push((analyze, full));
                         }
@@ -209,7 +295,7 @@ impl Case {
                     for (method, times) in METHODS.into_iter().zip(samples) {
                         let analyze = summary(times.iter().map(|t| t.0).collect());
                         let full = summary(times.iter().map(|t| t.1).collect());
-                        println!("нс {sizes:?} {stats} {method:?} {analyze:?} {full:?}");
+                        println!("нс {sizes:?} {stats:?} {method:?} {analyze:?} {full:?}");
                     }
                 }
             }
@@ -278,6 +364,7 @@ fn duplicates_nulls_and_collisions() {
     }
     .run(false);
     for keys in [
+        [vec![], vec![]],
         [vec![], vec![Number(0)]],
         [vec![Null; 3], vec![Null; 2]],
         [vec![Number(1)], vec![Number(2)]],
@@ -289,4 +376,44 @@ fn duplicates_nulls_and_collisions() {
         }
         .run(false);
     }
+}
+
+#[test]
+fn extra_operations_do_not_hide_join() {
+    let s = Case {
+        keys: [vec![], vec![]],
+        expected: vec![],
+        text: false,
+    }
+    .setup();
+    let mut plan = s
+        .explain("select a.id,b.id from a join b on a.k=b.k")
+        .unwrap();
+    let expected = join(&plan).1.clone();
+    plan.insert(
+        0,
+        PlanNode {
+            operation: Operation::Sort,
+            estimated_rows: 0,
+            actual: None,
+            access: None,
+        },
+    );
+    assert_eq!(join(&plan).1, &expected);
+}
+
+#[test]
+fn skewed_runs_cross_batch_boundaries() {
+    // Более 256 одинаковых ключей и несколько порций FETCH по 17 строк.
+    let mut a = vec![Number(7); 257];
+    a.extend([Null, Number(-1), Number(9)]);
+    let b = vec![Number(7), Number(9), Null, Number(7), Number(-2), Number(7)];
+    let mut expected: Vec<_> = (1..=257).flat_map(|i| [(i, 1), (i, 4), (i, 6)]).collect();
+    expected.push((260, 2));
+    Case {
+        keys: [a, b],
+        expected,
+        text: false,
+    }
+    .run(false);
 }
