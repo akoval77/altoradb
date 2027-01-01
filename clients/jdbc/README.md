@@ -293,6 +293,81 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 также проверяет отрицательный остаток, пропущенный ключ, дубликат и вызов после
 перезапуска. Подробнее об [условиях процедуры](../../server/core/packages.md#проверка-null-и-выбор-ветви-elsif).
 
+### Выбор склада
+
+На том же тестовом сервере создайте таблицу складов. Для заказа на пять
+единиц первый склад закрыт, у второго нет сведений о блокировке, третий
+свободен и ждёт поставку. Четвёртый готов отгрузить заказ сейчас.
+Ищем первый подходящий склад по номеру. Поставку на третьем складе
+учитываем даже при неизвестном остатке, если она покрывает заказ целиком.
+
+```java
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    s.execute("create table altora.sites (id number, qty number, hold number, due number)");
+    String signature = "procedure first_site(p_last in number, p_id out number, "
+            + "p_need in number, p_mode out varchar2(16))";
+    s.execute("create package altora.fulfillment as " + signature + "; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("""
+        create package body altora.fulfillment as
+            %s as
+              i number := 1; v_qty number; v_hold number; v_due number;
+            begin
+              while p_id is null and i <= p_last loop
+                exit when p_need is null or p_need <= 0;
+                select qty, hold, due into v_qty, v_hold, v_due
+                  from altora.sites where id = i;
+                if not (v_qty < p_need or v_hold > 0) then
+                  p_id := i; p_mode := 'сейчас';
+                elsif v_hold = 0 and (v_qty is null and v_due >= p_need
+                                      or v_qty + v_due >= p_need) then
+                  p_id := i; p_mode := 'позже';
+                else
+                  i := i + 1;
+                end if;
+              end loop;
+            exception
+              when no_data_found then p_mode := 'пропуск';
+              when too_many_rows then p_mode := 'дубль';
+            end;
+        end;
+        """.formatted(signature));
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.executeUpdate("insert into altora.sites values (1, 9223372036854775807, 1, 1)");
+    s.executeUpdate("insert into altora.sites values (2, 5, null, 0)");
+    s.executeUpdate("insert into altora.sites values (3, null, 0, 5)");
+    s.executeUpdate("insert into altora.sites values (4, 5, 0, 0)");
+    c.commit();
+    try (var p = c.prepareCall("begin altora.fulfillment.first_site(?, ?, ?, ?); end;")) {
+        p.registerOutParameter(2, java.sql.Types.NUMERIC);
+        p.registerOutParameter(4, java.sql.Types.VARCHAR);
+        p.setLong(1, 4);
+        p.setLong(3, 5);
+        var point = c.setSavepoint("before_change");
+        for (int step = 0; step < 3; step++) {
+            if (step == 1) s.executeUpdate("update altora.sites set due = 4 where id = 3");
+            if (step == 2) c.rollback(point);
+            p.execute();
+            long site = p.getLong(2);
+            if (p.wasNull() || site != (step == 1 ? 4 : 3)) throw new AssertionError();
+            String mode = p.getString(4);
+            if (p.wasNull() || !(step == 1 ? "сейчас" : "позже").equals(mode)) {
+                throw new AssertionError();
+            }
+        }
+    }
+}
+```
+
+Когда поставка уменьшается до четырёх единиц, процедура выбирает склад 4.
+После отката снова выбирает склад 3. На первом складе проверка блокировки
+в ELSIF пропускает сложение, которое вызвало бы переполнение.
+[Интеграционный тест](src/test/java/org/altoradb/jdbc/FulfillmentServerTest.java)
+проверяет также ошибки поиска, замену тела и повторное открытие базы.
+Подробнее о [составных условиях](../../server/core/packages.md#составные-условия).
+
 ### Выбор версии для одного подключения
 
 По умолчанию или со свойством `protocolVersion=6` драйвер запрашивает v6. Для точных чисел и дат в SELECT из DUAL передайте строку `"7"` через Properties. URL остаётся прежним. Версию нельзя изменить в открытом соединении. Если сервер отказал, драйвер передаёт ошибку приложению без повторного подключения. На обычном сервере клиенты v6 и v7 могут работать одновременно.
