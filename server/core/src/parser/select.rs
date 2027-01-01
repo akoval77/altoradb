@@ -3,7 +3,7 @@
 mod binds;
 mod join;
 use super::{parser, Parser, Token, POSITION, SYNTAX};
-use crate::select::{Aggregate, Filter, Operand, Plan, Projection, TablePlan};
+use crate::select::{Aggregate, Condition, Filter, Operand, Plan, Projection, TablePlan};
 use crate::{ColumnType, Error, Session, TableColumn, Value, TYPE_MISMATCH};
 use Token::{Symbol, Word};
 
@@ -248,7 +248,7 @@ impl<'a> Parser<'a> {
                 }
             });
         }
-        let filter = self.table_filter(&table.columns)?;
+        let filter = self.table_filter(&table.columns, true)?;
         self.consume(Symbol(b';'))?;
         self.expect(Token::End)?;
         let mut result = crate::result::ResultColumns::new(
@@ -269,15 +269,32 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn table_filter(&mut self, fields: &[TableColumn]) -> Result<Option<Filter>, Error> {
-        if self.consume(Word("WHERE"))? {
-            self.table_comparison(fields).map(Some)
-        } else {
-            Ok(None)
+    fn table_filter(
+        &mut self,
+        fields: &[TableColumn],
+        typed: bool,
+    ) -> Result<Option<Filter>, Error> {
+        if !self.consume(Word("WHERE"))? {
+            return Ok(None);
         }
+        let first = self.table_comparison(fields)?;
+        let second = if typed && self.consume(Word("AND"))? {
+            let other = self.table_comparison(fields)?;
+            use ColumnType::{Date, Decimal};
+            match (
+                fields[first.column].column_type,
+                fields[other.column].column_type,
+            ) {
+                (Date, Decimal(_)) | (Decimal(_), Date) => Some(Box::new(other)),
+                _ => return Err(SYNTAX),
+            }
+        } else {
+            None
+        };
+        Ok(Some(Filter { first, second }))
     }
 
-    fn table_comparison(&mut self, fields: &[TableColumn]) -> Result<Filter, Error> {
+    fn table_comparison(&mut self, fields: &[TableColumn]) -> Result<Condition, Error> {
         let (column, op) = self.comparison_target(fields)?;
         let rhs = match (fields[column].column_type, self.current) {
             (ColumnType::Varchar2(_), Token::Text(raw)) => {
@@ -307,7 +324,7 @@ impl<'a> Parser<'a> {
                 Operand::Number(expr)
             }
         };
-        Ok(Filter { column, op, rhs })
+        Ok(Condition { column, op, rhs })
     }
 
     fn select_columns<T>(
@@ -326,7 +343,7 @@ impl<'a> Parser<'a> {
                 .collect::<Result<_, Error>>()?
         };
 
-        let filter = self.table_filter(fields)?;
+        let filter = self.table_filter(fields, typed)?;
         let order = if self.consume(Word("ORDER"))? {
             self.expect(Word("BY"))?;
             let column = if let Token::Number(text) = self.current {

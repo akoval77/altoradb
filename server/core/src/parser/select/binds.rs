@@ -18,12 +18,12 @@ fn session() -> Session {
 }
 
 // Два независимых вызова парсера сравнения с общей нумерацией слотов.
-// Разделитель существует только в тесте, грамматика SELECT остаётся прежней.
+// Запятая здесь отделяет вызовы в тесте, в SELECT разделитель — AND.
 fn comparisons<'a>(
     input: &'a str,
     fields: &[TableColumn],
     options: PredicateOptions,
-) -> Result<(Parser<'a>, [Filter; 2]), Error> {
+) -> Result<(Parser<'a>, [Condition; 2]), Error> {
     let mut p = parser(input)?;
     p.predicates = options;
     p.bind_types = Some(Vec::new());
@@ -34,7 +34,7 @@ fn comparisons<'a>(
     Ok((p, [first, second]))
 }
 
-fn predicate(filter: &Filter, binds: Binds<'_>) -> Result<Predicate, Error> {
+fn predicate(filter: &Condition, binds: Binds<'_>) -> Result<Predicate, Error> {
     let Operand::ExactParam(param) = &filter.rhs else {
         panic!()
     };
@@ -128,7 +128,7 @@ fn comparison_slots_check_each_extension_and_reused_name() {
 }
 
 #[test]
-fn extra_condition_is_rejected_before_registration() {
+fn second_condition_requires_select_and_both_extensions() {
     let mut s = session();
     for source in [
         "select d from t",
@@ -138,7 +138,11 @@ fn extra_condition_is_rejected_before_registration() {
     ] {
         for filters in ["d <= :d and n >= :n", "n >= :n and d <= :d"] {
             let sql = format!("{source} where {filters}");
-            assert_eq!(s.prepare_with_predicates(&sql, BOTH).err(), Some(SYNTAX));
+            if source.starts_with("select") {
+                assert!(s.prepare_with_predicates(&sql, BOTH).is_ok());
+            } else {
+                assert_eq!(s.prepare_with_predicates(&sql, BOTH).err(), Some(SYNTAX));
+            }
             assert_eq!(s.prepare_v7(&sql).err(), Some(TYPE_MISMATCH));
         }
     }
