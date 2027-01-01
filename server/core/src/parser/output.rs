@@ -500,7 +500,16 @@ impl BlockParser<'_> {
         })
     }
 
+    fn at_action_end(&self) -> bool {
+        ["END", "ELSE", "EXCEPTION", "WHEN"]
+            .iter()
+            .any(|word| self.p.at(Word(word)))
+    }
+
     fn actions(&mut self, depth: usize) -> Result<Vec<Step>, Error> {
+        if self.procedure.is_some() && self.at_action_end() {
+            return Err(SYNTAX);
+        }
         if depth > 32 {
             return Err(Error("NESTING_LIMIT"));
         }
@@ -556,10 +565,7 @@ impl BlockParser<'_> {
             };
             self.p.expect(Symbol(b';'))?;
             actions.push(Step { offset, action });
-            if ["END", "ELSE", "EXCEPTION", "WHEN"]
-                .iter()
-                .any(|word| self.p.at(Word(word)))
-            {
+            if self.at_action_end() {
                 return Ok(actions);
             }
         }
