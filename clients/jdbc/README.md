@@ -242,6 +242,57 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 [Правила WHILE и EXIT WHEN](../../server/core/packages.md#цикл-while-и-выход-по-условию)
 объясняют расход шагов при выходе из вложенного цикла.
 
+### Проверка остатков
+
+Выполните пример после поиска в цикле WHILE на том же сервере. Пакет
+ищет первый товар с неизвестным или неположительным остатком. Изначально
+у второго товара нулевой остаток. После изменения на положительный первым
+потребует внимания третий товар с NULL. После отката снова найдётся второй.
+
+```java
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    String signature = "procedure first_issue(u in number, k out number, "
+            + "note in varchar2(16), reason out varchar2(16))";
+    s.execute("create package altora.stock_check as " + signature + "; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("create package body altora.stock_check as " + signature + " as "
+            + "i number := 1; amount number; begin k := null; reason := null; "
+            + "while reason is null loop exit when u is null; exit when i > u; "
+            + "select qty into amount from altora.stock where id = i; "
+            + "if amount is null then if note is not null then reason := note; "
+            + "else reason := 'пересчёт'; end if; "
+            + "elsif amount < 0 then reason := 'минус'; "
+            + "elsif amount <= 0 then reason := 'нет'; else i := i+1; end if; "
+            + "end loop; if reason is not null then k := i; end if; "
+            + "exception when no_data_found then reason := 'пропуск'; "
+            + "when too_many_rows then reason := 'дубль'; end; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    try (var p = c.prepareCall("begin altora.stock_check.first_issue(?, ?, ?, ?); end;")) {
+        p.registerOutParameter(2, java.sql.Types.NUMERIC);
+        p.registerOutParameter(4, java.sql.Types.VARCHAR);
+        p.setLong(1, 4);
+        p.setString(3, "");
+        var point = c.setSavepoint("S");
+        for (int step = 0; step < 3; step++) {
+            if (step == 1) s.executeUpdate("update altora.stock set qty = 5 where id = 2");
+            if (step == 2) c.rollback(point);
+            p.execute();
+            long key = p.getLong(2);
+            if (p.wasNull() || key != (step == 1 ? 3 : 2)) throw new AssertionError();
+            String reason = p.getString(4);
+            String expected = step == 1 ? "пересчёт" : "нет";
+            if (p.wasNull() || !expected.equals(reason)) throw new AssertionError();
+        }
+    }
+}
+```
+
+[Интеграционный тест](src/test/java/org/altoradb/jdbc/StockCheckServerTest.java)
+также проверяет отрицательный остаток, пропущенный ключ, дубликат и вызов после
+перезапуска. Подробнее об [условиях процедуры](../../server/core/packages.md#проверка-null-и-выбор-ветви-elsif).
+
 ### Выбор версии для одного подключения
 
 По умолчанию или со свойством `protocolVersion=6` драйвер запрашивает v6. Для точных чисел и дат в SELECT из DUAL передайте строку `"7"` через Properties. URL остаётся прежним. Версию нельзя изменить в открытом соединении. Если сервер отказал, драйвер передаёт ошибку приложению без повторного подключения. На обычном сервере клиенты v6 и v7 могут работать одновременно.
