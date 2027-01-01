@@ -31,6 +31,12 @@ final class RequestJoinServerTest {
     private static final String JOIN = "select requests.id,requests.amount,requests.due,statuses.status "
             + "from app.requests %s app.statuses on requests.id=statuses.request_id";
 
+    private static final String LABELS = "select requests.id,requests.amount,requests.due,labels.status,"
+            + "labels.request_id from app.requests %s app.labels on labels.request_id=requests.id where %s" + BY_DUE;
+    private static final String BY_KEY = LABELS.formatted("left outer join", "labels.request_id is null");
+    private static final String BY_NAME = LABELS.formatted("left outer join", "labels.status is null");
+    private static final String ADD_LABEL = "insert into app.labels values (?,?)";
+
     private static void check(boolean ok) {
         if (!ok) throw new AssertionError("Неожиданный результат соединения заявок со статусами");
     }
@@ -41,7 +47,11 @@ final class RequestJoinServerTest {
                     + "amount number(12,2) not null, due date not null)");
             s.execute("create table app.statuses(request_id number primary key, status varchar2(12) not null)");
             s.execute("create table app.targets(id number primary key, price number(8,2), moment date)");
+            s.execute("create table app.labels(request_id number primary key, status varchar2(12))");
             c.setAutoCommit(false);
+            try (var empty = c.prepareStatement(BY_KEY)) {
+                labels(empty, true, List.of(), () -> {});
+            }
             // Один ориентир соответствует разным заявкам по сумме и времени.
             try (var t = c.prepareStatement("insert into app.targets values (?,?,?)")) {
                 t.setLong(1, 1);
@@ -60,16 +70,33 @@ final class RequestJoinServerTest {
             check(s.executeUpdate("insert into app.statuses values (4,'WAIT')") == 1);
             check(s.executeUpdate("insert into app.statuses values (3,'DONE')") == 1);
             check(s.executeUpdate("insert into app.statuses values (1,'NEW')") == 1);
+            try (var empty = c.prepareStatement(LABELS.formatted("inner join", "labels.status is null"));
+                 var add = c.prepareStatement(ADD_LABEL)) {
+                labels(empty, false, List.of(), () -> {});
+                addLabel(add, FIRST.id, null);
+                addLabel(add, MISSING.id, "OLD");
+                addLabel(add, LAST.id, LAST.status);
+            }
             c.commit();
         }
     }
 
     private static void describe(ResultSetMetaData md, boolean outer) throws SQLException {
-        check(md != null && md.getColumnCount() == 4);
-        var names = List.of("ID", "AMOUNT", "DUE", "STATUS");
-        for (int i = 1; i <= 4; i++) {
+        describe(md, outer, false);
+    }
+
+    private static void describe(ResultSetMetaData md, boolean outer, boolean labels) throws SQLException {
+        int count = labels ? 5 : 4;
+        check(md != null && md.getColumnCount() == count);
+        var names = List.of("ID", "AMOUNT", "DUE", "STATUS", "REQUEST_ID");
+        for (int i = 1; i <= count; i++) {
             check(names.get(i - 1).equals(md.getColumnName(i)) && names.get(i - 1).equals(md.getColumnLabel(i)));
-            check(md.isNullable(i) == (outer && i == 4 ? ResultSetMetaData.columnNullable : ResultSetMetaData.columnNoNulls));
+            boolean nullable = (i == 4 && (labels || outer)) || (i == 5 && outer);
+            check(md.isNullable(i) == (nullable ? ResultSetMetaData.columnNullable : ResultSetMetaData.columnNoNulls));
+        }
+        if (labels) {
+            check(md.getColumnType(5) == Types.NUMERIC && md.getPrecision(5) == 19 && md.getScale(5) == 0);
+            check("NUMBER".equals(md.getColumnTypeName(5)) && BigDecimal.class.getName().equals(md.getColumnClassName(5)));
         }
         check(md.getColumnType(1) == Types.NUMERIC && md.getPrecision(1) == 19 && md.getScale(1) == 0);
         check(md.getColumnType(2) == Types.NUMERIC && md.getPrecision(2) == 12 && md.getScale(2) == 2);
@@ -114,6 +141,7 @@ final class RequestJoinServerTest {
         }
         unordered(c, left, true, COMMITTED);
         unordered(c, inner, false, List.of(EARLY, FIRST, LAST));
+        checkLabels(port, c, reopened);
     }
 
     private static Row row(ResultSet rows) throws SQLException {
@@ -187,6 +215,82 @@ final class RequestJoinServerTest {
                 ordered(matched, false, List.of(EARLY, FIRST, LAST), () -> {});
                 writer.rollback();
             });
+        }
+    }
+
+    private record Label(Row row, Long key) {
+        Label(Row request, Long key, String status) {
+            this(new Row(request.id, request.amount, request.due, status), key);
+        }
+    }
+
+    private static void addLabel(PreparedStatement add, long id, String status) throws SQLException {
+        add.setLong(1, id);
+        if (status == null) add.setNull(2, Types.VARCHAR);
+        else add.setString(2, status);
+        check(add.executeUpdate() == 1);
+    }
+
+    private static void labels(PreparedStatement q, boolean outer, List<Label> expected, Change afterFirst)
+            throws SQLException {
+        describe(q.getMetaData(), outer, true);
+        q.setFetchSize(1);
+        try (var rows = q.executeQuery()) {
+            describe(rows.getMetaData(), outer, true);
+            check(rows.getFetchSize() == 1);
+            for (int i = 0; i < expected.size(); i++) {
+                var label = expected.get(i);
+                check(rows.next() && label.row.equals(row(rows)));
+                long key = rows.getLong("REQUEST_ID");
+                check(rows.wasNull() == (label.key == null));
+                check(key == (label.key == null ? 0 : label.key));
+                if (i == 0) afterFirst.apply();
+            }
+            check(!rows.next());
+        }
+    }
+
+    private static void checkLabels(int port, Connection c, boolean reopened) throws SQLException {
+        // Срок уже изменён в snapshot. Отсутствующая правая строка и совпадение
+        // с пустым названием различаются по ключу из пятого столбца.
+        var absent = new Label(EARLY, null, null);
+        var pending = new Label(MISSING, null);
+        var unnamed = new Label(FIRST, FIRST.id, null);
+        var ready = new Label(MISSING, MISSING.id, "READY");
+        var done = new Label(LAST, LAST.id);
+        try (var byKey = c.prepareStatement(BY_KEY);
+             var byName = c.prepareStatement(BY_NAME);
+             var inner = c.prepareStatement(LABELS.formatted("inner join", "labels.status is null"));
+             var empty = c.prepareStatement(LABELS.formatted("inner join", "labels.request_id is null"));
+             var named = c.prepareStatement(LABELS.formatted("left join", "labels.status is not null"))) {
+            if (!reopened) {
+                try (var writer = connect(port, 8);
+                     var remove = writer.prepareStatement("delete from app.labels where request_id=2");
+                     var add = writer.prepareStatement(ADD_LABEL);
+                     var own = writer.prepareStatement(BY_KEY)) {
+                    writer.setAutoCommit(false);
+                    check(remove.executeUpdate() == 1);
+                    writer.commit();
+                    labels(byKey, true, List.of(absent, pending), () -> {
+                        addLabel(add, MISSING.id, ready.row.status);
+                        labels(own, true, List.of(absent), () -> {});
+                        labels(byName, true, List.of(absent, pending, unnamed), () -> {});
+                        writer.commit();
+                    });
+                    labels(byKey, true, List.of(absent), () -> {});
+                    labels(byName, true, List.of(absent, unnamed), () -> {
+                        addLabel(add, EARLY.id, EARLY.status);
+                        labels(own, true, List.of(), () -> {});
+                        labels(byKey, true, List.of(absent), () -> {});
+                        writer.rollback();
+                    });
+                }
+            }
+            labels(byKey, true, List.of(absent), () -> {});
+            labels(byName, true, List.of(absent, unnamed), () -> {});
+            labels(inner, false, List.of(unnamed), () -> {});
+            labels(empty, false, List.of(), () -> {});
+            labels(named, true, List.of(ready, done), () -> {});
         }
     }
 
