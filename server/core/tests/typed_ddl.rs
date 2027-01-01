@@ -227,12 +227,17 @@ fn replacement_invalidates_plans_and_checks_access_to_new_table() {
         b.explain(sql).unwrap();
     }
     a.execute_ddl("create table other(id number)").unwrap();
-    for sql in [
-        "select ledger.id from ledger join other on ledger.id = other.id",
-        "begin select id into :x from ledger; end;",
-    ] {
-        assert_eq!(b.prepare_v7(sql).unwrap_err().code(), UNSUPPORTED);
-    }
+    let (join, _) = b
+        .prepare_v7("select ledger.id from ledger join other on ledger.id = other.id")
+        .unwrap();
+    let cursor = b.execute_result(join, &[]).unwrap();
+    assert!(b.fetch_result(cursor, 1).unwrap().is_empty());
+    assert_eq!(
+        b.prepare_v7("begin select id into :x from ledger; end;")
+            .unwrap_err()
+            .code(),
+        UNSUPPORTED
+    );
     for sql in [
         "insert into ledger values(1,null,null)",
         "update ledger set id = 1 where id = 2",
