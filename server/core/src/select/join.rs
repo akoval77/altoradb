@@ -194,6 +194,7 @@ pub(crate) struct PhysicalJoin<'a> {
     decision: JoinDecision,
     deadline: Option<(CellPosition, super::Predicate)>,
     scans: [Counters; 2],
+    groups: usize,
     joined: usize,
     accepted: usize,
 }
@@ -205,6 +206,7 @@ impl<'a> PhysicalJoin<'a> {
             decision,
             deadline: None,
             scans: Default::default(),
+            groups: 0,
             joined: 0,
             accepted: 0,
         }
@@ -275,8 +277,19 @@ impl<'a> PhysicalJoin<'a> {
         if matches!(self.query.projection, super::Projection::Aggregates(_)) {
             report.push(node(
                 Operation::Aggregate,
-                1,
-                Counters { rows: 1, ..project },
+                if self.query.group.is_some() {
+                    estimate
+                } else {
+                    1
+                },
+                Counters {
+                    rows: if self.query.group.is_some() {
+                        self.groups
+                    } else {
+                        1
+                    },
+                    ..project
+                },
             ));
             return report;
         }
@@ -330,7 +343,12 @@ impl<'a> PhysicalJoin<'a> {
                     Output::Rows(JoinCursor::new(snapshots[0].view, cols))
                 }
                 super::Projection::Aggregates(items) => match self.query.group {
-                    Some(key) => Output::Groups(groups::Groups::new(key, items)),
+                    Some(key) => Output::Groups(groups::Groups::new(
+                        key,
+                        items,
+                        groups::budget(&self.decision)?,
+                        execution,
+                    )),
                     None => Output::Totals(items.iter().map(Aggregate::start).collect()),
                 },
             },
@@ -362,7 +380,9 @@ impl<'a> PhysicalJoin<'a> {
                 ResultCursor::Join(cursor)
             }
             Output::Groups(groups) => {
-                ResultCursor::Materialized(groups.finish(&mut run.remaining)?)
+                let result = groups.finish(&mut run.remaining)?;
+                self.groups = result.rows.len();
+                ResultCursor::Materialized(result)
             }
             Output::Totals(states) => {
                 let row = states
