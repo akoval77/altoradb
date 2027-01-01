@@ -98,3 +98,107 @@ fn while_is_contextual_and_requires_a_nonempty_procedure_loop() {
         );
     }
 }
+
+#[test]
+fn exit_skips_the_tail_and_the_next_comparison() {
+    let mut exact = runner(
+        "",
+        "z := 0; while 1 = 1 loop z := z+1; exit when z=n; end loop;",
+    );
+    assert_eq!(exact(Number(1365)).unwrap(), [Number(1365)]);
+    assert_eq!(exact(Number(1366)).unwrap_err().code(), "STEP_LIMIT");
+    let mut run = runner(
+        "exit number := 0;",
+        "z := 0; while exit < 3 loop exit /* target */ := exit+1;
+         exit when exit = n; z := z+1; end loop;",
+    );
+    for (n, want) in [(Number(1), 0), (Number(3), 2), (Null, 3), (Number(4), 3)] {
+        assert_eq!(run(n).unwrap(), [Number(want)]);
+    }
+}
+
+#[test]
+fn nested_if_propagates_exit_only_to_the_nearest_loop() {
+    let mut inner_while = runner(
+        "a number;",
+        "z := 0; for i in reverse 1..3 loop a := 0;
+           while 1=1 loop a := a+1;
+             if a = i then if n = 1 then exit when a = i; else exit when n = 2; end if; end if;
+             z := z+1;
+           end loop;
+           z := z+i;
+         end loop;",
+    );
+    for n in [1, 2] {
+        assert_eq!(inner_while(Number(n)).unwrap(), [Number(9)]);
+    }
+    let mut inner_for = runner(
+        "a number := 0;",
+        "z := 0; while a < 3 loop a := a+1;
+           for i in reverse 1..3 loop exit when i = a; z := z+i; end loop;
+           z := z+a;
+         end loop;",
+    );
+    assert_eq!(inner_for(Null).unwrap(), [Number(14)]);
+}
+
+#[test]
+fn exit_validates_scope_dead_code_and_shared_limits() {
+    let mut s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    let locals = (0..64).map(|i| format!("v{i} number;")).collect::<String>();
+    let actions = "while 1 = 0 loop exit when n = 1; end loop;".repeat(512);
+    let nested = |d| {
+        format!(
+            "{}for i in 1..2 loop while 1=1 loop exit when i=1; end loop; end loop; {}",
+            "if n > 0 then ".repeat(d),
+            "end if; ".repeat(d)
+        )
+    };
+    s.compile_package_body(&body(&locals, &actions), &spec)
+        .unwrap();
+    s.compile_package_body(&body("", &nested(30)), &spec)
+        .unwrap();
+    for (vars, code, expected) in [
+        ("", format!("{actions} z := 0;"), "ACTION_LIMIT"),
+        ("", nested(31), "NESTING_LIMIT"),
+        (
+            locals.as_str(),
+            "while 1=0 loop for i in 1..1 loop exit when i=1; end loop; end loop;".into(),
+            "LOCAL_LIMIT",
+        ),
+        (
+            "",
+            "while 1=0 loop exit when 1=1; z := 'x'; end loop;".into(),
+            "TYPE_MISMATCH",
+        ),
+    ] {
+        assert_eq!(
+            s.compile_package_body(&body(vars, &code), &spec)
+                .unwrap_err()
+                .error
+                .code(),
+            expected
+        );
+    }
+    s.execute_package_ddl(SPEC).unwrap();
+    for actions in [
+        "if n=1 then exit when n=1; end if;",
+        "while n=0 loop z := 0; end loop; exit when n=0;",
+        "for i in 1..2 loop exit; end loop;",
+        "while n=0 loop exit 1=1; end loop;",
+    ] {
+        let text = body("", actions);
+        assert_eq!(s.execute_package_ddl(&text).unwrap_err().code(), "SYNTAX");
+        assert_eq!(
+            s.compile_package_body(&text, &spec)
+                .unwrap_err()
+                .error
+                .code(),
+            "SYNTAX"
+        );
+    }
+    s.prepare_output("declare exit number; begin exit := 0; end;")
+        .unwrap();
+    assert!(s.prepare_output("begin exit when 1=1; end;").is_err());
+}
