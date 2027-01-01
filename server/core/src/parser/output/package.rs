@@ -344,9 +344,10 @@ impl BlockParser<'_> {
         let scope = self.procedure.get_or_insert_default();
         scope.first_index = PARAM_LIMIT + self.locals.len();
         scope.max_locals = self.locals.len();
+        let body_start = actions.len();
         actions.extend(self.actions(0)?);
         self.end_named(&procedure.name)?;
-        let mut code = self.code(actions);
+        let mut code = self.code(actions, body_start, Vec::new());
         // В locals уже нет индексов, но кадру нужны слоты до пика вложенности.
         if let Some(scope) = &self.procedure {
             code.local_types.resize(scope.max_locals, Number);
