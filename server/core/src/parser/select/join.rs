@@ -109,7 +109,9 @@ impl Parser<'_> {
             left_alias.as_deref().unwrap_or(&tables[0].name),
             right_alias.as_deref().unwrap_or(&tables[1].name),
         ];
-        if tables[0].name == tables[1].name || visible[0] == visible[1] {
+        if visible[0] == visible[1]
+            || (tables[0].name == tables[1].name && (left_alias.is_none() || right_alias.is_none()))
+        {
             return Err(SYNTAX);
         }
         let locate = |name: &str, field: &str| {
