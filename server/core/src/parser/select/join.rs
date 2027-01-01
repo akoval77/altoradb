@@ -21,7 +21,12 @@ impl Parser<'_> {
         left: TableName,
         fields: Vec<(Option<String>, String)>,
     ) -> Result<Plan, Error> {
-        self.consume(Word("INNER"))?;
+        let left_outer = self.consume(Word("LEFT"))?;
+        if left_outer {
+            self.consume(Word("OUTER"))?;
+        } else {
+            self.consume(Word("INNER"))?;
+        }
         self.expect(Word("JOIN"))?;
         let right = self.table_name()?;
         if fields.is_empty() || left.dictionary().is_some() || right.dictionary().is_some() {
@@ -71,14 +76,23 @@ impl Parser<'_> {
         for (qualifier, field) in fields {
             projection.push(locate(&qualifier.ok_or(SYNTAX)?, &field)?);
         }
-        let result = crate::result::ResultColumns::projection(
+        let mut result = crate::result::ResultColumns::projection(
             projection
                 .iter()
                 .map(|&(side, column)| &tables[side].columns[column]),
             session.typed_columns(),
         );
+        // Отсутствующая правая строка даёт NULL даже для ключа
+        // с ограничением NOT NULL. Обычная база сохраняет Unknown.
+        if left_outer && session.typed_columns() {
+            for (&(side, _), column) in projection.iter().zip(&mut result.descriptors) {
+                if side == 1 {
+                    column.nullability = crate::Nullability::Nullable;
+                }
+            }
+        }
         Ok(Plan::Join(JoinPlan {
-            left_outer: false,
+            left_outer,
             tables,
             keys,
             result,

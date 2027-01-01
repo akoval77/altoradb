@@ -165,7 +165,7 @@ impl<'a> Parser<'a> {
         self.expect(Word("FROM"))?;
         let source = self.start;
         let name = self.table_name()?;
-        if self.at(Word("JOIN")) || self.at(Word("INNER")) {
+        if self.at(Word("JOIN")) || self.at(Word("INNER")) || self.at(Word("LEFT")) {
             let columns = columns.into_iter().map(|(_, q, name)| (q, name)).collect();
             return self.join_select(context.session()?, name, columns);
         }
