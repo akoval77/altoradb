@@ -103,6 +103,23 @@ public final class Requests {
         return read(c, "where due <= ?", deadline);
     }
 
+    private static void summary(Connection c, PrintStream out, LocalDateTime deadline) throws SQLException {
+        String sql = "select count(*) as n, sum(amount) as total from app.requests";
+        if (deadline != null) sql += " where due <= ?";
+        try (var query = c.prepareStatement(sql)) {
+            if (deadline != null) query.setObject(1, deadline);
+            try (var rows = query.executeQuery()) {
+                check(rows.next());
+                long count = rows.getLong(1);
+                check(!rows.wasNull() && count >= 0);
+                var amount = rows.getBigDecimal(2);
+                // В этом журнале сумма отдельной заявки обязательна.
+                check(rows.wasNull() == (count == 0) && !rows.next());
+                out.println("Заявок " + count + " · сумма " + (amount == null ? "—" : amount.toPlainString()));
+            }
+        }
+    }
+
     private static void show(PrintStream out, List<Request> rows) {
         if (rows.isEmpty()) out.println("Заявок нет.");
         for (var row : rows) {
@@ -176,6 +193,10 @@ public final class Requests {
                 demo(writer, reader, out);
             }
         };
+        if ((args.length == 2 || args.length == 3) && args[1].equals("summary")) {
+            LocalDateTime deadline = args.length == 3 ? time(args[2]) : null;
+            return (c, out) -> summary(c, out, deadline);
+        }
         if (args.length == 2 && args[1].equals("list")) {
             return (c, out) -> show(out, read(c, "", null));
         }
@@ -210,7 +231,7 @@ public final class Requests {
             command = parse(port, args);
         } catch (IllegalArgumentException | DateTimeException invalid) {
             err.println("Проверьте порт, команду и параметры.");
-            err.println("Requests ПОРТ [list | add НОМЕР СУММА СРОК | above ПОРОГ | due СРОК]");
+            err.println("Requests ПОРТ [list | add НОМЕР СУММА СРОК | above ПОРОГ | due СРОК | summary [СРОК]]");
             err.println("Номер от 3. Сумма с точкой до сотых. Срок в формате ГГГГ-ММ-ДДTчч:мм:сс.");
             return 2;
         }

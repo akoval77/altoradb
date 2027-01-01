@@ -1,5 +1,6 @@
 """Exercise only the packaged binaries from a clean directory on Linux."""
 from contextlib import contextmanager
+from decimal import Decimal
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -98,6 +99,17 @@ def run(work, bundle, env):
     def rows():
         return [s for s in demo("list") if s.startswith("№")]
 
+    def summary(snapshot, *deadline):
+        # The fixture is quiescent between listing the rows and asking for a summary.
+        included = []
+        for row in snapshot:
+            _, amount, due = row.split()
+            if not deadline or due <= deadline[0]:
+                included.append(Decimal(amount))
+        total = format(sum(included), ".2f") if included else "—"
+        expected = f"Заявок {len(included)} · сумма {total}"
+        check(demo("summary", *deadline)[1:] == [expected], "server summary")
+
     first = demo()
     for step in ("изоляция", "фиксация", "сумма", "срок", "откат"):
         check(f"ОК · {step}" in first, "first run " + step)
@@ -111,6 +123,12 @@ def run(work, bundle, env):
     demo("add", "3", "124.50", due, fail=True)
     demo("add", "4", "1.999", due, fail=True)
     check(rows() == added, "failed commands")
+    summary(added)
+    summary(added, "2028-02-29T23:59:58")
+    summary(added, "2028-02-29T23:59:59")
+    summary(added, "2028-03-01T00:00:00")
+    summary(added, due)
+    print("PASS server count and sum against list, empty and inclusive deadline", flush=True)
     print("PASS manual entry and rejections", flush=True)
 
     with child(["./altorad", "--port", "0", "--open-typed", "data"], bundle, env) as server:
@@ -134,6 +152,11 @@ def run(work, bundle, env):
                 check(writer.returncode == 0 and out == b"DONE\n", "transaction")
             read(after)
     check(rows() == original + [f"№3  122.50  {due}"], "durable reopen")
+    summary(rows())
+    earlier = "2028-02-28T12:00:00"
+    demo("add", "4", "0.00", earlier)
+    check(demo("summary", earlier)[1:] == ["Заявок 1 · сумма 0.00"], "zero versus empty")
+    summary(rows())
     print("PASS busy database, separate JDBC processes, commit, rollback and reopen", flush=True)
 
 

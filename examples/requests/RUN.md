@@ -6,6 +6,7 @@
 
 ```text
 ./demo [--db PATH] list
+./demo [--db PATH] summary [YYYY-MM-DDTHH:MM:SS]
 ./demo [--db PATH] add ID AMOUNT YYYY-MM-DDTHH:MM:SS
 ./demo [--db PATH] above AMOUNT
 ./demo [--db PATH] due YYYY-MM-DDTHH:MM:SS
