@@ -23,7 +23,79 @@ pub(super) enum Fields {
     Totals(super::Totals, Option<(String, String)>),
 }
 
+// Позиции сторон задаёт FROM, а порядок операндов равенства на них не влияет.
+struct Sources {
+    tables: [std::sync::Arc<crate::Table>; 2],
+    aliases: [Option<String>; 2],
+}
+
+impl Sources {
+    fn new(
+        session: &Session,
+        [left, right]: [TableName; 2],
+        aliases: [Option<String>; 2],
+    ) -> Result<Self, Error> {
+        if left.dictionary().is_some() || right.dictionary().is_some() {
+            return Err(SYNTAX);
+        }
+        let tables = [
+            session.lookup_table(left, Privilege::Select)?,
+            session.lookup_table(right, Privilege::Select)?,
+        ];
+        let sources = Self { tables, aliases };
+        if sources.visible(0) == sources.visible(1)
+            || (sources.tables[0].name == sources.tables[1].name
+                && sources.aliases.iter().any(Option::is_none))
+        {
+            return Err(SYNTAX);
+        }
+        Ok(sources)
+    }
+
+    fn visible(&self, side: usize) -> &str {
+        self.aliases[side]
+            .as_deref()
+            .unwrap_or(&self.tables[side].name)
+    }
+
+    fn locate(&self, name: &str, field: &str) -> Result<(usize, usize), Error> {
+        let side = (0..2)
+            .find(|&i| self.visible(i) == name)
+            .ok_or(Error("UNKNOWN_NAME"))?;
+        Ok((side, resolve(&self.tables[side].columns, field)?))
+    }
+
+    fn check_keys(&self, keys: [usize; 2]) -> Result<(), Error> {
+        check_keys(
+            self.tables[0].columns[keys[0]].column_type,
+            self.tables[1].columns[keys[1]].column_type,
+        )
+    }
+}
+
 impl Parser<'_> {
+    fn source_equality(&mut self, sources: &Sources) -> Result<[usize; 2], Error> {
+        let mut keys = [0; 2];
+        let mut first = None;
+        for operand in 0..2 {
+            let qualifier = self.ddl_name()?;
+            self.expect(Symbol(b'.'))?;
+            self.comparisons = operand == 0;
+            let field = self.ddl_name()?;
+            self.comparisons = false;
+            let (side, key) = sources.locate(&qualifier, &field)?;
+            if first == Some(side) {
+                return Err(SYNTAX);
+            }
+            keys[side] = key;
+            if operand == 0 {
+                first = Some(side);
+                self.expect(Token::Comparison(Comparison::Eq))?;
+            }
+        }
+        Ok(keys)
+    }
+
     fn group_options(
         &mut self,
         key: (usize, usize),
@@ -95,51 +167,14 @@ impl Parser<'_> {
         self.expect(Word("JOIN"))?;
         let right = self.table_name()?;
         let right_alias = self.source_alias()?;
-        if matches!(&fields,Fields::Columns(cols) if cols.is_empty())
-            || left.dictionary().is_some()
-            || right.dictionary().is_some()
-        {
+        if matches!(&fields,Fields::Columns(cols) if cols.is_empty()) {
             return Err(SYNTAX);
         }
-        let tables = [
-            session.lookup_table(left, Privilege::Select)?,
-            session.lookup_table(right, Privilege::Select)?,
-        ];
-        let visible = [
-            left_alias.as_deref().unwrap_or(&tables[0].name),
-            right_alias.as_deref().unwrap_or(&tables[1].name),
-        ];
-        if visible[0] == visible[1]
-            || (tables[0].name == tables[1].name && (left_alias.is_none() || right_alias.is_none()))
-        {
-            return Err(SYNTAX);
-        }
-        let locate = |name: &str, field: &str| {
-            let side = visible
-                .iter()
-                .position(|&t| t == name)
-                .ok_or(Error("UNKNOWN_NAME"))?;
-            Ok((side, resolve(&tables[side].columns, field)?))
-        };
+        let sources = Sources::new(session, [left, right], [left_alias, right_alias])?;
+        let tables = &sources.tables;
+        let locate = |name: &str, field: &str| sources.locate(name, field);
         self.expect(Word("ON"))?;
-        let mut keys = [0; 2];
-        let mut first = None;
-        for operand in 0..2 {
-            let qualifier = self.ddl_name()?;
-            self.expect(Symbol(b'.'))?;
-            self.comparisons = operand == 0;
-            let field = self.ddl_name()?;
-            self.comparisons = false;
-            let (side, key) = locate(&qualifier, &field)?;
-            if first == Some(side) {
-                return Err(SYNTAX);
-            }
-            keys[side] = key;
-            if operand == 0 {
-                first = Some(side);
-                self.expect(Token::Comparison(Comparison::Eq))?;
-            }
-        }
+        let keys = self.source_equality(&sources)?;
         let mut filter = None;
         let mut deadline = None;
         if self.consume(Word("WHERE"))? {
@@ -218,10 +253,7 @@ impl Parser<'_> {
             self.consume(Symbol(b';'))?;
             self.expect(Token::End)?;
         }
-        check_keys(
-            tables[0].columns[keys[0]].column_type,
-            tables[1].columns[keys[1]].column_type,
-        )?;
+        sources.check_keys(keys)?;
 
         let (projection, mut result) = match fields {
             Fields::Totals(totals, _) => totals.resolve(|qualifier, field| {
@@ -283,7 +315,7 @@ impl Parser<'_> {
             params: std::mem::take(&mut self.params),
             bind_types: self.bind_types.take().unwrap_or_default(),
             left_outer,
-            tables,
+            tables: sources.tables,
             keys,
             result,
             projection,
