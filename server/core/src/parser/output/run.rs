@@ -283,7 +283,7 @@ impl<'a> Frame<'a> {
                 Action::While { condition, body } => {
                     // Первый шаг уже учтён. После тела заново проверяем
                     // отмену и расходуем один шаг даже на ложное условие.
-                    while condition.eval(&self.values)? {
+                    while condition.eval(&self.values, self.execution)? {
                         if let Flow::ExitLoop = self.run_steps(body)? {
                             break;
                         }
@@ -297,12 +297,12 @@ impl<'a> Frame<'a> {
                     no,
                 } => {
                     let mut branch = no;
-                    if condition.eval(&self.values)? {
+                    if condition.eval(&self.values, self.execution)? {
                         branch = yes;
                     } else {
                         for arm in elsif {
                             self.begin_step(arm.offset)?;
-                            if arm.condition.eval(&self.values)? {
+                            if arm.condition.eval(&self.values, self.execution)? {
                                 branch = &arm.actions;
                                 break;
                             }
@@ -313,7 +313,7 @@ impl<'a> Frame<'a> {
                     }
                 }
                 Action::ExitWhen(condition) => {
-                    if condition.eval(&self.values)? {
+                    if condition.eval(&self.values, self.execution)? {
                         return Ok(Flow::ExitLoop);
                     }
                 }
