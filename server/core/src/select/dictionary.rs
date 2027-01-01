@@ -7,8 +7,12 @@ use crate::{
     PlanNode, Session, Table, TableColumn, TypedCursor, Value,
 };
 
-#[derive(Clone, Copy)]
+mod package;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    Source,
+    Errors,
     Objects,
     Tables,
     Columns,
@@ -24,7 +28,7 @@ pub(crate) struct View {
 }
 
 impl View {
-    pub(crate) fn lookup(name: &str) -> Option<Self> {
+    pub(crate) fn lookup(name: &str, packages: bool) -> Option<Self> {
         let (name, owned_only, kind) = match name {
             "USER_OBJECTS" => ("SYS.USER_OBJECTS", true, Kind::Objects),
             "USER_TABLES" => ("SYS.USER_TABLES", true, Kind::Tables),
@@ -32,6 +36,10 @@ impl View {
             "ALL_OBJECTS" => ("SYS.ALL_OBJECTS", false, Kind::Objects),
             "ALL_TABLES" => ("SYS.ALL_TABLES", false, Kind::Tables),
             "ALL_TAB_COLUMNS" => ("SYS.ALL_TAB_COLUMNS", false, Kind::Columns),
+            "USER_SOURCE" if packages => ("SYS.USER_SOURCE", true, Kind::Source),
+            "ALL_SOURCE" if packages => ("SYS.ALL_SOURCE", false, Kind::Source),
+            "USER_ERRORS" if packages => ("SYS.USER_ERRORS", true, Kind::Errors),
+            "ALL_ERRORS" if packages => ("SYS.ALL_ERRORS", false, Kind::Errors),
             _ => return None,
         };
         Some(Self {
@@ -46,7 +54,7 @@ impl View {
     pub(crate) fn for_profile(self, typed: bool, packages: bool) -> Self {
         Self {
             typed,
-            packages: packages && matches!(self.kind, Kind::Objects),
+            packages: packages && !matches!(self.kind, Kind::Tables | Kind::Columns),
             ..self
         }
     }
@@ -60,6 +68,18 @@ impl View {
         };
         let mut fields = vec![(schema, Varchar2(30))];
         match self.kind {
+            Kind::Source | Kind::Errors => {
+                fields.extend([
+                    ("NAME", Varchar2(30)),
+                    ("TYPE", Varchar2(12)),
+                    ("LINE", Number),
+                ]);
+                if self.kind == Kind::Source {
+                    fields.extend([("PIECE", Number), ("TEXT", Varchar2(package::WIDTH))]);
+                } else {
+                    fields.extend([("POSITION", Number), ("TEXT", Varchar2(64))]);
+                }
+            }
             Kind::Objects if self.packages => fields.extend([
                 ("OBJECT_NAME", Varchar2(30)),
                 ("OBJECT_TYPE", Varchar2(12)),
@@ -96,6 +116,7 @@ impl View {
     fn count(self, table: &Table) -> usize {
         match self.kind {
             Kind::Columns => table.columns.len(),
+            Kind::Source | Kind::Errors => 0,
             Kind::Objects | Kind::Tables => 1,
         }
     }
@@ -104,6 +125,7 @@ impl View {
         use Value::{Null, Number, Text};
         let mut row = vec![Text(table.schema.clone()), Text(table.name.clone())];
         match self.kind {
+            Kind::Source | Kind::Errors => return Err(crate::result::INVALID_PLAN),
             Kind::Tables => {}
             Kind::Objects => {
                 row.push(Text("TABLE".into()));
@@ -173,11 +195,7 @@ impl TablePlan<View> {
             .iter()
             .map(|t| self.table.count(t))
             .sum::<usize>()
-            + snapshot
-                .packages
-                .iter()
-                .map(|(info, _)| 1 + usize::from(info.body.is_some()))
-                .sum::<usize>();
+            + package::count(self.table.kind, &snapshot.packages, execution)?;
         let estimate = if self.filter.is_some() {
             count.div_ceil(2)
         } else {
@@ -232,28 +250,12 @@ impl DictionaryPlan<'_> {
             .tables
             .iter()
             .flat_map(|table| (0..view.count(table)).map(move |i| view.row(table, i)));
-        let packages = self.snapshot.packages.iter().flat_map(|(info, _)| {
-            std::iter::once(("PACKAGE", &info.specification))
-                .chain(info.body.as_ref().map(|body| ("PACKAGE BODY", body)))
-                .map(move |(kind, part)| {
-                    use crate::PackageStatus::{Invalid, Valid};
-                    let status = match part.status {
-                        Valid => "VALID",
-                        Invalid => "INVALID",
-                    };
-                    Ok(vec![
-                        Value::Text(info.schema.clone()),
-                        Value::Text(info.name.clone()),
-                        Value::Text(kind.into()),
-                        Value::Text(status.into()),
-                    ])
-                })
-        });
-        for item in tables.chain(packages) {
+        let packages = package::rows(view.kind, &self.snapshot.packages);
+        for item in tables.map(|t| t.map(|v| (v, None))).chain(packages) {
             if scan.reads > 0 && scan.reads % BATCH == 0 {
                 execution.check(Checkpoint::Scan)?;
             }
-            let row = item?;
+            let (mut row, piece) = item?;
             scan.reads += 1;
             scan.rows += 1;
             if let Some((filter, rhs, stats)) = &mut predicate {
@@ -264,25 +266,53 @@ impl DictionaryPlan<'_> {
                 stats.rows += 1;
             }
             super::reserve_projection(&mut remaining, projection.iter().map(|&i| &row[i]))?;
-            rows.push(row);
+            // Даже при ORDER BY TEXT держим ссылку на исходник до проекции.
+            if piece.is_some() {
+                row[package::TEXT] = Value::Null;
+            }
+            rows.push((row, piece));
         }
         if let Some(sort) = &mut self.sort {
-            sort.sort(&mut rows, execution)?;
+            let order = sort.op;
+            let counters = sort.start();
+            counters.reads += rows.len();
+            crate::explain::sort_by(&mut rows, execution, |a, b| {
+                if view.kind == Kind::Source && order.column == package::TEXT {
+                    let cmp = a.1.cmp(&b.1);
+                    if order.descending {
+                        cmp.reverse()
+                    } else {
+                        cmp
+                    }
+                } else {
+                    order.compare(&a.0, &b.0)
+                }
+            })?;
+            counters.rows += rows.len();
         }
         // Ключ ORDER BY может отсутствовать в выдаче. После сортировки
         // в курсоре остаются только запрошенные значения, включая повторы.
         let project = self.project.start();
-        for row in &mut rows {
+        let mut output = Vec::with_capacity(rows.len());
+        for (row, piece) in rows {
             if project.reads > 0 && project.reads % BATCH == 0 {
                 execution.check(Checkpoint::Scan)?;
             }
-            *row = projection.iter().map(|&i| row[i].clone()).collect();
+            output.push(
+                projection
+                    .iter()
+                    .map(|&i| match (i, piece) {
+                        (package::TEXT, Some(text)) => Value::Text(text.into()),
+                        _ => row[i].clone(),
+                    })
+                    .collect(),
+            );
             project.reads += 1;
             project.rows += 1;
         }
         Ok((
             TypedCursor {
-                rows: rows.into_iter(),
+                rows: output.into_iter(),
             },
             budget - remaining,
         ))

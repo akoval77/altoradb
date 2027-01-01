@@ -295,8 +295,8 @@ impl<'a> Parser<'a> {
             .map(|(start, column)| (start, column.name))
             .collect();
         let typed = context.session().is_ok_and(Session::typed_columns);
-        if let Some(view) = name.dictionary() {
-            let packages = standalone && context.session().is_ok_and(|s| s.package_dictionary);
+        let packages = standalone && context.session().is_ok_and(|s| s.package_dictionary);
+        if let Some(view) = name.dictionary(packages) {
             let view = view.for_profile(typed, packages);
             return self
                 .select_columns(view, &view.columns(), columns, typed)
@@ -354,7 +354,7 @@ impl<'a> Parser<'a> {
         }
         self.expect(Word("FROM"))?;
         let name = self.table_name()?;
-        if name.dictionary().is_some() {
+        if name.dictionary(session.package_dictionary).is_some() {
             return Err(SYNTAX);
         }
         let totals = Totals { names, items };

@@ -119,7 +119,7 @@ impl Session {
             p.expect(Word("DELETE"))?;
             p.expect(Word("FROM"))?;
         }
-        let table = self.lookup_table(p.table_name()?.writable()?, privilege(update))?;
+        let table = self.lookup_table(p.table_name()?.writable(self)?, privilege(update))?;
         let assignment = if update {
             p.expect(Word("SET"))?;
             let (column, op) = p.comparison_target(&table.columns)?;

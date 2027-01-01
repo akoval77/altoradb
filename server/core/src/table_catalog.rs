@@ -17,10 +17,10 @@ pub(crate) mod snapshot;
 mod tx;
 pub use identity::{PrincipalId, SchemaId};
 pub(super) use locks::Resource;
+pub(crate) use packages::{DictionaryPackage, PackageRef, PackageStates};
 pub use packages::{
     PackageDdlStatus, PackageInfo, PackageInvalidation, PackagePartInfo, PackageStatus,
 };
-pub(crate) use packages::{PackageRef, PackageStates};
 pub use privileges::Privilege;
 pub(crate) use recovery::{Pass, Replay};
 pub(super) use tx::{ReadView, Target};

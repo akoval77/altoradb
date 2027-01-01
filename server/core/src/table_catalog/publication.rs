@@ -228,7 +228,7 @@ impl Catalog {
             .ok_or(Error("VERSION_EXHAUSTED"))?;
         let (change, install) = match operation {
             Ddl::Create(name, mut columns, key) => {
-                let name = name.writable()?.resolve(session);
+                let name = name.writable(session)?.resolve(session);
                 if matches!(name.1.as_str(), "DUAL" | "V$VERSION") {
                     return Err(Error("BUILTIN_TABLE"));
                 }
@@ -266,7 +266,7 @@ impl Catalog {
                 (change, Install::Create(name, table))
             }
             Ddl::Drop(name) => {
-                let name = name.writable()?.resolve(session);
+                let name = name.writable(session)?.resolve(session);
                 self.require_owner(&name.0, session.principal_id())?;
                 let table = self.tables.get(&name).ok_or(NO_TABLE)?.clone();
                 let change = Change::Drop {

@@ -89,7 +89,7 @@ pub(super) struct Definition {
 
 /// Обе ссылки взяты из одной публикации. Номер поколения тела может
 /// сохраниться при отзыве права, поэтому по нему нельзя обновлять снимок.
-pub(super) type DictionaryPackage = (Arc<PackageInfo>, Option<Arc<PackageSpecification>>);
+pub(crate) type DictionaryPackage = (Arc<PackageInfo>, Option<Arc<PackageSpecification>>);
 
 impl Definition {
     pub(super) fn image(&self, schema: SchemaId) -> Result<PackageImage, Error> {

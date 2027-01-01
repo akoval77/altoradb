@@ -251,7 +251,7 @@ impl BlockParser<'_> {
         let table = self.p.ddl_name()?;
         // Допустим только план одной пользовательской таблицы.
         if matches!(table.as_str(), "DUAL" | "V$VERSION")
-            || (schema == "SYS" && crate::select::View::lookup(&table).is_some())
+            || (schema == "SYS" && crate::select::View::lookup(&table, false).is_some())
         {
             return Err(SYNTAX);
         }
