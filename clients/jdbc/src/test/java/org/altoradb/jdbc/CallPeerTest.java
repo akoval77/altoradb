@@ -4,12 +4,14 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.sql.CallableStatement;
 import java.sql.JDBCType;
+import java.sql.SQLDataException;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.Types;
 import java.util.List;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.altoradb.jdbc.PeerTest.*;
 import static org.altoradb.jdbc.V7PeerTest.connect;
 import static org.altoradb.jdbc.V9PeerTest.*;
@@ -18,6 +20,8 @@ import static org.altoradb.jdbc.V9PeerTest.*;
 final class CallPeerTest {
     private static final String CALL = "BEGIN altora.tally.add_n(?, ?); END;";
     private static final String LOCAL = " begin\n tally . ADD_N ( ? ,? ) ; end ; ";
+    private static final String THREE = "begin inventory.status( ?,?, ? ); end;";
+    private static final String FOUR = "BEGIN altora.inventory.lookup(?, ?, ?, ?); END;";
     private static final long WIDE = 1L << 40;
 
     private static void check(boolean ok) {
@@ -35,7 +39,8 @@ final class CallPeerTest {
 
     private static void prepare(Socket socket, int request, String sql) throws Exception {
         var body = read(socket, 'P', request);
-        check(US_ASCII.decode(body).toString().equals(sql.replaceFirst("[?]", ":P1").replaceFirst("[?]", ":P2")));
+        for (int i = 1; i <= 4; i++) sql = sql.replaceFirst("[?]", ":P" + i);
+        check(US_ASCII.decode(body).toString().equals(sql));
     }
 
     private static ByteBuffer plan(int request) {
@@ -112,6 +117,155 @@ final class CallPeerTest {
         });
     }
 
+    private static ByteBuffer threePlan() {
+        return ok(1).putLong(1).put((byte) 5).putInt(0).putInt(3)
+                .put(new byte[]{2, 'P', '1', 2, 'P', '2', 2, 'P', '3'})
+                .put((byte) 2).putInt(32767).put((byte) 1).putInt(32767).put((byte) 2).putInt(0);
+    }
+
+    private static ByteBuffer fourPlan(int request) {
+        return ok(request).putLong(1).put((byte) 5).putInt(0).putInt(4)
+                .put(new byte[]{2, 'P', '1', 2, 'P', '2', 2, 'P', '3', 2, 'P', '4'})
+                .put((byte) 1).putInt(0).put((byte) 2).putInt(0)
+                .put((byte) 1).putInt(32767).put((byte) 2).putInt(32767);
+    }
+
+    private static void three() throws Exception {
+        test(12, socket -> {
+            send(socket, hello(12, 4095));
+            prepare(socket, 1, THREE);
+            send(socket, threePlan());
+            for (int request = 2; request <= 3; request++) {
+                var e = read(socket, 'E', request);
+                check(e.getLong() == 1 && e.getInt() == 3 && e.get() == 2 && e.getInt() == 32767);
+                check(e.get() == 1 && e.get() == 0 && e.get() == 2 && e.getInt() == 8 && !e.hasRemaining());
+                send(socket, ok(request).put((byte) 3).putInt(2).put((byte) 0).put((byte) 1).putLong(-WIDE));
+            }
+            finish(socket, 4);
+        }, port -> {
+            CallableStatement s;
+            try (var c = connect(port, 12)) {
+                s = c.prepareCall(THREE);
+                failed(() -> s.setString(1, "x"), "07009");
+                failed(() -> s.getString(2), "07009");
+                failed(() -> s.registerOutParameter(2, Types.VARCHAR), "07009");
+                unsupported(() -> s.setLong(2, 0));
+                unsupported(() -> s.setNull(2, Types.NUMERIC));
+                unsupported(() -> s.registerOutParameter(1, Types.NUMERIC));
+                s.registerOutParameter(3, Types.NUMERIC);
+                s.registerOutParameter(1, Types.VARCHAR);
+                failed(s::execute, "07001");
+                s.setString(2, null);
+                check(!s.execute() && s.getLong(3) == -WIDE && !s.wasNull());
+                check(s.getString(1) == null && s.wasNull());
+                s.clearParameters();
+                failed(() -> s.getString(1), "HY010");
+                failed(s::wasNull, "HY010");
+                s.setNull(2, Types.VARCHAR);
+                check(!s.execute() && s.getString(1) == null && s.wasNull());
+                check(s.getLong(3) == -WIDE && !s.wasNull());
+            }
+            check(s.isClosed());
+            s.close();
+        });
+    }
+
+    private static void lookup(Socket socket, int request, long id, String message) throws Exception {
+        var e = read(socket, 'E', request);
+        check(e.getLong() == 1 && e.getInt() == 4 && e.get() == 1 && e.get() == 1 && e.getLong() == id);
+        check(e.get() == 2 && e.getInt() == 8 && e.get() == 1);
+        if (message == null) {
+            check(e.get() == 0);
+        } else {
+            var bytes = UTF_8.encode(message);
+            check(e.get() == 2 && e.getInt() == bytes.remaining());
+            check(e.slice(e.position(), bytes.remaining()).equals(bytes));
+            e.position(e.position() + bytes.remaining());
+        }
+        check(e.get() == 2 && e.getInt() == 32767 && !e.hasRemaining());
+    }
+
+    private static void noResult(CallableStatement s) throws SQLException {
+        failed(() -> s.getLong(2), "HY010");
+        failed(() -> s.getString(4), "HY010");
+        failed(s::wasNull, "HY010");
+    }
+
+    private static void four() throws Exception {
+        test(12, socket -> {
+            send(socket, hello(12, 4095));
+            prepare(socket, 1, FOUR);
+            send(socket, fourPlan(1));
+            lookup(socket, 2, WIDE, "нет");
+            var text = UTF_8.encode("сок");
+            send(socket, ok(2).put((byte) 3).putInt(2).put((byte) 0)
+                    .put((byte) 2).putInt(text.remaining()).put(text));
+            lookup(socket, 3, 0L, null);
+            send(socket, ok(3).put((byte) 3).putInt(2).put((byte) 1).putLong(0).put((byte) 0));
+            lookup(socket, 4, 0L, null);
+            send(socket, error(4, "NO_DATA_FOUND"));
+            lookup(socket, 5, 1L, null);
+            send(socket, ok(5).put((byte) 3).putInt(2).put((byte) 1).putLong(WIDE).put((byte) 0));
+            finish(socket, 6);
+        }, port -> {
+            try (var c = connect(port, 12); var s = c.prepareCall(FOUR)) {
+                noResult(s);
+                failed(() -> s.setString(0, ""), "07009");
+                failed(() -> s.registerOutParameter(5, Types.NUMERIC), "07009");
+                failed(() -> s.getLong(-1), "07009");
+                failed(() -> s.setLong(2, 1), "07009");
+                failed(() -> s.getString(3), "07009");
+                unsupported(() -> s.setString(1, null));
+                unsupported(() -> s.setString("P3", "x"));
+                unsupported(() -> s.getString("P4"));
+                unsupported(() -> s.setNull(3, Types.VARCHAR, "VARCHAR2"));
+                unsupported(() -> s.registerOutParameter(4, JDBCType.VARCHAR));
+                unsupported(() -> s.registerOutParameter(4, Types.NUMERIC));
+                s.setString(3, "нет");
+                s.setLong(1, WIDE);
+                s.registerOutParameter(4, Types.VARCHAR);
+                failed(s::execute, "07001");
+                s.registerOutParameter(2, Types.NUMERIC);
+                noResult(s);
+                check(!s.execute());
+                failed(s::wasNull, "HY010");
+                check("сок".equals(s.getString(4)) && !s.wasNull());
+                check(s.getLong(2) == 0 && s.wasNull());
+                unsupported(() -> s.getLong(4));
+                unsupported(() -> s.getString(2));
+                check(s.wasNull());
+                check("сок".equals(s.getString(4)) && !s.wasNull());
+                s.setString(3, "a\0b");
+                try {
+                    s.execute();
+                    throw new AssertionError("Принят NUL в привязке");
+                } catch (SQLDataException expected) {
+                    noResult(s);
+                }
+                s.setString(3, "");
+                s.setLong(1, 0);
+                check(!s.execute() && s.getString(4) == null && s.wasNull());
+                check(s.getLong(2) == 0 && !s.wasNull());
+                try {
+                    s.execute();
+                    throw new AssertionError("Потеряна ошибка поиска");
+                } catch (V6Session.ServerError expected) {
+                    check(expected.code().equals("NO_DATA_FOUND") && !c.isClosed());
+                }
+                noResult(s);
+                s.clearParameters();
+                s.setLong(1, 1);
+                failed(s::execute, "07001");
+                s.setNull(3, Types.VARCHAR);
+                check(!s.execute() && s.getLong(2) == WIDE && !s.wasNull());
+                s.clearParameters();
+                noResult(s);
+                s.setString(3, "");
+                failed(s::execute, "07001");
+            }
+        });
+    }
+
     private static void forms() throws Exception {
         test(11, socket -> {
             send(socket, hello(11, 1023));
@@ -120,6 +274,7 @@ final class CallPeerTest {
         }, port -> {
             try (var c = connect(port, 11)) {
                 unsupported(() -> c.prepareCall(CALL));
+                unsupported(() -> c.prepareCall(FOUR));
             }
         });
         test(12, socket -> {
@@ -128,25 +283,33 @@ final class CallPeerTest {
             send(socket, plan(1));
             check(read(socket, 'R', 2).getLong() == 1);
             send(socket, ok(2));
-            prepare(socket, 3, LOCAL);
-            send(socket, plan(3));
-            finish(socket, 4);
+            prepare(socket, 3, FOUR);
+            send(socket, fourPlan(3));
+            check(read(socket, 'R', 4).getLong() == 1);
+            send(socket, ok(4));
+            prepare(socket, 5, LOCAL);
+            send(socket, plan(5));
+            finish(socket, 6);
         }, port -> {
             CallableStatement pending;
             try (var c = connect(port, 12)) {
                 for (String sql : List.of("{call tally.add_n(?,?)}", "begin add_n(?,?); end;",
-                        "begin a.b.c.d(?,?); end;", "begin a.b(?, ?, ?); end;", "begin a.b(:p1,:p2); end;",
+                        "begin a.b.c.d(?,?); end;", "begin a.b(?); end;", "begin a.b(:p1,:p2); end;",
+                        "begin a.b(?,?,?,?,?); end;", "begin a.b(?, ?, 1, ?); end;",
+                        "begin dbms_output.get_line(?,?); end;", "begin sys.DBMS_OUTPUT.get_line(?,?,?); end;",
                         "begin a.b(?, 'x'); end;", "begin a.b(?, ?); a.b(?, ?); end;",
                         "begin a.b(?,?) end;", "begin a.b(?+1, ?); end;", "begin 1a.b(?,?); end;",
                         "begin " + "x".repeat(31) + ".p(?,?); end;", CALL + " commit;")) {
                     unsupported(() -> c.prepareCall(sql));
                 }
                 // Для обычного prepareStatement блок, как прежде, получает R и отказ.
-                try {
-                    c.prepareStatement(CALL);
-                    throw new AssertionError("Блок принят как PreparedStatement");
-                } catch (java.sql.SQLFeatureNotSupportedException expected) {
-                    check(!c.isClosed());
+                for (String sql : List.of(CALL, FOUR)) {
+                    try {
+                        c.prepareStatement(sql);
+                        throw new AssertionError("Блок принят как PreparedStatement");
+                    } catch (java.sql.SQLFeatureNotSupportedException expected) {
+                        check(!c.isClosed());
+                    }
                 }
                 pending = c.prepareCall(LOCAL);
                 check(!pending.isClosed());
@@ -155,15 +318,15 @@ final class CallPeerTest {
         });
     }
 
-    private static void mismatch(ByteBuffer wrong) throws Exception {
+    private static void mismatch(String sql, ByteBuffer wrong) throws Exception {
         test(12, socket -> {
             send(socket, hello(12, 4095));
-            prepare(socket, 1, CALL);
+            prepare(socket, 1, sql);
             send(socket, wrong);
             finish(socket, 2);
         }, port -> {
             try (var c = connect(port, 12)) {
-                unsupported(() -> c.prepareCall(CALL));
+                unsupported(() -> c.prepareCall(sql));
                 check(!c.isClosed());
             }
         });
@@ -195,6 +358,8 @@ final class CallPeerTest {
 
     static void run() throws Exception {
         values();
+        three();
+        four();
         forms();
         // Корректные планы с другой сигнатурой освобождаются через R.
         for (var wrong : List.of(ok(1).putLong(1).put((byte) 2).putInt(0).putInt(0),
@@ -202,8 +367,14 @@ final class CallPeerTest {
                 plan(1).put(28, (byte) '3'), plan(1).put(31, (byte) '3'),
                 plan(1).put(32, (byte) 2), plan(1).put(37, (byte) 1), plan(1).put(37, (byte) 3),
                 plan(1).putInt(33, 32767), plan(1).putInt(38, 32767))) {
-            mismatch(wrong);
+            mismatch(CALL, wrong);
         }
+        for (var wrong : List.of(plan(1), fourPlan(1), threePlan().put(28, (byte) '3').put(34, (byte) '1'),
+                threePlan().put(35, (byte) 3), threePlan().put(40, (byte) 2),
+                threePlan().put(35, (byte) 1).put(45, (byte) 1))) {
+            mismatch(THREE, wrong);
+        }
+        mismatch(FOUR, threePlan());
         for (var bad : List.of(plan(1).putInt(18, 1), plan(1).put(32, (byte) 0),
                 plan(1).putInt(38, 8), plan(1).put(31, (byte) '1'), plan(1).position(41))) {
             broken(bad, null);
@@ -213,6 +384,6 @@ final class CallPeerTest {
                 number(2, 1).put((byte) 0), number(2, 1).put(14, (byte) 0))) {
             broken(plan(1), bad);
         }
-        System.out.println("OK JDBC v12, числовой вызов пакета через CallableStatement");
+        System.out.println("OK JDBC v12, позиционные вызовы пакетов через CallableStatement");
     }
 }
