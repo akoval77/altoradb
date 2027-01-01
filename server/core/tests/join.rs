@@ -82,7 +82,7 @@ fn qualified_projection_and_diagnostics() {
         ("select a.id from a join b on a.id=k", "SYNTAX"),
         ("select a.id from a join b on a.id=:v", "SYNTAX"),
         ("select a.id from a x join b on x.k=b.k", "SYNTAX"),
-        ("select a.id from a left join b on a.k=b.k", "SYNTAX"),
+        ("select a.id from a left inner join b on a.k=b.k", "SYNTAX"),
         (
             "select a.id from a join b on a.k=b.k where a.id=1",
             "SYNTAX",
