@@ -244,11 +244,62 @@ public final class RequestsTest {
         });
     }
 
+    private static void status(java.sql.Connection c, String expected) throws Exception {
+        try (var statement = c.createStatement();
+             var rows = statement.executeQuery("select request_id, status from app.statuses")) {
+            if (expected != null) check(rows.next() && rows.getLong(1) == 1 && expected.equals(rows.getString(2)));
+            check(!rows.next());
+        }
+    }
+
+    private static void changes(String binary, Path dir) throws Exception {
+        server(binary, dir.resolve("empty for status"), false, port -> {
+            run(port, 1, "set-status", "1", "NEW");
+            try (var reader = Requests.connect(Integer.parseInt(port))) {
+                check(Requests.schema(reader) == Requests.Schema.EMPTY);
+            }
+        });
+        server(binary, dir.resolve("source"), true, port -> run(port, 1, "set-status", "1", "NEW"));
+        server(binary, dir.resolve("pair"), true, port -> {
+            run(port, 2, "set-status", "1", "INVALID");
+            run(port, 2, "set-status", "0", "NEW");
+            run(port, 1, "set-status", "3", "NEW");
+            try (var writer = Requests.connect(Integer.parseInt(port));
+                 var reader = Requests.connect(Integer.parseInt(port))) {
+                writer.setAutoCommit(false);
+                Requests.setStatus(writer, 1, "NEW");
+                status(reader, null);
+                status(writer, "NEW");
+                writer.rollback();
+                status(writer, null);
+                run(port, 0, "set-status", "1", "WAIT");
+                run(port, 0, "set-status", "1", "WAIT");
+                status(reader, "WAIT");
+                Requests.setStatus(writer, 1, "DONE");
+                status(reader, "WAIT");
+                status(writer, "DONE");
+                writer.rollback();
+                status(writer, "WAIT");
+                Requests.setStatus(writer, 1, "DONE");
+                writer.commit();
+                status(reader, "DONE");
+            }
+            run(port, 0, "set-status", "2", "NEW");
+            run(port, 0, "add", "3", "121.00", "2028-02-29T12:00:00");
+            run(port, 0, "set-status", "3", "DONE");
+            check(run(port, 0, "list").equals(FIRST + SECOND + MANUAL));
+            check(run(port, 0, "due", "2028-02-29T23:59:59").equals(FIRST + MANUAL));
+            check(run(port, 0, "summary").equals("Заявок 3 · сумма 361.49\n"));
+        });
+    }
+
     public static void main(String[] args) throws Exception {
         Path dir = Files.createTempDirectory("requests-");
         try {
             initialize(args[0], dir);
             System.out.println("ОК · создание журнала и импорт снимка");
+            changes(args[0], dir);
+            System.out.println("ОК · видимость статусов, фиксация и откат");
             Path db = dir.resolve("typed database");
             server(args[0], db, false, RequestsTest::firstRun);
             System.out.println("ОК · первый запуск и ручные команды");

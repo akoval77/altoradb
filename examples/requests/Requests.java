@@ -159,6 +159,29 @@ public final class Requests {
         out.println("Журнал статусов создан. Заявок " + entries.size() + ".");
     }
 
+    // Границу транзакции задаёт вызывающая сторона. PK защищает от двух
+    // одновременных вставок статуса для одной заявки.
+    static void setStatus(Connection c, long id, String status) throws SQLException {
+        try (var find = c.prepareStatement("select id from app.requests where id = ?")) {
+            find.setLong(1, id);
+            try (var rows = find.executeQuery()) {
+                check(rows.next() && rows.getLong(1) == id && !rows.next());
+            }
+        }
+        try (var update = c.prepareStatement("update app.statuses set status = ? where request_id = ?")) {
+            update.setString(1, status);
+            update.setLong(2, id);
+            int changed = update.executeUpdate();
+            if (changed == 1) return;
+            check(changed == 0);
+        }
+        try (var add = c.prepareStatement("insert into app.statuses values (?, ?)")) {
+            add.setLong(1, id);
+            add.setString(2, status);
+            check(add.executeUpdate() == 1);
+        }
+    }
+
     private static List<Request> samples(Connection c) throws SQLException {
         return read(c, new Filter(" where id <= ?", SECOND.id));
     }
@@ -270,6 +293,16 @@ public final class Requests {
             if (source < 1 || source > 65535 || source == port) throw new IllegalArgumentException();
             return (c, out) -> initialize(c, source, out);
         }
+        if (args.length == 4 && args[1].equals("set-status") && args[2].matches("[0-9]+")
+                && args[3].matches("NEW|WAIT|DONE")) {
+            long id = Long.parseLong(args[2]);
+            if (id < 1) throw new IllegalArgumentException();
+            return (c, out) -> {
+                setStatus(c, id, args[3]);
+                c.commit();
+                out.println("Статус сохранён.");
+            };
+        }
         if (args.length == 2 && args[1].equals("summary")) {
             return (c, out) -> summary(c, out, new Filter(""));
         }
@@ -309,13 +342,18 @@ public final class Requests {
             err.println("Проверьте порт, команду и параметры.");
             err.println("Requests ПОРТ [list | add НОМЕР СУММА СРОК | above ПОРОГ | due СРОК [МИНИМУМ] | summary [СРОК [МИНИМУМ]]]");
             err.println("Requests ПОРТ init-statuses [ПОРТ_ИСТОЧНИКА]");
-            err.println("Номер от 3. Сумма с точкой до сотых. Срок в формате ГГГГ-ММ-ДДTчч:мм:сс.");
+            err.println("Requests ПОРТ set-status НОМЕР NEW|WAIT|DONE. Можно выбрать заявку 1 или 2.");
+            err.println("Для add номер от 3. Сумма с точкой до сотых. Срок в формате ГГГГ-ММ-ДДTчч:мм:сс.");
             err.println("Минимум включается. Порог и минимум задайте без экспоненты, до 38 значащих цифр.");
             return 2;
         }
         String operation = args.length > 1 ? args[1] : "";
         try (var c = connect(port)) {
-            if (!operation.equals("init-statuses")) openJournal(c);
+            switch (operation) {
+                case "init-statuses" -> { } // Проверяет пустую цель до DDL.
+                case "set-status" -> requireStatuses(c);
+                default -> openJournal(c);
+            }
             c.setAutoCommit(false);
             try {
                 command.execute(c, out);
