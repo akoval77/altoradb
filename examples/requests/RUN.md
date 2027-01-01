@@ -6,11 +6,13 @@
 
 ```text
 ./demo [--db PATH] list
-./demo [--db PATH] summary [YYYY-MM-DDTHH:MM:SS]
+./demo [--db PATH] summary [YYYY-MM-DDTHH:MM:SS [MINIMUM]]
 ./demo [--db PATH] add ID AMOUNT YYYY-MM-DDTHH:MM:SS
 ./demo [--db PATH] above AMOUNT
-./demo [--db PATH] due YYYY-MM-DDTHH:MM:SS
+./demo [--db PATH] due YYYY-MM-DDTHH:MM:SS [MINIMUM]
 ```
+
+В `due` и `summary` после срока можно указать минимальную сумму заявки. Обе границы включаются. Примеры приведены в [описании команд](USAGE.md).
 
 По умолчанию сервер создаёт типизированную базу на диске в `data` рядом с `demo`. Для другого места укажите `--db PATH` перед командой или сразу после `./demo` для автоматического сценария. Относительный путь считается от каталога запуска. Родительский каталог должен существовать. Сам каталог новой базы заранее не создавайте.
 
