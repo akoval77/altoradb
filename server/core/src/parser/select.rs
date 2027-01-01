@@ -65,7 +65,7 @@ pub(super) fn prepare_context(context: Context<'_>, p: &mut Parser<'_>) -> Resul
 fn prepare_select(
     context: Context<'_>,
     p: &mut Parser<'_>,
-    aggregates: bool,
+    typed_select: bool,
 ) -> Result<Plan, Error> {
     // После успешного просмотра вернёмся к SELECT. При ошибке оставим
     // позицию токена, на котором остановился сканер.
@@ -73,7 +73,7 @@ fn prepare_select(
     let table = p.at(Word("SELECT")) && user_table(p)?;
     (p.current, p.start, p.rest) = cursor;
     if table {
-        p.table_select(context, aggregates)
+        p.table_select(context, typed_select)
     } else {
         p.query(context.session()?.user()).map(Plan::Builtin)
     }
@@ -180,7 +180,7 @@ impl<'a> Parser<'a> {
         Ok((column, op))
     }
 
-    fn table_select(&mut self, context: Context<'_>, aggregates: bool) -> Result<Plan, Error> {
+    fn table_select(&mut self, context: Context<'_>, typed_select: bool) -> Result<Plan, Error> {
         self.expect(Word("SELECT"))?;
         let mut columns = Vec::new();
         if !self.consume(Symbol(b'*'))? {
@@ -191,7 +191,7 @@ impl<'a> Parser<'a> {
                 self.record_reference();
                 let start = self.start;
                 let name = self.ddl_name()?;
-                if aggregates
+                if typed_select
                     && columns.is_empty()
                     && matches!(name.as_str(), "COUNT" | "SUM")
                     && self.consume(Symbol(b'('))?
@@ -213,7 +213,12 @@ impl<'a> Parser<'a> {
         let name = self.table_name()?;
         if self.at_join() {
             let columns = columns.into_iter().map(|(_, q, name)| (q, name)).collect();
-            return self.join_select(context.session()?, name, join::Fields::Columns(columns));
+            return self.join_select(
+                context.session()?,
+                name,
+                join::Fields::Columns(columns),
+                typed_select,
+            );
         }
         if let Some(&(start, _, _)) = columns.iter().find(|(_, q, _)| q.is_some()) {
             self.start = start;
@@ -282,7 +287,7 @@ impl<'a> Parser<'a> {
         }
         let totals = Totals { names, items };
         if self.at_join() {
-            return self.join_select(session, name, join::Fields::Totals(totals));
+            return self.join_select(session, name, join::Fields::Totals(totals), true);
         }
         let table = session.lookup_table(name, crate::Privilege::Select)?;
         let (projection, result) = totals.resolve(|qualifier, name| {

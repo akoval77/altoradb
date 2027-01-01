@@ -1084,3 +1084,52 @@ fn empty_date_filter_cancels_and_allows_a_new_run() {
         }
     }
 }
+
+#[test]
+fn parsed_date_binds_match_for_all_join_methods() {
+    use crate::parser::{statement, PredicateOptions, PrepareMode, StatementPlan};
+    let (mut s, _) = dated_plan();
+    let stamp = |second| Value::Date(crate::Date::new(2024, 3, 1, 0, 0, second).unwrap());
+    for i in 0..3 {
+        s.execute_insert("insert into a values(:id,:d)", &[Number(i), stamp(i as u8)])
+            .unwrap();
+    }
+    s.execute_insert("insert into b values(0,null)", &[])
+        .unwrap();
+    for sql in [
+        "select count(*) from a left join b on a.id=b.id where b.id is null and a.due<=:deadline",
+        "select count(*) from a left join b on b.id=a.id where a.due<=:deadline and b.id is null",
+    ] {
+        let mode = PrepareMode::Predicates(PredicateOptions {
+            date: true,
+            number: false,
+        });
+        let StatementPlan::Select(Plan::Join(q)) = statement(&s, sql, mode).unwrap() else {
+            panic!()
+        };
+        assert_eq!(q.bind_types, [crate::ColumnType::Date]);
+        for method in [
+            NestedLoops(Left),
+            NestedLoops(Right),
+            Hash(Left),
+            Hash(Right),
+            JoinMethod::Merge,
+            JoinMethod::Auto,
+        ] {
+            let options = JoinOptions {
+                method,
+                ..Default::default()
+            };
+            let e = Execution::default();
+            for (date, n) in [(stamp(1), 1), (Null, 0), (stamp(2), 2)] {
+                let (mut plan, rows) = q.read(&s, date_input(&date), options, &e).unwrap();
+                let (ResultCursor::Materialized(c), _) =
+                    plan.execute(rows, usize::MAX, &e).unwrap()
+                else {
+                    panic!()
+                };
+                assert!(c.rows.as_slice() == [vec![Number(n)]]);
+            }
+        }
+    }
+}

@@ -29,6 +29,7 @@ impl Parser<'_> {
         session: &Session,
         left: TableName,
         fields: Fields,
+        typed_select: bool,
     ) -> Result<Plan, Error> {
         let left_outer = self.consume(Word("LEFT"))?;
         if left_outer {
@@ -77,20 +78,46 @@ impl Parser<'_> {
                 self.expect(Token::Comparison(Comparison::Eq))?;
             }
         }
-        let filter = if self.consume(Word("WHERE"))? {
-            let qualifier = self.ddl_name()?;
-            self.expect(Symbol(b'.'))?;
-            let field = self.ddl_name()?;
-            self.expect(Word("IS"))?;
-            let is_null = !self.consume(Word("NOT"))?;
-            self.expect(Word("NULL"))?;
-            Some(NullFilter {
-                column: locate(&qualifier, &field)?,
-                is_null,
-            })
-        } else {
-            None
-        };
+        let mut filter = None;
+        let mut deadline = None;
+        if self.consume(Word("WHERE"))? {
+            loop {
+                let qualifier = self.ddl_name()?;
+                self.expect(Symbol(b'.'))?;
+                self.comparisons = typed_select;
+                let field = self.ddl_name()?;
+                self.comparisons = false;
+                let (side, column) = locate(&qualifier, &field)?;
+                if self.consume(Word("IS"))? {
+                    if filter.is_some() {
+                        return Err(SYNTAX);
+                    }
+                    let is_null = !self.consume(Word("NOT"))?;
+                    self.expect(Word("NULL"))?;
+                    filter = Some(NullFilter {
+                        column: (side, column),
+                        is_null,
+                    });
+                } else {
+                    let Token::Comparison(op) = self.current else {
+                        return Err(SYNTAX);
+                    };
+                    let ty = tables[side].columns[column].column_type;
+                    if !typed_select || deadline.is_some() || ty != crate::ColumnType::Date {
+                        return Err(SYNTAX);
+                    }
+                    self.advance()?;
+                    let rhs = match self.exact_parameter(ty)? {
+                        Some(param) => super::Operand::ExactParam(param),
+                        None => super::Operand::Literal(self.exact_bound(ty)?),
+                    };
+                    deadline = Some((side, super::Condition { column, op, rhs }));
+                }
+                if (filter.is_some() && deadline.is_some()) || !self.consume(Word("AND"))? {
+                    break;
+                }
+            }
+        }
         let mut order = Vec::new();
         if matches!(fields, Fields::Columns(_)) && self.consume(Word("ORDER"))? {
             self.expect(Word("BY"))?;
@@ -142,7 +169,7 @@ impl Parser<'_> {
         };
         Ok(Plan::Join(JoinPlan {
             filter,
-            deadline: None,
+            deadline,
             params: std::mem::take(&mut self.params),
             bind_types: self.bind_types.take().unwrap_or_default(),
             left_outer,
