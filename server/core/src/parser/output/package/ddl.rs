@@ -136,6 +136,14 @@ impl BlockParser<'_> {
         }
     }
 
+    fn condition_syntax(&mut self) -> Result<(), Error> {
+        self.value_syntax()?;
+        if self.null_test()?.is_none() {
+            self.comparison_syntax()?;
+        }
+        Ok(())
+    }
+
     fn comparison_syntax(&mut self) -> Result<(), Error> {
         if !matches!(self.p.current, Token::Comparison(_)) {
             return Err(SYNTAX);
@@ -150,8 +158,7 @@ impl BlockParser<'_> {
         }
         loop {
             if self.p.consume(Word("IF"))? {
-                self.value_syntax()?;
-                self.comparison_syntax()?;
+                self.condition_syntax()?;
                 self.p.expect(Word("THEN"))?;
                 self.actions_syntax(depth + 1, in_loop)?;
                 if self.p.consume(Word("ELSE"))? {
@@ -165,12 +172,10 @@ impl BlockParser<'_> {
                 }
                 self.p.advance()?;
                 self.p.expect(Word("WHEN"))?;
-                self.value_syntax()?;
-                self.comparison_syntax()?;
+                self.condition_syntax()?;
             } else if self.starts_statement("WHILE")? {
                 self.p.advance()?;
-                self.value_syntax()?;
-                self.comparison_syntax()?;
+                self.condition_syntax()?;
                 self.p.expect(Word("LOOP"))?;
                 self.actions_syntax(depth + 1, true)?;
                 self.p.expect(Word("END"))?;

@@ -126,17 +126,33 @@ struct Step {
     action: Action,
 }
 
-struct Condition {
-    lhs: Expr,
-    op: Comparison,
-    rhs: Expr,
+enum Condition {
+    Compare {
+        lhs: Expr,
+        op: Comparison,
+        rhs: Expr,
+    },
+    NullTest {
+        operand: Expr,
+        negated: bool,
+    },
 }
 
 impl Condition {
     fn eval(&self, values: &[Value]) -> Result<bool, Error> {
-        Ok(self
-            .op
-            .matches(&self.lhs.eval(values)?, &self.rhs.eval(values)?))
+        match self {
+            Self::Compare { lhs, op, rhs } => {
+                Ok(op.matches(&lhs.eval(values)?, &rhs.eval(values)?))
+            }
+            Self::NullTest { operand, negated } => {
+                let is_null = match operand.eval(values)? {
+                    Value::Null => true,
+                    Value::Text(text) => text.is_empty(),
+                    _ => false,
+                };
+                Ok(is_null != *negated)
+            }
+        }
     }
 }
 
@@ -484,14 +500,32 @@ impl BlockParser<'_> {
         }
     }
 
+    // Оба прохода DDL используют одну грамматику IS [NOT] NULL.
+    fn null_test(&mut self) -> Result<Option<bool>, Error> {
+        if !self.p.consume(Word("IS"))? {
+            return Ok(None);
+        }
+        let negated = self.p.consume(Word("NOT"))?;
+        self.p.expect(Word("NULL"))?;
+        Ok(Some(negated))
+    }
+
     fn condition(&mut self) -> Result<Condition, Error> {
-        let lhs = self.input(Number)?;
+        let lhs = self.condition_operand()?;
+        if self.procedure.is_some() {
+            if let Some(negated) = self.null_test()? {
+                return Ok(Condition::NullTest {
+                    operand: lhs,
+                    negated,
+                });
+            }
+        }
         let Token::Comparison(op) = self.p.current else {
             return Err(SYNTAX);
         };
         self.p.advance()?;
         let rhs = self.input(Number)?;
-        Ok(Condition { lhs, op, rhs })
+        Ok(Condition::Compare { lhs, op, rhs })
     }
 
     fn starts_statement(&self, keyword: &'static str) -> Result<bool, Error> {

@@ -348,6 +348,28 @@ impl<'a> BlockParser<'a> {
     pub(super) fn input(&mut self, ty: ColumnType) -> Result<Expr, Error> {
         let offset = self.offset();
         let (expr, actual) = self.expr()?;
+        self.typed_input(offset, expr, actual, ty)
+    }
+
+    pub(super) fn condition_operand(&mut self) -> Result<Expr, Error> {
+        let offset = self.offset();
+        let (expr, actual) = self.expr()?;
+        // Тип одиночной строки сохраняется только перед IS в процедуре.
+        let ty = if self.procedure.is_some() && self.p.at(Word("IS")) {
+            actual.unwrap_or(Number)
+        } else {
+            Number
+        };
+        self.typed_input(offset, expr, actual, ty)
+    }
+
+    fn typed_input(
+        &mut self,
+        offset: usize,
+        expr: Expr,
+        actual: Option<ColumnType>,
+        ty: ColumnType,
+    ) -> Result<Expr, Error> {
         self.error_offset = Some(offset);
         if self.procedure.is_some() {
             if let Expr::Literal(value) = &expr {

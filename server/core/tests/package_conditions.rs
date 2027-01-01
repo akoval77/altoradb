@@ -1,0 +1,150 @@
+//! Условия процедур проверяются и при публикации, и при повторном вызове.
+use altora_core::{
+    Database, Instance,
+    OutputBind::{In, Out},
+    PackageStatus, Session,
+    Value::{self, Null, Number, Text},
+};
+
+const SPEC: &str =
+    "create package app.p as procedure run(n in number, t in varchar2(16), z out number); end;";
+
+fn session() -> Session {
+    Instance::new(Database::new_typed().unwrap())
+        .unwrap()
+        .open_session()
+        .unwrap()
+}
+
+fn body(actions: &str) -> String {
+    format!(
+        "create package body app.p as saved varchar2(16);
+    procedure run(n in number, t in varchar2(16), z out number) as
+      a number; b varchar2(16);
+    begin {actions} end; end;"
+    )
+}
+
+fn runner(
+    mut s: Session,
+    actions: &str,
+) -> impl FnMut(Value, Value) -> Result<Vec<Value>, altora_core::Error> {
+    s.execute_package_ddl(SPEC).unwrap();
+    let status = s.execute_package_ddl_status(&body(actions)).unwrap();
+    assert_eq!(
+        status.status,
+        PackageStatus::Valid,
+        "{:?}",
+        status.diagnostic
+    );
+    let plan = s.prepare_output("begin app.p.run(:n,:t,:z); end;").unwrap();
+    move |n, t| s.execute_output(&plan, &[In(n), In(t), Out(8)])
+}
+
+#[test]
+fn null_tests_distinguish_empty_text_space_and_zero() {
+    let mut run = runner(
+        session(),
+        "
+        if z is null then z := 0; end if;
+        if n is not null then z := z+1; end if;
+        if t is null then z := z+2; end if;
+        if '' is null then z := z+4; end if;
+        if null is not null then z := -1; end if;
+        if null is null then z := z+8; end if;
+        if ' ' is not null then z := z+16; end if;
+        if n = null then z := -2; end if;",
+    );
+    for (n, t, expected) in [
+        (Number(0), Text(" ".into()), 29),
+        (Null, Null, 30),
+        (Number(1), Text(String::new()), 31),
+        (Null, Text("ёж".into()), 28),
+    ] {
+        assert_eq!(run(n, t).unwrap(), [Number(expected)]);
+    }
+}
+
+#[test]
+fn null_test_evaluates_arithmetic_and_propagates_overflow() {
+    let mut run = runner(
+        session(),
+        "if n+1 is null then z := 1; else z := 2; end if;",
+    );
+    assert_eq!(run(Null, Null).unwrap(), [Number(1)]);
+    assert_eq!(
+        run(Number(i64::MAX), Null).unwrap_err().code(),
+        "NUMERIC_OVERFLOW"
+    );
+    assert_eq!(run(Number(-1), Null).unwrap(), [Number(2)]);
+}
+
+#[test]
+fn loop_rechecks_changed_slots_and_reads_the_selected_value() {
+    let mut s = session();
+    s.execute_ddl("create table app.items(k number, label varchar2(16))")
+        .unwrap();
+    for (k, label) in [(1, Null), (2, Text("тест".into()))] {
+        s.execute_insert("insert into app.items values(:k,:v)", &[Number(k), label])
+            .unwrap();
+    }
+    let mut run = runner(
+        s,
+        "
+        a := 0; z := 0;
+        while b is null loop
+            a := a+1;
+            select label into b from app.items where k = a;
+            for i in 1..2 loop
+                if i is not null then z := z+1; end if;
+                exit when b is not null;
+            end loop;
+            z := z+10;
+        end loop;
+        if saved is not null then z := z+100; end if;
+        saved := t;",
+    );
+    assert_eq!(run(Null, Text("x".into())).unwrap(), [Number(23)]);
+    assert_eq!(run(Null, Null).unwrap(), [Number(123)]);
+    assert_eq!(run(Null, Null).unwrap(), [Number(23)]);
+}
+
+#[test]
+fn null_predicate_is_local_to_procedure_conditions() {
+    let mut s = session();
+    assert!(s
+        .prepare_output("begin if 1 is null then :v := 1; end if; end;")
+        .is_err());
+    s.execute_package_ddl(SPEC).unwrap();
+    for bad in [
+        "if n is not then z := 1; end if;",
+        "if t is 1 then z := 1; end if;",
+        "select k into z from app.items where k is null;",
+    ] {
+        assert_eq!(
+            s.execute_package_ddl(&body(bad)).unwrap_err().code(),
+            "SYNTAX"
+        );
+    }
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    for expr in ["t = 1", "t+1 is null", "'a' = 2"] {
+        let source = body(&format!("if {expr} then z := 1; end if;"));
+        assert_eq!(
+            s.compile_package_body(&source, &spec)
+                .unwrap_err()
+                .error
+                .code(),
+            "TYPE_MISMATCH"
+        );
+    }
+    for (suffix, valid) in [("x", true), ("я", false)] {
+        let literal = "я".repeat(16383) + suffix;
+        let source = body(&format!("if '{literal}' is not null then z := 1; end if;"));
+        let result = s.compile_package_body(&source, &spec);
+        if valid {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().error.code(), "STRING_LENGTH");
+        }
+    }
+}
