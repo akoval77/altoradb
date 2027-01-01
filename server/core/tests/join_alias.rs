@@ -214,3 +214,103 @@ fn exact_keys_keep_seconds_and_decimal_scale() {
         assert!(s.prepare(&sql).unwrap_err().code() == "TYPE_MISMATCH");
     }
 }
+
+#[test]
+fn both_roles_read_own_changes_and_keep_an_open_snapshot() {
+    let (db, mut writer) = staff();
+    let mut reader = db.open_session().unwrap();
+    writer.enable_transactions();
+    let sql = "select e.id,e.manager_id,m.manager_id from app.staff e
+               left join app.staff m on e.manager_id=m.id order by e.id";
+    let own = writer.prepare(sql).unwrap();
+    let other = reader.prepare(sql).unwrap();
+    let change = writer
+        .prepare_dml("update staff set manager_id=4 where id=1")
+        .unwrap();
+    let old = [
+        [Number(1), Null, Null],
+        [Number(2), Number(1), Null],
+        [Number(3), Number(1), Null],
+        [Number(4), Number(9), Null],
+    ];
+    let new = [
+        [Number(1), Number(4), Number(9)],
+        [Number(2), Number(1), Number(4)],
+        [Number(3), Number(1), Number(4)],
+        [Number(4), Number(9), Null],
+    ];
+    writer.execute_dml(&change, &[]).unwrap();
+    let pending = writer.execute(own, &[]).unwrap();
+    let outside = reader.execute(other, &[]).unwrap();
+    assert_eq!(reader.fetch(outside, 4).unwrap(), old);
+    writer.rollback().unwrap();
+    assert_eq!(writer.fetch(pending, 4).unwrap(), new);
+    let restored = writer.execute(own, &[]).unwrap();
+    assert_eq!(writer.fetch(restored, 4).unwrap(), old);
+
+    let open = reader.execute(other, &[]).unwrap();
+    assert_eq!(reader.fetch(open, 1).unwrap(), old[..1]);
+    writer.execute_dml(&change, &[]).unwrap();
+    writer.commit().unwrap();
+    assert_eq!(reader.fetch(open, 3).unwrap(), old[1..]);
+    let fresh = reader.execute(other, &[]).unwrap();
+    assert_eq!(reader.fetch(fresh, 4).unwrap(), new);
+}
+
+#[test]
+fn each_role_rechecks_its_grant_and_original_table_id() {
+    const CREATE: &str = "create table staff(id number primary key)";
+    for (right, target) in [("alpha", "alpha"), ("beta", "alpha"), ("beta", "beta")] {
+        let db = Instance::new(Database::new_typed().unwrap()).unwrap();
+        for who in ["alpha", "beta", "reader"] {
+            db.create_principal(who).unwrap();
+        }
+        let mut owner = db.open_session_as(target).unwrap();
+        let mut s = db.open_session_as("reader").unwrap();
+        for who in ["alpha", "beta"] {
+            let mut o = db.open_session_as(who).unwrap();
+            o.execute_ddl(CREATE).unwrap();
+            for n in [1, 2] {
+                o.execute_insert("insert into staff values(:n)", &[Number(n)])
+                    .unwrap();
+            }
+            o.grant(&o.table("staff").unwrap(), "reader", &[Privilege::Select])
+                .unwrap();
+        }
+        let sql = format!(
+            "select a.id,b.id from alpha.staff a join {right}.staff b on b.id=a.id order by a.id"
+        );
+        let id = s.prepare(&sql).unwrap();
+        let table = owner.table("staff").unwrap();
+        let c = s.execute(id, &[]).unwrap();
+        assert_eq!(s.fetch(c, 1).unwrap(), [[Number(1), Number(1)]]);
+        owner
+            .revoke(&table, "reader", &[Privilege::Select])
+            .unwrap();
+        assert_eq!(s.prepare_additional(&sql).unwrap_err().code(), "NO_TABLE");
+        assert_eq!(s.explain(&sql).unwrap_err().code(), "NO_TABLE");
+        assert_eq!(s.describe(id).unwrap_err().code(), "ACCESS_DENIED");
+        assert_eq!(s.describe_result(id).unwrap_err().code(), "ACCESS_DENIED");
+        assert_eq!(s.fetch(c, 1).unwrap(), [[Number(2), Number(2)]]);
+        assert_eq!(s.execute(id, &[]).unwrap_err().code(), "ACCESS_DENIED");
+        owner.grant(&table, "reader", &[Privilege::Select]).unwrap();
+        let c = s.execute(id, &[]).unwrap();
+        assert_eq!(s.fetch(c, 1).unwrap(), [[Number(1), Number(1)]]);
+        owner.execute_ddl("drop table staff").unwrap();
+        owner.execute_ddl(CREATE).unwrap();
+        owner
+            .grant(
+                &owner.table("staff").unwrap(),
+                "reader",
+                &[Privilege::Select],
+            )
+            .unwrap();
+        assert_eq!(s.describe(id).unwrap_err().code(), "STALE_TABLE");
+        assert_eq!(s.describe_result(id).unwrap_err().code(), "STALE_TABLE");
+        assert_eq!(s.fetch(c, 1).unwrap(), [[Number(2), Number(2)]]);
+        assert_eq!(s.execute(id, &[]).unwrap_err().code(), "STALE_TABLE");
+        let fresh = s.prepare(&sql).unwrap();
+        let c = s.execute(fresh, &[]).unwrap();
+        assert!(s.fetch(c, 1).unwrap().is_empty());
+    }
+}

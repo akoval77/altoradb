@@ -133,6 +133,11 @@ impl TableCatalog {
             catalog.authorized(table, session.principal_id(), Privilege::Select)?;
         }
         let (a, view) = catalog.visible(session.id(), tables[0].id)?;
+        // У двух ролей одной таблицы один набор видимых строк. Ключи
+        // и порядок чтения каждая сторона соединения выбирает отдельно.
+        if tables[0].id == tables[1].id {
+            return read([&a, &a], view);
+        }
         let (b, _) = catalog.visible(session.id(), tables[1].id)?;
         read([&a, &b], view)
     }
