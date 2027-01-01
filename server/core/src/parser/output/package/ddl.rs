@@ -123,8 +123,8 @@ impl BlockParser<'_> {
         while !self.p.consume(Word("BEGIN"))? {
             self.declaration_syntax(false)?;
         }
-        self.actions_syntax(0)?;
-        self.handlers(|parser| parser.actions_syntax(0))?;
+        self.actions_syntax(0, false)?;
+        self.handlers(|parser| parser.actions_syntax(0, false))?;
         self.end_named(&name)
     }
 
@@ -144,7 +144,7 @@ impl BlockParser<'_> {
         self.value_syntax()
     }
 
-    fn actions_syntax(&mut self, depth: usize) -> Result<(), Error> {
+    fn actions_syntax(&mut self, depth: usize, in_loop: bool) -> Result<(), Error> {
         if depth > 32 {
             return Err(Error("NESTING_LIMIT"));
         }
@@ -153,23 +153,31 @@ impl BlockParser<'_> {
                 self.value_syntax()?;
                 self.comparison_syntax()?;
                 self.p.expect(Word("THEN"))?;
-                self.actions_syntax(depth + 1)?;
+                self.actions_syntax(depth + 1, in_loop)?;
                 if self.p.consume(Word("ELSE"))? {
-                    self.actions_syntax(depth + 1)?;
+                    self.actions_syntax(depth + 1, in_loop)?;
                 }
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("IF"))?;
+            } else if self.starts_statement("EXIT")? {
+                if !in_loop {
+                    return Err(SYNTAX);
+                }
+                self.p.advance()?;
+                self.p.expect(Word("WHEN"))?;
+                self.value_syntax()?;
+                self.comparison_syntax()?;
             } else if self.starts_statement("WHILE")? {
                 self.p.advance()?;
                 self.value_syntax()?;
                 self.comparison_syntax()?;
                 self.p.expect(Word("LOOP"))?;
-                self.actions_syntax(depth + 1)?;
+                self.actions_syntax(depth + 1, true)?;
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("LOOP"))?;
             } else if self.starts_statement("FOR")? {
                 self.for_header(Self::value_syntax)?;
-                self.actions_syntax(depth + 1)?;
+                self.actions_syntax(depth + 1, true)?;
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("LOOP"))?;
             } else if self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")) {

@@ -167,6 +167,7 @@ enum Action {
         reverse: bool,
         body: Vec<Step>,
     },
+    ExitWhen(Condition),
     While {
         condition: Condition,
         body: Vec<Step>,
@@ -304,11 +305,11 @@ impl BlockParser<'_> {
 
     fn executable(&mut self, mut actions: Vec<Step>) -> Result<BlockCode, Error> {
         let body_start = actions.len();
-        actions.extend(self.actions(0)?);
+        actions.extend(self.actions(0, false)?);
         let handler_input = self.on_error.unwrap_or_default();
         let handlers = self.handlers(|parser| {
             parser.assigned = handler_input;
-            parser.actions(0)
+            parser.actions(0, false)
         })?;
         Ok(self.code(actions, body_start, handlers))
     }
@@ -513,7 +514,7 @@ impl BlockParser<'_> {
         self.locals.push((header.name, Number));
         let scope = self.procedure.as_mut().ok_or(SYNTAX)?;
         scope.max_locals = scope.max_locals.max(self.locals.len());
-        let body = self.actions(depth + 1)?;
+        let body = self.actions(depth + 1, true)?;
         self.locals.pop();
         self.p.expect(Word("END"))?;
         self.p.expect(Word("LOOP"))?;
@@ -532,7 +533,7 @@ impl BlockParser<'_> {
             .any(|word| self.p.at(Word(word)))
     }
 
-    fn actions(&mut self, depth: usize) -> Result<Vec<Step>, Error> {
+    fn actions(&mut self, depth: usize, in_loop: bool) -> Result<Vec<Step>, Error> {
         if self.procedure.is_some() && self.at_action_end() {
             return Err(SYNTAX);
         }
@@ -550,11 +551,11 @@ impl BlockParser<'_> {
                 let condition = self.condition()?;
                 self.p.expect(Word("THEN"))?;
                 let before = self.assigned;
-                let yes = self.actions(depth + 1)?;
+                let yes = self.actions(depth + 1, in_loop)?;
                 let after_yes = self.assigned;
                 self.assigned = before;
                 let no = if self.p.consume(Word("ELSE"))? {
-                    self.actions(depth + 1)?
+                    self.actions(depth + 1, in_loop)?
                 } else {
                     Vec::new()
                 };
@@ -565,11 +566,18 @@ impl BlockParser<'_> {
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("IF"))?;
                 Action::If { condition, yes, no }
+            } else if self.procedure.is_some() && self.starts_statement("EXIT")? {
+                if !in_loop {
+                    return Err(SYNTAX);
+                }
+                self.p.advance()?;
+                self.p.expect(Word("WHEN"))?;
+                Action::ExitWhen(self.condition()?)
             } else if self.procedure.is_some() && self.starts_statement("WHILE")? {
                 self.p.advance()?;
                 let condition = self.condition()?;
                 self.p.expect(Word("LOOP"))?;
-                let body = self.actions(depth + 1)?;
+                let body = self.actions(depth + 1, true)?;
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("LOOP"))?;
                 Action::While { condition, body }

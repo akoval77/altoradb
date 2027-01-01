@@ -203,6 +203,13 @@ impl<'a> Frame<'a> {
     }
 
     fn run(&mut self, steps: &[Step]) -> Result<(), Error> {
+        match self.run_steps(steps)? {
+            Flow::Next => Ok(()),
+            Flow::ExitLoop => Err(SYNTAX),
+        }
+    }
+
+    fn run_steps(&mut self, steps: &[Step]) -> Result<Flow, Error> {
         for step in steps {
             self.begin_step(step.offset)?;
             match &step.action {
@@ -268,14 +275,18 @@ impl<'a> Frame<'a> {
                 } => {
                     for i in iterations(lower, upper, *reverse, &self.values)? {
                         self.values[*index] = Value::Number(i);
-                        self.run(body)?;
+                        if let Flow::ExitLoop = self.run_steps(body)? {
+                            break;
+                        }
                     }
                 }
                 Action::While { condition, body } => {
                     // Первый шаг уже учтён. После тела заново проверяем
                     // отмену и расходуем один шаг даже на ложное условие.
                     while condition.eval(&self.values)? {
-                        self.run(body)?;
+                        if let Flow::ExitLoop = self.run_steps(body)? {
+                            break;
+                        }
                         self.begin_step(step.offset)?;
                     }
                 }
@@ -285,12 +296,25 @@ impl<'a> Frame<'a> {
                     } else {
                         no
                     };
-                    self.run(branch)?;
+                    if let Flow::ExitLoop = self.run_steps(branch)? {
+                        return Ok(Flow::ExitLoop);
+                    }
+                }
+                Action::ExitWhen(condition) => {
+                    if condition.eval(&self.values)? {
+                        return Ok(Flow::ExitLoop);
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(Flow::Next)
     }
+}
+
+// IF передаёт выход наружу, ближайший цикл его обрабатывает.
+enum Flow {
+    Next,
+    ExitLoop,
 }
 
 fn value_bytes(value: &Value) -> Result<usize, Error> {
