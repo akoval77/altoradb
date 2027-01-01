@@ -47,6 +47,8 @@ public final class RequestsTest {
         run("0", 2);
         run("65536", 2);
         run(port, 2, "list", "extra");
+        run(port, 2, "summary", "2028-02-29T12:15");
+        run(port, 2, "summary", "2028-02-29T12:15:00", "extra");
         run(port, 2, "above", "1".repeat(39));
         run(port, 2, "above", "1,23");
         run(port, 2, "due", "2028-02-29T23:59");
@@ -59,7 +61,11 @@ public final class RequestsTest {
 
     private static void firstRun(String port) {
         invalid(port);
+        check(run(port, 0, "summary").equals("Заявок 0 · сумма —\n"));
         demo(port, false);
+        check(run(port, 0, "summary").equals("Заявок 2 · сумма 240.49\n"));
+        check(run(port, 0, "summary", "2028-02-29T23:59:58").equals("Заявок 0 · сумма —\n"));
+        check(run(port, 0, "summary", "2028-02-29T23:59:59").equals("Заявок 1 · сумма 120.24\n"));
         check(run(port, 0, "list").equals(FIRST + SECOND));
         check(run(port, 0, "above", "120.249").equals(SECOND));
         check(run(port, 0, "above", "120.25").equals("Заявок нет.\n"));
@@ -70,6 +76,8 @@ public final class RequestsTest {
 
     private static void reopen(String port) throws Exception {
         demo(port, true);
+        check(run(port, 0, "summary").equals("Заявок 3 · сумма 361.49\n"));
+        check(run(port, 0, "summary", "2028-02-29T23:59:59").equals("Заявок 2 · сумма 241.24\n"));
         run(port, 1, "add", "3", "0.10", "2028-03-02T01:02:03");
         check(run(port, 0, "list").equals(FIRST + SECOND + MANUAL));
         check(run(port, 0, "above", "120.249").equals(SECOND + MANUAL));

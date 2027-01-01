@@ -15,6 +15,8 @@ sha256sum -c altoradb-requests-linux-x86_64.tar.gz.sha256
 tar -xzf altoradb-requests-linux-x86_64.tar.gz
 cd altoradb-requests-linux-x86_64
 ./demo
+./demo summary
+./demo summary 2028-02-29T23:59:59
 ```
 
 Другой путь к компилятору можно передать через `make requests-demo JAVAC=/путь/к/javac`. Для запуска готового архива нужны совместимая glibc, Bash, GNU coreutils и Java 17, компиляция на целевой машине не требуется. Распаковывайте в пустой каталог. Сервер доступен локальным процессам без пароля, используйте только учебные данные.

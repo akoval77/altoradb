@@ -18,6 +18,12 @@ public final class Probe {
                                 || rows.next()) throw new AssertionError();
                     }
                 }
+                try (var s = db.prepareStatement("select count(*), sum(amount) from app.requests");
+                     var rows = s.executeQuery()) {
+                    var expected = new BigDecimal("240.49").add(new BigDecimal(args[2]));
+                    if (!rows.next() || rows.getLong(1) != 3 || !expected.equals(rows.getBigDecimal(2))
+                            || rows.next()) throw new AssertionError();
+                }
                 System.out.println("READ");
             } else {
                 try (var s = db.prepareStatement("update app.requests set amount = ? where id = ?")) {
