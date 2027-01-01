@@ -731,3 +731,109 @@ fn aggregate_reference_distinguishes_missing_status_null_name_and_zero() {
     assert!(aggregate(Left, &a, &b, |p| amount(p).is_none(), amount) == (1, None));
     assert!(aggregate(Inner, &a, &b, |p| amount(p).is_some(), amount) == (1, Some(-325)));
 }
+
+#[path = "common/deadline_pairs.rs"]
+mod deadline_pairs;
+
+mod deadline_reference {
+    use super::{
+        deadline_pairs::{compare, expected, Calendar},
+        ordered_pairs::{asc, Kind, Pair},
+    };
+
+    const BEFORE: Calendar = (2024, 2, 29, 23, 59, 59);
+    const MIDNIGHT: Calendar = (2024, 3, 1, 0, 0, 0);
+    const AFTER: Calendar = (2024, 3, 1, 0, 0, 1);
+
+    #[test]
+    fn midnight_includes_the_last_second_of_february_and_the_bound() {
+        let ids = [Some(3), Some(1), Some(2)];
+        let due = [Some(AFTER), Some(BEFORE), Some(MIDNIGHT)];
+        let cents = [Some(500), Some(1025), Some(275)];
+        let keep = |(i, j): Pair| j.is_none() && compare(due[i], "<=", Some(MIDNIGHT));
+        let (list, summary) = expected(
+            Kind::Left,
+            &ids,
+            &[],
+            keep,
+            |(i, _)| (asc(due[i]), ids[i]),
+            |(i, _)| cents[i],
+        );
+        let rows = [
+            (Some(1), Some(1025), Some(BEFORE)),
+            (Some(2), Some(275), Some(MIDNIGHT)),
+        ];
+        assert!(list.matches(&rows, |(i, _)| (ids[i], cents[i], due[i])));
+        assert!(summary == (2, Some(1300)));
+    }
+
+    #[test]
+    fn tied_deadlines_distinguish_a_missing_status_from_a_null_name() {
+        let ids = [Some(4), Some(2), Some(3), Some(1)];
+        let due = [Some(MIDNIGHT), None, Some(BEFORE), Some(MIDNIGHT)];
+        let cents = [Some(20), Some(30), Some(40), Some(50)];
+        let keys = [Some(3), None];
+        let names = [None, Some("ok")];
+        let by_due = |(i, _): Pair| (asc(due[i]), ids[i]);
+        let amount = |(i, _): Pair| cents[i];
+        let in_time = |i: usize| compare(due[i], "<=", Some(MIDNIGHT));
+        let missing = |(i, j): Pair| in_time(i) && j.and_then(|n| keys[n]).is_none();
+        let unnamed = |(i, j): Pair| in_time(i) && j.and_then(|n| names[n]).is_none();
+        let (list, summary) = expected(Kind::Left, &ids, &keys, missing, by_due, amount);
+        assert!(list.matches(&[(3, None), (0, None)], |pair| pair));
+        assert!(summary == (2, Some(70)));
+        let (list, summary) = expected(Kind::Left, &ids, &keys, unnamed, by_due, amount);
+        assert!(list.matches(&[(2, Some(0)), (3, None), (0, None)], |pair| pair));
+        assert!(summary == (3, Some(110)));
+    }
+
+    #[test]
+    fn repeated_matches_are_filtered_after_joining() {
+        let left = [Some(7); 2];
+        let right = [Some(7); 3];
+        let due = [Some(BEFORE), Some(MIDNIGHT)];
+        let amount = |(i, _): Pair| [Some(125), Some(-25)][i];
+        let by_due = |(i, _): Pair| asc(due[i]);
+        let in_time = |(i, _): Pair| compare(due[i], "<=", Some(MIDNIGHT));
+        for kind in [Kind::Inner, Kind::Left] {
+            let (list, summary) = expected(kind, &left, &right, in_time, by_due, amount);
+            assert!(list.matches(&[0, 0, 0, 1, 1, 1], |(i, _)| i));
+            assert!(summary == (6, Some(300)));
+        }
+        // При повторном дополнении после отсева обе заявки попали бы в список.
+        let missing = |p: Pair| p.1.is_none() && in_time(p);
+        let (list, summary) = expected(Kind::Left, &left, &right, missing, by_due, amount);
+        assert!(list.matches(&[], |pair| pair));
+        assert!(summary == (0, None));
+    }
+
+    #[test]
+    fn right_date_excludes_absent_rows_and_null_operands_for_every_operator() {
+        let left = [Some(7), Some(7), Some(8)];
+        let right = [Some(7); 3];
+        let dates = [Some(BEFORE), Some(MIDNIGHT), Some(AFTER)];
+        let amount = |(i, _): Pair| [Some(125), Some(-25), Some(50)][i];
+        for (op, positions) in [
+            ("=", &[1][..]),
+            ("<>", &[0, 2]),
+            ("!=", &[0, 2]),
+            ("<", &[0]),
+            ("<=", &[0, 1]),
+            (">", &[2]),
+            (">=", &[1, 2]),
+        ] {
+            let keep = |(_, j): Pair| compare(j.and_then(|n| dates[n]), op, Some(MIDNIGHT));
+            let (list, summary) = expected(Kind::Left, &left, &right, keep, |_| (), amount);
+            let pairs: Vec<_> = (0..2)
+                .flat_map(|i| positions.iter().map(move |&j| (i, Some(j))))
+                .collect();
+            assert!(list.matches(&pairs, |pair| pair));
+            assert!(summary == (pairs.len() as i64, Some(100 * positions.len() as i128)));
+
+            let null_bound = |(_, j): Pair| compare(j.and_then(|n| dates[n]), op, None);
+            let (list, summary) = expected(Kind::Left, &left, &right, null_bound, |_| (), amount);
+            assert!(list.matches(&[], |pair| pair));
+            assert!(summary == (0, None));
+        }
+    }
+}
