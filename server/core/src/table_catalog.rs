@@ -73,6 +73,13 @@ struct Stored {
 
 pub(super) struct TableCatalog(RwLock<Catalog>);
 
+/// Принадлежит одному исполнению, без ссылок на каталог и планы тела.
+#[derive(Default)]
+pub(crate) struct DictionarySnapshot {
+    pub tables: Vec<Arc<Table>>,
+    pub packages: Vec<packages::DictionaryPackage>,
+}
+
 pub(super) const UNAVAILABLE: Error = Error("CATALOG_UNAVAILABLE");
 const NO_TABLE: Error = Error("NO_TABLE");
 
@@ -87,28 +94,33 @@ impl TableCatalog {
     }
 
     // Фиксируем видимость и версии определений одним чтением каталога.
-    pub(super) fn dictionary_tables(
+    pub(super) fn dictionary_snapshot(
         &self,
         actor: PrincipalId,
         owned_only: bool,
+        include_packages: bool,
         execution: &crate::Execution<'_>,
-    ) -> Result<Vec<Arc<Table>>, Error> {
+    ) -> Result<DictionarySnapshot, Error> {
         let catalog = self.0.read().map_err(|_| UNAVAILABLE)?;
-        let mut tables = Vec::new();
-        for (offset, table) in catalog.tables.values().enumerate() {
-            if offset > 0 && offset % crate::execution::BATCH == 0 {
-                execution.check_flag(crate::Checkpoint::Pin)?;
-            }
+        let mut snapshot = DictionarySnapshot::default();
+        for table in catalog.tables.values() {
             let visible = if owned_only {
                 catalog.identities.owner(&table.schema)? == actor
             } else {
                 catalog.permits(table, actor, Privilege::Metadata)?
             };
             if visible {
-                tables.push(Arc::clone(table));
+                snapshot.tables.push(Arc::clone(table));
             }
         }
-        Ok(tables)
+        if include_packages {
+            catalog.pin_packages(actor, &mut snapshot.packages)?;
+        }
+        drop(catalog);
+        // Обратные вызовы не удерживают каталог. Их число не зависит
+        // от количества чужих определений, пропущенных при обходе.
+        execution.check(crate::Checkpoint::Pin)?;
+        Ok(snapshot)
     }
 
     pub(super) fn check_pair(
