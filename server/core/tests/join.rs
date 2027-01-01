@@ -81,7 +81,6 @@ fn qualified_projection_and_diagnostics() {
         ("select a.id from a", "SYNTAX"),
         ("select a.id from a join b on a.id=k", "SYNTAX"),
         ("select a.id from a join b on a.id=:v", "SYNTAX"),
-        ("select a.id from a x join b on x.k=b.k", "SYNTAX"),
         ("select a.id from a left inner join b on a.k=b.k", "SYNTAX"),
         (
             "select a.id from a join b on a.k=b.k where a.id=1",
@@ -115,6 +114,67 @@ fn qualified_projection_and_diagnostics() {
             .code(),
         "NO_JOIN"
     );
+}
+
+#[test]
+fn source_aliases_preserve_inner_join_rows_and_order() {
+    let (_, mut s) = fixture(3, 0);
+    for sql in ["insert into b values(4,1)", "insert into b values(5,2)"] {
+        s.execute_insert(sql, &[]).unwrap();
+    }
+    let mut rows = |sql: &str| {
+        let id = s.prepare(sql).unwrap();
+        let cursor = s.execute(id, &[]).unwrap();
+        let result = s.fetch(cursor, 4).unwrap();
+        assert!(s.close_cursor(cursor));
+        result
+    };
+    let expected = rows("select a.id,b.id from a join b on a.k=b.k order by a.id desc,b.id");
+    assert!(expected.len() == 2);
+    for sql in [
+        "select x.id,b.id from altora.a X join b on x.k=b.k order by X.id desc,b.id",
+        "select a.id,y.id from a inner join altora.b Y on y.k=a.k order by a.id desc,Y.id",
+        "select b.id,a.id from a B join b A on A.k=B.k order by b.id desc,a.id",
+    ] {
+        assert!(rows(sql) == expected);
+    }
+}
+
+#[test]
+fn only_distinct_visible_source_names_can_qualify_join_columns() {
+    let (_, mut s) = fixture(1, 1);
+    for sql in [
+        "select a.id from a x join b on x.k=b.k",
+        "select x.id from a x join b y on x.k=b.k",
+        "select x.id from a x join b y on x.k=y.k order by x.id,b.k",
+    ] {
+        assert!(s.prepare(sql).unwrap_err().code() == "UNKNOWN_NAME");
+    }
+    for sql in [
+        "select x.id from a x join b X on x.k=X.k",
+        "select b.id from a B join b on b.k=b.id",
+        "select x.id from a x join b y on x.k=X.id",
+        "select id from a x join b y on x.k=y.k",
+        "select altora.x.id from altora.a x join b y on x.k=y.k",
+        "select x.id from a as x join b on x.k=b.k",
+        "select y.id from a join b as y on a.k=y.k",
+        "select id from a x",
+        "select x.id from a x",
+    ] {
+        assert!(s.prepare(sql).unwrap_err().code() == "SYNTAX");
+    }
+    // Слева INNER и LEFT начинают допустимое соединение без псевдонима,
+    // поэтому ошибка может возникнуть уже при разрешении имён.
+    for word in [
+        "join", "inner", "left", "right", "full", "cross", "outer", "on", "as",
+    ] {
+        for sql in [
+            format!("select {word}.id from a {word} join b on {word}.k=b.k"),
+            format!("select {word}.id from a join b {word} on a.k={word}.k"),
+        ] {
+            assert!(s.prepare(&sql).is_err());
+        }
+    }
 }
 
 #[test]

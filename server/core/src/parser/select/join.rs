@@ -82,6 +82,7 @@ impl Parser<'_> {
         &mut self,
         session: &Session,
         left: TableName,
+        left_alias: Option<String>,
         fields: Fields,
         typed_select: bool,
     ) -> Result<Plan, Error> {
@@ -93,6 +94,7 @@ impl Parser<'_> {
         }
         self.expect(Word("JOIN"))?;
         let right = self.table_name()?;
+        let right_alias = self.source_alias()?;
         if matches!(&fields,Fields::Columns(cols) if cols.is_empty())
             || left.dictionary().is_some()
             || right.dictionary().is_some()
@@ -103,13 +105,17 @@ impl Parser<'_> {
             session.lookup_table(left, Privilege::Select)?,
             session.lookup_table(right, Privilege::Select)?,
         ];
-        if tables[0].name == tables[1].name {
+        let visible = [
+            left_alias.as_deref().unwrap_or(&tables[0].name),
+            right_alias.as_deref().unwrap_or(&tables[1].name),
+        ];
+        if tables[0].name == tables[1].name || visible[0] == visible[1] {
             return Err(SYNTAX);
         }
         let locate = |name: &str, field: &str| {
-            let side = tables
+            let side = visible
                 .iter()
-                .position(|t| t.name == name)
+                .position(|&t| t == name)
                 .ok_or(Error("UNKNOWN_NAME"))?;
             Ok((side, resolve(&tables[side].columns, field)?))
         };
