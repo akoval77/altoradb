@@ -59,6 +59,8 @@ pub enum JoinReason {
 /// Применимость слияния в Auto. Принудительный метод от неё не зависит.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergePolicy {
+    /// Для коррелированного подзапроса доступны только циклы слева и хеш справа.
+    Existence,
     RequiresSort,
     MissingStatistics,
     SmallInput,
@@ -113,6 +115,7 @@ impl Distribution {
         &self,
         other: &Self,
         mut unmatched: usize,
+        first_only: bool,
         execution: &Execution<'_>,
     ) -> Result<usize, Error> {
         let (mut a, mut b) = (0, 0);
@@ -129,7 +132,8 @@ impl Distribution {
                 // Каждая левая частота снимается один раз независимо
                 // от количества совпадений справа. Для INNER запас нулевой.
                 unmatched = unmatched.saturating_sub(ca - before_a);
-                total = total.saturating_add((ca - before_a).saturating_mul(cb - before_b));
+                let right = if first_only { 1 } else { cb - before_b };
+                total = total.saturating_add((ca - before_a).saturating_mul(right));
             }
             if !order.is_gt() {
                 before_a = *ca;
@@ -185,11 +189,21 @@ impl JoinDecision {
                 .filter(|_| rows[i].secondary_column() == Some(keys[i]))
         });
         let output = match stats {
-            [Some(a), Some(b)] => {
-                a.matches(b, if left_outer { counts[0] } else { 0 }, execution)?
-            }
+            [Some(a), Some(b)] => a.matches(
+                b,
+                if left_outer { counts[0] } else { 0 },
+                existence.is_some(),
+                execution,
+            )?,
             _ if left_outer => counts[0],
             _ => counts[0].min(counts[1]),
+        };
+        // Число совпавших внешних строк, а не число пар. Статистика
+        // по ключу не учитывает дополнительную границу по дате.
+        let output = match existence {
+            Some(Existence::Exists) => output.min(counts[0]),
+            Some(Existence::NotExists) => counts[0].saturating_sub(output),
+            None => output,
         };
         let non_null = [0, 1].map(|i| stats[i].map_or(counts[i], Distribution::non_null));
         let base = counts[0].saturating_add(counts[1]).saturating_add(output);
@@ -210,7 +224,9 @@ impl JoinDecision {
         // В ALT-176 при нехватке памяти для обоих хешей слияние
         // выиграло от 64 строк меньшей стороны. Ограничиваем Auto
         // двумя готовыми порядками, без риска отказа буфера сортировки.
-        let merge_policy = if merge_ordered != [true; 2] {
+        let merge_policy = if existence.is_some() {
+            MergePolicy::Existence
+        } else if merge_ordered != [true; 2] {
             MergePolicy::RequiresSort
         } else if stats.iter().any(Option::is_none) {
             MergePolicy::MissingStatistics
@@ -254,19 +270,26 @@ impl JoinDecision {
             comparisons: None,
             result_bytes: None,
         };
-        if let Some(mode) = existence {
-            let present = output.min(counts[0]);
-            plan.estimated_rows = match mode {
-                Existence::Exists => present,
-                Existence::NotExists => counts[0] - present,
-            };
-            let method = JoinMethod::NestedLoops(JoinSide::Left);
-            if options.method == JoinMethod::Auto {
-                plan.reason = JoinReason::Cost;
-            } else if options.method != method {
-                return Err(Error("UNSUPPORTED_JOIN_METHOD"));
+        if existence.is_some() {
+            let nested = JoinMethod::NestedLoops(JoinSide::Left);
+            let hash = JoinMethod::Hash(JoinSide::Right);
+            let fits = plan.fits(JoinSide::Right);
+            match options.method {
+                JoinMethod::Auto => {
+                    plan.reason = JoinReason::Cost;
+                    plan.method = nested;
+                    if plan.hash_cost[1] < plan.nested_cost[0] {
+                        if fits {
+                            plan.method = hash;
+                        } else {
+                            plan.reason = JoinReason::MemoryLimit;
+                        }
+                    }
+                }
+                JoinMethod::Hash(JoinSide::Right) if !fits => return Err(MEMORY_LIMIT),
+                JoinMethod::Hash(JoinSide::Right) | JoinMethod::NestedLoops(JoinSide::Left) => {}
+                _ => return Err(Error("UNSUPPORTED_JOIN_METHOD")),
             }
-            plan.method = method;
             return Ok(plan);
         }
         match options.method {
@@ -335,10 +358,13 @@ mod tests {
         };
         let e = Execution::default();
         assert_eq!(
-            group(usize::MAX).matches(&group(2), usize::MAX, &e),
+            group(usize::MAX).matches(&group(2), usize::MAX, false, &e),
             Ok(usize::MAX)
         );
-        assert_eq!(group(1).matches(&group(usize::MAX), 2, &e), Ok(usize::MAX));
+        assert_eq!(
+            group(1).matches(&group(usize::MAX), 2, false, &e),
+            Ok(usize::MAX)
+        );
     }
 
     #[test]
