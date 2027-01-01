@@ -90,7 +90,7 @@ impl RowSnapshot {
 impl Session {
     /// Вставляет одну строку, не меняя подготовленные планы и курсоры.
     pub fn execute_insert(&mut self, sql: &str, binds: &[Value]) -> Result<RowId, Error> {
-        let (name, insert) = insert::parse_values(sql, self.typed_columns())?;
+        let (name, insert) = insert::parse_values(sql, self)?;
         let name = name.resolve(self);
         self.write_rows(
             crate::table_catalog::Target::Name(&name),

@@ -45,7 +45,9 @@ impl Sources {
         [left, right]: [TableName; 2],
         aliases: [Option<String>; 2],
     ) -> Result<Self, Error> {
-        if left.dictionary().is_some() || right.dictionary().is_some() {
+        if left.dictionary(session.package_dictionary).is_some()
+            || right.dictionary(session.package_dictionary).is_some()
+        {
             return Err(SYNTAX);
         }
         let tables = [

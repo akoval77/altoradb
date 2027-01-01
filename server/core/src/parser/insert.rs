@@ -34,11 +34,15 @@ impl Insert {
     }
 }
 
-pub(crate) fn parse_values(sql: &str, typed: bool) -> Result<(TableName, Insert), Error> {
+pub(crate) fn parse_values(
+    sql: &str,
+    session: &crate::Session,
+) -> Result<(TableName, Insert), Error> {
+    let typed = session.typed_columns();
     let mut p = parser(sql)?;
     p.expect(Word("INSERT"))?;
     p.expect(Word("INTO"))?;
-    let name = p.table_name()?.writable()?;
+    let name = p.table_name()?.writable(session)?;
     p.expect(Word("VALUES"))?;
     p.expect(Symbol(b'('))?;
     let mut row = vec![p.assignment(typed)?];

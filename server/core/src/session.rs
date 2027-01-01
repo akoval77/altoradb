@@ -414,7 +414,7 @@ fn result_bytes(cursor: &TypedCursor) -> usize {
 }
 
 impl Session {
-    /// Расширяет OBJECTS только для вновь подготовленных запросов.
+    /// Включает словарь пакетов только для вновь подготовленных запросов.
     pub fn enable_package_dictionary(&mut self) {
         self.package_dictionary = true;
     }
