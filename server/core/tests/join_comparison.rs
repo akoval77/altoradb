@@ -877,6 +877,18 @@ mod group_reference {
         assert!((count, sum) == summary);
     }
 
+    fn frequent(mut rows: Vec<Group<'_>>, minimum: i64) -> Vec<Group<'_>> {
+        rows.retain(|&(_, hits, _)| hits >= minimum);
+        rows.sort_unstable_by_key(|&(name, hits, _)| {
+            (
+                std::cmp::Reverse(hits),
+                name.is_none(),
+                name.map(str::as_bytes),
+            )
+        });
+        rows
+    }
+
     #[test]
     fn repeated_statuses_keep_every_pair_up_to_the_deadline() {
         let left = [Some(7); 2];
@@ -887,7 +899,18 @@ mod group_reference {
         let in_time = |(i, _): Pair| compare(due[i], "<=", Some(DEADLINE));
         let status = |(_, j): Pair| j.map(|n| names[n]);
         let cents = |(i, _): Pair| amount[i];
+        let ranked = [
+            (Some("принято"), 4, Some(2600)),
+            (Some("отказ"), 2, Some(1300)),
+        ];
         for kind in [Kind::Inner, Kind::Left] {
+            let rows = groups(&kind, &left, &right, in_time, status, cents);
+            assert!(frequent(rows.clone(), 2) == ranked);
+            for minimum in [3, 4] {
+                assert!(frequent(rows.clone(), minimum) == ranked[..1]);
+            }
+            assert!(frequent(rows, 5).is_empty());
+
             check(
                 kind,
                 (&left, &right),
@@ -902,10 +925,7 @@ mod group_reference {
                     (1, Some(1)),
                     (1, Some(2)),
                 ],
-                &[
-                    (Some("принято"), 4, Some(2600)),
-                    (Some("отказ"), 2, Some(1300)),
-                ],
+                &ranked,
             );
         }
 
@@ -919,6 +939,47 @@ mod group_reference {
             &[],
             &[],
         );
+    }
+
+    #[test]
+    fn zero_threshold_keeps_only_pairs_due_by_the_chosen_second() {
+        let due = [Some(DEADLINE), Some(AFTER)];
+        let by = |deadline| {
+            let rows = groups(
+                &Kind::Left,
+                &[Some(7); 2],
+                &[Some(7)],
+                |(i, _)| compare(due[i], "<=", Some(deadline)),
+                |_| Some("новый"),
+                |(i, _)| Some([125, 25][i]),
+            );
+            frequent(rows, 0)
+        };
+        assert!(by(BEFORE).is_empty());
+        assert!(by(DEADLINE) == [(Some("новый"), 1, Some(125))]);
+        assert!(by(AFTER) == [(Some("новый"), 2, Some(150))]);
+    }
+
+    #[test]
+    fn equal_counts_use_utf8_order_then_the_shared_null_group() {
+        let left = [Some(1), Some(2), Some(3), Some(4)];
+        let right = [Some(2), Some(3), Some(3), Some(4), Some(4)];
+        let names = [None, Some("ёж"), Some("ёж"), Some("яма"), Some("яма")];
+        let amount = [Some(25), Some(-25), None, Some(150)];
+        let rows = groups(
+            &Kind::Left,
+            &left,
+            &right,
+            |_| true,
+            |(_, j)| j.and_then(|n| names[n]),
+            |(i, _)| amount[i],
+        );
+        let ranked = [
+            (Some("яма"), 2, Some(300)),
+            (Some("ёж"), 2, None),
+            (None, 2, Some(0)),
+        ];
+        assert!(frequent(rows, 2) == ranked);
     }
 
     #[test]
