@@ -100,20 +100,29 @@ final class JoinServerTest {
         }
     }
 
-    private static void rejectTotals(Connection reader, boolean outer) throws SQLException {
+    static void rejectPrepare(Connection reader, String sql, String code) throws SQLException {
+        PreparedStatement statement;
+        try {
+            statement = reader.prepareStatement(sql);
+        } catch (V6Session.ServerError e) {
+            check(code.equals(e.code()));
+            return;
+        }
+        statement.close();
+        throw new AssertionError("Профиль принял неподдерживаемый запрос");
+    }
+
+    private static void rejectLegacy(Connection reader, int version, boolean outer) throws SQLException {
         String join = outer ? "left join" : "inner join";
         for (String fields : List.of("count(*)", "sum(a.k)", "count(*),sum(a.k)")) {
-            String sql = "select " + fields + " from a " + join + " b on b.k=a.k where b.k is null";
-            PreparedStatement statement;
-            try {
-                statement = reader.prepareStatement(sql);
-            } catch (V6Session.ServerError e) {
-                check("SYNTAX".equals(e.code()));
-                continue;
-            }
-            statement.close();
-            throw new AssertionError("Прежний профиль принял итог");
+            String sql = "select " + fields + " from a " + join + " b on a.k=b.k";
+            rejectPrepare(reader, sql, "SYNTAX");
         }
+        // В v7 TO_DATE вне DUAL отклоняется до разбора JOIN.
+        String query = (outer ? LEFT : FORWARD) + " where a.k <= ";
+        rejectPrepare(reader, query + "to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+                version == 7 ? "TYPE_MISMATCH" : "SYNTAX");
+        rejectPrepare(reader, query + "?", "SYNTAX");
     }
 
     private static void scenario(int port, int version, Integer extensions) throws SQLException {
@@ -136,7 +145,7 @@ final class JoinServerTest {
             writer.setAutoCommit(false);
             seed(writer, "a", A);
             seed(writer, "b", B);
-            if (!typed && !ordered) rejectTotals(reader, outer);
+            if (!typed && !ordered) rejectLegacy(reader, version, outer);
             try (var forward = reader.prepareStatement(sql);
                  var reverse = reader.prepareStatement(outer ? OUTER : REVERSE)) {
                 var initial = pairs(A, B, outer);
