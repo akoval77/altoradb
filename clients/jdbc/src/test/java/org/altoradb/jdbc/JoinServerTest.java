@@ -128,6 +128,9 @@ final class JoinServerTest {
         rejectPrepare(reader, query + "?", "SYNTAX");
         rejectPrepare(reader, groups + " where a.k <= " + cutoff + " group by b.k", literalError);
         rejectPrepare(reader, groups + " where a.k <= ? group by b.k", "SYNTAX");
+        String ranking = " having count(*) >= 2 order by count(*) desc, b.k";
+        rejectPrepare(reader, groups + " where a.k <= " + cutoff + " group by b.k" + ranking, literalError);
+        rejectPrepare(reader, groups + " where a.k <= ? group by b.k" + ranking, "SYNTAX");
     }
 
     private static void scenario(int port, int version, Integer extensions) throws SQLException {

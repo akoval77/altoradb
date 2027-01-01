@@ -206,6 +206,8 @@ fn scenario(server: &Server, mut reader: Multi, version: u8, outer: bool, ordere
         ] {
             let grouped = format!("{groups} where a.k <= {rhs} group by b.k");
             assert!(reader.call(b'P', grouped.as_bytes()) == error);
+            let ranked = format!("{grouped} having count(*) >= 2 order by count(*) desc, b.k");
+            assert!(reader.call(b'P', ranked.as_bytes()) == error);
             let sql = format!("{forward_sql} where a.k <= {rhs}");
             assert!(
                 reader.call(b'P', sql.as_bytes()) == error,
@@ -983,7 +985,7 @@ fn join_deadline_profiles_snapshot_rollback_and_reopen() {
     deadline_profiles(&db.start("--open-typed"), true);
 }
 
-fn seed_groups(server: &Server) {
+fn seed_groups(server: &Server, ranked: bool) {
     let mut c = Multi::handshake(server, 8, 127);
     for ddl in [
         "create table app.requests(id number primary key, k number, amount number(12,2), due date)",
@@ -991,14 +993,27 @@ fn seed_groups(server: &Server) {
     ] {
         assert!(c.call(b'D', ddl.as_bytes()) == [0]);
     }
-    for row in [
-        "1,1,cast(10.25 as number(12,2)),to_date('2024-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS')",
-        "2,1,cast(2.75 as number(12,2)),to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
-        "3,1,cast(5.00 as number(12,2)),to_date('2024-03-01 00:00:01','YYYY-MM-DD HH24:MI:SS')",
-        "4,1,cast(8.00 as number(12,2)),null",
-        "5,2,null,to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
-        "6,3,cast(1.20 as number(12,2)),to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
-    ] {
+    let rows: &[&str] = if ranked {
+        &[
+            "1,1,cast(10.25 as number(12,2)),to_date('2024-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS')",
+            "2,2,cast(8.50 as number(12,2)),to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+            "3,3,cast(0.95 as number(12,2)),to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+            "4,4,cast(2.75 as number(12,2)),to_date('2024-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS')",
+            "5,5,cast(1.20 as number(12,2)),to_date('2024-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS')",
+            "6,6,cast(5.00 as number(12,2)),to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+            "7,7,cast(4.75 as number(12,2)),to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+        ]
+    } else {
+        &[
+            "1,1,cast(10.25 as number(12,2)),to_date('2024-02-29 23:59:59','YYYY-MM-DD HH24:MI:SS')",
+            "2,1,cast(2.75 as number(12,2)),to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+            "3,1,cast(5.00 as number(12,2)),to_date('2024-03-01 00:00:01','YYYY-MM-DD HH24:MI:SS')",
+            "4,1,cast(8.00 as number(12,2)),null",
+            "5,2,null,to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+            "6,3,cast(1.20 as number(12,2)),to_date('2024-03-01 00:00:00','YYYY-MM-DD HH24:MI:SS')",
+        ]
+    };
+    for row in rows {
         let sql = format!("insert into app.requests values ({row})");
         let insert = prepare(&mut c, &sql, 2, &[], &[], &[]);
         affected(&mut c, insert, &[], 1);
@@ -1011,12 +1026,25 @@ fn seed_groups(server: &Server) {
         &["ID", "K", "S"],
         &[],
     );
-    for (id, key, status) in [
-        (1, 1, "ACCEPT"),
-        (2, 1, "ACCEPT"),
-        (3, 1, "REFUSE"),
-        (4, 2, "HOLD"),
-    ] {
+    let statuses: &[(i64, i64, &str)] = if ranked {
+        &[
+            (1, 1, "WAIT"),
+            (2, 2, "REFUSE"),
+            (3, 3, "HOLD"),
+            (4, 4, "WAIT"),
+            (5, 5, "WAIT"),
+            (6, 6, "WAIT"),
+            (7, 7, "REFUSE"),
+        ]
+    } else {
+        &[
+            (1, 1, "ACCEPT"),
+            (2, 1, "ACCEPT"),
+            (3, 1, "REFUSE"),
+            (4, 2, "HOLD"),
+        ]
+    };
+    for &(id, key, status) in statuses {
         affected(&mut c, add, &[Number(id), Number(key), Text(status)], 1);
     }
     assert!(c.call(b'T', b"commit") == [0]);
@@ -1038,19 +1066,28 @@ const COMMITTED_GROUPS: &[Group] = &[
     (None, 1, Some(120)),
 ];
 
-fn group_sql(rhs: &str) -> String {
+// Здесь у каждой заявки свой ключ. После переноса заявки № 2 через порог
+// проходят WAIT и HOLD вместо WAIT и REFUSE.
+const INITIAL_RANKING: &[Group] = &[
+    (Some("WAIT"), 4, Some(1920)),
+    (Some("REFUSE"), 2, Some(1325)),
+];
+const COMMITTED_RANKING: &[Group] = &[(Some("WAIT"), 4, Some(1920)), (Some("HOLD"), 2, Some(945))];
+const RANKING: &str = " having count(*) >= 2 order by count(*) desc, statuses.status";
+
+fn group_sql(rhs: &str, tail: &str) -> String {
     format!(
         "select statuses.status,count(*),sum(requests.amount)
              from app.requests left outer join app.statuses on requests.k=statuses.k
-             where requests.due <= {rhs} and requests.id is not null group by statuses.status"
+             where requests.due <= {rhs} and requests.id is not null group by statuses.status{tail}"
     )
 }
 
-fn group_plan(c: &mut Multi, bound: bool) -> u64 {
+fn group_plan(c: &mut Multi, bound: bool, tail: &str) -> u64 {
     let rhs = if bound { ":cutoff" } else { MIDNIGHT_LITERAL };
     prepare(
         c,
-        &group_sql(rhs),
+        &group_sql(rhs, tail),
         1,
         &["STATUS", "COUNT", "SUM"],
         if bound { &["CUTOFF"] } else { &[] },
@@ -1063,6 +1100,7 @@ fn read_groups(
     id: u64,
     expected: &[Group],
     sum_first: bool,
+    ordered: bool,
     after_first: impl FnOnce(),
 ) {
     let mut frames = Vec::new();
@@ -1079,7 +1117,10 @@ fn read_groups(
             .iter()
             .position(|frame| *frame == row)
             .expect("Неожиданная строка группы");
-        frames.swap_remove(index);
+        if ordered {
+            assert_eq!(index, 0, "Нарушен порядок групп");
+        }
+        frames.remove(index);
         if let Some(apply) = change.take() {
             apply();
         }
@@ -1087,12 +1128,74 @@ fn read_groups(
     assert!(fetch(c, id, 1) == [0; 5], "Лишняя группа");
 }
 
-fn groups(c: &mut Multi, plan: u64, cutoff: Cutoff, expected: &[Group]) {
-    let id = cutoff.open(c, plan);
-    read_groups(c, id, expected, false, || {});
+fn check_group_order(c: &mut Multi, expected: &[Group], reopened: bool) {
+    let [accept, refuse, hold, missing] = *expected else {
+        unreachable!()
+    };
+    let (first, second) = if reopened {
+        (refuse, accept)
+    } else {
+        (accept, refuse)
+    };
+    for (tail, rows) in [
+        (
+            " order by count(*) desc, statuses.status",
+            &[first, second, hold, missing][..],
+        ),
+        (
+            " order by count(*) asc, statuses.status desc",
+            &[missing, hold, second, first][..],
+        ),
+        (
+            " order by statuses.status",
+            &[accept, hold, refuse, missing][..],
+        ),
+        (
+            " order by statuses.status desc",
+            &[missing, refuse, hold, accept][..],
+        ),
+        (" having count(*) >= 5 order by count(*)", &[][..]),
+    ] {
+        let plan = group_plan(c, false, tail);
+        let id = cursor(c, plan);
+        read_groups(c, id, rows, false, true, || {});
+    }
+    // Ключ слева в INNER остаётся обязательным, слагаемые справа.
+    let sql = format!(
+        "select statuses.status,sum(requests.amount) as total,count(*) as n
+         from app.statuses inner join app.requests on requests.k=statuses.k
+         where statuses.id is not null and requests.due <= {MIDNIGHT_LITERAL} group by statuses.status"
+    );
+    for (tail, rows) in [("", &expected[..3]), (RANKING, &[first, second][..])] {
+        let plan = prepare(
+            c,
+            &format!("{sql}{tail}"),
+            1,
+            &["STATUS", "TOTAL", "N"],
+            &[],
+            [[2, 1, 0, 0, 12, 0, 0, 0], SUM, KEY].as_flattened(),
+        );
+        let id = cursor(c, plan);
+        read_groups(c, id, rows, true, !tail.is_empty(), || {});
+    }
 }
 
-fn group_profiles(server: &Server, reopened: bool) {
+fn group_profiles(server: &Server, reopened: bool, ranked: bool) {
+    let (initial, committed, from, to, tail) = if ranked {
+        (
+            INITIAL_RANKING,
+            COMMITTED_RANKING,
+            "REFUSE",
+            "HOLD",
+            RANKING,
+        )
+    } else {
+        (INITIAL_GROUPS, COMMITTED_GROUPS, "ACCEPT", "REFUSE", "")
+    };
+    let groups = |c: &mut Multi, plan, cutoff: Cutoff, expected: &[Group]| {
+        let id = cutoff.open(c, plan);
+        read_groups(c, id, expected, false, ranked, || {});
+    };
     typed_readers(server, |mut reader, dates| {
         let mut writer = Multi::handshake(server, 8, 127);
         let update = prepare(
@@ -1104,69 +1207,69 @@ fn group_profiles(server: &Server, reopened: bool) {
             &[],
         );
         if !reopened {
-            affected(&mut writer, update, &[Text("ACCEPT")], 1);
+            affected(&mut writer, update, &[Text(from)], 1);
             assert!(writer.call(b'T', b"commit") == [0]);
         }
-        let expected = if reopened {
-            COMMITTED_GROUPS
-        } else {
-            INITIAL_GROUPS
-        };
-        let literal = group_plan(&mut reader, false);
+        let expected = if reopened { committed } else { initial };
+        let literal = group_plan(&mut reader, false, tail);
         groups(&mut reader, literal, Cutoff::Literal, expected);
-        // Ключ слева в INNER остаётся обязательным, слагаемые справа.
-        let sql = format!(
-            "select statuses.status,sum(requests.amount) as total,count(*) as n
-             from app.statuses inner join app.requests on requests.k=statuses.k
-             where statuses.id is not null and requests.due <= {MIDNIGHT_LITERAL} group by statuses.status"
-        );
-        let inner = prepare(
-            &mut reader,
-            &sql,
-            1,
-            &["STATUS", "TOTAL", "N"],
-            &[],
-            [[2, 1, 0, 0, 12, 0, 0, 0], SUM, KEY].as_flattened(),
-        );
-        let id = cursor(&mut reader, inner);
-        read_groups(&mut reader, id, &expected[..3], true, || {});
+        if ranked {
+            let single = if reopened {
+                (Some("REFUSE"), 1, Some(475))
+            } else {
+                (Some("HOLD"), 1, Some(95))
+            };
+            let all = group_plan(&mut reader, false, " order by count(*) desc");
+            groups(
+                &mut reader,
+                all,
+                Cutoff::Literal,
+                &[expected[0], expected[1], single],
+            );
+        } else {
+            check_group_order(&mut reader, expected, reopened);
+        }
         let (plan, cutoff) = if dates {
-            let plan = group_plan(&mut reader, true);
+            let plan = group_plan(&mut reader, true, tail);
             groups(&mut reader, plan, Cutoff::Bound(MIDNIGHT), expected);
-            let earlier = if reopened {
-                [
+            let earlier: &[Group] = if ranked {
+                &[(Some("WAIT"), 3, Some(1420))]
+            } else if reopened {
+                &[
                     (Some("ACCEPT"), 1, Some(1025)),
                     (Some("REFUSE"), 2, Some(2050)),
                 ]
             } else {
-                [
+                &[
                     (Some("ACCEPT"), 2, Some(2050)),
                     (Some("REFUSE"), 1, Some(1025)),
                 ]
             };
-            groups(&mut reader, plan, Cutoff::Bound(JUST_BEFORE), &earlier);
+            groups(&mut reader, plan, Cutoff::Bound(JUST_BEFORE), earlier);
             groups(&mut reader, plan, Cutoff::Absent, &[]);
             groups(&mut reader, plan, Cutoff::Bound(MIDNIGHT), expected);
             (plan, Cutoff::Bound(MIDNIGHT))
         } else {
-            assert!(reader.call(b'P', group_sql(":cutoff").as_bytes()) == b"\x01TYPE_MISMATCH");
+            assert!(
+                reader.call(b'P', group_sql(":cutoff", tail).as_bytes()) == b"\x01TYPE_MISMATCH"
+            );
             (literal, Cutoff::Literal)
         };
         if !reopened {
-            let own = group_plan(&mut writer, false);
+            let own = group_plan(&mut writer, false, tail);
             let id = cutoff.open(&mut reader, plan);
-            read_groups(&mut reader, id, INITIAL_GROUPS, false, || {
-                affected(&mut writer, update, &[Text("REFUSE")], 1);
-                groups(&mut writer, own, Cutoff::Literal, COMMITTED_GROUPS);
+            read_groups(&mut reader, id, initial, false, ranked, || {
+                affected(&mut writer, update, &[Text(to)], 1);
+                groups(&mut writer, own, Cutoff::Literal, committed);
                 assert!(writer.call(b'T', b"commit") == [0]);
             });
-            groups(&mut reader, plan, cutoff, COMMITTED_GROUPS);
-            affected(&mut writer, update, &[Text("ACCEPT")], 1);
-            groups(&mut writer, own, Cutoff::Literal, INITIAL_GROUPS);
-            groups(&mut reader, plan, cutoff, COMMITTED_GROUPS);
+            groups(&mut reader, plan, cutoff, committed);
+            affected(&mut writer, update, &[Text(from)], 1);
+            groups(&mut writer, own, Cutoff::Literal, initial);
+            groups(&mut reader, plan, cutoff, committed);
             assert!(writer.call(b'T', b"rollback") == [0]);
-            groups(&mut writer, own, Cutoff::Literal, COMMITTED_GROUPS);
-            groups(&mut reader, plan, cutoff, COMMITTED_GROUPS);
+            groups(&mut writer, own, Cutoff::Literal, committed);
+            groups(&mut reader, plan, cutoff, committed);
         }
         writer.close();
         reader.close();
@@ -1175,10 +1278,12 @@ fn group_profiles(server: &Server, reopened: bool) {
 
 #[test]
 fn join_group_profiles_snapshot_rollback_and_reopen() {
-    let db = Sandbox::new();
-    let server = db.start("--create-typed");
-    seed_groups(&server);
-    group_profiles(&server, false);
-    drop(server);
-    group_profiles(&db.start("--open-typed"), true);
+    for ranked in [false, true] {
+        let db = Sandbox::new();
+        let server = db.start("--create-typed");
+        seed_groups(&server, ranked);
+        group_profiles(&server, false, ranked);
+        drop(server);
+        group_profiles(&db.start("--open-typed"), true, ranked);
+    }
 }

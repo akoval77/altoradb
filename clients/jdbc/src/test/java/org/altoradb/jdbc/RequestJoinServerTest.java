@@ -552,7 +552,29 @@ final class RequestJoinServerTest {
             new Group("ACCEPT", 2, "13.00"), new Group("REFUSE", 4, "26.00"),
             new Group("HOLD", 1, null), new Group(null, 1, "1.20"));
 
-    private static void seedGroups(int port) throws SQLException {
+    private static final String RANKING = " having count(*) >= 2 order by count(*) desc, statuses.status";
+
+    private record GroupCase(String tail, List<Group> initial, List<Group> committed, String from, String to) {
+        boolean ordered() {
+            return !tail.isEmpty();
+        }
+
+        String sql(String cutoff) {
+            return GROUPS.formatted(cutoff) + tail;
+        }
+
+        void groups(PreparedStatement q, List<Group> expected) throws SQLException {
+            readGroups(q, true, expected, ordered(), () -> {});
+        }
+    }
+
+    private static final GroupCase UNORDERED = new GroupCase("", INITIAL_GROUPS, COMMITTED_GROUPS, "ACCEPT", "REFUSE");
+    // У каждой заявки свой ключ. Заявка № 2 переносит 8,50 из REFUSE в HOLD.
+    private static final GroupCase RANKED = new GroupCase(RANKING,
+            List.of(new Group("WAIT", 4, "19.20"), new Group("REFUSE", 2, "13.25")),
+            List.of(new Group("WAIT", 4, "19.20"), new Group("HOLD", 2, "9.45")), "REFUSE", "HOLD");
+
+    private static void seedGroups(int port, boolean ranked) throws SQLException {
         try (var c = connect(port, 11, 1536); var ddl = c.createStatement()) {
             ddl.execute("create table app.requests(id number primary key, k number, amount number(12,2), due date)");
             ddl.execute("create table app.statuses(id number primary key, k number, status varchar2(12) not null)");
@@ -560,9 +582,18 @@ final class RequestJoinServerTest {
             try (var request = c.prepareStatement("insert into app.requests values (?,?,?,?)");
                  var add = c.prepareStatement("insert into app.statuses values (?,?,?)")) {
                 record Item(int id, int key, BigDecimal amount, LocalDateTime due) {}
-                for (var item : List.of(new Item(1, 1, BEFORE.amount, BEFORE.due), new Item(2, 1, AT.amount, AT.due),
+                var items = ranked ? List.of(
+                        new Item(1, 1, BEFORE.amount, BEFORE.due),
+                        new Item(2, 2, new BigDecimal("8.50"), MIDNIGHT),
+                        new Item(3, 3, new BigDecimal("0.95"), MIDNIGHT),
+                        new Item(4, 4, AT.amount, BEFORE.due),
+                        new Item(5, 5, new BigDecimal("1.20"), BEFORE.due),
+                        new Item(6, 6, AFTER.amount, MIDNIGHT),
+                        new Item(7, 7, new BigDecimal("4.75"), MIDNIGHT))
+                        : List.of(new Item(1, 1, BEFORE.amount, BEFORE.due), new Item(2, 1, AT.amount, AT.due),
                         new Item(3, 1, AFTER.amount, AFTER.due), new Item(4, 1, new BigDecimal("8.00"), null),
-                        new Item(5, 2, null, MIDNIGHT), new Item(6, 3, new BigDecimal("1.20"), MIDNIGHT))) {
+                        new Item(5, 2, null, MIDNIGHT), new Item(6, 3, new BigDecimal("1.20"), MIDNIGHT));
+                for (var item : items) {
                     request.setLong(1, item.id);
                     request.setLong(2, item.key);
                     if (item.amount == null) request.setNull(3, Types.NUMERIC);
@@ -572,8 +603,13 @@ final class RequestJoinServerTest {
                     check(request.executeUpdate() == 1);
                 }
                 record Status(int id, int key, String name) {}
-                for (var status : List.of(new Status(1, 1, "ACCEPT"), new Status(2, 1, "ACCEPT"),
-                        new Status(3, 1, "REFUSE"), new Status(4, 2, "HOLD"))) {
+                var statuses = ranked ? List.of(
+                        new Status(1, 1, "WAIT"), new Status(2, 2, "REFUSE"), new Status(3, 3, "HOLD"),
+                        new Status(4, 4, "WAIT"), new Status(5, 5, "WAIT"), new Status(6, 6, "WAIT"),
+                        new Status(7, 7, "REFUSE"))
+                        : List.of(new Status(1, 1, "ACCEPT"), new Status(2, 1, "ACCEPT"),
+                        new Status(3, 1, "REFUSE"), new Status(4, 2, "HOLD"));
+                for (var status : statuses) {
                     add.setLong(1, status.id);
                     add.setLong(2, status.key);
                     add.setString(3, status.name);
@@ -594,8 +630,8 @@ final class RequestJoinServerTest {
         describeMetrics(md, !outer, 1);
     }
 
-    private static void readGroups(PreparedStatement q, boolean outer, List<Group> expected, Change afterFirst)
-            throws SQLException {
+    private static void readGroups(PreparedStatement q, boolean outer, List<Group> expected, boolean ordered,
+                                   Change afterFirst) throws SQLException {
         describeGroups(q.getMetaData(), outer);
         q.setFetchSize(1);
         try (var rows = q.executeQuery()) {
@@ -609,15 +645,38 @@ final class RequestJoinServerTest {
                 check(!rows.wasNull() && count != null && count.scale() == 0);
                 var amount = rows.getBigDecimal(outer ? "SUM" : "TOTAL");
                 check(rows.wasNull() == (amount == null) && (amount == null || amount.scale() == 2));
-                check(remaining.remove(new Group(status, count, amount)));
+                var actual = new Group(status, count, amount);
+                if (ordered) check(!remaining.isEmpty() && remaining.remove(0).equals(actual));
+                else check(remaining.remove(actual));
                 if (remaining.size() == expected.size() - 1) afterFirst.apply();
             }
             check(remaining.isEmpty() && !rows.next());
         }
     }
 
-    private static void groups(PreparedStatement q, List<Group> expected) throws SQLException {
-        readGroups(q, true, expected, () -> {});
+    private static void checkGroupOrder(Connection reader, List<Group> expected, boolean reopened) throws SQLException {
+        var accept = expected.get(0);
+        var refuse = expected.get(1);
+        var hold = expected.get(2);
+        var missing = expected.get(3);
+        var first = reopened ? refuse : accept;
+        var second = reopened ? accept : refuse;
+        record Order(String tail, List<Group> rows) {}
+        for (var order : List.of(
+                new Order(" order by count(*) desc, statuses.status", List.of(first, second, hold, missing)),
+                new Order(" order by count(*) asc, statuses.status desc", List.of(missing, hold, second, first)),
+                new Order(" order by statuses.status", List.of(accept, hold, refuse, missing)),
+                new Order(" order by statuses.status desc", List.of(missing, refuse, hold, accept)),
+                new Order(" having count(*) >= 5 order by count(*)", List.of()))) {
+            try (var q = reader.prepareStatement(GROUPS.formatted(CUTOFF) + order.tail)) {
+                readGroups(q, true, order.rows, true, () -> {});
+            }
+        }
+        try (var inner = reader.prepareStatement(INNER_GROUPS);
+             var ranked = reader.prepareStatement(INNER_GROUPS + RANKING)) {
+            readGroups(inner, false, expected.subList(0, 3), false, () -> {});
+            readGroups(ranked, false, List.of(first, second), true, () -> {});
+        }
     }
 
     private static void moveStatus(PreparedStatement update, String status) throws SQLException {
@@ -625,58 +684,68 @@ final class RequestJoinServerTest {
         check(update.executeUpdate() == 1);
     }
 
-    private static void groupSnapshot(int port, PreparedStatement q) throws SQLException {
+    private static void groupSnapshot(int port, PreparedStatement q, GroupCase test) throws SQLException {
         try (var writer = connect(port, 8);
              var update = writer.prepareStatement(MOVE_STATUS);
-             var own = writer.prepareStatement(GROUPS.formatted(CUTOFF))) {
+             var own = writer.prepareStatement(test.sql(CUTOFF))) {
             writer.setAutoCommit(false);
-            readGroups(q, true, INITIAL_GROUPS, () -> {
-                moveStatus(update, "REFUSE");
-                groups(own, COMMITTED_GROUPS);
+            readGroups(q, true, test.initial, test.ordered(), () -> {
+                moveStatus(update, test.to);
+                test.groups(own, test.committed);
                 writer.commit();
             });
-            groups(q, COMMITTED_GROUPS);
-            moveStatus(update, "ACCEPT");
-            groups(own, INITIAL_GROUPS);
-            groups(q, COMMITTED_GROUPS);
+            test.groups(q, test.committed);
+            moveStatus(update, test.from);
+            test.groups(own, test.initial);
+            test.groups(q, test.committed);
             writer.rollback();
-            groups(own, COMMITTED_GROUPS);
-            groups(q, COMMITTED_GROUPS);
+            test.groups(own, test.committed);
+            test.groups(q, test.committed);
         }
     }
 
-    private static void groupProfiles(int port, boolean reopened) throws SQLException {
+    private static void groupProfiles(int port, boolean reopened, GroupCase test) throws SQLException {
         typedReaders(port, (reader, dates) -> {
             reader.setAutoCommit(false);
             if (!reopened) {
                 try (var update = reader.prepareStatement(MOVE_STATUS)) {
-                    moveStatus(update, "ACCEPT");
+                    moveStatus(update, test.from);
                     reader.commit();
                 }
             }
-            var expected = reopened ? COMMITTED_GROUPS : INITIAL_GROUPS;
-            try (var literal = reader.prepareStatement(GROUPS.formatted(CUTOFF));
-                 var inner = reader.prepareStatement(INNER_GROUPS)) {
-                groups(literal, expected);
-                readGroups(inner, false, expected.subList(0, 3), () -> {});
+            var expected = reopened ? test.committed : test.initial;
+            try (var literal = reader.prepareStatement(test.sql(CUTOFF))) {
+                test.groups(literal, expected);
+                if (test.ordered()) {
+                    var single = reopened ? new Group("REFUSE", 1, "4.75") : new Group("HOLD", 1, "0.95");
+                    try (var all = reader.prepareStatement(GROUPS.formatted(CUTOFF) + " order by count(*) desc")) {
+                        test.groups(all, List.of(expected.get(0), expected.get(1), single));
+                    }
+                } else {
+                    checkGroupOrder(reader, expected, reopened);
+                }
                 if (!dates) {
-                    JoinServerTest.rejectPrepare(reader, GROUPS.formatted("?"), "TYPE_MISMATCH");
-                    if (!reopened) groupSnapshot(port, literal);
+                    JoinServerTest.rejectPrepare(reader, test.sql("?"), "TYPE_MISMATCH");
+                    if (!reopened) groupSnapshot(port, literal, test);
                     return;
                 }
             }
-            try (var bound = reader.prepareStatement(GROUPS.formatted("?"))) {
+            try (var bound = reader.prepareStatement(test.sql("?"))) {
                 bound.setObject(1, MIDNIGHT);
-                groups(bound, expected);
+                test.groups(bound, expected);
                 bound.setObject(1, BEFORE.due);
-                groups(bound, reopened
-                        ? List.of(new Group("ACCEPT", 1, "10.25"), new Group("REFUSE", 2, "20.50"))
-                        : List.of(new Group("ACCEPT", 2, "20.50"), new Group("REFUSE", 1, "10.25")));
+                if (test.ordered()) {
+                    test.groups(bound, List.of(new Group("WAIT", 3, "14.20")));
+                } else {
+                    test.groups(bound, reopened
+                            ? List.of(new Group("ACCEPT", 1, "10.25"), new Group("REFUSE", 2, "20.50"))
+                            : List.of(new Group("ACCEPT", 2, "20.50"), new Group("REFUSE", 1, "10.25")));
+                }
                 bound.setNull(1, Types.TIMESTAMP);
-                groups(bound, List.of());
+                test.groups(bound, List.of());
                 bound.setObject(1, MIDNIGHT);
-                groups(bound, expected);
-                if (!reopened) groupSnapshot(port, bound);
+                test.groups(bound, expected);
+                if (!reopened) groupSnapshot(port, bound, test);
             }
         });
     }
@@ -713,13 +782,15 @@ final class RequestJoinServerTest {
             ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", deadlines),
                     port -> deadlineProfiles(port, true));
 
-            String groups = root.resolve("groups").toString();
-            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--create-typed", groups), port -> {
-                seedGroups(port);
-                groupProfiles(port, false);
-            });
-            ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", groups),
-                    port -> groupProfiles(port, true));
+            for (var test : List.of(UNORDERED, RANKED)) {
+                String groups = root.resolve(test.ordered() ? "ranked" : "groups").toString();
+                ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--create-typed", groups), port -> {
+                    seedGroups(port, test.ordered());
+                    groupProfiles(port, false, test);
+                });
+                ServerTest.serve(new ProcessBuilder(executable, "--port", "0", "--open-typed", groups),
+                        port -> groupProfiles(port, true, test));
+            }
         } finally {
             try (var files = Files.walk(root)) {
                 for (var path : files.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
