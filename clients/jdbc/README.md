@@ -145,6 +145,54 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 На все итерации, инициализаторы и другие действия процедуры вместе отведено
 [4 096 шагов](../../server/core/packages.md#целочисленный-цикл-for).
 
+### Обработка исключений при поиске
+
+Выполните этот пример после сводки на том же сервере. Теперь процедура
+возвращает признак результата отдельно от количества. Если нашлась ровно
+одна строка с пустым остатком, получим `found` и NULL. Если строк нет,
+получим `missing` и NULL. Если строк несколько, получим `many` и NULL.
+Все три случая завершаются успешно.
+
+```java
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    String signature = "procedure lookup(k in number, amount out number, status out varchar2(16))";
+    s.execute("create package altora.stock_status as " + signature + "; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("create package body altora.stock_status as " + signature + " as begin "
+            + "select qty into amount from altora.stock where id = k; status := 'found'; "
+            + "exception when no_data_found then amount := null; status := 'missing'; "
+            + "when too_many_rows then amount := null; status := 'many'; end; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    try (var p = c.prepareCall("begin altora.stock_status.lookup(?, ?, ?); end;")) {
+        p.registerOutParameter(2, java.sql.Types.NUMERIC);
+        p.registerOutParameter(3, java.sql.Types.VARCHAR);
+        var point = c.setSavepoint("S");
+        s.executeUpdate("insert into altora.stock values (4,1,'сахар')");
+        for (long id : new long[]{2, 3, 9, 4}) {
+            p.setLong(1, id);
+            p.execute();
+            long qty = p.getLong(2);
+            boolean isNull = p.wasNull();
+            String expected = id == 9 ? "missing" : id == 4 ? "many" : "found";
+            if (qty != 0 || isNull != (id != 2) || !expected.equals(p.getString(3))) {
+                throw new AssertionError();
+            }
+        }
+        c.rollback(point);
+        p.execute();
+        if (p.getLong(2) != 5 || !"found".equals(p.getString(3))) throw new AssertionError();
+    }
+}
+```
+
+После отката дубликата повторный вызов использует тот же ключ и тот же
+подготовленный план. Вызов с NULL вместо ключа даёт ошибку TYPE_MISMATCH
+в числовом фильтре. [Интеграционный тест](src/test/java/org/altoradb/jdbc/StockStatusServerTest.java)
+проверяет, что оба OUT после такой ошибки недоступны, и повторяет поиск
+после открытия сохранённой базы. Подробнее об [исполнении обработчиков](../../server/core/packages.md#обработчики-исключений).
+
 ### Выбор версии для одного подключения
 
 По умолчанию или со свойством `protocolVersion=6` драйвер запрашивает v6. Для точных чисел и дат в SELECT из DUAL передайте строку `"7"` через Properties. URL остаётся прежним. Версию нельзя изменить в открытом соединении. Если сервер отказал, драйвер передаёт ошибку приложению без повторного подключения. На обычном сервере клиенты v6 и v7 могут работать одновременно.
