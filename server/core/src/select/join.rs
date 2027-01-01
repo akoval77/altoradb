@@ -34,7 +34,14 @@ impl Pair {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct NullFilter {
+    pub column: Projection,
+    pub is_null: bool,
+}
+
 pub(crate) struct JoinPlan {
+    pub filter: Option<NullFilter>,
     pub left_outer: bool,
     pub tables: [Arc<Table>; 2],
     pub keys: [usize; 2],
@@ -136,12 +143,20 @@ impl JoinCursor {
         &mut self,
         left: &PinnedRow,
         right: Option<&PinnedRow>,
+        filter: Option<NullFilter>,
         remaining: &mut usize,
     ) -> Result<(), Error> {
         let pair = Pair {
             left: left.clone(),
             right: right.cloned(),
         };
+        // Пара уже удовлетворяет ON или добавлена как левая без
+        // совпадения. Отказ WHERE не должен менять отметки совпадений.
+        if let Some(test) = filter {
+            if (*pair.cell(self.view, test.column) == Value::Null) != test.is_null {
+                return Ok(());
+            }
+        }
         reserve_projection(
             remaining,
             self.projection.iter().map(|&p| pair.cell(self.view, p)),
@@ -175,7 +190,8 @@ pub(crate) struct PhysicalJoin<'a> {
     query: &'a JoinPlan,
     decision: JoinDecision,
     scans: [Counters; 2],
-    matches: usize,
+    joined: usize,
+    output: usize,
 }
 
 impl<'a> PhysicalJoin<'a> {
@@ -184,7 +200,8 @@ impl<'a> PhysicalJoin<'a> {
             query,
             decision,
             scans: Default::default(),
-            matches: 0,
+            joined: 0,
+            output: 0,
         }
     }
 
@@ -225,10 +242,11 @@ impl<'a> PhysicalJoin<'a> {
         let estimate = self.decision.estimated_rows;
         let project = Counters {
             starts: 1,
-            rows: self.matches,
-            reads: self.matches,
+            rows: self.output,
+            reads: self.output,
         };
         let join = Counters {
+            rows: self.joined,
             reads: self.scans[0].reads.saturating_add(self.scans[1].reads),
             ..project
         };
@@ -237,6 +255,18 @@ impl<'a> PhysicalJoin<'a> {
             estimate,
             join,
         ));
+        // Пока не оцениваем селективность IS NULL на результате
+        // соединения. Оценка и выбор метода остаются прежними.
+        if self.query.filter.is_some() {
+            report.push(node(
+                Operation::Filter,
+                estimate,
+                Counters {
+                    reads: self.joined,
+                    ..project
+                },
+            ));
+        }
         // Сортировка выдачи читает уже собранные пары. Не смешивать
         // её со входными сортировками соединения слиянием.
         if !self.query.order.is_empty() {
@@ -271,6 +301,8 @@ impl<'a> PhysicalJoin<'a> {
             }
         };
         let mut run = Run {
+            filter: self.query.filter,
+            joined: 0,
             left_outer: self.decision.left_outer,
             keys: self.query.keys,
             snapshots: &snapshots,
@@ -303,7 +335,8 @@ impl<'a> PhysicalJoin<'a> {
         // К этому моменту собраны и совпадения, и оставшиеся левые строки.
         run.cursor.sort_pairs(&self.query.order, execution)?;
         let bytes = budget - run.remaining;
-        self.matches = run.cursor.pairs.len();
+        self.joined = run.joined;
+        self.output = run.cursor.pairs.len();
         self.decision.comparisons = Some(run.comparisons);
         self.decision.result_bytes = Some(bytes);
         Ok((run.cursor, bytes))
@@ -339,6 +372,8 @@ fn workspace(
 }
 
 struct Run<'a> {
+    filter: Option<NullFilter>,
+    joined: usize,
     left_outer: bool,
     keys: [usize; 2],
     snapshots: &'a [RowSnapshot; 2],
@@ -369,14 +404,19 @@ impl Run<'_> {
     }
 
     fn emit(&mut self, first: usize, a: &PinnedRow, b: &PinnedRow) -> Result<(), Error> {
-        self.step()?;
         let (left, right) = if first == 0 { (a, b) } else { (b, a) };
-        self.cursor.append(left, Some(right), &mut self.remaining)
+        self.offer(left, Some(right))
     }
 
     fn unmatched(&mut self, left: &PinnedRow) -> Result<(), Error> {
+        self.offer(left, None)
+    }
+
+    fn offer(&mut self, left: &PinnedRow, right: Option<&PinnedRow>) -> Result<(), Error> {
         self.step()?;
-        self.cursor.append(left, None, &mut self.remaining)
+        self.joined = self.joined.saturating_add(1);
+        self.cursor
+            .append(left, right, self.filter, &mut self.remaining)
     }
 
     fn finish_left(&mut self, marks: &[u8]) -> Result<(), Error> {

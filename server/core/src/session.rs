@@ -1407,6 +1407,83 @@ mod tests {
     }
 
     #[test]
+    fn cancel_during_filtered_merge_does_not_publish_a_cursor() {
+        use std::cell::Cell;
+        let mut s = Instance::new(Database::new().unwrap())
+            .unwrap()
+            .open_session()
+            .unwrap();
+        // Обходы двух входов короче BATCH, произведение длиннее.
+        for name in ["a", "b"] {
+            s.execute_ddl(&format!(
+                "create table {name}(id number primary key,k number)"
+            ))
+            .unwrap();
+            for id in 0..20 {
+                s.execute_insert(
+                    &format!("insert into {name} values(:id,1)"),
+                    &[Value::Number(id)],
+                )
+                .unwrap();
+            }
+        }
+        let id = s
+            .prepare("select a.id from a left join b on a.k=b.k")
+            .unwrap();
+        let options = JoinOptions {
+            method: crate::JoinMethod::Merge,
+            ..JoinOptions::default()
+        };
+        for (point, disconnect, keep) in [
+            (Checkpoint::Scan, false, false),
+            (Checkpoint::Scan, true, false),
+            (Checkpoint::Sort, false, true),
+            (Checkpoint::Sort, true, true),
+            (Checkpoint::Publish, false, false),
+            (Checkpoint::Publish, true, true),
+        ] {
+            let StatementPlan::Select(Plan::Join(plan)) = &mut s.prepared[0].plan else {
+                panic!()
+            };
+            plan.filter = Some(crate::select::join::NullFilter {
+                column: (1, 0),
+                is_null: !keep,
+            });
+            plan.order = vec![(
+                0,
+                crate::Order {
+                    column: 0,
+                    descending: false,
+                },
+            )];
+            let merging = Cell::new(false);
+            let reached = Cell::new(false);
+            let stop = |p| {
+                if p == Checkpoint::Merge {
+                    merging.set(true);
+                }
+                if merging.get() && p == point {
+                    reached.set(true);
+                }
+                !disconnect && reached.get()
+            };
+            let lost = || disconnect && reached.get();
+            let e = Execution::new(&stop, &lost);
+            assert!(matches!(
+                s.analyze_join_with(id, &[], options, &e),
+                Err(Error("CANCELLED"))
+            ));
+            assert!(reached.get() && s.current_cursor(id).is_none());
+            let (cursor, _) = s.analyze_with_join(id, &[], options).unwrap();
+            let rows = s.fetch(cursor, 1024).unwrap();
+            assert_eq!(rows.len(), if keep { 400 } else { 0 });
+            for (i, row) in rows.iter().enumerate() {
+                assert!(row[0] == Value::Number((i / 20) as i64));
+            }
+        }
+    }
+
+    #[test]
     fn malformed_plan_does_not_publish_or_advance_a_neighbor() {
         fn resize<T: Clone>(values: &mut Vec<T>, grow: bool) {
             if grow {
