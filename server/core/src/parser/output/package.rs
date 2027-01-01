@@ -136,6 +136,8 @@ impl PackageBody {
 #[derive(Default)]
 pub(super) struct Scope {
     pub first_local: usize,
+    pub first_index: usize,
+    pub max_locals: usize,
     pub read_only: Vec<usize>,
     pub dependencies: Vec<PackageDependency>,
 }
@@ -339,8 +341,16 @@ impl BlockParser<'_> {
             self.declarations(&mut actions)?;
         }
         self.p.expect(Word("BEGIN"))?;
+        let scope = self.procedure.get_or_insert_default();
+        scope.first_index = PARAM_LIMIT + self.locals.len();
+        scope.max_locals = self.locals.len();
         actions.extend(self.actions(0)?);
         self.end_named(&procedure.name)?;
-        Ok(self.code(actions))
+        let mut code = self.code(actions);
+        // В locals уже нет индексов, но кадру нужны слоты до пика вложенности.
+        if let Some(scope) = &self.procedure {
+            code.local_types.resize(scope.max_locals, Number);
+        }
+        Ok(code)
     }
 }

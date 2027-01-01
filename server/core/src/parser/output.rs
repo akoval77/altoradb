@@ -146,6 +146,13 @@ enum Action {
         target: usize,
         index: usize,
     },
+    For {
+        index: usize,
+        lower: Expr,
+        upper: Expr,
+        reverse: bool,
+        body: Vec<Step>,
+    },
     If {
         lhs: Expr,
         op: Comparison,
@@ -445,6 +452,39 @@ impl BlockParser<'_> {
         }
     }
 
+    fn starts_for(&self) -> Result<bool, Error> {
+        // FOR остаётся допустимым именем цели присваивания.
+        let mut tail = self.p.rest;
+        Ok(self.p.at(Word("FOR")) && super::scan(&mut tail, true)?.0 != Token::Assign)
+    }
+
+    fn for_action(&mut self, depth: usize) -> Result<Action, Error> {
+        let header = self.for_header(|s| s.input(Number))?;
+        self.error_offset = Some(header.offset);
+        if self.local(header.name).is_ok() {
+            return Err(Error("DUPLICATE_NAME"));
+        }
+        self.check_local_limit()?;
+        self.error_offset = None;
+
+        // Индекс виден только в теле. Соседние циклы делят один слот.
+        let index = PARAM_LIMIT + self.locals.len();
+        self.locals.push((header.name, Number));
+        let scope = self.procedure.as_mut().ok_or(SYNTAX)?;
+        scope.max_locals = scope.max_locals.max(self.locals.len());
+        let body = self.actions(depth + 1)?;
+        self.locals.pop();
+        self.p.expect(Word("END"))?;
+        self.p.expect(Word("LOOP"))?;
+        Ok(Action::For {
+            index,
+            lower: header.lower,
+            upper: header.upper,
+            reverse: header.reverse,
+            body,
+        })
+    }
+
     fn actions(&mut self, depth: usize) -> Result<Vec<Step>, Error> {
         if depth > 32 {
             return Err(Error("NESTING_LIMIT"));
@@ -486,6 +526,8 @@ impl BlockParser<'_> {
                     yes,
                     no,
                 }
+            } else if self.procedure.is_some() && self.starts_for()? {
+                self.for_action(depth)?
             } else if self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")) {
                 self.call()?
             } else if self.array.is_some() {
@@ -506,6 +548,56 @@ impl BlockParser<'_> {
                 return Ok(actions);
             }
         }
+    }
+}
+
+struct ForHeader<'a, T> {
+    name: &'a str,
+    offset: usize,
+    reverse: bool,
+    lower: T,
+    upper: T,
+}
+
+impl<'a> BlockParser<'a> {
+    // Одинаковая грамматика до фиксации DDL и при связывании выражений.
+    fn for_header<T>(
+        &mut self,
+        bound: fn(&mut Self) -> Result<T, Error>,
+    ) -> Result<ForHeader<'a, T>, Error> {
+        self.p.expect(Word("FOR"))?;
+        let offset = self.offset();
+        let Word(name) = self.p.current else {
+            return Err(SYNTAX);
+        };
+        self.member_name()?;
+        self.p.expect(Word("IN"))?;
+        // Перед .., * и / слово REVERSE само является операндом.
+        let mut tail = self.p.rest;
+        let reverse = self.p.at(Word("REVERSE"))
+            && !matches!(super::scan(&mut tail, true)?.0, Symbol(b'.' | b'*' | b'/'));
+        if reverse {
+            self.p.advance()?;
+        }
+        let lower = bound(self)?;
+        // Обычный scan пропускает пробелы и комментарии между токенами.
+        if !self.p.at(Symbol(b'.')) || !self.p.rest.starts_with('.') {
+            return Err(SYNTAX);
+        }
+        self.p.advance()?;
+        self.p.expect(Symbol(b'.'))?;
+        let upper = bound(self)?;
+        self.p.expect(Word("LOOP"))?;
+        if self.p.at(Word("END")) {
+            return Err(SYNTAX);
+        }
+        Ok(ForHeader {
+            name,
+            offset,
+            reverse,
+            lower,
+            upper,
+        })
     }
 }
 

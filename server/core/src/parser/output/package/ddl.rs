@@ -158,6 +158,11 @@ impl BlockParser<'_> {
                 }
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("IF"))?;
+            } else if self.starts_for()? {
+                self.for_header(Self::value_syntax)?;
+                self.actions_syntax(depth + 1)?;
+                self.p.expect(Word("END"))?;
+                self.p.expect(Word("LOOP"))?;
             } else if self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")) {
                 self.package()?;
                 self.p.expect(Word("PUT_LINE"))?;
