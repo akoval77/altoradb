@@ -895,3 +895,192 @@ fn bind_date_before_pinning_even_when_both_inputs_are_empty() {
     let plan = Plan::Join(q);
     assert_eq!(plan.describe().unwrap().params, ["DEADLINE"]);
 }
+
+fn date_input(value: &Value) -> crate::builtin::Inputs<'_> {
+    crate::builtin::Inputs {
+        numbers: &[0],
+        typed: crate::parameter::Binds::Legacy(std::slice::from_ref(value)),
+    }
+}
+
+#[test]
+fn deadline_and_missing_status_share_one_filter_and_budget() {
+    let (mut s, mut q) = dated_plan();
+    let stamp = |sec| Value::Date(crate::Date::new(2024, 3, 1, 0, 0, sec).unwrap());
+    for (table, k, due) in [
+        ("a", 1, stamp(1)),
+        ("a", 2, stamp(2)),
+        ("a", 3, Null),
+        ("a", 4, stamp(4)),
+        ("b", 1, stamp(1)),
+        ("b", 1, Null),
+        ("b", 3, stamp(4)),
+    ] {
+        s.execute_insert(
+            &format!("insert into {table} values(:k,:d)"),
+            &[Number(k), due],
+        )
+        .unwrap();
+    }
+    let e = Execution::default();
+    let word = size_of::<usize>();
+    for (method, need) in [
+        (NestedLoops(Left), 0),
+        (NestedLoops(Right), 4),
+        (Hash(Left), 8 * word + 4),
+        (Hash(Right), 6 * word),
+        (JoinMethod::Merge, 4 * word),
+        (JoinMethod::Auto, usize::MAX),
+    ] {
+        let options = JoinOptions {
+            method,
+            memory_limit: need,
+        };
+        let Plan::Join(base) =
+            crate::parser::select::prepare(&s, "select a.id from a left join b on a.id=b.id")
+                .unwrap()
+        else {
+            panic!()
+        };
+        let plain = base.explain(&s, options).unwrap();
+        for (side, test, ids) in [
+            (0, None, &[1, 1, 2][..]),
+            (0, Some(true), &[2]),
+            (1, None, &[1]),
+            (1, Some(true), &[]),
+        ] {
+            q.deadline.as_mut().unwrap().0 = side;
+            q.filter = test.map(|is_null| NullFilter {
+                column: (1, 0),
+                is_null,
+            });
+            for totals in [false, true] {
+                q.projection = if totals {
+                    crate::select::Projection::Aggregates(vec![Aggregate::CountStar])
+                } else {
+                    crate::select::Projection::Columns(vec![(0, 0)])
+                };
+                let explain = q.explain(&s, options).unwrap();
+                let [.., join, filter, _] = explain.as_slice() else {
+                    panic!()
+                };
+                assert!(filter.operation == Operation::Filter);
+                assert_eq!(
+                    explain
+                        .iter()
+                        .filter(|x| x.operation == Operation::Filter)
+                        .count(),
+                    1
+                );
+                // Источники, входные сортировки и решение о методе не меняются.
+                assert!(matches!(join.operation, Operation::Join(_)));
+                assert!(plain[..plain.len() - 1] == explain[..explain.len() - 2]);
+                let run = |memory_limit, bytes| {
+                    let (mut plan, rows) = q.read(
+                        &s,
+                        date_input(&stamp(2)),
+                        JoinOptions {
+                            method,
+                            memory_limit,
+                        },
+                        &e,
+                    )?;
+                    let (cursor, used) = plan.execute(rows, bytes, &e)?;
+                    Ok::<_, Error>((cursor, used, plan.report()))
+                };
+                let out = if totals { 1 } else { ids.len() };
+                let budget = out * (size_of::<Vec<Value>>() + size_of::<Value>());
+                if method != JoinMethod::Auto && need > 0 {
+                    assert!(matches!(run(need - 1, budget), Err(MEMORY_LIMIT)));
+                }
+                if budget > 0 {
+                    assert!(matches!(run(need, budget - 1), Err(Error("RESULT_LIMIT"))));
+                }
+                let (cursor, used, report) = run(need, budget).unwrap();
+                let [.., join, filter, last] = report.as_slice() else {
+                    panic!()
+                };
+                let Operation::Join(d) = &join.operation else {
+                    panic!()
+                };
+                assert_eq!(d.result_bytes, Some(budget));
+                assert_eq!(used, budget);
+                assert_eq!(join.actual.unwrap().rows, 5);
+                assert_eq!(
+                    filter.actual,
+                    Some(Counters {
+                        starts: 1,
+                        reads: 5,
+                        rows: ids.len()
+                    })
+                );
+                assert_eq!(
+                    last.actual,
+                    Some(Counters {
+                        starts: 1,
+                        reads: ids.len(),
+                        rows: out
+                    })
+                );
+                if totals {
+                    let ResultCursor::Materialized(c) = cursor else {
+                        panic!()
+                    };
+                    assert!(c.rows.as_slice() == [vec![Number(ids.len() as i64)]]);
+                } else {
+                    let mut rows = fetch(cursor);
+                    rows.sort_unstable();
+                    assert!(rows == ids.iter().map(|&id| vec![Number(id)]).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_date_filter_cancels_and_allows_a_new_run() {
+    let (mut s, q) = dated_plan();
+    for _ in 0..32 {
+        for table in ["a", "b"] {
+            s.execute_insert(&format!("insert into {table} values(1,null)"), &[])
+                .unwrap();
+        }
+    }
+    for method in [
+        NestedLoops(Left),
+        NestedLoops(Right),
+        Hash(Left),
+        Hash(Right),
+        JoinMethod::Merge,
+        JoinMethod::Auto,
+    ] {
+        let run = |e: &Execution<'_>| {
+            let (mut plan, rows) = q.read(
+                &s,
+                date_input(&Null),
+                JoinOptions {
+                    method,
+                    ..Default::default()
+                },
+                e,
+            )?;
+            plan.execute(rows, 0, e)
+        };
+        for disconnect in [false, true] {
+            let checks = std::cell::Cell::new(0);
+            let stop = |point| {
+                if point == Checkpoint::Scan {
+                    checks.set(checks.get() + 1);
+                }
+                !disconnect && checks.get() == 2
+            };
+            assert!(matches!(
+                run(&Execution::new(&stop, &|| disconnect && checks.get() == 2)),
+                Err(Error("CANCELLED"))
+            ));
+            let (cursor, used) = run(&Execution::default()).unwrap();
+            assert_eq!(used, 0);
+            assert!(fetch(cursor).is_empty());
+        }
+    }
+}

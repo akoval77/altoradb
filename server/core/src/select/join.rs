@@ -258,9 +258,9 @@ impl<'a> PhysicalJoin<'a> {
             estimate,
             join,
         ));
-        // Пока не оцениваем селективность IS NULL на результате
+        // Пока не оцениваем селективность WHERE на результате
         // соединения. Оценка и выбор метода остаются прежними.
-        if self.query.filter.is_some() {
+        if self.query.filter.is_some() || self.query.deadline.is_some() {
             report.push(node(
                 Operation::Filter,
                 estimate,
@@ -314,6 +314,7 @@ impl<'a> PhysicalJoin<'a> {
         };
         let mut run = Run {
             filter: self.query.filter,
+            deadline: self.deadline.as_ref(),
             accepted: 0,
             joined: 0,
             left_outer: self.decision.left_outer,
@@ -413,6 +414,7 @@ enum Output {
 
 struct Run<'a> {
     filter: Option<NullFilter>,
+    deadline: Option<&'a (CellPosition, super::Predicate)>,
     joined: usize,
     accepted: usize,
     left_outer: bool,
@@ -464,6 +466,11 @@ impl Run<'_> {
         // совпадение по ON и не создаёт ещё одну строку с пустой правой частью.
         if let Some(test) = self.filter {
             if (*pair.cell(self.snapshots[0].view, test.column) == Value::Null) != test.is_null {
+                return Ok(());
+            }
+        }
+        if let Some((column, predicate)) = self.deadline {
+            if !predicate.matches(pair.cell(self.snapshots[0].view, *column)) {
                 return Ok(());
             }
         }
