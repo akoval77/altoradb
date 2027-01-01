@@ -88,7 +88,7 @@ fn levels(n: usize) -> usize {
 pub(crate) fn choose(
     rows: usize,
     stats: Option<&Distribution>,
-    op: Comparison,
+    restore_order: bool,
     rhs: Option<&Predicate>,
     access: AccessPath,
 ) -> (AccessPath, AccessDecision) {
@@ -105,12 +105,8 @@ pub(crate) fn choose(
         }
     };
     // Поиск ключа, обход группы и обращение к строке. Для диапазона
-    // добавляем восстановление порядка номеров строк до ORDER BY.
-    let restore = if op == Comparison::Eq {
-        0
-    } else {
-        levels(candidates)
-    };
+    // с проекцией строк учитываем восстановление исходного порядка.
+    let restore = if restore_order { levels(candidates) } else { 0 };
     let index_cost = levels(rows).saturating_add(candidates.saturating_mul(2 + restore));
     let (chosen, reason) = match access {
         AccessPath::Auto if reason == AccessReason::Cost && rows <= index_cost => {

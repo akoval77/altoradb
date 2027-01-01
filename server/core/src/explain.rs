@@ -34,6 +34,7 @@ pub enum Operation {
     Filter,
     Sort,
     Project,
+    Aggregate,
     UnionAll(usize),
     Values,
     Insert(String),

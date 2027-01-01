@@ -5,7 +5,10 @@ use crate::{
     evaluate, execution::BATCH, rows::PinnedRow, table_catalog::ReadView, Checkpoint, Description,
     Error, Execution, Expression, Order, RowSnapshot, Statement, Table, Value,
 };
-use crate::{explain::Node, rows::Rows, AccessPath, Operation, PlanNode, Session};
+use crate::{
+    explain::Node, rows::Rows, session::ResultCursor, AccessPath, Operation, PlanNode, Session,
+    TypedCursor,
+};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::Arc;
 
@@ -47,11 +50,22 @@ impl Plan {
     }
 }
 
+pub(crate) enum Projection {
+    Columns(Vec<usize>),
+    CountStar,
+}
+
+impl Projection {
+    fn restore_order(&self, filter: &Filter) -> bool {
+        matches!(self, Self::Columns(_)) && filter.op != Comparison::Eq
+    }
+}
+
 pub(crate) struct TablePlan<T = Arc<Table>> {
     pub table: T,
     pub result: crate::result::ResultColumns,
     pub params: Vec<String>,
-    pub projection: Vec<usize>,
+    pub projection: Projection,
     pub filter: Option<Filter>,
     pub order: Option<Order>,
 }
@@ -165,13 +179,16 @@ pub(crate) struct PhysicalTable<'a> {
     decision: Option<crate::AccessDecision>,
     filter: Option<Node<&'a Filter>>,
     sort: Option<Node<&'a Order>>,
-    project: Node<&'a [usize]>,
+    output: Node<&'a Projection>,
 }
 
 impl<T> TablePlan<T> {
     fn describe(&self) -> Result<Description<'_>, Error> {
         let desc = self.result.describe(&self.params)?;
-        desc.check_width(self.projection.len())?;
+        desc.check_width(match &self.projection {
+            Projection::Columns(columns) => columns.len(),
+            Projection::CountStar => 1,
+        })?;
         Ok(desc)
     }
 
@@ -230,8 +247,13 @@ impl TablePlan {
         let count = rows.len();
         let (range, decision) = match eligible {
             Some(filter) => {
-                let (chosen, decision) =
-                    crate::cost::choose(count, rows.stats(), filter.op, rhs, access);
+                let (chosen, decision) = crate::cost::choose(
+                    count,
+                    rows.stats(),
+                    self.projection.restore_order(filter),
+                    rhs,
+                    access,
+                );
                 (
                     (chosen == AccessPath::IndexRange).then_some(filter),
                     Some(decision),
@@ -258,7 +280,13 @@ impl TablePlan {
                 .as_ref()
                 .map(|filter| Node::new(filter, estimate)),
             sort: self.order.as_ref().map(|order| Node::new(order, estimate)),
-            project: Node::new(&self.projection, estimate),
+            output: Node::new(
+                &self.projection,
+                match self.projection {
+                    Projection::Columns(_) => estimate,
+                    Projection::CountStar => 1,
+                },
+            ),
         }
     }
 
@@ -324,7 +352,11 @@ impl PhysicalTable<'_> {
         if let Some(sort) = self.sort {
             nodes.push(sort.into_report(Operation::Sort));
         }
-        nodes.push(self.project.into_report(Operation::Project));
+        let operation = match self.output.op {
+            Projection::Columns(_) => Operation::Project,
+            Projection::CountStar => Operation::Aggregate,
+        };
+        nodes.push(self.output.into_report(operation));
         nodes
     }
 
@@ -334,13 +366,62 @@ impl PhysicalTable<'_> {
         rhs: Option<Predicate>,
         budget: usize,
         execution: &Execution<'_>,
-    ) -> Result<(TableCursor, usize), Error> {
+    ) -> Result<(ResultCursor, usize), Error> {
         // Внутри одного ключа индекс уже упорядочен по номеру строки.
-        // Между ключами восстанавливаем порядок обхода до стабильного ORDER BY.
-        if self.range.is_some_and(|filter| filter.op != Comparison::Eq) {
+        // Порядок между ключами нужен лишь для построчной выдачи.
+        if self
+            .range
+            .is_some_and(|filter| self.output.op.restore_order(filter))
+        {
             snapshot.restore_order(execution)?;
         }
         let mut remaining = budget;
+        let cursor = match self.output.op {
+            Projection::Columns(projection) => {
+                let mut selected = Vec::new();
+                self.scan_rows(snapshot.rows, rhs, execution, |row| {
+                    let values = row.as_ref();
+                    reserve_projection(&mut remaining, projection.iter().map(|&i| &values[i]))?;
+                    selected.push(row);
+                    Ok(())
+                })?;
+                if let Some(sort) = &mut self.sort {
+                    sort.sort(&mut selected, execution)?;
+                }
+                let project = self.output.start();
+                project.reads += selected.len();
+                project.rows += selected.len();
+                ResultCursor::Table(TableCursor {
+                    view: snapshot.view,
+                    rows: selected.into_boxed_slice(),
+                    projection: projection.as_slice().into(),
+                    offset: 0,
+                })
+            }
+            Projection::CountStar => {
+                let mut count = 0;
+                self.scan_rows(snapshot.rows, rhs, execution, |_| increment(&mut count))?;
+                let row = vec![Value::Number(count)];
+                reserve_projection(&mut remaining, row.iter())?;
+                let aggregate = self.output.start();
+                aggregate.reads += count as usize;
+                aggregate.rows += 1;
+                ResultCursor::Materialized(TypedCursor {
+                    rows: vec![row].into_iter(),
+                })
+            }
+        };
+        Ok((cursor, budget - remaining))
+    }
+
+    // Оба выхода получают по одной прошедшей строке после проверки предиката.
+    fn scan_rows(
+        &mut self,
+        rows: Vec<PinnedRow>,
+        rhs: Option<Predicate>,
+        execution: &Execution<'_>,
+        mut visit: impl FnMut(PinnedRow) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut predicate = match (&mut self.filter, rhs) {
             (Some(node), Some(rhs)) => Some((node.op, rhs, node.start())),
             (None, None) => None,
@@ -348,9 +429,7 @@ impl PhysicalTable<'_> {
         };
         let table = self.scan.op.id;
         let scan = self.scan.start();
-        let projection = self.project.op;
-        let mut selected = Vec::new();
-        for row in snapshot.rows {
+        for row in rows {
             if scan.reads > 0 && scan.reads % BATCH == 0 {
                 execution.check(Checkpoint::Scan)?;
             }
@@ -365,23 +444,15 @@ impl PhysicalTable<'_> {
                 }
                 stats.rows += 1;
             }
-            reserve_projection(&mut remaining, projection.iter().map(|&i| &values[i]))?;
-            selected.push(row);
+            visit(row)?;
         }
-        if let Some(sort) = &mut self.sort {
-            sort.sort(&mut selected, execution)?;
-        }
-        let project = self.project.start();
-        project.reads += selected.len();
-        project.rows += selected.len();
-        let cursor = TableCursor {
-            view: snapshot.view,
-            rows: selected.into_boxed_slice(),
-            projection: projection.into(),
-            offset: 0,
-        };
-        Ok((cursor, budget - remaining))
+        Ok(())
     }
+}
+
+fn increment(count: &mut i64) -> Result<(), Error> {
+    *count = count.checked_add(1).ok_or(crate::OVERFLOW)?;
+    Ok(())
 }
 
 // Резервируем логический объём проекции, включая повторы столбцов.
@@ -402,4 +473,45 @@ fn reserve_projection<'a>(
         *remaining = remaining.checked_sub(extra).ok_or(Error("RESULT_LIMIT"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Database, Instance};
+
+    #[test]
+    fn count_checks_i64_before_changing_state() {
+        let mut count = i64::MAX - 1;
+        increment(&mut count).unwrap();
+        assert_eq!(increment(&mut count), Err(crate::OVERFLOW));
+        assert_eq!(count, i64::MAX);
+    }
+
+    #[test]
+    fn count_reserves_exactly_one_row_even_on_empty_input() {
+        let instance = Instance::new(Database::new_typed().unwrap()).unwrap();
+        let mut s = instance.open_session().unwrap();
+        s.execute_ddl("create table t (n number)").unwrap();
+        let Plan::Table(plan) =
+            crate::parser::select::prepare(&s, "select count(*) from t where n >= :n").unwrap()
+        else {
+            panic!()
+        };
+        for n in 0..20 {
+            s.execute_insert("insert into t values (:n)", &[Value::Number(n)])
+                .unwrap();
+        }
+        let size = size_of::<Vec<Value>>() + size_of::<Value>();
+        for bound in [0, 20] {
+            let execute = |budget| {
+                let execution = Execution::default();
+                let (mut physical, snapshot, rhs) =
+                    plan.read(&s, [bound].as_slice().into(), AccessPath::Auto, &execution)?;
+                physical.execute(snapshot, rhs, budget, &execution)
+            };
+            assert_eq!(execute(size).unwrap().1, size);
+            assert_eq!(execute(size - 1).err(), Some(Error("RESULT_LIMIT")));
+        }
+    }
 }
