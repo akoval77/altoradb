@@ -74,7 +74,7 @@ impl<'a> BlockParser<'a> {
         sql.extend(std::iter::repeat_n(' ', from - into));
         sql.push_str(&self.sql[from..self.offset()]);
         let mut query = parser(&sql)?;
-        query.locals = self.locals.iter().map(|l| l.0).collect();
+        query.locals = self.locals.iter().map(|l| l.name).collect();
         // Регистрируем только ссылки, распознанные грамматикой SELECT.
         // Например, DESC в ORDER BY id DESC не является именем.
         query.local_refs = self.procedure.as_ref().map(|_| Vec::new());

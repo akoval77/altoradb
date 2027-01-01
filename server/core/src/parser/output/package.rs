@@ -131,14 +131,11 @@ impl PackageBody {
     }
 }
 
-// Список зависимостей общий для всех процедур тела. Граница локальных
-// переменных и защищённые от записи слоты задаются у каждой процедуры заново.
+// Список зависимостей общий для всех процедур тела. Границу локальных
+// переменных задаём у каждой процедуры заново.
 #[derive(Default)]
 pub(super) struct Scope {
     pub first_local: usize,
-    pub first_index: usize,
-    pub max_locals: usize,
-    pub read_only: Vec<usize>,
     pub dependencies: Vec<PackageDependency>,
 }
 
@@ -297,7 +294,7 @@ impl BlockParser<'_> {
             self.error_offset = None;
             let params = self.parameters(Some(&spec.procedures[i].params))?;
             let procedure = PackageProcedure { name, params };
-            let code = self.implementation(&procedure, initial.len())?;
+            let code = self.implementation(&procedure)?;
             implementations[i] = Some((procedure, code));
             self.locals.truncate(initial.len());
         }
@@ -320,37 +317,19 @@ impl BlockParser<'_> {
         })
     }
 
-    fn implementation(
-        &mut self,
-        procedure: &PackageProcedure,
-        private_count: usize,
-    ) -> Result<BlockCode, Error> {
+    fn implementation(&mut self, procedure: &PackageProcedure) -> Result<BlockCode, Error> {
         self.p.expect(Word("AS"))?;
         let scope = self.procedure.get_or_insert_default();
         scope.first_local = self.locals.len();
-        scope.read_only = procedure
-            .params
-            .iter()
-            .enumerate()
-            .filter(|(_, param)| param.direction == BindDirection::In)
-            .map(|(i, _)| PARAM_LIMIT + private_count + i)
-            .collect();
         self.action_count = 0;
         self.on_error = None;
         let mut actions = Vec::new();
         if !self.p.at(Word("BEGIN")) {
-            self.declarations(&mut actions)?;
+            self.declarations(&mut actions, false)?;
         }
         self.p.expect(Word("BEGIN"))?;
-        let scope = self.procedure.get_or_insert_default();
-        scope.first_index = PARAM_LIMIT + self.locals.len();
-        scope.max_locals = self.locals.len();
-        let mut code = self.executable(actions)?;
+        let code = self.executable(actions, 0, 0, false)?;
         self.end_named(&procedure.name)?;
-        // В locals уже нет индексов, но кадру нужны слоты до пика вложенности.
-        if let Some(scope) = &self.procedure {
-            code.local_types.resize(scope.max_locals, Number);
-        }
         Ok(code)
     }
 }

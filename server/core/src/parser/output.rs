@@ -135,6 +135,7 @@ struct Elsif {
 }
 
 enum Action {
+    Block(Box<BlockCode>),
     Enable(Option<Expr>),
     Disable,
     Assign {
@@ -174,6 +175,12 @@ enum Action {
     },
 }
 
+struct Local<'a> {
+    name: &'a str,
+    ty: ColumnType,
+    write_error: Option<Error>,
+}
+
 struct BlockParser<'a> {
     context: Context<'a>,
     sql: &'a str,
@@ -182,7 +189,8 @@ struct BlockParser<'a> {
     procedure: Option<package::Scope>,
     slots: Vec<Slot>,
     links: Vec<(usize, usize, usize)>,
-    locals: Vec<(&'a str, ColumnType)>,
+    locals: Vec<Local<'a>>,
+    extended: bool,
     array: Option<&'a str>,
     assigned: [bool; PARAM_LIMIT],
     on_error: Option<[bool; PARAM_LIMIT]>,
@@ -198,7 +206,18 @@ impl Session {
 
     /// Как prepare_output, с координатами ошибки в исходном блоке.
     pub fn prepare_output_with_diagnostics(&self, sql: &str) -> Result<OutputPlan, BlockError> {
+        self.output_plan(sql, false)
+    }
+
+    /// Расширенный анонимный блок с вложенными DECLARE / BEGIN и диагностикой.
+    /// Выполняется через execute_output. Обычная подготовка сохраняет свою грамматику.
+    pub fn prepare_extended_output(&self, sql: &str) -> Result<OutputPlan, BlockError> {
+        self.output_plan(sql, true)
+    }
+
+    fn output_plan(&self, sql: &str, extended: bool) -> Result<OutputPlan, BlockError> {
         let mut block = BlockParser::new(Context::Session(self), sql)?;
+        block.extended = extended;
         block.parse(self).map_err(|error| block.diagnostic(error))
     }
 }
@@ -224,6 +243,7 @@ impl<'a> BlockParser<'a> {
             slots: Vec::new(),
             links: Vec::new(),
             locals: Vec::new(),
+            extended: false,
             array: None,
             assigned: [false; PARAM_LIMIT],
             on_error: None,
@@ -237,20 +257,6 @@ impl<'a> BlockParser<'a> {
             self.error_offset.unwrap_or_else(|| self.offset()),
             error,
         )
-    }
-
-    fn code(
-        &self,
-        actions: Vec<Step>,
-        body_start: usize,
-        handlers: Vec<(Error, Vec<Step>)>,
-    ) -> BlockCode {
-        BlockCode {
-            local_types: self.locals.iter().map(|l| l.1).collect(),
-            actions,
-            body_start,
-            handlers,
-        }
     }
 }
 
@@ -277,13 +283,13 @@ impl BlockParser<'_> {
         let mut actions = Vec::new();
         let declared = self.p.consume(Word("DECLARE"))?;
         if declared {
-            self.declarations(&mut actions)?;
+            self.declarations(&mut actions, false)?;
         }
         self.p.expect(Word("BEGIN"))?;
         let program = if !declared && self.starts_package_call() {
             Program::Call(self.package_call(session)?)
         } else {
-            Program::Block(self.executable(actions)?)
+            Program::Block(self.executable(actions, 0, 0, false)?)
         };
         self.p.expect(Word("END"))?;
         self.p.expect(Symbol(b';'))?;
@@ -298,15 +304,51 @@ impl BlockParser<'_> {
         })
     }
 
-    fn executable(&mut self, mut actions: Vec<Step>) -> Result<BlockCode, Error> {
+    fn executable(
+        &mut self,
+        mut actions: Vec<Step>,
+        first: usize,
+        depth: usize,
+        in_loop: bool,
+    ) -> Result<BlockCode, Error> {
         let body_start = actions.len();
-        actions.extend(self.actions(0, false)?);
-        let handler_input = self.on_error.unwrap_or_default();
-        let handlers = self.handlers(|parser| {
-            parser.assigned = handler_input;
-            parser.actions(0, false)
-        })?;
-        Ok(self.code(actions, body_start, handlers))
+        actions.extend(self.actions(depth, in_loop)?);
+        let handlers = if depth == 0 {
+            let handler_input = self.on_error.unwrap_or_default();
+            self.handlers(|parser| {
+                parser.assigned = handler_input;
+                parser.actions(depth, in_loop)
+            })?
+        } else {
+            Vec::new()
+        };
+        Ok(BlockCode {
+            local_types: self.locals[first..].iter().map(|l| l.ty).collect(),
+            actions,
+            body_start,
+            handlers,
+        })
+    }
+
+    fn supports_blocks(&self) -> bool {
+        self.procedure.is_some() || (self.extended && self.array.is_none())
+    }
+
+    fn starts_block(&self) -> bool {
+        self.p.at(Word("DECLARE")) || self.p.at(Word("BEGIN"))
+    }
+
+    fn nested_block(&mut self, depth: usize, in_loop: bool) -> Result<Action, Error> {
+        let first = self.locals.len();
+        let mut initializers = Vec::new();
+        if self.p.consume(Word("DECLARE"))? {
+            self.declarations(&mut initializers, true)?;
+        }
+        self.p.expect(Word("BEGIN"))?;
+        let code = self.executable(initializers, first, depth + 1, in_loop)?;
+        self.p.expect(Word("END"))?;
+        self.locals.truncate(first);
+        Ok(Action::Block(Box::new(code)))
     }
 
     fn handlers<T>(
@@ -496,9 +538,11 @@ impl BlockParser<'_> {
 
         // Индекс виден только в теле. Соседние циклы делят один слот.
         let index = PARAM_LIMIT + self.locals.len();
-        self.locals.push((header.name, Number));
-        let scope = self.procedure.as_mut().ok_or(SYNTAX)?;
-        scope.max_locals = scope.max_locals.max(self.locals.len());
+        self.locals.push(Local {
+            name: header.name,
+            ty: Number,
+            write_error: Some(Error("WRITE_TO_INDEX")),
+        });
         let body = self.actions(depth + 1, true)?;
         self.locals.pop();
         self.p.expect(Word("END"))?;
@@ -527,7 +571,9 @@ impl BlockParser<'_> {
     }
 
     fn actions(&mut self, depth: usize, in_loop: bool) -> Result<Vec<Step>, Error> {
-        if self.procedure.is_some() && (self.at_action_end() || self.starts_statement("ELSIF")?) {
+        if (self.supports_blocks() && self.at_action_end())
+            || (self.procedure.is_some() && self.starts_statement("ELSIF")?)
+        {
             return Err(SYNTAX);
         }
         if depth > 32 {
@@ -537,7 +583,9 @@ impl BlockParser<'_> {
         loop {
             let offset = self.offset();
             self.count_action()?;
-            let action = if self.p.consume(Word("IF"))? {
+            let action = if self.supports_blocks() && self.starts_block() {
+                self.nested_block(depth, in_loop)?
+            } else if self.p.consume(Word("IF"))? {
                 let condition = self.condition()?;
                 self.p.expect(Word("THEN"))?;
                 let before = self.assigned;

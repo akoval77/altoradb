@@ -41,7 +41,7 @@ impl Session {
         };
         let mut frame = Frame::new(self, plan, code, binds, execution)?;
         frame
-            .run_block()
+            .run(code)
             .and_then(|_| execution.check(Checkpoint::Publish))
             .map_err(|e| BlockError::at(&plan.sql, frame.offset, e))?;
         let Frame { values, output, .. } = frame;
@@ -91,7 +91,7 @@ fn iterations(
 struct Frame<'a> {
     steps: StepBudget,
     session: &'a Session,
-    code: &'a BlockCode,
+    local_types: Vec<ColumnType>,
     execution: &'a Execution<'a>,
     binds: &'a [OutputBind],
     values: Vec<Value>,
@@ -105,7 +105,7 @@ impl<'a> Frame<'a> {
     fn new(
         session: &'a mut Session,
         plan: &OutputPlan,
-        code: &'a BlockCode,
+        code: &BlockCode,
         binds: &'a [OutputBind],
         execution: &'a Execution<'a>,
     ) -> Result<Self, BlockError> {
@@ -124,7 +124,7 @@ impl<'a> Frame<'a> {
         let output = session.dbms_output().clone();
         Ok(Self {
             session,
-            code,
+            local_types: code.local_types.clone(),
             execution,
             binds,
             output,
@@ -150,7 +150,7 @@ impl<'a> Frame<'a> {
             if bytes > self.binds[target].capacity() {
                 return Err(Error("OUT_CAPACITY"));
             }
-        } else if let ColumnType::Varchar2(limit) = self.code.local_types[target - PARAM_LIMIT] {
+        } else if let ColumnType::Varchar2(limit) = self.local_types[target - PARAM_LIMIT] {
             if bytes > limit {
                 return Err(Error("STRING_LENGTH"));
             }
@@ -183,17 +183,34 @@ impl<'a> Frame<'a> {
         Ok(())
     }
 
-    fn run_block(&mut self) -> Result<(), Error> {
-        let (initializers, body) = self.code.actions.split_at(self.code.body_start);
-        self.run(initializers)?;
-        let Err(error) = self.run(body) else {
-            return Ok(());
+    // Выход по ошибке и переход к циклу так же закрывают область, как END.
+    fn with_locals<T>(
+        &mut self,
+        types: &[ColumnType],
+        run: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let first = self.local_types.len();
+        self.local_types.extend_from_slice(types);
+        self.values
+            .resize(PARAM_LIMIT + self.local_types.len(), Value::Null);
+        let result = run(self);
+        self.values.truncate(PARAM_LIMIT + first);
+        self.local_types.truncate(first);
+        result
+    }
+
+    fn run_block(&mut self, code: &BlockCode) -> Result<Flow, Error> {
+        let (initializers, body) = code.actions.split_at(code.body_start);
+        self.run_steps(initializers)?;
+        let error = match self.run_steps(body) {
+            Ok(flow) => return Ok(flow),
+            Err(error) => error,
         };
-        let Some((_, steps)) = self.code.handlers.iter().find(|h| h.0 == error) else {
+        let Some((_, steps)) = code.handlers.iter().find(|h| h.0 == error) else {
             return Err(error);
         };
         // Ошибка обработчика выходит наружу, соседние WHEN её не перехватывают.
-        self.run(steps)
+        self.run_steps(steps)
     }
 
     fn begin_step(&mut self, offset: usize) -> Result<(), Error> {
@@ -202,8 +219,8 @@ impl<'a> Frame<'a> {
         self.steps.take()
     }
 
-    fn run(&mut self, steps: &[Step]) -> Result<(), Error> {
-        match self.run_steps(steps)? {
+    fn run(&mut self, code: &BlockCode) -> Result<(), Error> {
+        match self.run_block(code)? {
             Flow::Next => Ok(()),
             Flow::ExitLoop => Err(SYNTAX),
         }
@@ -213,6 +230,13 @@ impl<'a> Frame<'a> {
         for step in steps {
             self.begin_step(step.offset)?;
             match &step.action {
+                Action::Block(code) => {
+                    if let Flow::ExitLoop =
+                        self.with_locals(&code.local_types, |frame| frame.run_block(code))?
+                    {
+                        return Ok(Flow::ExitLoop);
+                    }
+                }
                 Action::Assign { target, expr } => {
                     let value = expr.eval(&self.values)?;
                     self.check(*target, &value)?;
@@ -273,12 +297,16 @@ impl<'a> Frame<'a> {
                     reverse,
                     body,
                 } => {
-                    for i in iterations(lower, upper, *reverse, &self.values)? {
-                        self.values[*index] = Value::Number(i);
-                        if let Flow::ExitLoop = self.run_steps(body)? {
-                            break;
+                    let range = iterations(lower, upper, *reverse, &self.values)?;
+                    self.with_locals(&[Number], |frame| {
+                        for i in range {
+                            frame.values[*index] = Value::Number(i);
+                            if let Flow::ExitLoop = frame.run_steps(body)? {
+                                break;
+                            }
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
                 Action::While { condition, body } => {
                     // Первый шаг уже учтён. После тела заново проверяем
@@ -368,7 +396,7 @@ impl call::Call {
                 frame.values[first + i] = value;
             }
         }
-        if let Err(error) = frame.run_block() {
+        if let Err(error) = frame.run(code) {
             // При гонке с DROP/REVOKE запрос мог первым заметить изменение.
             if matches!(error, Error("STALE_TABLE" | "ACCESS_DENIED")) {
                 session.package_code(&self.package).map_err(at_call)?;
