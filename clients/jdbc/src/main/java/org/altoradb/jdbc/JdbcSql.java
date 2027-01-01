@@ -12,13 +12,16 @@ import java.util.regex.Pattern;
 record JdbcSql(String text, List<String> words, List<String> parameters, boolean packageDdl) {
     private static final String NAME = "[A-Z][A-Z0-9_$]{0,29}";
     private static final Pattern CALL = Pattern.compile(
-            "\\s*BEGIN\\s+(?:" + NAME + "\\s*\\.\\s*)?" + NAME + "\\s*\\.\\s*" + NAME
-            + "\\s*\\(\\s*\\?\\s*,\\s*\\?\\s*\\)\\s*;\\s*END\\s*;\\s*", Pattern.CASE_INSENSITIVE);
+            "\\s*BEGIN\\s+(?:" + NAME + "\\s*\\.\\s*)?(" + NAME + ")\\s*\\.\\s*" + NAME
+            + "\\s*\\(\\s*\\?(?:\\s*,\\s*\\?){1,3}\\s*\\)\\s*;\\s*END\\s*;\\s*", Pattern.CASE_INSENSITIVE);
 
-    static String call(String sql) throws SQLException {
+    static JdbcSql call(String sql) throws SQLException {
         if (sql == null || sql.length() > 65536) throw new SQLDataException("Недопустимый текст SQL");
-        if (!CALL.matcher(sql).matches()) throw JdbcHandle.unsupported("Форма вызова процедуры");
-        return parse(sql, true).text();
+        var match = CALL.matcher(sql);
+        if (!match.matches() || match.group(1).equalsIgnoreCase("DBMS_OUTPUT")) {
+            throw JdbcHandle.unsupported("Форма вызова процедуры");
+        }
+        return parse(sql, true);
     }
 
     boolean ddl() { return packageDdl || words.get(0).equals("CREATE") || words.get(0).equals("DROP"); }

@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLWarning;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -50,6 +51,7 @@ public final class V6Session implements AutoCloseable {
         boolean isOut() { return direction == 2; }
         boolean isText() { return width != 0; }
         int capacity() { return isText() ? width : Long.BYTES; }
+        int jdbcType() { return isText() ? Types.VARCHAR : Types.NUMERIC; }
     }
 
     public final class Plan {
