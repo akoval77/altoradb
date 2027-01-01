@@ -56,7 +56,49 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 
 Передавайте каждую часть отдельно без разделителя `/`. Проверьте предупреждение сразу после каждой команды. При INVALID драйвер возвращает SQLWarning с кодом и позицией ошибки. Исправьте определение через CREATE OR REPLACE и заново подготовьте вызов. Старый план может вернуть STALE_PACKAGE. Ошибка DDL после предварительной фиксации может оставить прежние изменения уже записанными.
 
-Поддержан один вызов с двумя позиционными параметрами, сначала IN NUMBER, затем OUT NUMBER, оба в диапазоне i64. Метод prepareCall принимает только показанную форму блока, без комментариев и литералов, с необязательным именем схемы. Для NULL используйте `setNull(1, Types.NUMERIC)` и проверяйте wasNull сразу после getLong. Поддержка функций, произвольных блоков и перегрузок не заявлена. Переменные пакета принадлежат сессии, переживают ROLLBACK и не сохраняются при перезапуске. Определение пакета хранится в дисковой базе. [Сквозной тест](src/test/java/org/altoradb/jdbc/PackageServerTest.java) проверяет эти границы.
+Вариант с двумя позициями принимает IN NUMBER и OUT NUMBER в таком порядке. Также допустимы три или четыре позиции с типами NUMBER и VARCHAR2 в любом порядке, с хотя бы одним IN и одним OUT. Для NUMBER доступен диапазон знакового i64. Метод prepareCall принимает только показанную форму блока, без комментариев и литералов, с необязательным именем схемы. Для NULL используйте `setNull(1, Types.NUMERIC)` и проверяйте wasNull сразу после getLong. Поддержка функций, произвольных блоков и перегрузок не заявлена. Переменные пакета принадлежат сессии, переживают ROLLBACK и не сохраняются при перезапуске. Определение пакета хранится в дисковой базе. [Сквозной тест](src/test/java/org/altoradb/jdbc/PackageServerTest.java) проверяет эти границы.
+
+### Чтение остатка через SELECT INTO
+
+Пример для пустой типизированной базы с включённым режимом v12 из предыдущего раздела. Параметры `url` и `options` те же. У процедуры две выходные позиции. По позиции 2 доступно количество, а по позиции 4 — название товара или переданное сообщение, если остаток равен нулю.
+
+```java
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    s.execute("create table altora.stock(id number, qty number, label varchar2(16))");
+    String signature = "procedure lookup(p_id in number, p_qty out number, "
+            + "p_empty in varchar2(16), p_text out varchar2(16))";
+    s.execute("create package altora.inventory as " + signature + "; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("create package body altora.inventory as " + signature + " as "
+            + "v_qty number; v_label varchar2(16); begin "
+            + "select qty, label into v_qty, v_label from altora.stock where id = p_id; "
+            + "p_qty := v_qty; "
+            + "if v_qty = 0 then p_text := p_empty; else p_text := v_label; end if; end; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.executeUpdate("insert into altora.stock values (1,7,'чай')");
+    s.executeUpdate("insert into altora.stock values (2,0,'кофе')");
+    c.commit();
+    try (var p = c.prepareCall("begin altora.inventory.lookup(?, ?, ?, ?); end;")) {
+        p.registerOutParameter(2, java.sql.Types.NUMERIC);
+        p.registerOutParameter(4, java.sql.Types.VARCHAR);
+        p.setString(3, "нет");
+        for (long id : new long[]{1, 2}) {
+            p.setLong(1, id);
+            p.execute();
+            String label = p.getString(4);
+            long qty = p.getLong(2);
+            if (p.wasNull() || qty != (id == 1 ? 7 : 0)
+                    || !(id == 1 ? "чай" : "нет").equals(label)) throw new AssertionError();
+        }
+    }
+}
+```
+
+Нумерация с единицы учитывает все позиции. Зарегистрируйте каждый OUT и задайте каждый IN до вызова. Для SQL NULL укажите `setNull` с типом соответствующей позиции. Пустое сообщение также передаётся как NULL. После `getLong` проверяйте `wasNull()`, чтобы отличить NULL от нулевого остатка. Метод относится к последнему прочитанному OUT. Метод `clearParameters()` сохраняет регистрацию выходов, очищает входы и предыдущий результат. После ошибки исполнения прежние выходные значения недоступны.
+
+В протоколе лимит VARCHAR2 для вызова равен 32 767 байтам UTF-8. Объявление параметра может задавать более строгий предел. Здесь 16 байт вмещают восемь русских букв по два байта. Лимит табличного DML остался равным 4 000 байтам. [Интеграционный тест](src/test/java/org/altoradb/jdbc/InventoryServerTest.java) проверяет обе длины вызова, чтение после изменения, отката и фиксации, замену тела пакета и повторное открытие базы.
 
 ### Выбор версии для одного подключения
 
