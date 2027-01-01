@@ -189,6 +189,147 @@ fn recover_loop(typed: bool, snapshot: bool) {
 }
 
 #[test]
+fn while_and_exit_identifiers_survive_wal_and_checkpoint_recovery() {
+    recovery_cases(|typed, snapshot| {
+        let (db, reopen) = recovery_database(typed, snapshot);
+        let mut s = db.open_session().unwrap();
+        for (name, member) in [("WhIlE", "ExIt"), ("ExIt", "WhIlE")] {
+            s.execute_package_ddl(&format!(
+                "create package app.{name} as procedure {member}(exit out number); end {name};"
+            ))
+            .unwrap();
+            let p = s
+                .execute_package_ddl(&format!(
+                    "create package body app.{name} as
+                    procedure {member}(exit out number) as while number;
+                    begin while /*ёж*/ := 6; exit := while + 1; end {member};
+                 end {name};"
+                ))
+                .unwrap();
+            assert_eq!(p.body.as_ref().unwrap().status, Valid);
+        }
+        drop(s);
+
+        let db = reopen(db, 4);
+        let mut s = db.open_session().unwrap();
+        for procedure in ["app.while.exit", "app.exit.while"] {
+            let plan = s
+                .prepare_output(&format!("begin {procedure}(:v); end;"))
+                .unwrap();
+            assert_eq!(
+                s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+                [Number(7)]
+            );
+        }
+    });
+}
+
+#[test]
+fn stock_search_diagnostic_and_repair_survive_wal_and_checkpoint_recovery() {
+    recovery_cases(recover_stock_search);
+}
+
+fn recover_stock_search(typed: bool, snapshot: bool) {
+    use altora_core::Value::{Null, Text};
+
+    let (db, reopen) = recovery_database(typed, snapshot);
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table altora.stock(id number, qty number)")
+        .unwrap();
+    let version = s.table("altora.stock").unwrap().version;
+    for (id, qty) in [
+        (1, Number(0)),
+        (2, Null),
+        (3, Number(7)),
+        (4, Number(1)),
+        (4, Number(2)),
+    ] {
+        s.execute_insert(
+            "insert into altora.stock values (:id, :qty)",
+            &[Number(id), qty],
+        )
+        .unwrap();
+    }
+    let header =
+        "procedure first_available(p_max in number, p_id out number, p_status out varchar2(16))";
+    s.execute_package_ddl(&format!(
+        "create package altora.stock_search as {header}; end;"
+    ))
+    .unwrap();
+    let source = format!(
+        "create or replace package body altora.stock_search as\r\n\
+         {header} as i number := 1; stock_qty number; begin\r\n\
+         p_id := null; p_status := 'нет';\r\n\
+         while i <= p_max loop\r\n\
+           select qty into stock_qty from altora.stock where id = i;\r\n\
+           if stock_qty > 0 then p_id := i; p_status := 'найден'; end if;\r\n\
+           /*ёж*/ exit when stock_qty > 0;\r\n\
+           i := i + 1;\r\n\
+         end loop;\r\n\
+         exception when no_data_found then p_id := null; p_status := 'пропуск';\r\n\
+         when too_many_rows then p_id := null; p_status := 'дубль';\r\n\
+         end; end;"
+    );
+    let broken = source.replace("exit when stock_qty", "exit when missing_qty");
+    let bad = s.execute_package_ddl(&broken).unwrap();
+    let body = bad.body.as_ref().unwrap();
+    assert_eq!(body.status, Invalid);
+    assert_eq!(body.source.as_ref(), broken);
+    assert!(body.dependencies.is_empty());
+    let d = body.diagnostic.unwrap();
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (PackagePart::Body, "UNKNOWN_NAME", 7, 18)
+    );
+    drop(s);
+
+    let db = reopen(db, 8);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info("altora.stock_search").unwrap(), bad);
+    let call = "begin altora.stock_search.first_available(:max_id, :id, :status); end;";
+    assert_eq!(
+        s.prepare_output(call).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    let fixed = s.execute_package_ddl(&source).unwrap();
+    let body = fixed.body.as_ref().unwrap();
+    assert_eq!(body.status, Valid);
+    assert_eq!(body.source.as_ref(), source);
+    assert_eq!(body.diagnostic, None);
+    assert_eq!(
+        body.dependencies.as_ref(),
+        [PackageDependency {
+            schema: "ALTORA".into(),
+            name: "STOCK".into(),
+            version,
+        }]
+    );
+    drop(s);
+
+    let db = reopen(db, 9);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info("altora.stock_search").unwrap(), fixed);
+    let plan = s.prepare_output(call).unwrap();
+    for (limit, id, status) in [
+        (Number(4), Number(3), "найден"),
+        (Number(2), Null, "нет"),
+        (Number(0), Null, "нет"),
+        (Null, Null, "нет"),
+        (Number(3), Number(3), "найден"),
+    ] {
+        let args = [
+            OutputBind::In(limit),
+            OutputBind::Out(8),
+            OutputBind::Out(16),
+        ];
+        assert_eq!(
+            s.execute_output(&plan, &args).unwrap(),
+            [id, Text(status.into())]
+        );
+    }
+}
+
+#[test]
 fn handler_diagnostics_dependencies_and_outcomes_survive_wal_and_checkpoint_recovery() {
     recovery_cases(recover_handlers);
 }
