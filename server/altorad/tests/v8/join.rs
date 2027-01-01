@@ -191,6 +191,28 @@ fn scenario(server: &Server, mut reader: Multi, version: u8, outer: bool, ordere
         ""
     };
     let sql = format!("{forward_sql}{suffix}");
+    // Столбцы k отсутствуют в проекции. Для INNER обе проверки IS NULL дают
+    // пустой курсор, но описание результата всё равно должно быть полным.
+    for (predicate, expected) in [
+        (
+            "b.id is null",
+            initial
+                .iter()
+                .copied()
+                .filter(|p| p.1.is_none())
+                .collect::<Vec<_>>(),
+        ),
+        ("b.k is not null", pairs(A, B, false)),
+        ("a.k is null", if outer { vec![(4, None)] } else { vec![] }),
+        (
+            "a.k is not null",
+            initial.iter().copied().filter(|p| p.0 != 4).collect(),
+        ),
+    ] {
+        let filtered = format!("{forward_sql} where {predicate}{suffix}");
+        let plan = query(&mut reader, version, &filtered, outer);
+        check_cursor(&mut reader, plan, 1, &expected, ordered, |_| {});
+    }
     let forward = query(&mut reader, version, &sql, outer);
     let reverse = query(&mut reader, version, reverse_sql, outer);
     check_cursor(&mut reader, reverse, 1, &initial, false, |_| {});
@@ -273,6 +295,10 @@ fn seed_requests(server: &Server) {
         c.call(b'D', statuses) == [0],
         "Не удалось создать таблицу статусов"
     );
+    let labels = b"create table app.labels(request_id number primary key, status varchar2(12))";
+    assert!(c.call(b'D', labels) == [0]);
+    let empty = label_plan(&mut c, true, "labels.request_id is null");
+    read_requests(&mut c, empty, &[], |_| {});
     for (id, amount, due) in [
         (1, "120.20", "2028-02-29 23:59:59"),
         (2, "120.24", "2028-02-29 12:00:00"),
@@ -297,6 +323,12 @@ fn seed_requests(server: &Server) {
     affected(&mut c, add, &[Number(4), Text("WAIT")], 1);
     affected(&mut c, add, &[Number(3), Text("DONE")], 1);
     affected(&mut c, add, &[Number(1), Text("NEW")], 1);
+    let empty = label_plan(&mut c, false, "labels.status is null");
+    read_requests(&mut c, empty, &[], |_| {});
+    let add_label = label_insert(&mut c);
+    affected(&mut c, add_label, &[Number(1), Null], 1);
+    affected(&mut c, add_label, &[Number(2), Text("OLD")], 1);
+    affected(&mut c, add_label, &[Number(3), Text("DONE")], 1);
     assert!(
         c.call(b'T', b"commit") == [0],
         "Не удалось зафиксировать изменения"
@@ -380,13 +412,15 @@ fn read_requests(
     after_first: impl FnOnce(&mut Multi),
 ) {
     let id = cursor(reader, plan);
-    assert!(fetch(reader, id, 1) == expected[0], "Первая строка журнала");
-    after_first(reader);
-    for frame in &expected[1..] {
+    let mut change = Some(after_first);
+    for frame in expected {
         assert!(
             &fetch(reader, id, 1) == frame,
             "Порядок или содержимое журнала"
         );
+        if let Some(action) = change.take() {
+            action(reader);
+        }
     }
     assert!(fetch(reader, id, 1) == [0; 5], "Лишние строки журнала");
 }
@@ -431,6 +465,104 @@ fn snapshot(server: &Server, reader: &mut Multi, left: u64, inner: u64) {
     writer.close();
 }
 
+fn label_insert(c: &mut Multi) -> u64 {
+    prepare(
+        c,
+        "insert into app.labels values (:id,:s)",
+        2,
+        &[],
+        &["ID", "S"],
+        &[],
+    )
+}
+
+fn label_plan(c: &mut Multi, outer: bool, predicate: &str) -> u64 {
+    let join = if outer {
+        "left outer join"
+    } else {
+        "inner join"
+    };
+    let sql = format!(
+        "select requests.id,requests.amount,requests.due,labels.status,labels.request_id
+         from app.requests {join} app.labels on labels.request_id=requests.id
+         where {predicate}{BY_DUE}"
+    );
+    let descriptors = [
+        KEY,
+        [3, 1, 12, 2, 16, 0, 0, 0],
+        DATE,
+        [2, 2, 0, 0, 12, 0, 0, 0],
+        if outer { OPTIONAL_KEY } else { KEY },
+    ];
+    prepare(
+        c,
+        &sql,
+        1,
+        &["ID", "AMOUNT", "DUE", "STATUS", "REQUEST_ID"],
+        &[],
+        descriptors.as_flattened(),
+    )
+}
+
+fn check_labels(server: &Server, reader: &mut Multi, reopened: bool) {
+    // После snapshot сроки уже изменены. В отдельной таблице название
+    // допускает NULL, поэтому выводим также первичный ключ правой строки.
+    let row = |id, cents, due, status, key| {
+        let mut frame = request_row(id, cents, due, status);
+        encode(&mut frame, &[key]);
+        frame
+    };
+    let due = [0xec, 7, 2, 29, 12, 0, 0];
+    let absent = row(4, 12021, EARLY, None, Null);
+    let pending = row(2, 12024, due, None, Null);
+    let unnamed = row(1, 12020, TIED, None, Number(1));
+    let ready = row(2, 12024, due, Some("READY"), Number(2));
+    let done = row(3, 12100, [0xec, 7, 3, 1, 0, 0, 0], Some("DONE"), Number(3));
+
+    let by_key = label_plan(reader, true, "labels.request_id is null");
+    let by_name = label_plan(reader, true, "labels.status is null");
+    let before = [absent.clone(), pending, unnamed.clone()];
+    let after = [absent, unnamed];
+    let missing = &after[..1];
+    if !reopened {
+        let mut writer = Multi::handshake(server, 8, 127);
+        let remove = prepare(
+            &mut writer,
+            "delete from app.labels where request_id=2",
+            4,
+            &[],
+            &[],
+            &[],
+        );
+        let add = label_insert(&mut writer);
+        let own = label_plan(&mut writer, true, "labels.request_id is null");
+        affected(&mut writer, remove, &[], 1);
+        assert!(writer.call(b'T', b"commit") == [0]);
+        read_requests(reader, by_key, &before[..2], |reader| {
+            affected(&mut writer, add, &[Number(2), Text("READY")], 1);
+            read_requests(&mut writer, own, missing, |_| {});
+            read_requests(reader, by_name, &before, |_| {});
+            assert!(writer.call(b'T', b"commit") == [0]);
+        });
+        read_requests(reader, by_key, missing, |_| {});
+        read_requests(reader, by_name, &after, |reader| {
+            affected(&mut writer, add, &[Number(4), Text("WAIT")], 1);
+            read_requests(&mut writer, own, &[], |_| {});
+            read_requests(reader, by_key, missing, |_| {});
+            assert!(writer.call(b'T', b"rollback") == [0]);
+        });
+        writer.close();
+    }
+    read_requests(reader, by_key, missing, |_| {});
+    read_requests(reader, by_name, &after, |_| {});
+    let inner = label_plan(reader, false, "labels.status is null");
+    read_requests(reader, inner, &after[1..], |_| {});
+    let empty = label_plan(reader, false, "labels.request_id is null");
+    read_requests(reader, empty, &[], |_| {});
+    let named = label_plan(reader, true, "labels.status is not null");
+    read_requests(reader, named, &[ready, done], |_| {});
+}
+
 fn check_requests(server: &Server, mut reader: Multi, reopened: bool) {
     let left = request_plan(&mut reader, true, BY_DUE);
     let inner = request_plan(&mut reader, false, BY_DUE);
@@ -455,6 +587,7 @@ fn check_requests(server: &Server, mut reader: Multi, reopened: bool) {
         assert!(fetch(&mut reader, id, 1) == [0; 5]);
         assert!(expected.iter().all(|row| rows.contains(row)));
     }
+    check_labels(server, &mut reader, reopened);
     reader.close();
 }
 

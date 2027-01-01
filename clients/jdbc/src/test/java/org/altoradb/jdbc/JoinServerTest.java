@@ -110,7 +110,8 @@ final class JoinServerTest {
     private static void scenario(int port, int version, Integer extensions, boolean outer,
                                  boolean ordered) throws SQLException {
         boolean typed = version >= 8;
-        String sql = (outer ? LEFT : FORWARD) + (ordered ? " order by b.id desc, a.id" : "");
+        String suffix = ordered ? " order by b.id desc, a.id" : "";
+        String sql = (outer ? LEFT : FORWARD) + suffix;
         // Для LEFT одна строка теряет все совпадения, другая получает их.
         int changed = outer ? 4 : 0;
         try (var writer = connect(port, version, extensions);
@@ -122,6 +123,18 @@ final class JoinServerTest {
             try (var forward = reader.prepareStatement(sql);
                  var reverse = reader.prepareStatement(outer ? OUTER : REVERSE)) {
                 var initial = pairs(A, B, outer);
+                // Проверяем также метаданные пустых результатов и фильтр вне проекции.
+                record Filter(String predicate, List<Pair> expected) {}
+                for (var filter : List.of(
+                        new Filter("b.id is null", initial.stream().filter(p -> p.right == null).toList()),
+                        new Filter("b.k is not null", pairs(A, B, false)),
+                        new Filter("a.k is null", outer ? List.of(new Pair(4, null)) : List.of()),
+                        new Filter("a.k is not null", initial.stream().filter(p -> p.left != 4).toList()))) {
+                    String filtered = (outer ? LEFT : FORWARD) + " where " + filter.predicate() + suffix;
+                    try (var q = reader.prepareStatement(filtered)) {
+                        read(q, typed, outer, 1, filter.expected(), ordered, () -> {});
+                    }
+                }
                 read(reverse, typed, outer, 1, initial, false, () -> {});
                 read(forward, typed, outer, 2, initial, ordered, () -> {
                     check(change.executeUpdate("update a set k=1 where k=" + A[changed]) == 1);
