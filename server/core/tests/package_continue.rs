@@ -418,3 +418,50 @@ fn statically_empty_range_neither_reads_nor_writes_binds() {
         [Number(5), Number(10)]
     );
 }
+
+#[test]
+fn null_tests_defer_bind_types_until_string_constraints_are_known() {
+    use altora_core::ColumnType::{Number as Numeric, Varchar2};
+    let mut s = session();
+    s.dbms_output().enable();
+    let printer = s
+        .prepare_extended_output(
+            "begin for i in 1..1 loop if :x is null then continue; end if;
+         dbms_output.put_line(:x); end loop; end;",
+        )
+        .unwrap();
+    assert_eq!(printer.params()[0].direction, BindDirection::In);
+    assert!(matches!(printer.params()[0].column_type, Varchar2(_)));
+    s.execute_output(&printer, &[In(Null)]).unwrap();
+    s.execute_output(&printer, &[In(Value::Text("ok".into()))])
+        .unwrap();
+    assert_eq!(s.dbms_output().get_line().0.as_deref(), Some("ok"));
+    assert!(s.dbms_output().get_line().0.is_none());
+    let replace = s
+        .prepare_extended_output("begin if :x is not null then :x := 'new'; end if; end;")
+        .unwrap();
+    assert_eq!(replace.params()[0].direction, BindDirection::InOut);
+    assert_eq!(
+        s.execute_output(&replace, &[InOut(Value::Text("old".into()), 32767)])
+            .unwrap(),
+        [Value::Text("new".into())]
+    );
+    let linked = s
+        .prepare_extended_output(
+            "begin if :x is null then :y := :x; end if; dbms_output.put_line(:y); end;",
+        )
+        .unwrap();
+    assert!(linked
+        .params()
+        .iter()
+        .all(|p| matches!(p.column_type, Varchar2(_))));
+    let fallback = s
+        .prepare_extended_output("begin if :x is null then :z := :x; end if; end;")
+        .unwrap();
+    assert!(fallback.params().iter().all(|p| p.column_type == Numeric));
+    assert!(s
+        .prepare_extended_output(
+            "begin if :x is null then :x := 1; dbms_output.put_line(:x); end if; end;"
+        )
+        .is_err());
+}
