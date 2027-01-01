@@ -19,7 +19,7 @@ fn check_keys(left: crate::ColumnType, right: crate::ColumnType) -> Result<(), E
 }
 
 pub(super) enum Fields {
-    Columns(Vec<(Option<String>, String)>),
+    Columns(Vec<super::SelectedColumn>),
     Totals(super::Totals, Option<(String, String)>),
 }
 
@@ -230,8 +230,11 @@ impl Parser<'_> {
             })?,
             Fields::Columns(fields) => {
                 let mut projection = Vec::new();
-                for (qualifier, field) in fields {
-                    projection.push(locate(&qualifier.ok_or(SYNTAX)?, &field)?);
+                for field in &fields {
+                    projection.push(locate(
+                        field.qualifier.as_deref().ok_or(SYNTAX)?,
+                        &field.name,
+                    )?);
                 }
                 let mut result = crate::result::ResultColumns::projection(
                     projection
@@ -239,6 +242,12 @@ impl Parser<'_> {
                         .map(|&(side, column)| &tables[side].columns[column]),
                     session.typed_columns(),
                 );
+                // Имя результата не участвует в разрешении ссылок на входные столбцы.
+                for (name, field) in result.names.iter_mut().zip(fields) {
+                    if let Some(alias) = field.alias {
+                        *name = alias;
+                    }
+                }
                 // Отсутствующая правая строка даёт NULL даже для ключа
                 // с ограничением NOT NULL. Обычная база сохраняет Unknown.
                 if left_outer && session.typed_columns() {

@@ -785,3 +785,42 @@ fn both_grants_are_required_and_open_cursor_survives_revoke() {
         assert!(reader.current_cursor(id).is_none());
     }
 }
+
+#[test]
+fn self_join_group_uses_the_managers_department() {
+    let db = Instance::new(Database::new_typed().unwrap()).unwrap();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl(
+        "create table staff(id number primary key, manager_id number,
+                  dept varchar2(12),pay number(12,2),hired date)",
+    )
+    .unwrap();
+    for (id, manager, dept, pay, second) in [
+        (1, "null", "A", 1, 0),
+        (2, "1", "B", 2, 1),
+        (3, "1", "C", 3, 1),
+        (4, "9", "D", 7, 1),
+        (5, "1", "E", 5, 2),
+        (6, "2", "F", 6, 1),
+    ] {
+        s.execute_insert(&format!("insert into staff values({id},{manager},'{dept}',
+            cast({pay}.25 as number(12,2)),to_date('2024-03-01 00:00:0{second}','YYYY-MM-DD HH24:MI:SS'))"),&[]).unwrap();
+    }
+    let sql = "select m.dept,count(*) as qty,sum(e.pay) as total
+          from staff e left join staff m on e.manager_id=m.id
+          where e.hired <= to_date('2024-03-01 00:00:01','YYYY-MM-DD HH24:MI:SS')
+          group by m.dept having count(*) >= 2 order by count(*) desc,m.dept";
+    let id = s.prepare(sql).unwrap();
+    let c = s.execute_result(id, &[]).unwrap();
+    assert!(
+        read(&mut s, c, true)
+            == [
+                vec![Text("A".into()), Number(2), Decimal(550)],
+                vec![Null, Number(2), Decimal(850)],
+            ]
+    );
+    rejected(
+        s.prepare(&sql.replace("group by m.dept", "group by e.dept")),
+        "SYNTAX",
+    );
+}
