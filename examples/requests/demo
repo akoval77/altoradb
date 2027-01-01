@@ -39,6 +39,8 @@ if [[ ${1-} == init-statuses ]]; then
         [[ $# == 2 && $2 =~ ^[0-9]{1,5}$ ]] && (( 10#$2 >= 1 && 10#$2 <= 65535 )) ||
             fail 'Укажите только порт источника от 1 до 65535 или опустите его.'
     fi
+elif [[ ${1-} == set-status ]]; then
+    mode=--open-typed
 elif [[ -e $db || -L $db ]]; then
     mode=--open-typed
 fi
