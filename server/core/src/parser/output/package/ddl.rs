@@ -184,6 +184,8 @@ impl BlockParser<'_> {
                 }
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("IF"))?;
+            } else if self.starts_statement("CONTINUE")? {
+                self.continue_statement(in_loop)?;
             } else if self.starts_statement("EXIT")? {
                 if !in_loop {
                     return Err(SYNTAX);

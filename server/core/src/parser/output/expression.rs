@@ -15,6 +15,7 @@ pub(super) struct Slot {
     input: bool,
     output: bool,
     exclusive_out: bool,
+    null_test: bool,
 }
 
 pub(super) enum Expr {
@@ -310,7 +311,7 @@ impl<'a> BlockParser<'a> {
         Ok(index)
     }
 
-    pub(super) fn finish_params(&mut self) -> Result<Vec<OutputParam>, Error> {
+    fn propagate_types(&mut self) -> Result<(), Error> {
         // При :a := :b тип может определиться в другой ветви или обработчике.
         loop {
             let mut changed = false;
@@ -327,6 +328,23 @@ impl<'a> BlockParser<'a> {
             if !changed {
                 break;
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_params(&mut self) -> Result<Vec<OutputParam>, Error> {
+        self.propagate_types()?;
+        // Сначала учитываем даже косвенные ограничения от присваиваний.
+        // NUMBER остаётся запасным типом для одной лишь проверки на NULL.
+        let mut inferred = false;
+        for slot in &mut self.slots {
+            if slot.null_test && slot.ty.is_none() {
+                slot.ty = Some(Number);
+                inferred = true;
+            }
+        }
+        if inferred {
+            self.propagate_types()?;
         }
         let mut params = Vec::new();
         for slot in &self.slots {
@@ -377,8 +395,11 @@ impl<'a> BlockParser<'a> {
     pub(super) fn condition_operand(&mut self) -> Result<Expr, Error> {
         let offset = self.offset();
         let (expr, actual) = self.expr()?;
-        // Тип одиночной строки сохраняется только перед IS в процедуре.
-        let ty = if self.procedure.is_some() && self.p.at(Word("IS")) {
+        let ty = if self.supports_blocks() && self.p.at(Word("IS")) {
+            if let (Expr::Slot(i), None) = (&expr, actual) {
+                self.slots[*i].null_test = true;
+                return Ok(expr);
+            }
             actual.unwrap_or(Number)
         } else {
             Number
