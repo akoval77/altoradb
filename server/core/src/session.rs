@@ -270,7 +270,7 @@ impl CursorId {
     }
 }
 
-enum ResultCursor {
+pub(crate) enum ResultCursor {
     Materialized(TypedCursor),
     Table(TableCursor),
     Join(JoinCursor),
@@ -1053,7 +1053,7 @@ impl Session {
                 if analyze.is_some() {
                     report = plan.report();
                 }
-                (ResultCursor::Table(cursor), bytes)
+                (cursor, bytes)
             }
         };
         if bytes > remaining {
@@ -1332,6 +1332,7 @@ mod tests {
             s.execute_insert("insert into t values (:n)", &[Number(i)])
                 .unwrap();
         }
+        let desc = plan.result.describe(&plan.params).unwrap();
         for access in [AccessPath::TableScan, AccessPath::IndexRange] {
             let execute = |n, budget| {
                 let execution = Execution::default();
@@ -1341,11 +1342,11 @@ mod tests {
             };
             let (mut empty, reserved) = execute(-1, 0).unwrap();
             assert_eq!(reserved, 0);
-            assert!(empty.fetch(1).unwrap().is_empty());
+            assert!(empty.fetch(&desc, 1).unwrap().is_empty());
             let bytes = size_of::<Vec<Value>>() + size_of::<Value>();
             let (mut one, reserved) = execute(4999, bytes).unwrap();
             assert_eq!(reserved, bytes);
-            assert_eq!(one.fetch(1).unwrap(), [[Number(4999)]]);
+            assert_eq!(one.fetch(&desc, 1).unwrap(), [[Number(4999)]]);
             assert_eq!(
                 execute(4999, bytes - 1).err().unwrap().code(),
                 "RESULT_LIMIT"

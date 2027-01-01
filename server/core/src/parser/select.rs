@@ -1,7 +1,7 @@
 //! SELECT из таблицы или соединения. К моменту исполнения все имена заменены индексами.
 mod join;
 use super::{parser, Parser, Token, POSITION, SYNTAX};
-use crate::select::{Filter, Operand, Plan, TablePlan};
+use crate::select::{Filter, Operand, Plan, Projection, TablePlan};
 use crate::{ColumnType, Error, Session, TableColumn, Value, TYPE_MISMATCH};
 use Token::{Symbol, Word};
 
@@ -52,17 +52,26 @@ impl<'a> Context<'a> {
 }
 
 pub(super) fn prepare_parser(session: &Session, p: &mut Parser<'_>) -> Result<Plan, Error> {
-    prepare_context(Context::Session(session), p)
+    prepare_select(Context::Session(session), p, session.typed_columns())
 }
 
 pub(super) fn prepare_context(context: Context<'_>, p: &mut Parser<'_>) -> Result<Plan, Error> {
+    // Вложенный SELECT и восстановление пакета сохраняют прежнюю грамматику.
+    prepare_select(context, p, false)
+}
+
+fn prepare_select(
+    context: Context<'_>,
+    p: &mut Parser<'_>,
+    aggregates: bool,
+) -> Result<Plan, Error> {
     // После успешного просмотра вернёмся к SELECT. При ошибке оставим
     // позицию токена, на котором остановился сканер.
     let cursor = (p.current, p.start, p.rest);
     let table = p.at(Word("SELECT")) && user_table(p)?;
     (p.current, p.start, p.rest) = cursor;
     if table {
-        p.table_select(context)
+        p.table_select(context, aggregates)
     } else {
         p.query(context.session()?.user()).map(Plan::Builtin)
     }
@@ -123,7 +132,7 @@ impl<'a> Parser<'a> {
         Ok((column, op))
     }
 
-    fn table_select(&mut self, context: Context<'_>) -> Result<Plan, Error> {
+    fn table_select(&mut self, context: Context<'_>, aggregates: bool) -> Result<Plan, Error> {
         self.expect(Word("SELECT"))?;
         let mut columns = Vec::new();
         if !self.consume(Symbol(b'*'))? {
@@ -134,6 +143,13 @@ impl<'a> Parser<'a> {
                 self.record_reference();
                 let start = self.start;
                 let name = self.ddl_name()?;
+                if aggregates
+                    && columns.is_empty()
+                    && name == "COUNT"
+                    && self.consume(Symbol(b'('))?
+                {
+                    return self.count_select(context.session()?);
+                }
                 columns.push(if self.consume(Symbol(b'.'))? {
                     (start, Some(name), self.ddl_name()?)
                 } else {
@@ -175,23 +191,37 @@ impl<'a> Parser<'a> {
             .map(Plan::Table)
     }
 
-    fn select_columns<T>(
-        &mut self,
-        table: T,
-        fields: &[TableColumn],
-        columns: Vec<(&'a str, String)>,
-        typed: bool,
-    ) -> Result<TablePlan<T>, Error> {
-        let projection: Vec<usize> = if columns.is_empty() {
-            (0..fields.len()).collect()
+    fn count_select(&mut self, session: &Session) -> Result<Plan, Error> {
+        self.expect(Symbol(b'*'))?;
+        self.expect(Symbol(b')'))?;
+        let alias = if self.at(Word("AS")) {
+            self.alias()?.ok_or(SYNTAX)?.to_ascii_uppercase()
         } else {
-            columns
-                .into_iter()
-                .map(|(start, name)| resolve(fields, &name).inspect_err(|_| self.start = start))
-                .collect::<Result<_, Error>>()?
+            "COUNT".into()
         };
+        self.expect(Word("FROM"))?;
+        let name = self.table_name()?;
+        if name.dictionary().is_some() {
+            return Err(SYNTAX);
+        }
+        let table = session.lookup_table(name, crate::Privilege::Select)?;
+        let filter = self.table_filter(&table.columns)?;
+        self.consume(Symbol(b';'))?;
+        self.expect(Token::End)?;
+        let mut result = crate::result::ResultColumns::new(vec![alias], vec![ColumnType::Number]);
+        result.descriptors[0].nullability = crate::Nullability::NotNull;
+        Ok(Plan::Table(TablePlan {
+            table,
+            result,
+            projection: Projection::CountStar,
+            params: std::mem::take(&mut self.params),
+            filter,
+            order: None,
+        }))
+    }
 
-        let filter = if self.consume(Word("WHERE"))? {
+    fn table_filter(&mut self, fields: &[TableColumn]) -> Result<Option<Filter>, Error> {
+        Ok(if self.consume(Word("WHERE"))? {
             let (column, op) = self.comparison_target(fields)?;
             let rhs = match (fields[column].column_type, self.current) {
                 (ColumnType::Varchar2(_), Token::Text(raw)) => {
@@ -224,7 +254,26 @@ impl<'a> Parser<'a> {
             Some(Filter { column, op, rhs })
         } else {
             None
+        })
+    }
+
+    fn select_columns<T>(
+        &mut self,
+        table: T,
+        fields: &[TableColumn],
+        columns: Vec<(&'a str, String)>,
+        typed: bool,
+    ) -> Result<TablePlan<T>, Error> {
+        let projection: Vec<usize> = if columns.is_empty() {
+            (0..fields.len()).collect()
+        } else {
+            columns
+                .into_iter()
+                .map(|(start, name)| resolve(fields, &name).inspect_err(|_| self.start = start))
+                .collect::<Result<_, Error>>()?
         };
+
+        let filter = self.table_filter(fields)?;
         let order = if self.consume(Word("ORDER"))? {
             self.expect(Word("BY"))?;
             let column = if let Token::Number(text) = self.current {
@@ -251,7 +300,7 @@ impl<'a> Parser<'a> {
                 projection.iter().map(|&i| &fields[i]),
                 typed,
             ),
-            projection,
+            projection: Projection::Columns(projection),
             params: std::mem::take(&mut self.params),
             filter,
             order,

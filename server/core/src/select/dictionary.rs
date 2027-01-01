@@ -143,6 +143,9 @@ impl TablePlan<View> {
         session: &Session,
         execution: &Execution<'_>,
     ) -> Result<DictionaryPlan<'_>, Error> {
+        let super::Projection::Columns(projection) = &self.projection else {
+            return Err(crate::result::INVALID_PLAN);
+        };
         let tables = session.tables().dictionary_tables(
             session.principal_id(),
             self.table.owned_only,
@@ -162,7 +165,7 @@ impl TablePlan<View> {
                 .as_ref()
                 .map(|filter| Node::new(filter, estimate)),
             sort: self.order.as_ref().map(|order| Node::new(order, estimate)),
-            project: Node::new(&self.projection, estimate),
+            project: Node::new(projection, estimate),
         })
     }
 }

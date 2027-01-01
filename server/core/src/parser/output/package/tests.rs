@@ -81,7 +81,9 @@ fn procedure_code_owns_typed_slots_and_bound_selects_in_declaration_order() {
     let Plan::Table(plan) = &query.plan else {
         panic!()
     };
-    assert_eq!(plan.projection, [1]);
+    assert!(
+        matches!(&plan.projection, crate::select::Projection::Columns(columns) if columns == &[1])
+    );
     assert_eq!(query.inputs, [base + 5]);
     assert_eq!(query.targets[0].0, base + 4);
     assert!(matches!(&no[0].action, Action::Select(q) if q.targets[0].0 == base));

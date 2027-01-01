@@ -837,9 +837,12 @@ mod tests {
         // Фиксация завершена до отбора и сортировки прежних снимков.
         for read in snapshots {
             let (mut plan, snapshot, rhs) = read.unwrap();
-            let (mut old, _) = plan
+            let (crate::session::ResultCursor::Table(mut old), _) = plan
                 .execute(snapshot, rhs, 1024, &Execution::default())
-                .unwrap();
+                .unwrap()
+            else {
+                panic!()
+            };
             assert_eq!(old.fetch(2).unwrap(), [[Number(20)], [Number(10)]]);
         }
         let fresh = b.execute(prepared, &[10]).unwrap();
