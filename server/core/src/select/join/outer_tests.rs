@@ -882,10 +882,15 @@ fn bind_date_before_pinning_even_when_both_inputs_are_empty() {
     };
     assert!(matches!(bind(Number(1)), Err(crate::TYPE_MISMATCH)));
     let stamp = Value::Date(crate::Date::new(2024, 3, 1, 0, 0, 0).unwrap());
-    for value in [stamp.clone(), Null, stamp] {
-        let (column, predicate) = bind(value.clone()).unwrap();
+    // Фиксируем левую дату, чтобы прежняя граница при привязке NULL
+    // не могла дать тот же ответ, что и заново вычисленное условие.
+    let later = Value::Date(crate::Date::new(2024, 3, 1, 0, 0, 1).unwrap());
+    for (value, expected) in [(stamp.clone(), true), (Null, false), (stamp.clone(), true)] {
+        let (column, predicate) = bind(value).unwrap();
         assert_eq!(column, (0, 1));
-        assert_eq!(predicate.matches(&value), value != Null);
+        assert_eq!(predicate.matches(&stamp), expected);
+        assert!(!predicate.matches(&later));
+        assert!(!predicate.matches(&Null));
     }
     let plan = Plan::Join(q);
     assert_eq!(plan.describe().unwrap().params, ["DEADLINE"]);
