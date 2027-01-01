@@ -83,4 +83,5 @@ requests-demo:
 
 .PHONY: check-requests-demo
 check-requests-demo: requests-demo
+	python3 -B examples/requests/test_archive_errors.py
 	python3 -B examples/requests/test_archive.py dist/altoradb-requests-linux-x86_64.tar.gz

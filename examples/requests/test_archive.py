@@ -19,9 +19,13 @@ FILES = {"altorad", "demo", "requests.jar", "altoradb-jdbc.jar",
          "Requests.java", "USAGE.md", "RUN.md", "README.md"}
 
 
+class CheckFailed(Exception):
+    """Only fixed, non-data stage labels may be reported."""
+
+
 def check(ok, stage):
     if not ok:
-        raise RuntimeError(stage)
+        raise CheckFailed(stage)
 
 
 def extract(path, work):
@@ -138,7 +142,8 @@ def main(path):
         work = Path(tmp)
         bundle = extract(path, work)
         sp.run([os.environ.get("JAVAC", "javac"), "--release", "17", "-encoding", "UTF-8",
-                "-Xlint:all", "-Werror", "-d", work / "probe", HERE / "Probe.java"], check=True)
+                "-Xlint:all", "-Werror", "-d", work / "probe", HERE / "Probe.java"],
+               check=True, capture_output=True)
         bindir = work / "bin"
         bindir.mkdir()
         for tool in ("bash", "env", "readlink", "sleep", "java"):
@@ -148,5 +153,24 @@ def main(path):
         run(work, bundle, dict(PATH=str(bindir), HOME=str(work), LC_ALL="C.UTF-8"))
 
 
+def cli():
+    # Subprocess errors and traceback source lines can include input data.
+    try:
+        main(Path(sys.argv[1]))
+    except CheckFailed as error:
+        print("FAIL", error, file=sys.stderr)
+    except sp.TimeoutExpired:
+        print("FAIL process timeout", file=sys.stderr)
+    except sp.CalledProcessError:
+        print("FAIL client compilation", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("FAIL interrupted", file=sys.stderr)
+    except Exception:
+        print("FAIL archive acceptance", file=sys.stderr)
+    else:
+        return 0
+    return 1
+
+
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    sys.exit(cli())
