@@ -45,11 +45,15 @@ public final class V6Session implements AutoCloseable {
         public String code() { return getMessage(); }
     }
 
+    private record Slot(int direction, int width) {}
+    private static final List<Slot> NUMBER_CALL = List.of(new Slot(1, 0), new Slot(2, 0));
+
     public final class Plan {
         private final long id;
         private final Kind kind;
         private final List<Descriptor> descriptors;
         private final List<String> parameters;
+        private final List<Slot> slots;
 
         private Plan(ByteBuffer in) throws IOException {
             id = Wire.id(in);
@@ -64,11 +68,16 @@ public final class V6Session implements AutoCloseable {
             for (String name : names) description.add(Wire.descriptor(in, name, version));
             descriptors = List.copyOf(description);
             if (kind == Kind.OUTPUT) {
+                List<Slot> binds = new ArrayList<>(parameters.size());
                 for (int i = 0; i < parameters.size(); i++) {
                     int direction = in.get();
                     int width = in.getInt();
                     require(direction >= 1 && direction <= 3 && (width == 0 || width == 32767));
+                    binds.add(new Slot(direction, width));
                 }
+                slots = List.copyOf(binds);
+            } else {
+                slots = List.of();
             }
         }
 
@@ -200,6 +209,22 @@ public final class V6Session implements AutoCloseable {
             throw new SQLFeatureNotSupportedException("Блоки DBMS_OUTPUT не поддерживаются");
         }
         return plan;
+    }
+
+    synchronized Plan prepareCall(String sql) throws SQLException {
+        if (!packages()) throw new SQLFeatureNotSupportedException("Вызов пакета требует v12");
+        Plan plan = exchange(Wire.sql('P', sql), null, Plan::new);
+        if (plan.kind != Kind.OUTPUT || !plan.parameters.equals(List.of("P1", "P2"))
+                || !plan.slots.equals(NUMBER_CALL)) {
+            release(plan);
+            throw JdbcHandle.unsupported("Ожидалась процедура с IN NUMBER и OUT NUMBER");
+        }
+        return plan;
+    }
+
+    synchronized Long executeCall(Plan plan, Long input) throws SQLException {
+        plan.checkOwner(this);
+        return exchange(Wire.call(plan.id, input), plan, Wire::numberOut);
     }
 
     /** Привязки передаются в порядке Plan.parameters() как Long, String, null, LocalDateTime (запись с v9, фильтр с 0x200) или BigDecimal (с v10). */
