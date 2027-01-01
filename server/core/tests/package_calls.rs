@@ -794,3 +794,243 @@ mod inventory {
         assert!(owner.release_stmt(new));
     }
 }
+
+mod integer_for {
+    use super::*;
+
+    fn session() -> Session {
+        Instance::new(Database::new_typed().unwrap())
+            .unwrap()
+            .open_session()
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn install(s: &mut Session, spec: &str, body: &str) {
+        s.execute_package_ddl(spec).unwrap();
+        let status = s.execute_package_ddl_status(body).unwrap();
+        assert_eq!(status.status, Valid, "{:?}", status.diagnostic);
+    }
+
+    const SPEC: &str = "create package altora.stock_report as
+        procedure totals(p_last in number, p_total out number, p_empty in varchar2(16), p_first out varchar2(16));
+        end;";
+    const BODY: &str = "create package body altora.stock_report as
+        procedure totals(p_last in number, p_total out number, p_empty in varchar2(16), p_first out varchar2(16)) as
+        v_qty number;
+        v_label varchar2(16);
+        v_total number := 0;
+        begin
+            p_first := p_empty;
+            for i in reverse 1..p_last loop
+                select qty, label into v_qty, v_label from altora.stock where id = i;
+                if v_qty > 0 then
+                    v_total := v_total + v_qty;
+                    p_first := v_label;
+                end if;
+            end loop;
+            p_total := v_total;
+        end;
+        end;";
+
+    fn stock() -> Session {
+        let mut s = session();
+        s.execute_ddl("create table altora.stock(id number,qty number,label varchar2(16))")
+            .unwrap();
+        for (id, qty, label) in [
+            (1, Number(7), "чай"),
+            (2, Number(0), "кофе"),
+            (3, Null, "сок"),
+            (4, Number(5), "мёд"),
+        ] {
+            s.execute_insert(
+                "insert into altora.stock values(:id,:qty,:label)",
+                &[Number(id), qty, Text(label.into())],
+            )
+            .unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn totals_follow_iteration_order_and_reset_locals_on_reuse() {
+        for (direction, last) in [("reverse ", "чай"), ("", "мёд")] {
+            let mut s = stock();
+            install(&mut s, SPEC, &BODY.replace("reverse ", direction));
+            let (plan, _) = s
+                .prepare_with_output(
+                    "begin altora.stock_report.totals(:n,:sum,:empty,:first); end;",
+                )
+                .unwrap();
+            for (n, total, label) in [(4, 12, last), (3, 7, "чай"), (0, 0, "нет")] {
+                let args = [In(Number(n)), Out(8), In(Text("нет".into())), Out(16)];
+                assert_eq!(
+                    s.execute_output_prepared(plan, &args).unwrap(),
+                    result(total, label)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filter_rejects_loop_index_named_like_a_column() {
+        let mut s = stock();
+        s.execute_package_ddl(SPEC).unwrap();
+        let body = BODY
+            .replace("for i in", "for qty in")
+            .replace(
+                "select qty, label into v_qty, v_label",
+                "select label into v_label",
+            )
+            .replace("id = i", "id = qty");
+        let status = s.execute_package_ddl_status(&body).unwrap();
+        assert_eq!(status.status, Invalid);
+        assert_eq!(status.diagnostic.unwrap().error.code(), "AMBIGUOUS_NAME");
+    }
+
+    fn add_item(s: &mut Session, id: i64, label: &str) {
+        s.execute_insert(
+            "insert into app.items values(:label,:id)",
+            &[Text(label.into()), Number(id)],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_iterations_and_cancellations_preserve_private_values_and_queue() {
+        let mut s = session();
+        // Индекс построен по первому столбцу. Поиск по id читает более
+        // одной порции строк и даёт одну точку Scan на каждой итерации.
+        s.execute_ddl("create table app.items(label varchar2(16), id number)")
+            .unwrap();
+        let labels = ["чай", "кофе", "сок", "мёд"];
+        for (id, label) in (1..).zip(labels) {
+            add_item(&mut s, id, label);
+        }
+        for _ in 0..300 {
+            add_item(&mut s, 0, "фон");
+        }
+        install(
+            &mut s,
+            super::SPEC,
+            "create or replace package body app.counter_pkg as
+                visits number := 0;
+                procedure take(p_id in number, p_n out number, p_text out varchar2(16)) as
+                begin
+                    for i in 1..p_id loop
+                        select label into p_text from app.items where id = i;
+                        visits := visits + 1;
+                        p_n := visits;
+                        dbms_output.put_line(p_text);
+                    end loop;
+                end;
+             end;",
+        );
+        s.dbms_output().enable();
+        let (plan, _) = s.prepare_with_output(CALL).unwrap();
+        let mut visits = 0;
+        let mut run = |s: &mut Session| {
+            visits += 4;
+            assert_eq!(
+                s.execute_output_prepared(plan, &binds(4)).unwrap(),
+                result(visits, "мёд")
+            );
+        };
+        run(&mut s);
+        let mut retry = |s: &mut Session| {
+            lines(s, &labels);
+            run(s);
+        };
+
+        rejected(s.execute_output_prepared(plan, &binds(5)), "NO_DATA_FOUND");
+        retry(&mut s);
+        add_item(&mut s, 5, "а");
+        add_item(&mut s, 5, "б");
+        rejected(s.execute_output_prepared(plan, &binds(5)), "TOO_MANY_ROWS");
+        retry(&mut s);
+        let mut small = binds(4);
+        small[2] = Out("мёд".len() - 1);
+        rejected(s.execute_output_prepared(plan, &small), "OUT_CAPACITY");
+        retry(&mut s);
+
+        for target in [
+            Checkpoint::Output,
+            Checkpoint::Scan,
+            Checkpoint::Publish,
+            Checkpoint::Apply,
+        ] {
+            let scans = Cell::new(0);
+            let cancel = |point| {
+                if point == Checkpoint::Scan {
+                    scans.set(scans.get() + 1);
+                }
+                point == target && scans.get() >= 3
+            };
+            let execution = Execution::new(&cancel, &|| false);
+            rejected(
+                s.execute_output_prepared_with(plan, &binds(4), &execution),
+                "CANCELLED",
+            );
+            retry(&mut s);
+        }
+        lines(&mut s, &labels);
+    }
+
+    #[test]
+    fn one_assignment_per_iteration_spends_one_step_after_loop_entry() {
+        for reverse in [false, true] {
+            let mut s = session();
+            let direction = if reverse { "reverse" } else { "" };
+            install(
+                &mut s,
+                "create package p as procedure walk(lo in number, hi in number, v out number); end;",
+                &format!("create package body p as
+                    procedure walk(lo in number, hi in number, v out number) as
+                    begin for i in {direction} lo..hi loop v := i; end loop; end; end;"),
+            );
+            let plan = s.prepare_output("begin p.walk(:lo,:hi,:v); end;").unwrap();
+            let mut walk =
+                |lo, hi| s.execute_output(&plan, &[In(Number(lo)), In(Number(hi)), Out(8)]);
+            let expected = [Number(if reverse { 1 } else { 4095 })];
+            assert_eq!(walk(1, 4095).unwrap(), expected);
+            rejected(walk(1, 4096), "STEP_LIMIT");
+            rejected(walk(i64::MIN, i64::MAX), "STEP_LIMIT");
+            assert_eq!(walk(1, 4095).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn nested_loops_share_budget_and_discard_changes_on_exhaustion() {
+        let mut s = session();
+        install(
+            &mut s,
+            "create package p as procedure walk(n in number, v out number); end;",
+            "create package body p as
+                visits number := 0;
+                procedure walk(n in number, v out number) as
+                begin
+                    dbms_output.put_line('старт');
+                    for i in 1..3 loop
+                        for j in 1..n loop visits := visits + 1; end loop;
+                    end loop;
+                    v := visits;
+                end;
+             end;",
+        );
+        s.dbms_output().enable();
+        let plan = s.prepare_output("begin p.walk(:n,:v); end;").unwrap();
+        let args = |n| [In(Number(n)), Out(8)];
+        // PUT_LINE, внешний FOR, три внутренних FOR и последнее присваивание.
+        assert_eq!(
+            s.execute_output(&plan, &args(1363)).unwrap(),
+            [Number(4089)]
+        );
+        rejected(s.execute_output(&plan, &args(1364)), "STEP_LIMIT");
+        lines(&mut s, &["старт"]);
+        assert_eq!(
+            s.execute_output(&plan, &args(1363)).unwrap(),
+            [Number(8178)]
+        );
+        lines(&mut s, &["старт"]);
+    }
+}
