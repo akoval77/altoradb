@@ -97,7 +97,7 @@ fn unsupported_forms_fail_at_prepare() {
         "select count(*) from t where id > 0 and id < 5",
         "select count(*) from sys.user_tables",
         "select count(*) from all_tab_columns",
-        "select sum(amount) from t",
+        "select sum(id) from t",
     ] {
         assert!(s.prepare_v7(sql).is_err());
     }
