@@ -12,7 +12,10 @@ use crate::{
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::sync::Arc;
 
+mod aggregate;
 mod dictionary;
+mod sum;
+pub(crate) use aggregate::Aggregate;
 pub(crate) mod join;
 pub(crate) use dictionary::View;
 
@@ -52,7 +55,7 @@ impl Plan {
 
 pub(crate) enum Projection {
     Columns(Vec<usize>),
-    CountStar,
+    Aggregates(Vec<Aggregate>),
 }
 
 impl Projection {
@@ -187,7 +190,7 @@ impl<T> TablePlan<T> {
         let desc = self.result.describe(&self.params)?;
         desc.check_width(match &self.projection {
             Projection::Columns(columns) => columns.len(),
-            Projection::CountStar => 1,
+            Projection::Aggregates(items) => items.len(),
         })?;
         Ok(desc)
     }
@@ -284,7 +287,7 @@ impl TablePlan {
                 &self.projection,
                 match self.projection {
                     Projection::Columns(_) => estimate,
-                    Projection::CountStar => 1,
+                    Projection::Aggregates(_) => 1,
                 },
             ),
         }
@@ -354,7 +357,7 @@ impl PhysicalTable<'_> {
         }
         let operation = match self.output.op {
             Projection::Columns(_) => Operation::Project,
-            Projection::CountStar => Operation::Aggregate,
+            Projection::Aggregates(_) => Operation::Aggregate,
         };
         nodes.push(self.output.into_report(operation));
         nodes
@@ -398,13 +401,21 @@ impl PhysicalTable<'_> {
                     offset: 0,
                 })
             }
-            Projection::CountStar => {
-                let mut count = 0;
-                self.scan_rows(snapshot.rows, rhs, execution, |_| increment(&mut count))?;
-                let row = vec![Value::Number(count)];
+            Projection::Aggregates(items) => {
+                let mut states: Vec<_> = items.iter().map(Aggregate::start).collect();
+                let reads = self.scan_rows(snapshot.rows, rhs, execution, |row| {
+                    states
+                        .iter_mut()
+                        .try_for_each(|state| state.push(row.as_ref()))
+                })?;
+                // При переполнении не выдаём и уже готовый COUNT.
+                let mut row = Vec::with_capacity(states.len());
+                for state in states {
+                    row.push(state.finish()?);
+                }
                 reserve_projection(&mut remaining, row.iter())?;
                 let aggregate = self.output.start();
-                aggregate.reads += count as usize;
+                aggregate.reads += reads;
                 aggregate.rows += 1;
                 ResultCursor::Materialized(TypedCursor {
                     rows: vec![row].into_iter(),
@@ -421,7 +432,7 @@ impl PhysicalTable<'_> {
         rhs: Option<Predicate>,
         execution: &Execution<'_>,
         mut visit: impl FnMut(PinnedRow) -> Result<(), Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         let mut predicate = match (&mut self.filter, rhs) {
             (Some(node), Some(rhs)) => Some((node.op, rhs, node.start())),
             (None, None) => None,
@@ -446,7 +457,7 @@ impl PhysicalTable<'_> {
             }
             visit(row)?;
         }
-        Ok(())
+        Ok(predicate.map_or(scan.rows, |(_, _, stats)| stats.rows))
     }
 }
 

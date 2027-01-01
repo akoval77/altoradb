@@ -1,7 +1,7 @@
 //! SELECT из таблицы или соединения. К моменту исполнения все имена заменены индексами.
 mod join;
 use super::{parser, Parser, Token, POSITION, SYNTAX};
-use crate::select::{Filter, Operand, Plan, Projection, TablePlan};
+use crate::select::{Aggregate, Filter, Operand, Plan, Projection, TablePlan};
 use crate::{ColumnType, Error, Session, TableColumn, Value, TYPE_MISMATCH};
 use Token::{Symbol, Word};
 
@@ -145,10 +145,10 @@ impl<'a> Parser<'a> {
                 let name = self.ddl_name()?;
                 if aggregates
                     && columns.is_empty()
-                    && name == "COUNT"
+                    && matches!(name.as_str(), "COUNT" | "SUM")
                     && self.consume(Symbol(b'('))?
                 {
-                    return self.count_select(context.session()?);
+                    return self.aggregate_select(context.session()?, name);
                 }
                 columns.push(if self.consume(Symbol(b'.'))? {
                     (start, Some(name), self.ddl_name()?)
@@ -191,29 +191,75 @@ impl<'a> Parser<'a> {
             .map(Plan::Table)
     }
 
-    fn count_select(&mut self, session: &Session) -> Result<Plan, Error> {
-        self.expect(Symbol(b'*'))?;
-        self.expect(Symbol(b')'))?;
-        let alias = if self.at(Word("AS")) {
-            self.alias()?.ok_or(SYNTAX)?.to_ascii_uppercase()
-        } else {
-            "COUNT".into()
-        };
+    fn aggregate_select(&mut self, session: &Session, mut function: String) -> Result<Plan, Error> {
+        enum Item {
+            CountStar,
+            Sum(String),
+        }
+        let mut names = Vec::new();
+        let mut items = Vec::new();
+        loop {
+            let item = match function.as_str() {
+                "COUNT" => {
+                    self.expect(Symbol(b'*'))?;
+                    Item::CountStar
+                }
+                "SUM" => Item::Sum(self.ddl_name()?),
+                _ => return Err(SYNTAX),
+            };
+            self.expect(Symbol(b')'))?;
+            names.push(if self.at(Word("AS")) {
+                self.alias()?.ok_or(SYNTAX)?.to_ascii_uppercase()
+            } else {
+                function.clone()
+            });
+            items.push(item);
+            if !self.consume(Symbol(b','))? {
+                break;
+            }
+            let next = self.ddl_name()?;
+            if items.len() == 2 || next == function {
+                return Err(SYNTAX);
+            }
+            function = next;
+            self.expect(Symbol(b'('))?;
+        }
         self.expect(Word("FROM"))?;
         let name = self.table_name()?;
         if name.dictionary().is_some() {
             return Err(SYNTAX);
         }
         let table = session.lookup_table(name, crate::Privilege::Select)?;
+        let mut aggregates = Vec::new();
+        for item in items {
+            aggregates.push(match item {
+                Item::CountStar => Aggregate::CountStar,
+                Item::Sum(name) => {
+                    let column = resolve(&table.columns, &name)?;
+                    let ColumnType::Decimal(ty) = table.columns[column].column_type else {
+                        return Err(TYPE_MISMATCH);
+                    };
+                    Aggregate::Sum {
+                        column,
+                        result: crate::DecimalType::new(38, ty.scale().into())?,
+                    }
+                }
+            });
+        }
         let filter = self.table_filter(&table.columns)?;
         self.consume(Symbol(b';'))?;
         self.expect(Token::End)?;
-        let mut result = crate::result::ResultColumns::new(vec![alias], vec![ColumnType::Number]);
-        result.descriptors[0].nullability = crate::Nullability::NotNull;
+        let mut result = crate::result::ResultColumns::new(
+            names,
+            aggregates.iter().map(|a| a.describe().0).collect(),
+        );
+        for (desc, aggregate) in result.descriptors.iter_mut().zip(&aggregates) {
+            desc.nullability = aggregate.describe().1;
+        }
         Ok(Plan::Table(TablePlan {
             table,
             result,
-            projection: Projection::CountStar,
+            projection: Projection::Aggregates(aggregates),
             params: std::mem::take(&mut self.params),
             filter,
             order: None,
