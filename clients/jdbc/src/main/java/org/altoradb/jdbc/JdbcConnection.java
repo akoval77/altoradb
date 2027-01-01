@@ -183,7 +183,7 @@ final class JdbcConnection extends JdbcHandle<Connection> {
             // Один и тот же отказ D или G возможен до и после неявного COMMIT.
             // В случае ошибки оставляем проверку точек серверу при ROLLBACK TO.
             SQLWarning warning = null;
-            if (sql.packageDdl()) warning = session.packageDdl(sql.text());
+            if (sql.packageDdl()) warning = session.packageDdl(sql);
             else session.ddl(sql.text());
             points.clear();
             return warning;

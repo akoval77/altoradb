@@ -238,9 +238,10 @@ public final class V6Session implements AutoCloseable {
         command(Wire.sql('D', sql));
     }
 
-    synchronized SQLWarning packageDdl(String sql) throws SQLException {
+    synchronized SQLWarning packageDdl(JdbcSql sql) throws SQLException {
         if (!packages()) throw new SQLFeatureNotSupportedException("DDL пакетов требует v12");
-        return exchange(Wire.sql('G', sql), null, Wire::packageWarning);
+        int part = sql.packagePart();
+        return exchange(Wire.sql('G', sql.text()), null, in -> Wire.packageWarning(in, part));
     }
 
     public synchronized void transaction(String sql) throws SQLException {

@@ -17,6 +17,18 @@ record JdbcSql(String text, List<String> words, List<String> parameters, boolean
                 || words.equals(List.of("CREATE", "OR", "REPLACE", "PACKAGE"));
     }
 
+    int packagePart() {
+        if (words.get(0).equals("ALTER")) {
+            // COMPILE SPECIFICATION или COMPILE BODY, в том числе с именем схемы.
+            return words.get(words.size() - 1).equals("BODY") ? 2 : 1;
+        }
+        int target = words.indexOf("PACKAGE") + 1;
+        // В CREATE PACKAGE BODY.p токен BODY обозначает схему.
+        boolean body = target < words.size() && words.get(target).equals("BODY")
+                && (target + 1 == words.size() || !words.get(target + 1).equals("."));
+        return body ? 2 : 1;
+    }
+
     boolean transaction() {
         return switch (words.get(0)) {
             case "COMMIT", "ROLLBACK", "SAVEPOINT" -> true;
@@ -55,14 +67,16 @@ record JdbcSql(String text, List<String> words, List<String> parameters, boolean
                     throw JdbcHandle.unsupported("Именованные привязки");
                 }
                 i++;
+            } else if (ch == '.' && packageDdl && words.size() < 7) {
+                words.add(".");
             } else if (Character.isLetter(ch)) {
                 while (i < sql.length()) {
                     char c = sql.charAt(i);
                     if (c != '$' && c != '_' && !Character.isLetterOrDigit(c)) break;
                     i++;
                 }
-                // Для маршрутизации и ROLLBACK TO SAVEPOINT достаточно четырёх слов.
-                if (words.size() < 4) {
+                // Самый длинный заголовок пакета — ALTER PACKAGE schema . name COMPILE BODY.
+                if (words.size() < (packageDdl ? 7 : 4)) {
                     String word = sql.substring(begin, i).toUpperCase(Locale.ROOT);
                     words.add(word);
                     if (packages && word.equals("PACKAGE") && packagePrefix(words)) packageDdl = true;

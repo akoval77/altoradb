@@ -162,17 +162,48 @@ final class V12PeerTest {
         });
     }
 
-    private static void broken(ByteBuffer reply) throws Exception {
+    private static ByteBuffer invalidSpec() {
+        return invalidBody(1).put(9, (byte) 1);
+    }
+
+    private static void parts() throws Exception {
+        String qualified = SPEC.replace("altora.", "BODY /* схема */ .");
+        String body = BODY.replace("BODY altora.", "BODY /* тело */ BODY.");
+        String compile = "alter package body /* схема */ .tally compile /* часть */ body;";
         test(12, socket -> {
             send(socket, hello(12, 4095));
-            sql(socket, 'G', 1, SPEC);
+            sql(socket, 'G', 1, qualified);
+            send(socket, ok(1).put(new byte[]{1, 0}));
+            sql(socket, 'G', 2, body);
+            send(socket, ok(2).put(new byte[]{2, 0}));
+            sql(socket, 'G', 3, compile);
+            send(socket, invalidBody(3).putInt(11, 1024));
+            read(socket, 'C', 4);
+            send(socket, ok(4));
+        }, port -> {
+            try (var c = connect(port, 12); var s = c.createStatement()) {
+                check(!s.execute(qualified) && s.getWarnings() == null);
+                check(!s.execute(body) && s.getWarnings() == null);
+                check(!s.execute(compile) && s.getWarnings().getMessage().contains("1024"));
+            }
+        });
+    }
+
+    private static void broken(ByteBuffer reply) throws Exception {
+        broken(SPEC, reply);
+    }
+
+    private static void broken(String source, ByteBuffer reply) throws Exception {
+        test(12, socket -> {
+            send(socket, hello(12, 4095));
+            sql(socket, 'G', 1, source);
             if (reply == null) socket.shutdownOutput();
             else send(socket, reply);
             check(socket.getInputStream().read() == -1);
         }, port -> {
             try (var c = connect(port, 12); var s = c.createStatement()) {
                 try {
-                    s.execute(SPEC);
+                    s.execute(source);
                     throw new AssertionError("Принят неверный ответ G");
                 } catch (SQLNonTransientConnectionException e) {
                     check("08006".equals(e.getSQLState()) && c.isClosed() && s.isClosed());
@@ -226,12 +257,21 @@ final class V12PeerTest {
         limits();
         errors();
         compatibility();
+        parts();
         broken(null);
+        broken(invalidBody(1));
+        broken(ok(1).put(new byte[]{2, 0}));
+        broken(BODY, invalidSpec());
+        broken(COMPILE, ok(1).put(new byte[]{1, 0}));
+        broken(COMPILE, invalidBody(1).putInt(11, -1));
+        broken(COMPILE, invalidBody(1).putInt(15, -1));
         for (var bad : List.of(ok(2).put(new byte[]{1, 0}), ok(1), ok(1).put(new byte[]{0, 0}),
                 ok(1).put(new byte[]{3, 1}), ok(1).put(new byte[]{1, 2}), ok(1).put(new byte[]{1, 0, 0}),
                 ok(1).put(new byte[]{1, 1}).putInt(1), ok(1).put(new byte[]{1, 1}).putInt(1).putInt(1),
-                invalidBody(1).putInt(11, 0), invalidBody(1).putInt(15, 0), invalidBody(1).put((byte) 255),
-                invalidBody(1).put("A".repeat(40).getBytes(US_ASCII)))) {
+                invalidSpec().putInt(11, 0), invalidSpec().putInt(15, 0), invalidSpec().put((byte) 255),
+                invalidSpec().putInt(11, -1), invalidSpec().putInt(15, -1),
+                invalidSpec().putInt(11, 65537).putInt(15, 2),
+                invalidSpec().put("A".repeat(40).getBytes(US_ASCII)))) {
             broken(bad);
         }
         System.out.println("OK JDBC v12, публикация пакетов, предупреждения и отказы");

@@ -139,15 +139,16 @@ final class Wire {
         return code;
     }
 
-    static SQLWarning packageWarning(ByteBuffer in) throws ProtocolException {
+    static SQLWarning packageWarning(ByteBuffer in, int expectedPart) throws ProtocolException {
         int part = in.get();
         int status = in.get();
-        require(part == 1 || part == 2);
+        require(part == expectedPart);
         if (status == 0) return null;
         require(status == 1);
         long line = Integer.toUnsignedLong(in.getInt());
         long column = Integer.toUnsignedLong(in.getInt());
-        require(line > 0 && column > 0);
+        // ALTER компилирует сохранённый текст. Учитываем и позицию в конце файла.
+        require(line > 0 && column > 0 && (line - 1) + (column - 1) <= 65536);
         String name = part == 1 ? "SPECIFICATION" : "BODY";
         return new SQLWarning("PACKAGE " + name + " INVALID " + errorCode(in)
                 + " (строка " + line + ", столбец " + column + ")", "01000");
