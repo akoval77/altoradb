@@ -153,7 +153,11 @@ impl<'a> Groups<'a> {
             .try_for_each(|state| state.push(|p| pair.cell(view, p)))
     }
 
-    pub(super) fn finish(self, remaining: &mut usize) -> Result<TypedCursor, Error> {
+    pub(super) fn finish(
+        self,
+        remaining: &mut usize,
+        having: Option<Having>,
+    ) -> Result<(usize, TypedCursor), Error> {
         let mut rows = Vec::new();
         for (i, slot) in self.slots.into_iter().enumerate() {
             if i % BATCH == 0 {
@@ -168,12 +172,24 @@ impl<'a> Groups<'a> {
             for state in states {
                 row.push(state.finish()?);
             }
+            // Даже у отброшенной группы SUM должен быть вычислен и проверен.
+            if let Some(filter) = having {
+                let Value::Number(n) = row[filter.column] else {
+                    return Err(crate::TYPE_MISMATCH);
+                };
+                if n < filter.minimum {
+                    continue;
+                }
+            }
             reserve_projection(remaining, row.iter())?;
             rows.push(row);
         }
-        Ok(TypedCursor {
-            rows: rows.into_iter(),
-        })
+        Ok((
+            self.len,
+            TypedCursor {
+                rows: rows.into_iter(),
+            },
+        ))
     }
 }
 

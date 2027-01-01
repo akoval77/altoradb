@@ -1150,7 +1150,10 @@ fn grouped_plan() -> (Session, JoinPlan) {
     .unwrap() else {
         panic!()
     };
-    q.group = Some((1, 1));
+    q.group = Some(Box::new(GroupPlan {
+        key: (1, 1),
+        having: None,
+    }));
     (s, q)
 }
 
@@ -1258,12 +1261,27 @@ fn group_overflow_is_local_even_if_grand_total_fits() {
                 .unwrap(),
         );
         assert!(rows == [vec![Value::Text("first".into()), Number(3), sum.clone()]]);
+        q.group.as_mut().unwrap().having = Some(Having {
+            column: 1,
+            minimum: 3,
+        });
+        assert_eq!(group_rows(&q, &s, NestedLoops(Left)).unwrap(), rows);
+        q.group.as_mut().unwrap().having = None;
         push(&mut s, 1, sign);
         push(&mut s, 2, -sign);
         assert!(matches!(
             group_rows(&q, &s, NestedLoops(Left)),
             Err(crate::OVERFLOW)
         ));
+        q.group.as_mut().unwrap().having = Some(Having {
+            column: 1,
+            minimum: 5,
+        });
+        assert!(matches!(
+            group_rows(&q, &s, NestedLoops(Left)),
+            Err(crate::OVERFLOW)
+        ));
+        q.group.as_mut().unwrap().having = None;
         q.group = None;
         assert!(group_rows(&q, &s, NestedLoops(Left)).unwrap() == [vec![Number(5), sum]]);
     }
@@ -1466,5 +1484,62 @@ fn grouped_plans_rebind_date_in_every_direction() {
             );
             assert_eq!(last.estimated_rows, join.estimated_rows);
         }
+    }
+}
+
+#[test]
+fn having_charges_only_surviving_rows_and_counts_all_groups() {
+    let (mut s, mut q) = grouped_plan();
+    s.execute_insert("insert into a values(1,null)", &[])
+        .unwrap();
+    for label in ["a", "a", "b"] {
+        s.execute_insert(
+            "insert into b values(1,:label)",
+            &[Value::Text(label.into())],
+        )
+        .unwrap();
+    }
+    let bytes = size_of::<Vec<Value>>() + 3 * size_of::<Value>() + 1;
+    for (minimum, n) in [(0, 2), (1, 2), (2, 1), (3, 0), (i64::MAX, 0)] {
+        q.group.as_mut().unwrap().having = Some(Having { column: 1, minimum });
+        let e = Execution::default();
+        let run = |budget| {
+            let (mut plan, input) = q.read(&s, [].as_slice().into(), JoinOptions::default(), &e)?;
+            let (cursor, used) = plan.execute(input, budget, &e)?;
+            Ok::<_, Error>((cursor, used, plan.report()))
+        };
+        if n > 0 {
+            assert!(matches!(run(n * bytes - 1), Err(Error("RESULT_LIMIT"))));
+        }
+        let (ResultCursor::Materialized(c), used, report) = run(n * bytes).unwrap() else {
+            panic!()
+        };
+        assert_eq!(c.rows.len(), n);
+        assert_eq!(used, n * bytes);
+        let [.., join, aggregate, filter] = report.as_slice() else {
+            panic!()
+        };
+        let Operation::Join(d) = &join.operation else {
+            panic!()
+        };
+        assert_eq!(d.result_bytes, Some(used));
+        assert!(aggregate.operation == Operation::Aggregate);
+        assert!(filter.operation == Operation::Filter);
+        assert_eq!(
+            aggregate.actual,
+            Some(Counters {
+                starts: 1,
+                reads: 3,
+                rows: 2
+            })
+        );
+        assert_eq!(
+            filter.actual,
+            Some(Counters {
+                starts: 1,
+                reads: 2,
+                rows: n
+            })
+        );
     }
 }
