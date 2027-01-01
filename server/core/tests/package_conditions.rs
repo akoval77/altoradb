@@ -398,3 +398,92 @@ fn compound_conditions_stay_out_of_anonymous_blocks_and_select_into() {
         assert_eq!(s.execute_package_ddl(&sql).unwrap_err().code(), "SYNTAX");
     }
 }
+
+fn classify(predicate: &str) -> impl FnMut(Value, Value) -> Result<Vec<Value>, altora_core::Error> {
+    runner(
+        session(),
+        &format!(
+        "if {predicate} then z := 1; elsif not ({predicate}) then z := 0; else z := -1; end if;"
+    ),
+    )
+}
+
+#[test]
+fn full_three_valued_tables_preserve_unknown_until_branch_selection() {
+    // Строки и столбцы в порядке ложь, истина, неизвестно.
+    let states = ["1=2", "1=1", "1=null"];
+    let and = [[0, 0, 0], [0, 1, -1], [0, -1, -1]];
+    let or = [[0, 1, -1], [1, 1, 1], [-1, 1, -1]];
+    for (i, left) in states.iter().enumerate() {
+        let mut unary = classify(&format!("not {left}"));
+        assert_eq!(unary(Null, Null).unwrap(), [Number([1, 0, -1][i])]);
+        for (j, right) in states.iter().enumerate() {
+            for (op, expected) in [("and", and[i][j]), ("or", or[i][j])] {
+                let mut run = classify(&format!("{left} {op} {right}"));
+                assert_eq!(run(Null, Null).unwrap(), [Number(expected)], "{i} {op} {j}");
+            }
+        }
+    }
+}
+
+#[test]
+fn null_comparisons_and_null_tests_give_distinct_answers() {
+    for op in ["=", "<>", "<", "<=", ">", ">="] {
+        for (a, b) in [("1", "n"), ("n", "1"), ("n", "n")] {
+            let mut run = classify(&format!("{a} {op} {b}"));
+            assert_eq!(run(Null, Null).unwrap(), [Number(-1)]);
+        }
+    }
+    let mut run = classify("not (t is null or n is null) and n is not null");
+    assert_eq!(run(Number(0), Text(" ".into())).unwrap(), [Number(1)]);
+    assert_eq!(run(Number(0), Text(String::new())).unwrap(), [Number(0)]);
+    assert_eq!(run(Null, Text("x".into())).unwrap(), [Number(0)]);
+}
+
+#[test]
+fn only_decisive_left_values_skip_arithmetic_errors() {
+    for (expr, error) in [("1/0", "DIVISION_BY_ZERO"), ("n+1", "NUMERIC_OVERFLOW")] {
+        for (op, decisive, other, result) in [("and", "1=2", "1=1", 0), ("or", "1=1", "1=2", 1)] {
+            let mut skip = classify(&format!("{decisive} {op} not (null={expr} and 1=1)"));
+            assert_eq!(skip(Number(i64::MAX), Null).unwrap(), [Number(result)]);
+            for prefix in [other, "1=null"] {
+                let mut reached = classify(&format!("{prefix} {op} null={expr}"));
+                assert_eq!(reached(Number(i64::MAX), Null).unwrap_err().code(), error);
+            }
+        }
+    }
+    for (expr, error) in [
+        ("1/0=n+1", "DIVISION_BY_ZERO"),
+        ("n+1=1/0", "NUMERIC_OVERFLOW"),
+    ] {
+        let mut run = classify(expr);
+        assert_eq!(run(Number(i64::MAX), Null).unwrap_err().code(), error);
+    }
+}
+
+#[test]
+fn unknown_guard_and_nested_exit_in_a_handler_reread_changed_slots() {
+    let mut s = session();
+    s.execute_ddl("create table app.items(k number)").unwrap();
+    let mut run = runner(
+        s,
+        "
+        select k into z from app.items;
+        exception when no_data_found then
+          z := 0;
+          for i in 1..2 loop
+            a := 0;
+            while a<5 and (n>=1 or t is not null) loop
+              a := a+1;
+              if a>=1 and i>0 then
+                exit when n=null or (a>=i and not a=0);
+              end if;
+              z := z+10;
+            end loop;
+            z := z+a;
+          end loop;",
+    );
+    assert_eq!(run(Null, Null).unwrap(), [Number(0)]);
+    assert_eq!(run(Null, Text("x".into())).unwrap(), [Number(13)]);
+    assert_eq!(run(Number(1), Null).unwrap(), [Number(13)]);
+}
