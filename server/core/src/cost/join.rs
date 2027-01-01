@@ -49,6 +49,16 @@ pub enum JoinReason {
     AllocationFailed,
 }
 
+/// Применимость слияния в Auto. Принудительный метод от неё не зависит.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergePolicy {
+    RequiresSort,
+    MissingStatistics,
+    SmallInput,
+    HashFits,
+    Eligible,
+}
+
 /// Массивы следуют порядку FROM. Для цен индекс означает первую сторону метода.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JoinDecision {
@@ -60,6 +70,8 @@ pub struct JoinDecision {
     pub estimated_rows: usize,
     pub nested_cost: [usize; 2],
     pub hash_cost: [usize; 2],
+    pub merge_cost: usize,
+    pub merge_policy: MergePolicy,
     /// None при переполнении размера.
     pub hash_bytes: [Option<usize>; 2],
     /// Рабочая память слияния, None при переполнении размера.
@@ -109,6 +121,20 @@ impl Distribution {
     }
 }
 
+// Помимо доступа и выдачи учитываем обход в порядке ключа, сравнение
+// и поиск границы серии. Каждая сортировка оплачивается отдельно.
+fn merge_cost(base: usize, counts: [usize; 2], sorts: [usize; 2]) -> usize {
+    let mut cost = base;
+    for i in 0..2 {
+        let n = sorts[i];
+        let levels = (usize::BITS - n.saturating_sub(1).leading_zeros()) as usize;
+        cost = cost
+            .saturating_add(counts[i].saturating_mul(3))
+            .saturating_add(n.saturating_mul(levels).saturating_mul(2));
+    }
+    cost
+}
+
 fn merge_bytes(rows: [usize; 2]) -> Option<usize> {
     rows[0]
         .checked_add(rows[1])?
@@ -140,6 +166,25 @@ impl JoinDecision {
         let base = counts[0].saturating_add(counts[1]).saturating_add(output);
         let merge_ordered = [0, 1].map(|i| rows[i].secondary_column() == Some(keys[i]));
         let sort_sizes = [0, 1].map(|i| if merge_ordered[i] { 0 } else { counts[i] });
+        let hash_bytes = counts.map(hash_bytes);
+        // В ALT-176 при нехватке памяти для обоих хешей слияние
+        // выиграло от 64 строк меньшей стороны. Ограничиваем Auto
+        // двумя готовыми порядками, без риска отказа буфера сортировки.
+        let merge_policy = if merge_ordered != [true; 2] {
+            MergePolicy::RequiresSort
+        } else if stats.iter().any(Option::is_none) {
+            MergePolicy::MissingStatistics
+        } else if non_null.iter().any(|&n| n < 64) {
+            MergePolicy::SmallInput
+        } else if hash_bytes
+            .iter()
+            .flatten()
+            .any(|&b| b <= options.memory_limit)
+        {
+            MergePolicy::HashFits
+        } else {
+            MergePolicy::Eligible
+        };
         let mut plan = Self {
             method: options.method,
             reason: JoinReason::Forced,
@@ -154,7 +199,9 @@ impl JoinDecision {
                 base.saturating_add(counts[i].saturating_mul(3))
                     .saturating_add(counts[1 - i].saturating_mul(2))
             }),
-            hash_bytes: counts.map(hash_bytes),
+            hash_bytes,
+            merge_cost: merge_cost(base, counts, sort_sizes),
+            merge_policy,
             merge_bytes: merge_bytes(sort_sizes),
             merge_ordered,
             sort_comparisons: None,
@@ -173,6 +220,10 @@ impl JoinDecision {
                         plan.method = JoinMethod::Hash(side);
                         cost = candidate;
                     }
+                }
+                if plan.merge_policy == MergePolicy::Eligible && plan.merge_cost < cost {
+                    plan.method = JoinMethod::Merge;
+                    cost = plan.merge_cost;
                 }
                 if plan.hash_cost.iter().any(|&c| c < cost) {
                     plan.reason = JoinReason::MemoryLimit;
@@ -203,6 +254,19 @@ impl JoinDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cost_saturates_without_wrapping() {
+        assert_eq!(merge_cost(0, [0, 1], [0, 1]), 3);
+        assert_eq!(
+            merge_cost(3, [3, 4], [3, 4]),
+            3 + 3 * 7 + 2 * (3 * 2 + 4 * 2)
+        );
+        assert_eq!(merge_cost(0, [usize::MAX, 0], [0, 0]), usize::MAX);
+        assert_eq!(merge_cost(usize::MAX - 1, [1, 0], [0, 0]), usize::MAX);
+        let n = usize::MAX / 4;
+        assert_eq!(merge_cost(0, [n, 0], [n, 0]), usize::MAX);
+    }
 
     #[test]
     fn hash_size_is_checked_before_allocation() {

@@ -187,3 +187,100 @@ fn ordered_inputs_share_one_snapshot_and_use_no_sort_space() {
         assert_eq!(a.fetch(restored, 16).unwrap(), [[Number(2), Number(2)]]);
     }
 }
+
+#[test]
+fn automatic_merge_requires_order_statistics_and_pressure_on_both_hashes() {
+    use altora_core::{JoinSide, MergePolicy};
+    for n in [63, 64] {
+        let mut s = Instance::new(Database::new().unwrap())
+            .unwrap()
+            .open_session()
+            .unwrap();
+        for (table, len) in [("a", n), ("b", 128)] {
+            s.execute_ddl(&format!(
+                "create table {table}(id number primary key,k number)"
+            ))
+            .unwrap();
+            let insert = format!("insert into {table} values(:id,:k)");
+            for i in 0..len {
+                s.execute_insert(&insert, &[Number(i), Number(len - i)])
+                    .unwrap();
+            }
+        }
+        let id = s.prepare(SQL).unwrap();
+        let auto = |memory_limit| JoinOptions {
+            method: JoinMethod::Auto,
+            memory_limit,
+        };
+        for table in ["a", "b"] {
+            let plan = s.explain_with_join(SQL, auto(0)).unwrap();
+            let d = decision(&plan);
+            assert_eq!(d.merge_policy, MergePolicy::MissingStatistics);
+            assert!(matches!(d.method, JoinMethod::NestedLoops(_)));
+            s.collect_stats(&s.table(table).unwrap()).unwrap();
+        }
+        let hash = n as usize * 2 * size_of::<usize>();
+        for limit in [0, hash - 1, hash] {
+            let opts = auto(limit);
+            let estimate = s.explain_with_join(SQL, opts).unwrap();
+            let d = decision(&estimate);
+            let (cursor, report) = s.analyze_with_join(id, &[], opts).unwrap();
+            let actual = decision(&report);
+            assert_eq!(actual.method, d.method);
+            assert_eq!(actual.merge_policy, d.merge_policy);
+            assert_eq!(actual.estimated_rows, n as usize);
+            let mut got = s.fetch(cursor, 256).unwrap();
+            got.sort();
+            assert!(
+                got == (0..n)
+                    .map(|i| [Number(i), Number(i + 128 - n)])
+                    .collect::<Vec<_>>()
+            );
+            assert!(s.close_cursor(cursor));
+            assert_eq!(
+                d.reason,
+                if limit < hash {
+                    JoinReason::MemoryLimit
+                } else {
+                    JoinReason::Cost
+                }
+            );
+            if limit == hash {
+                assert_eq!(d.method, JoinMethod::Hash(JoinSide::Left));
+                if n == 64 {
+                    assert_eq!(d.merge_policy, MergePolicy::HashFits);
+                }
+            } else if n == 63 {
+                assert_eq!(d.merge_policy, MergePolicy::SmallInput);
+                assert!(matches!(d.method, JoinMethod::NestedLoops(_)));
+            } else {
+                assert_eq!(d.merge_policy, MergePolicy::Eligible);
+                assert_eq!(d.method, JoinMethod::Merge);
+                assert!(d.nested_cost.into_iter().all(|c| c > d.merge_cost));
+                assert_eq!(d.merge_bytes, Some(0));
+                assert_eq!(actual.sort_comparisons, Some([0; 2]));
+                assert_eq!(
+                    report
+                        .iter()
+                        .filter(|n| matches!(n.operation, Operation::IndexRange { .. }))
+                        .count(),
+                    2
+                );
+            }
+        }
+    }
+    let s = fixture(100);
+    let plan = s
+        .explain_with_join(
+            SQL,
+            JoinOptions {
+                method: JoinMethod::Auto,
+                memory_limit: 0,
+            },
+        )
+        .unwrap();
+    let d = decision(&plan);
+    assert_eq!(d.merge_policy, MergePolicy::RequiresSort);
+    assert_eq!(d.merge_cost, 300 + 600 + 2 * 200 * 7);
+    assert!(matches!(d.method, JoinMethod::NestedLoops(_)));
+}
