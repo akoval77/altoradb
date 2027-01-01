@@ -464,3 +464,70 @@ fn reverse_loops_respect_marks_even_when_cheaper() {
         );
     }
 }
+
+#[test]
+fn sort_pairs_uses_the_same_workspace_and_projection_budget() {
+    let (s, mut q) = setup(
+        &[Some(4), Some(1), None, Some(1)],
+        &[Some(1), Some(1), Some(4)],
+    );
+    q.left_outer = true;
+    // Правый ключ не входит в проекцию. При равенстве сравниваем
+    // левый идентификатор по убыванию. Внутри группы порядок свободный.
+    q.order = vec![
+        (
+            1,
+            crate::Order {
+                column: 1,
+                descending: false,
+            },
+        ),
+        (
+            0,
+            crate::Order {
+                column: 0,
+                descending: true,
+            },
+        ),
+    ];
+    let e = Execution::default();
+    let word = size_of::<usize>();
+    let budget = 6 * (size_of::<Vec<Value>>() + 4 * size_of::<Value>());
+    for (method, need) in [
+        (NestedLoops(Left), 0),
+        (NestedLoops(Right), 4),
+        (Hash(Left), 8 * word + 4),
+        (Hash(Right), 6 * word),
+        (JoinMethod::Merge, 4 * word),
+    ] {
+        let run = |limit, bytes| {
+            let (mut plan, rows) = q.read(
+                &s,
+                &[],
+                JoinOptions {
+                    method,
+                    memory_limit: limit,
+                },
+                &e,
+            )?;
+            plan.execute(rows, bytes, &e)
+        };
+        if need > 0 {
+            assert!(matches!(run(need - 1, budget), Err(MEMORY_LIMIT)));
+        }
+        assert!(matches!(run(need, budget - 1), Err(Error("RESULT_LIMIT"))));
+        let (cursor, bytes) = run(need, budget).unwrap();
+        assert_eq!(bytes, budget);
+        let rows = fetch(cursor);
+        assert_eq!(rows.len(), 6);
+        for (row, id) in rows.iter().zip([3, 3, 1, 1, 0, 2]) {
+            assert!(row[1] == Number(id));
+        }
+        for pair in rows[..4].chunks_exact(2) {
+            assert!([0, 1]
+                .into_iter()
+                .all(|k| pair.iter().any(|r| r[2] == Number(k))));
+        }
+        assert!(rows[4][2] == Number(2) && rows[5][2] == Null);
+    }
+}
