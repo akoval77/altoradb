@@ -1268,3 +1268,115 @@ fn group_overflow_is_local_even_if_grand_total_fits() {
         assert!(group_rows(&q, &s, NestedLoops(Left)).unwrap() == [vec![Number(5), sum]]);
     }
 }
+
+#[test]
+fn grouped_memory_counts_join_arrays_keys_and_one_set_of_states() {
+    let (mut s, q) = grouped_plan();
+    for _ in 0..16 {
+        s.execute_insert("insert into a values(1,null)", &[])
+            .unwrap();
+        s.execute_insert("insert into b values(1,'Я')", &[])
+            .unwrap();
+    }
+    let group = groups::group_bytes(4, 1, 2);
+    let bytes = size_of::<Vec<Value>>() + 3 * size_of::<Value>() + 2;
+    let word = size_of::<usize>();
+    for (method, occupied) in [
+        (NestedLoops(Left), 0),
+        (NestedLoops(Right), 16),
+        (Hash(Left), 32 * word + 16),
+        (Hash(Right), 32 * word),
+        (JoinMethod::Merge, 16 * word),
+    ] {
+        let e = Execution::default();
+        let run = |memory_limit, budget| {
+            let options = JoinOptions {
+                method,
+                memory_limit,
+            };
+            let (mut plan, rows) = q.read(&s, [].as_slice().into(), options, &e)?;
+            let (_, used) = plan.execute(rows, budget, &e)?;
+            Ok::<_, Error>((used, plan.report()))
+        };
+        let limit = occupied + group;
+        assert!(matches!(run(limit - 1, bytes), Err(MEMORY_LIMIT)));
+        assert!(matches!(run(limit, bytes - 1), Err(Error("RESULT_LIMIT"))));
+        let (used, report) = run(limit, bytes).unwrap();
+        let [.., join, last] = report.as_slice() else {
+            panic!()
+        };
+        assert_eq!(used, bytes);
+        let Operation::Join(d) = &join.operation else {
+            panic!()
+        };
+        assert_eq!(d.result_bytes, Some(bytes));
+        assert!(last.operation == Operation::Aggregate);
+        assert_eq!(join.estimated_rows, last.estimated_rows);
+        assert_eq!(
+            last.actual,
+            Some(Counters {
+                starts: 1,
+                reads: 256,
+                rows: 1
+            })
+        );
+    }
+}
+
+#[test]
+fn groups_charge_resize_peak_and_check_interrupts_until_the_last_batch() {
+    let (mut s, q) = grouped_plan();
+    s.execute_insert("insert into a values(1,null)", &[])
+        .unwrap();
+    let n = BATCH + 1;
+    for i in 0..n {
+        s.execute_insert(
+            "insert into b values(1,:k)",
+            &[Value::Text(format!("{i:04}"))],
+        )
+        .unwrap();
+    }
+    // До добавления группы 257 заняты 512 старых и 1024 новых
+    // позиции, но накопители и строки остаются в единственном экземпляре.
+    let limit = groups::group_bytes(6 * BATCH, BATCH, 4 * BATCH);
+    let run = |memory_limit, e: &Execution<'_>| {
+        let options = JoinOptions {
+            method: NestedLoops(Left),
+            memory_limit,
+        };
+        let (mut plan, rows) = q.read(&s, [].as_slice().into(), options, e)?;
+        let (ResultCursor::Materialized(c), _) = plan.execute(rows, usize::MAX, e)? else {
+            panic!()
+        };
+        Ok::<_, Error>(c.rows.len())
+    };
+    assert!(matches!(
+        run(limit - 1, &Execution::default()),
+        Err(MEMORY_LIMIT)
+    ));
+    let count = std::cell::Cell::new(0);
+    let scan = |p| {
+        if p == Checkpoint::Scan {
+            count.set(count.get() + 1);
+        }
+        false
+    };
+    assert_eq!(run(limit, &Execution::new(&scan, &|| false)).unwrap(), n);
+    let end = count.get();
+    assert!(end > 4);
+    for stop_at in [2, end / 2, end] {
+        for disconnected in [false, true] {
+            count.set(0);
+            let stop = |point| {
+                scan(point);
+                !disconnected && count.get() == stop_at
+            };
+            let result = run(
+                limit,
+                &Execution::new(&stop, &|| disconnected && count.get() == stop_at),
+            );
+            assert!(matches!(result, Err(Error("CANCELLED"))));
+            assert_eq!(run(limit, &Execution::default()).unwrap(), n);
+        }
+    }
+}
