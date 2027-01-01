@@ -79,7 +79,7 @@ def line(p):
 
 
 def run(work, bundle, env):
-    def demo(*args, fail=False, busy=False):
+    def demo(*args, fail=False, busy=False, invalid=False):
         with sp.Popen([bundle / "demo", *args], cwd=work, env=env, start_new_session=True,
                       stdout=sp.PIPE, stderr=sp.PIPE) as p:
             try:
@@ -88,8 +88,10 @@ def run(work, bundle, env):
                 os.killpg(p.pid, signal.SIGKILL)
                 p.communicate()
                 raise
-        if fail or busy:
+        if fail or busy or invalid:
             check(p.returncode in (1, 2) and err and b"Exception" not in err, "expected short error")
+            if invalid:
+                check(p.returncode == 2 and len(out.splitlines()) == 1, "argument rejection")
             if busy:
                 check(b"DATABASE_BUSY" in err, "busy server")
         else:
@@ -99,16 +101,21 @@ def run(work, bundle, env):
     def rows():
         return [s for s in demo("list") if s.startswith("№")]
 
-    def summary(snapshot, *deadline):
+    def summary(snapshot, *bounds):
         # The fixture is quiescent between listing the rows and asking for a summary.
         included = []
         for row in snapshot:
             _, amount, due = row.split()
-            if not deadline or due <= deadline[0]:
-                included.append(Decimal(amount))
-        total = format(sum(included), ".2f") if included else "—"
+            if bounds and due > bounds[0]:
+                continue
+            if len(bounds) == 2 and Decimal(amount) < Decimal(bounds[1]):
+                continue
+            included.append(row)
+        if len(bounds) == 2:
+            check(demo("due", *bounds)[1:] == (included or ["Заявок нет."]), "combined selection")
+        total = format(sum(Decimal(row.split()[1]) for row in included), ".2f") if included else "—"
         expected = f"Заявок {len(included)} · сумма {total}"
-        check(demo("summary", *deadline)[1:] == [expected], "server summary")
+        check(demo("summary", *bounds)[1:] == [expected], "server summary")
 
     first = demo()
     for step in ("изоляция", "фиксация", "сумма", "срок", "откат"):
@@ -122,6 +129,9 @@ def run(work, bundle, env):
     check(added == original + [f"№3  121.25  {due}"], "manual entry")
     demo("add", "3", "124.50", due, fail=True)
     demo("add", "4", "1.999", due, fail=True)
+    for command in ("due", "summary"):
+        demo(command, due, "1e2", invalid=True)
+        demo(command, due, "12", "extra", invalid=True)
     check(rows() == added, "failed commands")
     summary(added)
     summary(added, "2028-02-29T23:59:58")
@@ -129,6 +139,11 @@ def run(work, bundle, env):
     summary(added, "2028-03-01T00:00:00")
     summary(added, due)
     print("PASS server count and sum against list, empty and inclusive deadline", flush=True)
+    # Only the second row meets both inclusive bounds. The others meet one each.
+    summary(added, "2028-03-01T00:00:00", "120.25")
+    summary(added, "2028-02-29T23:59:59", "120.241")
+    summary(added, due, "120.241")
+    print("PASS combined list and summary, exact bounds and empty result", flush=True)
     print("PASS manual entry and rejections", flush=True)
 
     with child(["./altorad", "--port", "0", "--open-typed", "data"], bundle, env) as server:
@@ -144,18 +159,25 @@ def run(work, bundle, env):
         demo(busy=True)
         read("121.25")
         for action, before, pending, after in ((b"C", "121.25", "122.50", "122.50"),
-                                               (b"R", "122.50", "124.75", "122.50")):
-            with child([*command, "write", pending], bundle, env) as writer:
+                                               (b"R", "122.50", "122.49", "122.50")):
+            with child([*command, "write", pending, after], bundle, env) as writer:
                 check(line(writer) == b"PENDING\n", "writer")
-                read(before)
-                out, _ = writer.communicate(action, timeout=25)
-                check(writer.returncode == 0 and out == b"DONE\n", "transaction")
+                # Reuse the same reader across commit or rollback, then verify a fresh connection too.
+                with child([*command, "read", before, after], bundle, env) as reader:
+                    check(line(reader) == b"OBSERVED\n", "reader before transaction end")
+                    out, _ = writer.communicate(action, timeout=25)
+                    check(writer.returncode == 0 and out == b"DONE\n", "transaction")
+                    out, _ = reader.communicate(b"A", timeout=25)
+                    check(reader.returncode == 0 and out == b"READ\n", "reader after transaction end")
             read(after)
-    check(rows() == original + [f"№3  122.50  {due}"], "durable reopen")
-    summary(rows())
+    reopened = rows()
+    check(reopened == original + [f"№3  122.50  {due}"], "durable reopen")
+    summary(reopened)
+    summary(reopened, due, "122.50")
     earlier = "2028-02-28T12:00:00"
     demo("add", "4", "0.00", earlier)
     check(demo("summary", earlier)[1:] == ["Заявок 1 · сумма 0.00"], "zero versus empty")
+    summary(rows(), earlier, "0.00")
     summary(rows())
     print("PASS busy database, separate JDBC processes, commit, rollback and reopen", flush=True)
 

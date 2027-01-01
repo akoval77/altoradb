@@ -53,10 +53,30 @@ public final class RequestsTest {
         run(port, 2, "above", "1,23");
         run(port, 2, "due", "2028-02-29T23:59");
         run(port, 2, "due", "2028-02-29T23:59:59.01");
+        for (String command : new String[] {"due", "summary"}) {
+            String deadline = "2028-02-29T23:59:59";
+            run(port, 2, command, "12.50");
+            run(port, 2, command, "2028-02-29T23:59", "12.50");
+            run(port, 2, command, deadline, "12,50");
+            run(port, 2, command, deadline, "1e2");
+            run(port, 2, command, deadline, "1".repeat(39));
+            run(port, 2, command, deadline, "12.50", "extra");
+        }
         run(port, 2, "add", "1", "10", "2028-02-29T00:00:00");
         run(port, 2, "add", "4", "10000000000", "2028-02-29T00:00:00");
         run(port, 2, "add", "4", "1.245", "2028-02-29T00:00:00");
         run(port, 2, "add", "4", "1.24", "2027-02-29T00:00:00");
+    }
+
+    private static void combined(String port) {
+        String deadline = "2028-02-29T23:59:59";
+        check(run(port, 0, "due", deadline, "120.24").equals(FIRST + MANUAL));
+        check(run(port, 0, "summary", deadline, "120.24").equals("Заявок 2 · сумма 241.24\n"));
+        // Первая заявка проходит только по сроку, вторая только по сумме.
+        check(run(port, 0, "due", deadline, "120.241").equals(MANUAL));
+        check(run(port, 0, "summary", deadline, "120.241").equals("Заявок 1 · сумма 121.00\n"));
+        check(run(port, 0, "due", deadline, "121.001").equals("Заявок нет.\n"));
+        check(run(port, 0, "summary", deadline, "121.001").equals("Заявок 0 · сумма —\n"));
     }
 
     private static void firstRun(String port) {
@@ -72,10 +92,12 @@ public final class RequestsTest {
         check(run(port, 0, "due", "2028-02-29T23:59:59").equals(FIRST));
         check(run(port, 0, "due", "2028-03-01T00:00:00").equals(FIRST + SECOND));
         run(port, 0, "add", "3", "121", "2028-02-29T12:00:00");
+        combined(port);
     }
 
     private static void reopen(String port) throws Exception {
         demo(port, true);
+        combined(port);
         check(run(port, 0, "summary").equals("Заявок 3 · сумма 361.49\n"));
         check(run(port, 0, "summary", "2028-02-29T23:59:59").equals("Заявок 2 · сумма 241.24\n"));
         run(port, 1, "add", "3", "0.10", "2028-03-02T01:02:03");

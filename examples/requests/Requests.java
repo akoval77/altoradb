@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.DateTimeException;
@@ -75,12 +76,26 @@ public final class Requests {
         }
     }
 
-    // Сервер выполняет каждый фильтр отдельно с исходной точностью параметра.
-    private static List<Request> read(Connection c, String condition, Object value) throws SQLException {
+    // У списка и сводки одинаковые условия и порядок параметров.
+    private record Filter(String clause, Object... parameters) {
+        void bind(PreparedStatement query) throws SQLException {
+            for (int i = 0; i < parameters.length; i++) {
+                if (parameters[i] instanceof BigDecimal amount) query.setBigDecimal(i + 1, amount);
+                else query.setObject(i + 1, parameters[i]);
+            }
+        }
+    }
+
+    private static Filter due(LocalDateTime deadline, BigDecimal minimum) {
+        if (minimum == null) return new Filter(" where due <= ?", deadline);
+        return new Filter(" where due <= ? and amount >= ?", deadline, minimum);
+    }
+
+    private static List<Request> read(Connection c, Filter filter) throws SQLException {
         var result = new ArrayList<Request>();
-        try (var query = c.prepareStatement("select id, amount, due from app.requests " + condition + " order by id")) {
-            if (value instanceof BigDecimal amount) query.setBigDecimal(1, amount);
-            else if (value != null) query.setObject(1, value);
+        String sql = "select id, amount, due from app.requests" + filter.clause + " order by id";
+        try (var query = c.prepareStatement(sql)) {
+            filter.bind(query);
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     result.add(new Request(rows.getLong(1), rows.getBigDecimal(2),
@@ -92,22 +107,17 @@ public final class Requests {
     }
 
     private static List<Request> samples(Connection c) throws SQLException {
-        return read(c, "where id <= ?", SECOND.id);
+        return read(c, new Filter(" where id <= ?", SECOND.id));
     }
 
     private static List<Request> above(Connection c, BigDecimal threshold) throws SQLException {
-        return read(c, "where amount > ?", threshold);
+        return read(c, new Filter(" where amount > ?", threshold));
     }
 
-    private static List<Request> due(Connection c, LocalDateTime deadline) throws SQLException {
-        return read(c, "where due <= ?", deadline);
-    }
-
-    private static void summary(Connection c, PrintStream out, LocalDateTime deadline) throws SQLException {
+    private static void summary(Connection c, PrintStream out, Filter filter) throws SQLException {
         String sql = "select count(*) as n, sum(amount) as total from app.requests";
-        if (deadline != null) sql += " where due <= ?";
-        try (var query = c.prepareStatement(sql)) {
-            if (deadline != null) query.setObject(1, deadline);
+        try (var query = c.prepareStatement(sql + filter.clause)) {
+            filter.bind(query);
             try (var rows = query.executeQuery()) {
                 check(rows.next());
                 long count = rows.getLong(1);
@@ -151,7 +161,7 @@ public final class Requests {
         out.println("Сумма больше " + threshold.toPlainString());
         show(out, higher);
 
-        var earlier = due(reader, FIRST.due).stream().filter(r -> r.id <= SECOND.id).toList();
+        var earlier = read(reader, due(FIRST.due, null)).stream().filter(r -> r.id <= SECOND.id).toList();
         check(earlier.equals(List.of(FIRST)));
         out.println("ОК · срок");
         out.println("Срок до " + TIME.format(FIRST.due) + " включительно");
@@ -181,6 +191,13 @@ public final class Requests {
         return date;
     }
 
+    private static BigDecimal parseThreshold(String value) {
+        if (!value.matches("-?[0-9]+(\\.[0-9]+)?")) throw new IllegalArgumentException();
+        var amount = new BigDecimal(value);
+        if (amount.precision() > 38) throw new IllegalArgumentException();
+        return amount;
+    }
+
     @FunctionalInterface
     private interface Command {
         void execute(Connection c, PrintStream out) throws SQLException;
@@ -193,21 +210,20 @@ public final class Requests {
                 demo(writer, reader, out);
             }
         };
-        if ((args.length == 2 || args.length == 3) && args[1].equals("summary")) {
-            LocalDateTime deadline = args.length == 3 ? time(args[2]) : null;
-            return (c, out) -> summary(c, out, deadline);
+        if (args.length == 2 && args[1].equals("summary")) {
+            return (c, out) -> summary(c, out, new Filter(""));
         }
         if (args.length == 2 && args[1].equals("list")) {
-            return (c, out) -> show(out, read(c, "", null));
+            return (c, out) -> show(out, read(c, new Filter("")));
         }
-        if (args.length == 3 && args[1].equals("above") && args[2].matches("-?[0-9]+(\\.[0-9]+)?")) {
-            var threshold = new BigDecimal(args[2]);
-            if (threshold.precision() > 38) throw new IllegalArgumentException();
+        if (args.length == 3 && args[1].equals("above")) {
+            var threshold = parseThreshold(args[2]);
             return (c, out) -> show(out, above(c, threshold));
         }
-        if (args.length == 3 && args[1].equals("due")) {
-            var deadline = time(args[2]);
-            return (c, out) -> show(out, due(c, deadline));
+        if ((args.length == 3 || args.length == 4) && (args[1].equals("due") || args[1].equals("summary"))) {
+            var filter = due(time(args[2]), args.length == 4 ? parseThreshold(args[3]) : null);
+            if (args[1].equals("summary")) return (c, out) -> summary(c, out, filter);
+            return (c, out) -> show(out, read(c, filter));
         }
         if (args.length == 5 && args[1].equals("add") && args[2].matches("[0-9]+")
                 && args[3].matches("[0-9]{1,10}(\\.[0-9]{1,2})?")) {
@@ -231,8 +247,9 @@ public final class Requests {
             command = parse(port, args);
         } catch (IllegalArgumentException | DateTimeException invalid) {
             err.println("Проверьте порт, команду и параметры.");
-            err.println("Requests ПОРТ [list | add НОМЕР СУММА СРОК | above ПОРОГ | due СРОК | summary [СРОК]]");
+            err.println("Requests ПОРТ [list | add НОМЕР СУММА СРОК | above ПОРОГ | due СРОК [МИНИМУМ] | summary [СРОК [МИНИМУМ]]]");
             err.println("Номер от 3. Сумма с точкой до сотых. Срок в формате ГГГГ-ММ-ДДTчч:мм:сс.");
+            err.println("Минимум включается. Порог и минимум задайте без экспоненты, до 38 значащих цифр.");
             return 2;
         }
         try (var c = connect(port)) {
