@@ -293,6 +293,29 @@ public final class RequestsTest {
         });
     }
 
+    private static void reports(String binary, Path dir) throws Exception {
+        String deadline = "2028-03-01T00:00:00";
+        String empty = "Подходящих групп нет.\n";
+        server(binary, dir.resolve("source"), true, port -> run(port, 1, "statuses", deadline));
+        server(binary, dir.resolve("no rows"), true, port ->
+                check(run(port, 0, "statuses", deadline, "1").equals(empty)));
+        server(binary, dir.resolve("pair"), true, port -> {
+            for (String n : new String[]{"0", "-1", "1.5", "+2", "2e0", "1 ", "9223372036854775808"}) {
+                run(port, 2, "statuses", deadline, n);
+            }
+            run(port, 2, "statuses", "2028-03-01T00:00");
+            run(port, 2, "statuses", deadline, "1", "extra");
+            check(run(port, 0, "statuses", deadline, Long.toString(Long.MAX_VALUE)).equals(empty));
+            String done = "DONE · заявок 2 · сумма 241.24\n";
+            check(run(port, 0, "statuses", deadline).equals(done));
+            String all = done + "NEW · заявок 1 · сумма 120.25\n";
+            check(run(port, 0, "statuses", deadline, "1").equals(all));
+            run(port, 0, "add", "4", "0.00", deadline);
+            check(run(port, 0, "statuses", deadline, "1").equals(all + "Без статуса · заявок 1 · сумма 0.00\n"));
+            check(run(port, 0, "statuses", "2028-02-29T23:59:59", "1").equals(done));
+        });
+    }
+
     public static void main(String[] args) throws Exception {
         Path dir = Files.createTempDirectory("requests-");
         try {
@@ -300,6 +323,8 @@ public final class RequestsTest {
             System.out.println("ОК · создание журнала и импорт снимка");
             changes(args[0], dir);
             System.out.println("ОК · видимость статусов, фиксация и откат");
+            reports(args[0], dir);
+            System.out.println("ОК · отбор и порядок статусов");
             Path db = dir.resolve("typed database");
             server(args[0], db, false, RequestsTest::firstRun);
             System.out.println("ОК · первый запуск и ручные команды");
