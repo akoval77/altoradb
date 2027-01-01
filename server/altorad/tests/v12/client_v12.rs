@@ -200,3 +200,48 @@ fn v12_lookup_reuses_four_slots_and_checks_utf8_byte_limits() {
 }
 
 mod dictionary;
+
+#[test]
+fn prepare_keeps_extended_anonymous_blocks_out_of_v1_through_v12() {
+    let plain = Server::start();
+    let typed = enabled();
+    let extended = [
+        "begin begin :x := 1; end; end;",
+        "begin for i in 1..2 loop declare x number := i; begin
+             if x = 1 then continue; end if; :v := x;
+         exception when no_data_found then continue; end; end loop; end;",
+    ];
+    for version in 1..=2 {
+        let mut c = plain.connect();
+        assert_eq!(c.call(&[b'H', version]), [0, version]);
+        for sql in extended {
+            assert_eq!(c.prepare(sql), b"\x01SYNTAX", "v{version}");
+        }
+        c.close();
+    }
+    for version in 3..=12 {
+        let host = if version < 8 { &plain } else { &typed };
+        let mut c = match version {
+            11 => Multi::negotiate(host, b"H\x0b\0\x06\0\0", 2047),
+            12 => Multi::handshake(host, 12, 4095),
+            _ => Multi::handshake(host, version, (1 << (version - 1)) - 1),
+        };
+        let expected = if version < 6 {
+            b"\x01SYNTAX".as_slice()
+        } else {
+            b"\x01UNKNOWN_NAME"
+        };
+        for sql in extended {
+            assert_eq!(c.call(b'P', sql.as_bytes()), expected, "v{version}");
+        }
+        if version >= 6 {
+            let plan = c.block(
+                "declare continue number := :x; begin
+                 continue /* имя */ := continue + 1; :y := continue; end;",
+                &[("X", 1, 0), ("Y", 2, 0)],
+            );
+            c.run_block(plan, &[In(Number(6)), Out(8)], &[Number(7)]);
+        }
+        c.close();
+    }
+}
