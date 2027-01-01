@@ -1270,3 +1270,310 @@ mod exception_calls {
         lines(&mut s, &["m", &tail]);
     }
 }
+
+mod while_calls {
+    use super::*;
+
+    fn add(s: &mut Session, id: i64, qty: Value) {
+        s.execute_insert(
+            "insert into altora.stock values(:qty,:id)",
+            &[qty, Number(id)],
+        )
+        .unwrap();
+    }
+
+    fn stock() -> Session {
+        let mut s = Instance::new(Database::new_typed().unwrap())
+            .unwrap()
+            .open_session()
+            .unwrap();
+        s.execute_ddl("create table altora.stock(qty number,id number)")
+            .unwrap();
+        for (id, qty) in [
+            (1, Number(0)),
+            (2, Null),
+            (3, Number(7)),
+            (4, Number(8)),
+            (4, Number(9)),
+        ] {
+            add(&mut s, id, qty);
+        }
+        s.dbms_output().enable();
+        s
+    }
+
+    #[track_caller]
+    fn install(s: &mut Session, spec: &str, body: &str) {
+        s.execute_package_ddl(spec).unwrap();
+        let status = s.execute_package_ddl_status(body).unwrap();
+        assert_eq!(status.status, Valid, "{:?}", status.diagnostic);
+    }
+
+    #[test]
+    fn first_available_reuses_one_plan_across_bounds_errors_and_rollback() {
+        let mut s = stock();
+        install(
+            &mut s,
+            "create package altora.stock_search as
+                procedure first_available(p_last in number, p_key out number, p_state out varchar2(16));
+             end;",
+            "create package body altora.stock_search as
+                procedure first_available(p_last in number, p_key out number, p_state out varchar2(16)) as
+                k number := 1;
+                v_qty number;
+                begin
+                    while k <= p_last loop
+                        select qty into v_qty from altora.stock where id = k;
+                        if v_qty > 0 then p_key := k; end if;
+                        exit when v_qty > 0;
+                        k := k + 1;
+                    end loop;
+                    if p_key = k then p_state := 'найден'; else p_state := 'нет'; end if;
+                exception
+                    when no_data_found then p_state := 'пропуск';
+                    when too_many_rows then p_state := 'дубль';
+                end;
+             end;",
+        );
+        let (plan, _) = s
+            .prepare_with_output("begin altora.stock_search.first_available(:n,:k,:state); end;")
+            .unwrap();
+        let search = |s: &mut Session, n, key, state: &str| {
+            let args = [In(n), Out(8), Out(16)];
+            assert_eq!(
+                s.execute_output_prepared(plan, &args).unwrap(),
+                [key, Text(state.into())]
+            );
+        };
+        search(&mut s, Number(4), Number(3), "найден");
+        for n in [Number(2), Number(0), Null] {
+            search(&mut s, n, Null, "нет");
+        }
+        search(&mut s, Number(3), Number(3), "найден");
+
+        s.enable_transactions();
+        let delete = s
+            .prepare_dml("delete from altora.stock where id=2")
+            .unwrap();
+        let zero = s
+            .prepare_dml("update altora.stock set qty=0 where id=3")
+            .unwrap();
+        s.savepoint("S").unwrap();
+        assert_eq!(s.execute_dml(&delete, &[]), Ok(1));
+        search(&mut s, Number(4), Null, "пропуск");
+        s.rollback_to("S").unwrap();
+        search(&mut s, Number(4), Number(3), "найден");
+        add(&mut s, 2, Number(1));
+        search(&mut s, Number(4), Null, "дубль");
+        s.rollback_to("S").unwrap();
+        search(&mut s, Number(4), Number(3), "найден");
+        assert_eq!(s.execute_dml(&zero, &[]), Ok(1));
+        search(&mut s, Number(4), Null, "дубль");
+        s.rollback().unwrap();
+        search(&mut s, Number(4), Number(3), "найден");
+    }
+
+    fn body(code: &str) -> String {
+        format!(
+            "create package body app.counter_pkg as
+                calls number := 0;
+                procedure take(p_id in number, p_n out number, p_text out varchar2(16)) as
+                {code}
+                end;
+             end;"
+        )
+    }
+
+    #[track_caller]
+    fn counter(s: &mut Session, code: &str) -> OutputPlan {
+        install(s, SPEC, &body(code));
+        s.prepare_output(CALL).unwrap()
+    }
+
+    const NESTED: &str = "v_qty number;
+        begin
+            for i in 1..2 loop
+                while i <= 2 loop
+                    calls := calls + 1;
+                    dbms_output.put_line('read');
+                    select qty into v_qty from altora.stock where id = p_id;
+                    exit when v_qty > 0;
+                end loop;
+                dbms_output.put_line('outer');
+            end loop;
+            p_n := calls;
+            p_text := 'done';
+        exception
+            when no_data_found then
+                while calls > 0 loop
+                    calls := calls + 10;
+                    dbms_output.put_line('missing');
+                    exit when calls > 10;
+                    dbms_output.put_line('skipped');
+                end loop;
+                p_n := calls;
+                p_text := 'none';
+            when too_many_rows then
+                calls := calls + 20;
+                dbms_output.put_line('many');
+                p_n := calls;
+                p_text := 'many';";
+
+    #[test]
+    fn exit_continues_outer_loop_but_lookup_errors_transfer_directly_to_handlers() {
+        let mut s = stock();
+        let p = counter(&mut s, NESTED);
+        take(&mut s, &p, 3, 2, "done");
+        take(&mut s, &p, 5, 13, "none");
+        take(&mut s, &p, 4, 34, "many");
+        lines(
+            &mut s,
+            &[
+                "read", "outer", "read", "outer", "read", "missing", "read", "many",
+            ],
+        );
+        take(&mut s, &p, 3, 36, "done");
+        lines(&mut s, &["read", "outer", "read", "outer"]);
+    }
+
+    #[test]
+    fn handler_exit_cannot_read_the_interrupted_for_index() {
+        let mut s = stock();
+        s.execute_package_ddl(SPEC).unwrap();
+        let source = body(&NESTED.replace("exit when calls > 10", "exit when i > 0"));
+        let status = s.execute_package_ddl_status(&source).unwrap();
+        assert_eq!(status.status, Invalid);
+        assert_eq!(status.diagnostic.unwrap().error.code(), "UNKNOWN_NAME");
+    }
+
+    const LIMITED: &str = "k number := 1;
+        begin
+            calls := calls + 1;
+            dbms_output.put_line('main');
+            for i in 1..2 loop
+                while k = 1 loop
+                    select qty into p_n from altora.stock where id = 5;
+                    exit when i = 1;
+                end loop;
+            end loop;
+        exception when no_data_found then
+            while k = 1 loop
+                calls := calls + 10;
+                dbms_output.put_line('handler');
+                if p_id < 0 then
+                    select qty into p_n from altora.stock where id = 4;
+                end if;
+                for j in 1..p_id loop p_n := j; end loop;
+                p_n := calls;
+                p_text := 'нет';
+                exit when p_id = 0;
+                k := k + 1;
+            end loop;
+        when too_many_rows then
+            p_text := 'sibling';";
+
+    // 6 шагов до ошибки включительно, 10 в обработчике помимо присваиваний
+    // в FOR. Шаг 4096 — повторная, ложная проверка WHILE перед публикацией.
+    const FULL: i64 = 4080;
+
+    #[track_caller]
+    fn retry(s: &mut Session, p: &OutputPlan, next: i64) {
+        s.dbms_output().put_line("end").unwrap();
+        lines(s, &["main", "handler", "startend"]);
+        take(s, p, FULL, next, "нет");
+    }
+
+    #[test]
+    fn handler_failure_step_limit_and_short_out_leave_no_partial_results() {
+        let mut s = stock();
+        let p = counter(&mut s, LIMITED);
+        take(&mut s, &p, FULL, 11, "нет");
+        let mut short = binds(FULL);
+        short[2] = Out("нет".len() - 1);
+        for (args, error, next) in [
+            (binds(-1), "TOO_MANY_ROWS", 22),
+            (binds(FULL + 1), "STEP_LIMIT", 33),
+            (short, "OUT_CAPACITY", 44),
+        ] {
+            s.dbms_output().put("start").unwrap();
+            rejected(s.execute_output(&p, &args), error);
+            retry(&mut s, &p, next);
+        }
+        lines(&mut s, &["main", "handler"]);
+    }
+
+    #[test]
+    fn cancel_at_scan_final_condition_or_publication_discards_both_parts() {
+        let mut s = stock();
+        // Поиск по второму столбцу читает больше одной порции строк.
+        for _ in 0..300 {
+            add(&mut s, 0, Number(0));
+        }
+        let p = counter(&mut s, LIMITED);
+        take(&mut s, &p, FULL, 11, "нет");
+        for (target, next) in [
+            (Checkpoint::Scan, 22),
+            (Checkpoint::Output, 33),
+            (Checkpoint::Publish, 44),
+            (Checkpoint::Apply, 55),
+        ] {
+            s.dbms_output().put("start").unwrap();
+            let steps = Cell::new(0);
+            let cancel = |point| {
+                if point == Checkpoint::Output {
+                    steps.set(steps.get() + 1);
+                }
+                point == target && (point != Checkpoint::Output || steps.get() == 4096)
+            };
+            let execution = Execution::new(&cancel, &|| false);
+            let err = s
+                .execute_output_with_diagnostics(&p, &binds(FULL), &execution)
+                .unwrap_err();
+            assert_eq!(err.error.code(), "CANCELLED", "{target:?}");
+            assert_eq!(
+                steps.get(),
+                if target == Checkpoint::Scan { 6 } else { 4096 }
+            );
+            retry(&mut s, &p, next);
+        }
+        lines(&mut s, &["main", "handler"]);
+    }
+
+    #[test]
+    fn handler_and_main_loop_share_the_exact_utf8_byte_limit() {
+        // 64 присваивания оставляют 64 байта. В основной части тратим
+        // один, в обработчике ещё два на OUT и 61 на строку UTF-8.
+        let chunk = "x".repeat(32767);
+        let tail = format!("{}!", "я".repeat(30));
+        let mut s = stock();
+        let p = counter(
+            &mut s,
+            &format!(
+                "tmp varchar2(32767);
+                 k number := 0;
+                 begin
+                    calls := calls + 1;
+                    dbms_output.put_line('m');
+                    while k < 64 loop
+                        tmp := '{chunk}';
+                        k := k + 1;
+                    end loop;
+                    if p_id = 6 then dbms_output.put_line('x'); end if;
+                    select qty into p_n from altora.stock where id = p_id;
+                 exception when no_data_found then
+                    while k = 64 loop
+                        calls := calls + 10;
+                        p_n := calls;
+                        p_text := 'ok';
+                        dbms_output.put_line('{tail}');
+                        exit when k = 64;
+                    end loop;"
+            ),
+        );
+        take(&mut s, &p, 5, 11, "ok");
+        rejected(s.execute_output(&p, &binds(6)), "OUTPUT_LIMIT");
+        lines(&mut s, &["m", &tail]);
+        take(&mut s, &p, 5, 22, "ok");
+        lines(&mut s, &["m", &tail]);
+    }
+}
