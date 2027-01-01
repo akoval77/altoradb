@@ -1576,4 +1576,160 @@ mod while_calls {
         take(&mut s, &p, 5, 22, "ok");
         lines(&mut s, &["m", &tail]);
     }
+
+    #[test]
+    fn for_charges_only_the_reached_if_elsif_and_assignment() {
+        // 1 + 1365 × (IF + ELSIF + присваивание). Нет инициализаторов.
+        for extra in ["", "p_text := 'extra';"] {
+            let mut s = stock();
+            install(
+                &mut s,
+                SPEC,
+                &format!(
+                    "create package body app.counter_pkg as
+                        procedure take(p_id in number, p_n out number, p_text out varchar2(16)) as
+                        begin
+                            for i in 1..p_id loop
+                                if i is null then p_n := 0;
+                                elsif p_text is null then p_n := i;
+                                elsif i is not null then p_n := -1;
+                                else p_n := -2;
+                                end if;
+                            end loop;
+                            {extra}
+                        end;
+                     end;"
+                ),
+            );
+            let p = s.prepare_output(CALL).unwrap();
+            let steps = Cell::new(0);
+            let observe = |point| {
+                if point == Checkpoint::Output {
+                    steps.set(steps.get() + 1);
+                }
+                false
+            };
+            let execution = Execution::new(&observe, &|| false);
+            let outcome = s.execute_output_with_diagnostics(&p, &binds(1365), &execution);
+            if extra.is_empty() {
+                assert_eq!(outcome.unwrap(), [Number(1365), Null]);
+                assert_eq!(steps.get(), 4096);
+            } else {
+                assert_eq!(outcome.unwrap_err().error.code(), "STEP_LIMIT");
+                assert_eq!(steps.get(), 4097);
+                take(&mut s, &p, 1364, 1364, "extra");
+            }
+        }
+    }
+
+    // До SELECT включительно 74 шага. Обработчик добавляет 9 + p_id,
+    // последний шаг — ложная проверка WHILE после присваивания p_text.
+    const FULL_CONDITIONS: i64 = 4096 - 74 - 9;
+
+    fn condition_plan(s: &mut Session, tail: &str) -> OutputPlan {
+        // 64 × 32767 + 1 байт в основной части, 2 + 61 в обработчике.
+        let chunk = "x".repeat(32767);
+        counter(
+            s,
+            &format!(
+                "tmp varchar2(32767);
+                 begin
+                    calls := calls + 1;
+                    dbms_output.put_line('m');
+                    while p_n is null loop
+                        exit when p_id is null;
+                        if p_text is not null then p_n := 0;
+                        elsif p_id + 1 is null then p_n := -1;
+                        else p_n := calls;
+                        end if;
+                    end loop;
+                    for i in 1..64 loop tmp := '{chunk}'; end loop;
+                    select qty into p_n from altora.stock where id = 5;
+                 exception when no_data_found then
+                    while p_text is null loop
+                        calls := calls + 10;
+                        if tmp is null then p_text := 'empty';
+                        elsif p_id < 0 then
+                            select qty into p_n from altora.stock where id = 4;
+                        elsif p_id = 0 then dbms_output.put_line('x');
+                        end if;
+                        for j in 1..p_id loop p_n := calls; end loop;
+                        p_text := 'ok';
+                        dbms_output.put_line('{tail}');
+                    end loop;"
+            ),
+        )
+    }
+
+    #[track_caller]
+    fn retry_conditions(s: &mut Session, p: &OutputPlan, tail: &str, next: i64) {
+        s.dbms_output().put_line("end").unwrap();
+        lines(s, &["m", tail, "startend"]);
+        take(s, p, FULL_CONDITIONS, next, "ok");
+    }
+
+    #[test]
+    fn condition_failures_discard_both_parts_and_reset_both_budgets() {
+        let mut s = stock();
+        let tail = format!("{}!", "я".repeat(30));
+        let p = condition_plan(&mut s, &tail);
+        take(&mut s, &p, FULL_CONDITIONS, 11, "ok");
+        let mut short = binds(FULL_CONDITIONS);
+        short[2] = Out(1);
+        for (args, code, next) in [
+            (binds(i64::MAX), "NUMERIC_OVERFLOW", 22),
+            (binds(-1), "TOO_MANY_ROWS", 33),
+            (binds(0), "OUTPUT_LIMIT", 44),
+            (binds(FULL_CONDITIONS + 1), "STEP_LIMIT", 55),
+            (short, "OUT_CAPACITY", 66),
+        ] {
+            s.dbms_output().put("start").unwrap();
+            rejected(s.execute_output(&p, &args), code);
+            retry_conditions(&mut s, &p, &tail, next);
+        }
+        lines(&mut s, &["m", &tail]);
+    }
+
+    #[test]
+    fn cancellation_before_condition_evaluation_and_publication_is_atomic() {
+        let mut s = stock();
+        for _ in 0..300 {
+            add(&mut s, 0, Number(0));
+        }
+        let tail = format!("{}!", "я".repeat(30));
+        let p = condition_plan(&mut s, &tail);
+        take(&mut s, &p, FULL_CONDITIONS, 11, "ok");
+        let mut next = 11;
+        for (target, step, id) in [
+            (Checkpoint::Output, 3, FULL_CONDITIONS), // WHILE
+            (Checkpoint::Output, 4, FULL_CONDITIONS), // EXIT WHEN
+            (Checkpoint::Output, 5, FULL_CONDITIONS), // IF
+            (Checkpoint::Output, 6, i64::MAX),        // ELSIF до переполнения
+            (Checkpoint::Output, 8, FULL_CONDITIONS), // повторный WHILE
+            (Checkpoint::Scan, 74, FULL_CONDITIONS),
+            (Checkpoint::Output, 78, FULL_CONDITIONS), // первый ELSIF обработчика
+            (Checkpoint::Output, 79, FULL_CONDITIONS), // второй ELSIF
+            (Checkpoint::Output, 4096, FULL_CONDITIONS), // последний WHILE
+            (Checkpoint::Publish, 4096, FULL_CONDITIONS),
+            (Checkpoint::Apply, 4096, FULL_CONDITIONS),
+        ] {
+            s.dbms_output().put("start").unwrap();
+            let steps = Cell::new(0);
+            let cancel = |point| {
+                if point == Checkpoint::Output {
+                    steps.set(steps.get() + 1);
+                }
+                point == target && steps.get() == step
+            };
+            let execution = Execution::new(&cancel, &|| false);
+            let err = s
+                .execute_output_with_diagnostics(&p, &binds(id), &execution)
+                .unwrap_err();
+            assert_eq!(err.error.code(), "CANCELLED", "{target:?} {step}");
+            assert_eq!(steps.get(), step);
+            next += 11;
+            retry_conditions(&mut s, &p, &tail, next);
+        }
+        lines(&mut s, &["m", &tail]);
+    }
 }
