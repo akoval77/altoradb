@@ -1,7 +1,8 @@
-//! Одноразовые базы v3. Публикация через публичный API ядра.
+//! Одноразовые базы с журналами v3 и v4. Публикация через публичный API ядра.
 use altora_core::{
-    Database, Instance,
+    Database, Instance, OutputBind, PackageDependency,
     PackageInvalidation::*,
+    PackagePart,
     PackageStatus::*,
     Privilege::{Metadata, Select},
     Session,
@@ -20,9 +21,11 @@ const COMPILE: &str = "alter package ada.p compile body";
 struct Dir(PathBuf);
 
 impl Dir {
+    fn new() -> Self {
+        Self(env::temp_dir().join(format!("altora-pkg-{:016x}", getrandom::u64().unwrap())))
+    }
     fn create() -> Self {
-        let dir =
-            Self(env::temp_dir().join(format!("altora-pkg-{:016x}", getrandom::u64().unwrap())));
+        let dir = Self::new();
         drop(Database::create_with_packages(&dir.0).unwrap());
         assert_eq!(&dir.read("altora.db")[8..10], &[2, 0]);
         assert_eq!(&dir.read(WAL)[8..10], &[3, 0]);
@@ -67,6 +70,108 @@ impl Drop for Dir {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[test]
+fn loop_diagnostics_and_repaired_code_survive_wal_and_checkpoint_recovery() {
+    for typed in [false, true] {
+        for snapshot in [false, true] {
+            if snapshot && !cfg!(unix) {
+                continue;
+            }
+            recover_loop(typed, snapshot);
+        }
+    }
+}
+
+fn recover_loop(typed: bool, snapshot: bool) {
+    let dir = Dir::new();
+    let storage = if typed {
+        Database::create_typed(&dir.0).unwrap()
+    } else {
+        Database::create_with_packages(&dir.0).unwrap()
+    };
+    let wal_version = if typed { 4 } else { 3 };
+    assert_eq!(&dir.read(WAL)[8..10], &[wal_version, 0]);
+    let reopen = |db: Arc<Instance>, _groups: usize| {
+        if snapshot {
+            db.checkpoint().unwrap();
+            #[cfg(unix)]
+            assert_eq!(&dir.read(CKP)[8..12], &[wal_version, 0, wal_version, 0]);
+        }
+        drop(db);
+        let recovered = if typed {
+            Database::open_typed(&dir.0).unwrap()
+        } else {
+            Database::open(&dir.0).unwrap()
+        };
+        #[cfg(feature = "journal-test")]
+        assert_eq!(
+            recovered.journal_probe().unwrap().replayed(),
+            if snapshot { 0 } else { _groups }
+        );
+        Instance::new(recovered).unwrap()
+    };
+
+    let db = Instance::new(storage).unwrap();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl(TABLE).unwrap();
+    let version = s.table("app.t").unwrap().version;
+    for n in [1, 2] {
+        s.execute_insert("insert into app.t values (:n)", &[Number(n)])
+            .unwrap();
+    }
+    s.execute_package_ddl(SPEC).unwrap();
+    let source = concat!(
+        "create or replace package body p as\r\n",
+        "procedure q(v out number) as x number; begin\r\n",
+        "  v := 0; for i in reverse 1..2 loop\r\n",
+        "    select n into x from app.t where n = i;\r\n",
+        "    /*ёж*/ v := v * 10 + x;\r\n",
+        "  end loop; end; end;"
+    );
+    let bad = s
+        .execute_package_ddl(&source.replace("v := v", "i := v"))
+        .unwrap();
+    let body = bad.body.as_ref().unwrap();
+    assert_eq!(body.status, Invalid);
+    let d = body.diagnostic.unwrap();
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (PackagePart::Body, "WRITE_TO_INDEX", 5, 12)
+    );
+    drop(s);
+
+    let db = reopen(db, 5);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info("p").unwrap(), bad);
+    let call = "begin p.q(:v); end;";
+    assert_eq!(
+        s.prepare_output(call).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    let fixed = s.execute_package_ddl(source).unwrap();
+    let body = fixed.body.as_ref().unwrap();
+    assert_eq!(body.status, Valid);
+    assert_eq!(body.diagnostic, None);
+    assert_eq!(
+        body.dependencies.as_ref(),
+        [PackageDependency {
+            schema: "APP".into(),
+            name: "T".into(),
+            version
+        }]
+    );
+    drop(s);
+
+    let db = reopen(db, 6);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info("p").unwrap(), fixed);
+    let plan = s.prepare_output(call).unwrap();
+    assert_eq!(
+        s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+        [Number(21)]
+    );
 }
 
 #[test]

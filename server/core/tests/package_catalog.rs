@@ -5,7 +5,7 @@ mod common;
 mod wal_v1;
 
 use altora_core::{
-    Database, Error, Instance, PackageInfo,
+    Database, Error, Instance, OutputBind, PackageInfo,
     PackageInvalidation::{self, SelectRevoked, SpecificationChanged, TableDropped},
     PackagePart::{Body, Specification},
     PackageStatus::{Invalid, Valid},
@@ -25,6 +25,16 @@ const BODY: &str = concat!(
     "    SELECT n INTO v FROM ada.u;\r\n",
     "    DBMS_OUTPUT.PUT_LINE('ёж'); SELECT n INTO v FROM app.t;\r\n",
     "    IF 0 = 1 THEN SELECT n INTO v FROM APP.T; END IF;\r\n",
+    "  END read_n;\r\n",
+    "END p;"
+);
+const EMPTY_RANGE: &str = concat!(
+    "CREATE OR REPLACE PACKAGE BODY p AS\r\n",
+    "  PROCEDURE read_n(v OUT NUMBER) AS\r\n",
+    "  BEGIN v := 7;\r\n",
+    "    FOR i IN REVERSE 2..1 LOOP\r\n",
+    "      /*ёж*/ SELECT n INTO v FROM app.t WHERE n = i;\r\n",
+    "    END LOOP;\r\n",
     "  END read_n;\r\n",
     "END p;"
 );
@@ -450,6 +460,9 @@ fn complete_syntax_check_precedes_commit_even_after_a_signature_mismatch() {
 
     for (sql, code) in [
         (format!("{mismatch} ROLLBACK;"), "SYNTAX"),
+        (EMPTY_RANGE.replace("END LOOP;", "END;"), "SYNTAX"),
+        (EMPTY_RANGE.replace("2..1", "2. .1"), "SYNTAX"),
+        (EMPTY_RANGE.replace("2..1", "2.1"), "SYNTAX"),
         (format!("{COMPILE}; COMMIT"), "SYNTAX"),
         (format!("{SPEC}\0"), "SYNTAX"),
         (
@@ -468,6 +481,64 @@ fn complete_syntax_check_precedes_commit_even_after_a_signature_mismatch() {
         assert_eq!(f.peer.package_info("p").unwrap(), old);
         still_pending(&mut f.ada, &f.peer, "ada.u");
     }
+}
+
+#[test]
+fn write_to_loop_index_publishes_invalid_body_after_commit() {
+    let mut f = installed();
+    let old = f.peer.package_info("p").unwrap();
+    let before = old.body.as_ref().unwrap().generation;
+    pending(&mut f.ada, "ada.u");
+    let source = EMPTY_RANGE.replace("INTO v", "INTO i");
+    let info = f.ada.execute_package_ddl(&source).unwrap();
+    failed_body(&info, &source, before + 2, "WRITE_TO_INDEX", 28);
+    assert_eq!(f.peer.package_info("p").unwrap(), info);
+    assert!(visible(&f.peer, "ada.u"));
+    rejected(f.ada.rollback_to("S"), "NO_SAVEPOINT");
+}
+
+#[test]
+fn empty_loop_still_requires_select_and_recompilation_after_regrant() {
+    let mut f = installed();
+    let t = f.admin.table("app.t").unwrap();
+    let info = f.ada.execute_package_ddl(EMPTY_RANGE).unwrap();
+    let generation = info.body.as_ref().unwrap().generation;
+    let spec = info.specification.generation;
+    let dependencies = &[("APP", "T", t.version)];
+    bound_body(&info, EMPTY_RANGE, generation, spec, dependencies, None);
+    let call = "BEGIN ada.p.read_n(:v); END;";
+    let args = [OutputBind::Out(8)];
+    let old = f.peer.prepare_output(call).unwrap();
+    assert_eq!(f.peer.execute_output(&old, &args).unwrap(), [Number(7)]);
+
+    f.admin.revoke(&t, "ADA", &[Select]).unwrap();
+    let revoked = f.peer.package_info("p").unwrap();
+    bound_body(
+        &revoked,
+        EMPTY_RANGE,
+        generation,
+        spec,
+        dependencies,
+        Some(SelectRevoked),
+    );
+    rejected(f.peer.execute_output(&old, &args), "STALE_PACKAGE");
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    f.admin.grant(&t, "ADA", &[Select]).unwrap();
+    assert_eq!(f.peer.package_info("p").unwrap(), revoked);
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+
+    let repaired = f.ada.execute_package_ddl(COMPILE).unwrap();
+    bound_body(
+        &repaired,
+        EMPTY_RANGE,
+        generation + 3,
+        spec,
+        dependencies,
+        None,
+    );
+    rejected(f.peer.execute_output(&old, &args), "STALE_PACKAGE");
+    let new = f.peer.prepare_output(call).unwrap();
+    assert_eq!(f.peer.execute_output(&new, &args).unwrap(), [Number(7)]);
 }
 
 #[test]
