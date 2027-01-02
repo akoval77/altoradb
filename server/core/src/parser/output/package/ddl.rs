@@ -299,7 +299,7 @@ impl BlockParser<'_> {
             } else if self.starts_statement("CONTINUE")? {
                 self.continue_statement(in_loop)?;
             } else if self.starts_statement("RAISE")? {
-                self.named_raise()?;
+                self.raise_statement()?;
             } else if self.starts_statement("EXIT")? {
                 if !in_loop {
                     return Err(SYNTAX);

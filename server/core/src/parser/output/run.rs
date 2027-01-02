@@ -89,6 +89,12 @@ fn iterations(
     }))
 }
 
+#[derive(Clone, Copy)]
+struct Caught {
+    error: Error,
+    offset: usize,
+}
+
 struct Frame<'a> {
     steps: StepBudget,
     session: &'a Session,
@@ -100,6 +106,7 @@ struct Frame<'a> {
     lines: Vec<String>,
     remaining: usize,
     wrote_rows: bool,
+    caught: Option<Caught>,
     offset: usize,
 }
 
@@ -134,6 +141,7 @@ impl<'a> Frame<'a> {
             lines: Vec::new(),
             remaining: SESSION_BYTES,
             wrote_rows: false,
+            caught: None,
             steps: StepBudget(MAX_STEPS),
             offset: 0,
         })
@@ -288,7 +296,21 @@ impl<'a> Frame<'a> {
             return Err(error);
         };
         // Ошибка обработчика выходит наружу, соседние WHEN её не перехватывают.
-        self.run_steps(steps)
+        let outer = self.caught.replace(Caught {
+            error,
+            offset: self.offset,
+        });
+        let result = self.run_steps(steps);
+        self.caught = outer;
+        result
+    }
+
+    fn reraise(&mut self, caught: Option<Caught>) -> Error {
+        let Some(caught) = caught else {
+            return Error("INVALID_PLAN");
+        };
+        self.offset = caught.offset;
+        caught.error
     }
 
     fn begin_step(&mut self, offset: usize) -> Result<(), Error> {
@@ -325,6 +347,7 @@ impl<'a> Frame<'a> {
                     return Err(Error("INVALID_PLAN"))
                 }
                 Action::Raise(error) => return Err(*error),
+                Action::Reraise => return Err(self.reraise(self.caught)),
                 Action::Select(query) => self.select(query, 0)?,
                 Action::Change {
                     table,
@@ -610,6 +633,42 @@ mod tests {
         }
         assert_eq!(budget.take(), Err(Error("STEP_LIMIT")));
         assert_eq!(budget.take(), Err(Error("STEP_LIMIT")));
+    }
+
+    #[test]
+    fn reraise_keeps_the_original_step_even_across_local_calls() {
+        use crate::{Database, Instance};
+        for (declarations, origin) in [
+            ("", "raise dup_val_on_index;"),
+            ("procedure unused is begin return; end;", "raise dup_val_on_index;"),
+            ("procedure fail is begin raise dup_val_on_index; exception when dup_val_on_index then raise; end;", "fail();"),
+        ] {
+            let db = Instance::new(Database::new().unwrap()).unwrap();
+            let mut s = db.open_session().unwrap();
+            s.execute_package_ddl("create package app.p as procedure run; end;").unwrap();
+            let source = format!("create package body app.p as
+                procedure run as {declarations}
+                begin
+                  {origin}
+                exception when dup_val_on_index then
+                  begin raise no_data_found;
+                  exception when no_data_found then dbms_output.put_line('nested');
+                  end;
+                  raise;
+                end; end;");
+            s.execute_package_ddl(&source).unwrap();
+            let plan = s.prepare_output("begin app.p.run(); end;").unwrap();
+            let Program::Call(call) = &plan.program else {panic!()};
+            let body = s.package_code(&call.package).unwrap();
+            let code = &body.code[call.procedure];
+            let routines = &body.routines[call.procedure];
+            let execution = Execution::default();
+            let mut frame = Frame::new(&mut s, &plan, code, &[], &execution).unwrap();
+            let result = if routines.is_empty() { frame.run(code) } else { local::run(&mut frame, code, routines, 0) };
+            assert_eq!(result, Err(Error("DUPLICATE_KEY")));
+            assert_eq!(frame.offset, source.find("raise dup_val_on_index").unwrap());
+            assert!(frame.caught.is_none());
+        }
     }
 
     #[test]

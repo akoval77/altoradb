@@ -776,3 +776,169 @@ fn duplicate_escapes_a_local_procedure_without_copying_out() {
     );
     assert!(!s.has_pending_writes().unwrap());
 }
+
+#[test]
+fn reraise_restores_the_outer_exception_after_nested_handlers_and_loop_jumps() {
+    for locals in ["", "procedure unused is begin return; end;"] {
+        let mut s = session();
+        s.execute_package_ddl(RUN).unwrap();
+        let source = format!(
+            "create package body app.p as
+         procedure run(k in number, v out number) as {locals}
+         begin
+           v := 0;
+           begin
+             if k = 1 then select qty into v from app.stock where id = 4;
+             elsif k = 2 then raise no_data_found;
+             else raise dup_val_on_index; end if;
+           exception
+             when too_many_rows then v := 10; raise;
+             when no_data_found then v := 20; raise;
+             when dup_val_on_index then
+               begin
+                 select qty into v from app.stock where id = 9;
+               exception when no_data_found then v := 30;
+               end;
+               for i in 1..3 loop
+                 begin
+                   raise no_data_found;
+                 exception when no_data_found then
+                   v := v + 1;
+                   if i = 1 then continue; end if;
+                   exit when i = 2;
+                 end;
+                 v := -100;
+               end loop;
+               if k = 3 then
+                 declare t number := 1; begin v := v + t; RaIsE /* ёж */ ; end;
+               end if;
+               raise no_data_found;
+           end;
+           v := -1;
+         exception
+           when dup_val_on_index then v := v + 300;
+           when no_data_found then v := v + 200;
+           when too_many_rows then v := v + 100;
+         end; end;"
+        );
+        s.execute_package_ddl(&source).unwrap();
+        let plan = s.prepare_output("begin app.p.run(:k,:v); end;").unwrap();
+        for (k, expected) in [(1, 110), (2, 220), (3, 333), (4, 232), (3, 333)] {
+            assert_eq!(
+                s.execute_output(&plan, &[In(Number(k)), Out(8)]).unwrap(),
+                [Number(expected)]
+            );
+        }
+    }
+}
+
+#[test]
+fn helper_return_and_reraise_restore_the_caller_without_copying_failed_out() {
+    let mut s = session();
+    s.execute_package_ddl(RUN).unwrap();
+    s.execute_package_ddl(
+        "create package body app.p as
+        procedure run(k in number, v out number) as
+          procedure raise(n in number, x out number) is
+          begin
+            x := 500;
+            raise no_data_found;
+          exception when no_data_found then
+            if n = 1 then return; end if;
+            raise;
+          end raise;
+        begin
+          v := k;
+          begin
+            raise dup_val_on_index;
+          exception when dup_val_on_index then
+            raise /* helper */ (k,v);
+            raise;
+          when no_data_found then v := -1;
+          end;
+        exception
+          when dup_val_on_index then v := v + 1;
+          when no_data_found then v := v + 2;
+        end; end;",
+    )
+    .unwrap();
+    let plan = s.prepare_output("begin app.p.run(:k,:v); end;").unwrap();
+    for (k, expected) in [(1, 501), (2, 4), (1, 501)] {
+        assert_eq!(
+            s.execute_output(&plan, &[In(Number(k)), Out(8)]).unwrap(),
+            [Number(expected)]
+        );
+    }
+}
+
+#[test]
+fn reraise_costs_one_step_and_preserves_call_diagnostics_unless_interrupted() {
+    for locals in ["", "procedure unused is begin return; end;"] {
+        let mut s = session();
+        s.execute_package_ddl(RUN).unwrap();
+        let body = with_handler(
+            locals,
+            "for i in 1..k loop v := i; end loop; raise no_data_found;",
+            "raise;",
+        );
+        s.execute_package_ddl(&body).unwrap();
+        let plan = s
+            .prepare_output("begin\r\n  /*ё*/ app.p.run(:k,:v); end;")
+            .unwrap();
+        for (k, cancel, code) in [
+            (4093, false, "NO_DATA_FOUND"),
+            (4094, false, "STEP_LIMIT"),
+            (1, true, "CANCELLED"),
+            (1, false, "NO_DATA_FOUND"),
+        ] {
+            let steps = std::cell::Cell::new(0);
+            let stop = |point| {
+                if point != altora_core::Checkpoint::Output {
+                    return false;
+                }
+                steps.set(steps.get() + 1);
+                cancel && steps.get() == 4
+            };
+            let err = s
+                .execute_output_with_diagnostics(
+                    &plan,
+                    &[In(Number(k)), Out(8)],
+                    &Execution::new(&stop, &|| false),
+                )
+                .unwrap_err();
+            assert_eq!((err.error.code(), err.line, err.column), (code, 2, 9));
+        }
+    }
+}
+
+#[test]
+fn bare_raise_is_scoped_to_the_handler_in_both_parser_passes() {
+    let mut s = session();
+    let spec = s.compile_package_specification(RUN).unwrap();
+    let previous = s.execute_package_ddl(RUN).unwrap();
+    for sql in [
+        with_handler("", "if 1 = 0 then raise; end if;", "v := 1;"),
+        with_handler("", "begin raise no_data_found; exception when no_data_found then v := 1; end; raise;", "v := 1;"),
+        with_handler("procedure retry is begin raise; end;", "raise no_data_found;", "retry();"),
+        with_handler("procedure a is begin raise no_data_found; exception when no_data_found then raise; end; procedure b is begin raise; end;", "v := 0;", "v := 1;"),
+        with_handler("function f return number is begin return 1; exception when no_data_found then raise; end;", "v := f();", "v := 1;"),
+    ] {
+        assert_eq!(s.compile_package_body(&sql, &spec).unwrap_err().error.code(), "SYNTAX");
+        assert_eq!(s.execute_package_ddl(&sql).unwrap_err().code(), "SYNTAX");
+        assert_eq!(s.package_info("app.p").unwrap(), previous);
+    }
+    let spec = s
+        .compile_package_specification("create package app.q as procedure a; procedure b; end;")
+        .unwrap();
+    let sql = "create package body app.q as
+               procedure a as begin raise no_data_found; exception when no_data_found then raise; end;
+               procedure b as begin if 0 = 1 then raise; end if; end; end;";
+    assert_eq!(
+        s.compile_package_body(sql, &spec).unwrap_err().error.code(),
+        "SYNTAX"
+    );
+    assert_eq!(s.execute_package_ddl(sql).unwrap_err().code(), "SYNTAX");
+    let anon = "begin :v := 0; exception when no_data_found then raise; end;";
+    assert!(s.prepare_output(anon).is_err());
+    assert!(s.prepare_extended_output(anon).is_err());
+}
