@@ -48,8 +48,11 @@ int package_sql_valid(const char *sql,uint32_t size);
 
 // One T on an established v12 channel. Only fixed operations, no caller
 // SQL. On refusal read blocks->error before the next exchange.
-typedef enum { PACKAGE_TX_COMMIT, PACKAGE_TX_ROLLBACK } PackageTxOperation;
-PackageStatus package_transaction(const PackageWire *wire,PackageTxOperation operation);
+typedef enum {
+    PACKAGE_TX_COMMIT, PACKAGE_TX_ROLLBACK, PACKAGE_TX_SAVEPOINT, PACKAGE_TX_ROLLBACK_TO
+} PackageTxOperation;
+PackageStatus package_transaction(const PackageWire *wire,PackageTxOperation operation,
+                                  const char *name,size_t bytes);
 
 // One G on an established v12 channel. sql is UTF-8 without a terminator.
 // PACKAGE_OK means published, even when invalid is set (one-based location

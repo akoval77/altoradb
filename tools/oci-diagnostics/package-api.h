@@ -118,6 +118,13 @@ PackageStatus package_session_open(PackageSession **session,uint16_t port,int ti
 PackageTxResult package_session_commit(PackageSession *session);
 PackageTxResult package_session_rollback(PackageSession *session);
 
+// Pass an exact ASCII span in either text profile, without a terminator.
+// Names match [A-Za-z][A-Za-z0-9_$]{0,29}. Invalid spans return
+// PACKAGE_INPUT locally. The server checks keywords and owns the list
+// of case-insensitive names, including the name SAVEPOINT itself.
+PackageTxResult package_session_savepoint(PackageSession *session,const char *name,size_t bytes);
+PackageTxResult package_session_rollback_to(PackageSession *session,const char *name,size_t bytes);
+
 // Explicit creation permanently binds to the specified session, including
 // a session opened through an environment. Neither operation
 // opens a connection. Free clears the handle on success.

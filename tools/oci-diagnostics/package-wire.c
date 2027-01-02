@@ -80,21 +80,45 @@ int package_code_valid(const uint8_t *code,uint32_t length) {
     return 1;
 }
 
-PackageStatus package_transaction(const PackageWire *wire,PackageTxOperation operation) {
+static int point_name(const char *name,size_t bytes) {
+    if (!name || !bytes || bytes>PACKAGE_MAX_NAME) return 0;
+    for (size_t i=0;i<bytes;i++) {
+        unsigned char c=name[i];
+        if ((c>='a' && c<='z') || (c>='A' && c<='Z')) continue;
+        if (i && ((c>='0' && c<='9') || c=='_' || c=='$')) continue;
+        return 0;
+    }
+    return 1;
+}
+
+PackageStatus package_transaction(const PackageWire *wire,PackageTxOperation operation,
+                                  const char *name,size_t bytes) {
     if (!wire || !wire->exchange || !wire->close || !wire->blocks ||
         wire->context!=wire->blocks->context || !wire->blocks->error ||
         !wire->blocks->session || !*wire->blocks->session) return PACKAGE_INPUT;
-    const char *sql;
+    const char *prefix;
     switch (operation) {
-    case PACKAGE_TX_COMMIT: sql="commit"; break;
-    case PACKAGE_TX_ROLLBACK: sql="rollback"; break;
+    case PACKAGE_TX_COMMIT:
+    case PACKAGE_TX_ROLLBACK:
+        if (name || bytes) return PACKAGE_INPUT;
+        prefix=operation==PACKAGE_TX_COMMIT ? "commit" : "rollback";
+        break;
+    case PACKAGE_TX_SAVEPOINT:
+    case PACKAGE_TX_ROLLBACK_TO:
+        if (!point_name(name,bytes)) return PACKAGE_INPUT;
+        prefix=operation==PACKAGE_TX_SAVEPOINT ? "savepoint " : "rollback to ";
+        break;
     default: return PACKAGE_INPUT;
     }
 
+    uint8_t sql[sizeof("rollback to ")-1+PACKAGE_MAX_NAME];
+    size_t offset=strlen(prefix);
+    memcpy(sql,prefix,offset);
+    if (bytes) memcpy(sql+offset,name,bytes);
     uint8_t reply;
     uint32_t length=0;
-    PackageStatus status=wire->exchange(wire->context,'T',(const uint8_t *)sql,
-                                        (uint32_t)strlen(sql),&reply,0,&length);
+    PackageStatus status=wire->exchange(wire->context,'T',sql,(uint32_t)(offset+bytes),
+                                        &reply,0,&length);
     if (status==PACKAGE_OK && length) status=PACKAGE_PROTOCOL;
     if (status==PACKAGE_PROTOCOL || status==PACKAGE_TRANSPORT) wire->close(wire->context);
     return status;

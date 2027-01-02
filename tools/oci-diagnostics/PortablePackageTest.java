@@ -985,6 +985,42 @@ public final class PortablePackageTest {
         c.command(command, command + " OK");
     }
 
+    private static void savepoints(BindClient c) throws Exception {
+        stage = "P4 SESSIONS SAVEPOINT";
+        step(c, "USE A");
+        c.command("SAVEPOINT S_1$", "TX OK");
+        step(c, "USE B");
+        c.command("ROLLBACK TO s_1$", "TX REJECTED NO_SAVEPOINT");
+        c.command("SAVEPOINT s_1$", "TX OK");
+        step(c, "USE A");
+        c.command("SAVEPOINT select", "TX REJECTED SYNTAX");
+        c.command("SAVEPOINT SAVEPOINT", "TX OK");
+        String longest = "x".repeat(30);
+        c.command("SAVEPOINT " + longest, "TX OK");
+        c.command("ROLLBACK TO " + longest, "TX OK");
+        c.command("ROLLBACK TO savepoint", "TX OK");
+        c.command("ROLLBACK TO " + longest, "TX REJECTED NO_SAVEPOINT");
+        c.command("ROLLBACK TO s_1$", "TX OK");
+        c.command("ROLLBACK TO S_1$", "TX OK");
+        c.command("ROLLBACK TO SAVEPOINT", "TX REJECTED NO_SAVEPOINT");
+
+        stage = "P4 SESSIONS SAVEPOINT LIMIT";
+        // S_1$ survived. Move the second point to the tail at full capacity.
+        for (int i = 1; i < 256; i++) c.command("SAVEPOINT pt" + i, "TX OK");
+        c.command("SAVEPOINT extra", "TX REJECTED SAVEPOINT_LIMIT");
+        c.command("SAVEPOINT PT1", "TX OK");
+        c.command("ROLLBACK TO pt255", "TX OK");
+        c.command("ROLLBACK TO pt1", "TX REJECTED NO_SAVEPOINT");
+        c.command("ROLLBACK TO PT2", "TX OK");
+        c.command("COMMIT", "TX OK");
+        c.command("ROLLBACK TO pt2", "TX REJECTED NO_SAVEPOINT");
+        c.command("ROLLBACK TO s_1$", "TX REJECTED NO_SAVEPOINT");
+        step(c, "USE B");
+        c.command("ROLLBACK TO S_1$", "TX OK");
+        c.command("ROLLBACK", "TX OK");
+        c.command("ROLLBACK TO s_1$", "TX REJECTED NO_SAVEPOINT");
+    }
+
     private static void enableBoth(BindClient c) throws Exception {
         for (String use : List.of("USE A", "USE B")) {
             step(c, use);
@@ -1218,6 +1254,7 @@ public final class PortablePackageTest {
             if (reserve) Reserve.seed(observer);
             client(definer, port, true, profile, true, io -> {
                 var c = new BindClient(io, encoding);
+                if (!reserve && !reopen) savepoints(c);
                 if (reserve) Reserve.run(observer, c);
                 else twoOwners(observer, c, reopen);
             });

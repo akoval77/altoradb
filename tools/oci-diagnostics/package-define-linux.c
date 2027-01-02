@@ -382,6 +382,16 @@ static PackageStatus end_b(Client *b,bool reopen) {
     return PACKAGE_OK;
 }
 
+// T has its own result. Never report a previous command's diagnostic.
+static PackageStatus tx_result(PackageTxResult result) {
+    if (result.uncertain) return PACKAGE_PROTOCOL;
+    if (result.status==PACKAGE_OK && !result.code[0]) puts("TX OK");
+    else if (result.status==PACKAGE_REJECTED && result.code[0])
+        printf("TX REJECTED %s\n",result.code);
+    else return PACKAGE_PROTOCOL;
+    return PACKAGE_OK;
+}
+
 static PackageStatus session_command(Client *clients,Client **current,const char *line) {
     Client *a=clients,*b=clients+1,*c=*current;
     PackageStatus status=PACKAGE_OK;
@@ -389,6 +399,12 @@ static PackageStatus session_command(Client *clients,Client **current,const char
         *current=line[4]=='A' ? a : b;
         if (!(*current)->session) return PACKAGE_INPUT;
     } else if (!c->session) return PACKAGE_INPUT;
+    else if (!strcmp(line,"COMMIT")) return tx_result(package_session_commit(c->session));
+    else if (!strcmp(line,"ROLLBACK")) return tx_result(package_session_rollback(c->session));
+    else if (!strncmp(line,"SAVEPOINT ",10))
+        return tx_result(package_session_savepoint(c->session,line+10,strlen(line+10)));
+    else if (!strncmp(line,"ROLLBACK TO ",12))
+        return tx_result(package_session_rollback_to(c->session,line+12,strlen(line+12)));
     else if (c==b && (!strcmp(line,"INVALID_A") || !strcmp(line,"OWNER_A"))) {
         if (package_command_kind(b->commands[SEARCH])!=PACKAGE_BLOCK) return PACKAGE_INPUT;
         status=reject_search(b,a->session,!strcmp(line,"INVALID_A") ? PACKAGE_DESCRIBE_ONLY : PACKAGE_DEFAULT);
@@ -404,7 +420,8 @@ static PackageStatus session_command(Client *clients,Client **current,const char
 
 static int commands(Client *clients) {
     Client *c=clients;
-    char line[sizeof("PLACE 2147483647 2147483647 2147483647\n")];
+    char line[sizeof("ROLLBACK TO \n")+PACKAGE_MAX_NAME];
+    _Static_assert(sizeof(line)>=sizeof("PLACE 2147483647 2147483647 2147483647\n"),"PLACE capacity");
     while (fgets(line,sizeof(line),stdin)) {
         char *end=strchr(line,'\n');
         if (!end) return EXIT_FAILURE;
