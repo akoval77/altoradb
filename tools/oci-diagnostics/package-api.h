@@ -27,6 +27,7 @@ typedef enum { PACKAGE_CP1251=171, PACKAGE_UTF16LE=1000 } PackageProfile;
 typedef enum { PACKAGE_NONE, PACKAGE_DDL, PACKAGE_BLOCK, PACKAGE_SELECT } PackageKind;
 enum { PACKAGE_SPECIFICATION=1, PACKAGE_BODY=2 };
 
+typedef struct PackageEnvironment PackageEnvironment;
 typedef struct PackageSession PackageSession;
 typedef struct PackageCommand PackageCommand;
 
@@ -75,14 +76,36 @@ typedef struct {
     PackageStatus status; // PACKAGE_OK for both 0 and 100.
 } PackageFetch;
 
-// Initialize output handles to NULL. Serialize all operations on a session,
+// Initialize all output handles to NULL. Serialize all operations in an
+// environment, including its sessions and commands. Creating the environment
+// is local. Each successful open adds one independent loopback connection.
+PackageStatus package_environment_create(PackageEnvironment **environment,uint16_t port,
+                                         int timeout_ms,PackageProfile profile);
+PackageStatus package_environment_open(PackageEnvironment *environment,PackageSession **session);
+// End only a session of this environment. Also accepts a disconnected
+// session for cleanup. package_session_close can close either kind of session.
+PackageStatus package_environment_end(PackageEnvironment *environment,PackageSession **session);
+
+// No active session is required to allocate the command. Prepare requires
+// an active session, binds the only one immediately, or defers selection
+// when several are active. A change of active sessions resets unbound
+// preparations. Ending the owner also resets its preparations. In either
+// case this command can be prepared again in its original environment.
+PackageStatus package_environment_command(PackageEnvironment *environment,PackageCommand **command);
+
+// Closes and frees all remaining sessions. Their handles must no longer
+// be used. Remaining commands are invalidated and must still be freed.
+void package_environment_close(PackageEnvironment **environment);
+
+// Standalone session. Serialize all operations on a session,
 // including creation, use and release of its commands. One v12 connection
 // to 127.0.0.1, one H and one text profile for the lifetime of the session.
 // The timeout covers connect plus H, then each exchange separately.
 PackageStatus package_session_open(PackageSession **session,uint16_t port,int timeout_ms,
                                    PackageProfile profile);
 
-// A command belongs only to the specified session. Neither operation
+// Explicit creation permanently binds to the specified session, including
+// a session opened through an environment. Neither operation
 // opens a connection. Free clears the handle on success.
 PackageStatus package_command_create(PackageSession *session,PackageCommand **command);
 PackageStatus package_command_free(PackageCommand **command);
@@ -152,8 +175,9 @@ uint32_t package_command_rows_fetched(const PackageCommand *command);
 uint32_t package_command_row_count(const PackageCommand *command);
 PackageStatus package_command_close_cursor(PackageCommand *command);
 
-// Closes the channel, clears the handle and invalidates all commands.
-// Their handles remain safe to free, even if a new session is opened.
+// Closes the channel, clears the handle and invalidates this session's
+// preparations. Explicitly bound commands remain safe to free only.
+// An environment command can be prepared again on the remaining sessions.
 void package_session_close(PackageSession **session);
 
 #endif

@@ -12,15 +12,15 @@ typedef struct {
 static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
                               uint32_t size,uint8_t *reply,uint32_t capacity,
                               uint32_t *length) {
-    (void)op;
-    (void)request;
-    (void)size;
-    (void)reply;
-    (void)capacity;
-    (void)length;
     Peer *peer=context;
     peer->exchanges++;
-    return PACKAGE_PROTOCOL;
+    static const char ddl[]="alter package p compile body";
+    assert(op=='G' && size==sizeof(ddl)-1 && !memcmp(request,ddl,size));
+    assert(capacity>=2);
+    *length=2;
+    reply[0]=PACKAGE_BODY;
+    reply[1]=0;
+    return PACKAGE_OK;
 }
 
 static void close_channel(void *context) {
@@ -86,7 +86,90 @@ static void boundaries(PackageCommand *command,unsigned unit) {
     bad(command,input,65536*unit);
 }
 
+static PackageSession *login(PackageEnvironment *environment,Peer *peer) {
+    *peer=(Peer){.id=17,.blocks={peer,&peer->id,"",NULL,NULL}};
+    PackageWire wire={peer,exchange,close_channel,&peer->blocks};
+    PackageSession *session=NULL;
+    assert(package_environment_adopt(environment,&session,&wire,close_channel)==PACKAGE_OK);
+    return session;
+}
+
+static void environments(void) {
+    PackageEnvironment *env=NULL,*other=NULL;
+    assert(package_environment_create(&env,0,300,PACKAGE_CP1251)==PACKAGE_INPUT);
+    assert(package_environment_create(&env,3456,0,PACKAGE_CP1251)==PACKAGE_INPUT);
+    assert(package_environment_create(&env,3456,300,0)==PACKAGE_INPUT && !env);
+    assert(package_environment_create(&env,3456,300,PACKAGE_CP1251)==PACKAGE_OK);
+    assert(package_environment_create(&env,3456,300,PACKAGE_CP1251)==PACKAGE_INPUT);
+    assert(package_environment_create(&other,3456,300,PACKAGE_UTF16LE)==PACKAGE_OK);
+    PackageCommand *first=NULL,*pending=NULL,*fixed=NULL,*wide=NULL;
+    assert(package_environment_command(env,&first)==PACKAGE_OK);
+    assert(package_environment_command(env,&pending)==PACKAGE_OK);
+    assert(package_environment_command(other,&first)==PACKAGE_INPUT);
+    assert(package_environment_command(other,&wide)==PACKAGE_OK);
+    static const char ddl[]="alter package p compile body";
+    const size_t n=sizeof(ddl)-1;
+    uint8_t units[2*(sizeof(ddl)-1)]={0};
+    for (size_t i=0;i<n;i++) units[2*i]=(uint8_t)ddl[i];
+    Peer a,b,c,d;
+    PackageSession *foreign=login(other,&d);
+    assert(package_command_prepare(first,ddl,n)==PACKAGE_INPUT);
+    assert(package_command_prepare(wide,ddl,n)==PACKAGE_INPUT);
+    assert(package_command_prepare(wide,units,sizeof(units))==PACKAGE_OK);
+
+    PackageSession *one=login(env,&a);
+    assert(package_command_prepare(first,ddl,n)==PACKAGE_OK);
+    assert(package_command_create(one,&fixed)==PACKAGE_OK);
+    assert(package_command_prepare(fixed,ddl,n)==PACKAGE_OK);
+    PackageSession *two=login(env,&b);
+    assert(package_command_execute(first,two,1,0)==PACKAGE_INPUT);
+    assert(package_command_execute(first,foreign,1,0)==PACKAGE_INPUT);
+    assert(package_command_execute(first,one,1,0)==PACKAGE_OK);
+    assert(package_command_execute(wide,foreign,1,0)==PACKAGE_OK);
+    assert(a.exchanges==1 && !b.exchanges && d.exchanges==1);
+
+    // Both environments have the same port and all logins the same ID.
+    assert(package_command_prepare(pending,ddl,n)==PACKAGE_OK);
+    assert(package_command_part(pending)==PACKAGE_BODY);
+    assert(package_environment_end(env,&foreign)==PACKAGE_INPUT && foreign);
+    assert(package_environment_end(other,&foreign)==PACKAGE_OK && !foreign);
+    assert(package_command_kind(wide)==PACKAGE_NONE && d.closes==1);
+    assert(package_command_kind(pending)==PACKAGE_DDL);
+    assert(package_command_execute(pending,one,0,0)==PACKAGE_INPUT);
+    PackageSession *three=login(env,&c);
+    assert(package_command_kind(pending)==PACKAGE_NONE);
+    assert(package_command_prepare(pending,ddl,n)==PACKAGE_OK);
+    package_session_close(&three);
+    assert(!three && c.closes==1 && package_command_kind(pending)==PACKAGE_NONE);
+    assert(package_command_kind(first)==PACKAGE_DDL && package_command_kind(fixed)==PACKAGE_DDL);
+
+    assert(package_command_prepare(pending,ddl,n)==PACKAGE_OK);
+    assert(package_environment_end(env,&one)==PACKAGE_OK && !one);
+    assert(a.closes==1 && package_command_kind(first)==PACKAGE_NONE);
+    assert(package_command_kind(fixed)==PACKAGE_NONE && package_command_kind(pending)==PACKAGE_NONE);
+    assert(package_command_prepare(first,ddl,n)==PACKAGE_OK); // only B
+    assert(package_command_execute(first,two,1,0)==PACKAGE_OK);
+    assert(b.exchanges==1);
+    one=login(env,&a); // even reusing the same wire context cannot revive a handle
+    assert(package_command_execute(first,one,1,0)==PACKAGE_INPUT);
+    assert(package_command_prepare(fixed,ddl,n)==PACKAGE_INPUT);
+    assert(package_command_execute(fixed,one,1,0)==PACKAGE_INPUT);
+    assert(package_command_prepare(pending,ddl,n)==PACKAGE_OK);
+    assert(!a.exchanges && b.exchanges==1);
+    package_environment_close(&env);
+    assert(!env && a.closes==1 && b.closes==1);
+    assert(package_command_kind(first)==PACKAGE_NONE && package_command_kind(pending)==PACKAGE_NONE);
+    assert(package_command_prepare(first,ddl,n)==PACKAGE_INPUT);
+    package_environment_close(&env);
+    assert(package_command_free(&first)==PACKAGE_OK);
+    assert(package_command_free(&fixed)==PACKAGE_OK);
+    assert(package_command_free(&pending)==PACKAGE_OK);
+    assert(package_command_free(&wide)==PACKAGE_OK);
+    package_environment_close(&other);
+}
+
 int main(void) {
+    environments();
     Peer first,second;
     PackageSession *cp=open_peer(&first,PACKAGE_CP1251);
     PackageSession *wide=open_peer(&second,PACKAGE_UTF16LE);

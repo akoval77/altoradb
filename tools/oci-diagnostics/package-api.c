@@ -9,6 +9,8 @@
 #include <string.h>
 
 struct PackageSession {
+    PackageEnvironment *environment;
+    PackageSession *next;
     PackageWire wire;
     uint64_t id;
     bool wide;
@@ -17,6 +19,9 @@ struct PackageSession {
 };
 
 struct PackageCommand {
+    // The allocation list is fixed throughout the handle's lifetime.
+    // Only commands allocated on the environment can change owner.
+    PackageEnvironment *environment;
     PackageSession *owner;
     PackageCommand *next;
     PackageKind kind;
@@ -27,6 +32,17 @@ struct PackageCommand {
         DictionaryDefines select;
     } plan;
 };
+
+PackageStatus package_environment_create(PackageEnvironment **out,uint16_t port,
+                                         int timeout_ms,PackageProfile profile) {
+    if (!out || *out || !port || timeout_ms<=0 || !package_profile_valid(profile))
+        return PACKAGE_INPUT;
+    PackageEnvironment *environment=malloc(sizeof(*environment));
+    if (!environment) return PACKAGE_INPUT;
+    *environment=(PackageEnvironment){.port=port,.timeout_ms=timeout_ms,.profile=profile};
+    *out=environment;
+    return PACKAGE_OK;
+}
 
 PackageStatus package_session_adopt(PackageSession **out,const PackageWire *wire,
                                     PackageProfile profile,void (*dispose)(void *)) {
@@ -47,18 +63,32 @@ static bool live(const PackageSession *session) {
     return session && session->id && *session->wire.blocks->session==session->id;
 }
 
-PackageStatus package_command_create(PackageSession *session,PackageCommand **out) {
-    if (!live(session) || !out || *out) return PACKAGE_INPUT;
+static PackageStatus new_command(PackageEnvironment *environment,PackageSession *owner,
+                                 PackageCommand **out) {
+    if (!out || *out) return PACKAGE_INPUT;
+    PackageCommand **head=environment ? &environment->commands : &owner->commands;
     PackageCommand *command=malloc(sizeof(*command));
     if (!command) return PACKAGE_INPUT;
-    *command=(PackageCommand){.owner=session,.next=session->commands};
-    session->commands=command;
+    *command=(PackageCommand){.environment=environment,.owner=owner,.next=*head};
+    *head=command;
     *out=command;
     return PACKAGE_OK;
 }
 
+PackageStatus package_command_create(PackageSession *session,PackageCommand **out) {
+    if (!live(session)) return PACKAGE_INPUT;
+    return new_command(NULL,session,out);
+}
+
+PackageStatus package_environment_command(PackageEnvironment *environment,PackageCommand **out) {
+    if (!environment) return PACKAGE_INPUT;
+    return new_command(environment,NULL,out);
+}
+
 PackageKind package_command_kind(const PackageCommand *command) {
-    if (!command || !live(command->owner)) return PACKAGE_NONE;
+    if (!command) return PACKAGE_NONE;
+    if (!command->owner) return command->environment ? command->kind : PACKAGE_NONE;
+    if (!live(command->owner)) return PACKAGE_NONE;
     if (command->kind==PACKAGE_BLOCK && !command->plan.block.plan.id) return PACKAGE_NONE;
     if (command->kind==PACKAGE_SELECT && !command->plan.select.plan.id) return PACKAGE_NONE;
     return command->kind;
@@ -73,6 +103,38 @@ uint8_t package_command_part(const PackageCommand *command) {
 static void discard(PackageCommand *command) {
     if (command->kind==PACKAGE_DDL) package_release(command->plan.ddl);
     command->kind=PACKAGE_NONE;
+}
+
+// An unbound preparation belongs to exactly the set of sessions present
+// at Prepare. A new login does not disturb any already selected owner.
+static void invalidate(PackageEnvironment *environment,PackageSession *ending) {
+    for (PackageCommand *p=environment->commands;p;p=p->next) {
+        if (!p->owner || p->owner==ending) {
+            discard(p);
+            p->owner=NULL;
+        }
+    }
+}
+
+PackageStatus package_environment_adopt(PackageEnvironment *environment,PackageSession **out,
+                                        const PackageWire *wire,void (*dispose)(void *)) {
+    if (!environment) return PACKAGE_INPUT;
+    PackageStatus status=package_session_adopt(out,wire,environment->profile,dispose);
+    if (status!=PACKAGE_OK) return status;
+    (*out)->environment=environment;
+    (*out)->next=environment->sessions;
+    environment->sessions=*out;
+    invalidate(environment,NULL);
+    return PACKAGE_OK;
+}
+
+// The transport has unlinked its plans. A disconnected handle may stay
+// allocated until close, but must never count as another change of logins.
+static void end_login(PackageSession *session) {
+    if (!session->id) return;
+    session->id=0;
+    for (PackageCommand *p=session->commands;p;p=p->next) discard(p);
+    if (session->environment) invalidate(session->environment,session);
 }
 
 PackageResult package_command_result(const PackageCommand *command) {
@@ -92,8 +154,7 @@ static PackageStatus finish(PackageCommand *command,PackageStatus status) {
     } else if (status==PACKAGE_TRANSPORT || status==PACKAGE_PROTOCOL) {
         // The wire has already closed and unlinked block and SELECT plans.
         // Also wipe pending local DDL, including on a failed P, F, X or R.
-        session->id=0;
-        for (PackageCommand *p=session->commands;p;p=p->next) discard(p);
+        end_login(session);
     }
     return status;
 }
@@ -117,8 +178,9 @@ PackageStatus package_command_free(PackageCommand **handle) {
     PackageCommand *command=*handle;
     PackageStatus status=release_plan(command);
     if (status!=PACKAGE_OK) return finish(command,status);
-    if (command->owner) {
-        PackageCommand **link=&command->owner->commands;
+    if (command->environment || command->owner) {
+        PackageCommand **link=command->environment ? &command->environment->commands
+                                                   : &command->owner->commands;
         while (*link!=command) link=&(*link)->next;
         *link=command->next;
     }
@@ -131,10 +193,15 @@ void package_session_close(PackageSession **handle) {
     if (!handle || !*handle) return;
     PackageSession *session=*handle;
     session->dispose(session->wire.context);
+    end_login(session);
+    if (session->environment) {
+        PackageSession **link=&session->environment->sessions;
+        while (*link!=session) link=&(*link)->next;
+        *link=session->next;
+    }
     while (session->commands) {
         PackageCommand *command=session->commands;
         session->commands=command->next;
-        discard(command);
         command->owner=NULL;
         command->next=NULL;
     }
@@ -142,12 +209,38 @@ void package_session_close(PackageSession **handle) {
     *handle=NULL;
 }
 
+PackageStatus package_environment_end(PackageEnvironment *environment,PackageSession **handle) {
+    if (!environment || !handle || !*handle || (*handle)->environment!=environment)
+        return PACKAGE_INPUT;
+    package_session_close(handle);
+    return PACKAGE_OK;
+}
+
+void package_environment_close(PackageEnvironment **handle) {
+    if (!handle || !*handle) return;
+    PackageEnvironment *environment=*handle;
+    while (environment->sessions) {
+        PackageSession *session=environment->sessions;
+        package_session_close(&session);
+    }
+    while (environment->commands) {
+        PackageCommand *command=environment->commands;
+        environment->commands=command->next;
+        command->environment=NULL;
+        command->next=NULL;
+    }
+    free(environment);
+    *handle=NULL;
+}
+
 enum { MAX_UTF8=65536 };
 
 PackageStatus package_command_sql(PackageCommand *command,const void *text,size_t bytes,
                                   PackageSqlHandler handler) {
-    if (!command || !live(command->owner) || !text || !bytes || !handler) return PACKAGE_INPUT;
-    bool wide=command->owner->wide;
+    if (!command || !text || !bytes || !handler) return PACKAGE_INPUT;
+    if (!command->environment && !live(command->owner)) return PACKAGE_INPUT;
+    bool wide=command->environment ? command->environment->profile==PACKAGE_UTF16LE
+                                   : command->owner->wide;
     // Even ASCII needs one UTF-8 byte per input code unit. Check the
     // source bound before examining the span, and the output bound in iconv.
     if (bytes>(wide ? 2u : 1u)*MAX_UTF8 || (wide && bytes%2) ||
@@ -187,6 +280,7 @@ static PackageStatus prepare_utf8(PackageCommand *command,const char *sql,uint32
         command->kind=PACKAGE_DDL;
         return PACKAGE_OK;
     }
+    if (!session) return PACKAGE_INPUT;
     if (shape.kind==SK_PLSQL) {
         command->plan.block=(BlockBindings){0};
         PackageStatus status=block_bind_prepare(&command->plan.block,&session->wire,session->id,
@@ -207,10 +301,27 @@ static PackageStatus prepare_utf8(PackageCommand *command,const char *sql,uint32
 }
 
 PackageStatus package_command_prepare(PackageCommand *command,const void *text,size_t bytes) {
-    if (!command || !live(command->owner)) return finish(command,PACKAGE_INPUT);
+    if (!command || (!command->environment && !live(command->owner)))
+        return finish(command,PACKAGE_INPUT);
     PackageStatus status=release_plan(command);
-    if (status==PACKAGE_OK) status=package_command_sql(command,text,bytes,prepare_utf8);
-    return finish(command,status);
+    if (status!=PACKAGE_OK) return finish(command,status);
+    if (command->environment) {
+        unsigned active=0;
+        command->owner=NULL;
+        for (PackageSession *s=command->environment->sessions;s;s=s->next) {
+            if (!live(s)) continue;
+            if (++active==2) {
+                command->owner=NULL;
+                break;
+            }
+            command->owner=s;
+        }
+        if (!active) return finish(command,PACKAGE_INPUT);
+    }
+    status=package_command_sql(command,text,bytes,prepare_utf8);
+    finish(command,status);
+    if (status!=PACKAGE_OK && command->environment) command->owner=NULL;
+    return status;
 }
 
 const PackageBlockDescription *package_command_describe(const PackageCommand *command) {
