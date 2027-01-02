@@ -477,7 +477,7 @@ impl<'a> BlockParser<'a> {
     }
 
     fn expr(&mut self) -> Result<(Expr, Option<ColumnType>), Error> {
-        if self.subprograms || !self.records.is_empty() {
+        if self.local_expressions() {
             let mut code = Vec::new();
             let ty = self.local_expression(&mut code, 0, 0)?;
             return Ok((Expr::Local(code), ty));

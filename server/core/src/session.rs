@@ -297,6 +297,20 @@ impl ResultCursor {
     }
 }
 
+// Снимок и резерв принадлежат выполняющемуся блоку. В реестре сессии
+// нет ни оператора, ни курсора, который клиент мог бы закрыть или прочитать.
+pub(crate) struct InnerCursor<'p> {
+    cursor: ResultCursor,
+    desc: Description<'p>,
+    pub(crate) bytes: usize,
+}
+
+impl InnerCursor<'_> {
+    pub(crate) fn next_row(&mut self) -> Result<Option<Vec<Value>>, Error> {
+        Ok(self.cursor.fetch(&self.desc, 1)?.pop())
+    }
+}
+
 enum RunCursor {
     Legacy(ResultCursor),
     Extended(ResultRows),
@@ -956,17 +970,37 @@ impl Session {
         Ok((id, report))
     }
 
-    // Вложенный SELECT использует тот же снимок сессии и остаток лимита,
-    // но его временный курсор не занимает место в реестре.
+    // result_budget уже учитывает клиентские курсоры. Вычитаем только
+    // ещё открытые выборки текущего вызова, в том числе во внешних кадрах.
+    pub(crate) fn open_inner<'p>(
+        &self,
+        select: &'p Plan,
+        values: &[i64],
+        held: usize,
+        execution: &Execution<'_>,
+    ) -> Result<InnerCursor<'p>, Error> {
+        let remaining = self
+            .result_budget()
+            .checked_sub(held)
+            .ok_or(Error("RESULT_LIMIT"))?;
+        let (cursor, bytes, _) =
+            self.select_result(select, values.into(), None, remaining, execution)?;
+        Ok(InnerCursor {
+            cursor,
+            desc: select.describe()?,
+            bytes,
+        })
+    }
+
     pub(crate) fn select_into(
         &self,
         select: &Plan,
         values: &[i64],
+        held: usize,
         execution: &Execution<'_>,
     ) -> Result<Vec<Value>, Error> {
-        let (mut cursor, _, _) =
-            self.select_result(select, values.into(), None, self.result_budget(), execution)?;
-        let mut rows = cursor.fetch(&select.describe()?, 2)?.into_iter();
+        let mut inner = self.open_inner(select, values, held, execution)?;
+        let mut rows = inner.cursor.fetch(&inner.desc, 2)?.into_iter();
         let row = rows.next().ok_or(Error("NO_DATA_FOUND"))?;
         if rows.next().is_some() {
             return Err(Error("TOO_MANY_ROWS"));

@@ -22,7 +22,6 @@ pub(super) struct Record<'a> {
     pub fields: Vec<String>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "исполнение CUR пока закрыто"))]
 pub(super) struct CursorFor {
     pub query: BoundQuery,
     pub first: usize,
@@ -231,7 +230,7 @@ impl<'a> BlockParser<'a> {
             first,
             fields: desc.columns.to_vec(),
         });
-        let body = self.loop_body(depth, None)?;
+        let body = self.cursor_body(|b| b.loop_body(depth, None))?;
         self.records.pop();
         self.locals.truncate(base);
         self.p.expect(Word("END"))?;

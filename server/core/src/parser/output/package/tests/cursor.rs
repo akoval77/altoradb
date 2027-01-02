@@ -346,3 +346,65 @@ fn cursor_for_is_one_action_and_one_level_and_cannot_enable_calls() {
     nested(32).unwrap();
     assert_eq!(nested(33).unwrap_err().error, Error("NESTING_LIMIT"));
 }
+
+#[test]
+fn cursor_for_releases_pinned_rows_on_eof_jump_error_and_cancellation() {
+    use std::cell::Cell;
+    use OutputBind::{In, Out};
+
+    let (mut s, _) = sessions(false);
+    s.execute_insert("insert into altora.stock values(1,7,null)", &[])
+        .unwrap();
+    s.execute_package_ddl(SPEC).unwrap();
+    let sql = source(
+        "function visit(mode_n in number) return number is
+         begin
+           for r in (select qty from altora.stock) loop
+             if mode_n = 1 then exit when r.qty = 7;
+             elsif mode_n = 2 then return r.qty;
+             elsif mode_n = 3 then return r.qty / 0;
+             end if;
+           end loop;
+           return 1;
+         end;",
+        "v := visit(p_last); v := v + 1;",
+    );
+    s.execute_package_ddl(&sql).unwrap();
+    let call = s.prepare_output("begin p.q(:mode_n, :v); end;").unwrap();
+    let snapshot = s.row_snapshot(&s.table("altora.stock").unwrap()).unwrap();
+    let row = &snapshot.rows[0];
+    let before = row.value_references();
+    for (mode, expected) in [
+        (0, Ok(vec![Value::Number(2)])),
+        (1, Ok(vec![Value::Number(2)])),
+        (2, Ok(vec![Value::Number(8)])),
+        (3, Err(Error("DIVISION_BY_ZERO"))),
+        (4, Err(Error("CANCELLED"))),
+    ] {
+        let opened = Cell::new(false);
+        let closed = Cell::new(false);
+        let observe = |point| {
+            if point == Checkpoint::Output {
+                if row.value_references() > before {
+                    opened.set(true);
+                    return mode == 4;
+                }
+                if opened.get() {
+                    closed.set(true);
+                }
+            }
+            false
+        };
+        let result = s.execute_output_with(
+            &call,
+            &[In(Value::Number(mode)), Out(8)],
+            &Execution::new(&observe, &|| false),
+        );
+        assert_eq!(result, expected);
+        assert!(opened.get());
+        if result.is_ok() {
+            assert!(closed.get(), "до выхода из внешней процедуры");
+        }
+        assert_eq!(row.value_references(), before);
+    }
+}

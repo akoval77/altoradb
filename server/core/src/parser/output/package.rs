@@ -448,6 +448,7 @@ impl BlockParser<'_> {
         self.p.expect(Word("BEGIN"))?;
         let result = block(self)?;
         self.end_named(name)?;
+        self.cursor_syntax = CursorSyntax::None;
         Ok(result)
     }
 }

@@ -1746,8 +1746,7 @@ fn cursor_for_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatc
             "END_NAME_MISMATCH",
         ),
         (format!("{mismatch} rollback;"), "SYNTAX"),
-        // До подключения исполнения даже корректная форма не заменяет прежнее тело.
-        (cursor, "SYNTAX"),
+        (cursor.replace("select n", "select *"), "SYNTAX"),
     ] {
         assert_eq!(
             owner.execute_package_ddl(&sql).unwrap_err().code(),
@@ -1763,4 +1762,144 @@ fn cursor_for_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatc
             Some(&[Number(7)][..])
         );
     }
+}
+
+#[test]
+fn cursor_for_semantic_error_publishes_invalid_after_committing_pending_work() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut owner = db.open_session().unwrap();
+    let peer = db.open_session().unwrap();
+    owner.execute_ddl(TABLE).unwrap();
+    owner.execute_package_ddl(SPEC).unwrap();
+    let valid = owner.execute_package_ddl(BODY).unwrap();
+    let table = owner.table("app.t").unwrap();
+    owner.enable_transactions();
+    owner
+        .execute_insert("insert into app.t values (7)", &[])
+        .unwrap();
+    owner.savepoint("keep").unwrap();
+    let before = dir.read(WAL);
+    let sql = BODY.replace(
+        "select n into v from app.t;",
+        "for r in (select n from app.t) loop /* поле */ v := r.absent; end loop;",
+    );
+    let spec = owner.compile_package_specification(SPEC).unwrap();
+    let err = owner.compile_package_body(&sql, &spec).unwrap_err();
+    let column = sql
+        .lines()
+        .nth(2)
+        .unwrap()
+        .split_once("absent")
+        .unwrap()
+        .0
+        .chars()
+        .count()
+        + 1;
+    assert_eq!(
+        (err.error.code(), err.line, err.column),
+        ("UNKNOWN_NAME", 3, column)
+    );
+    assert_eq!(peer.package_info("p").unwrap(), valid);
+    assert_eq!(dir.read(WAL), before);
+    assert!(peer.row_snapshot(&table).unwrap().scan().next().is_none());
+    owner.rollback_to("keep").unwrap();
+    let invalid = owner.execute_package_ddl(&sql).unwrap();
+    assert_eq!(peer.package_info("p").unwrap(), invalid);
+    let body = invalid.body.as_ref().unwrap();
+    assert_eq!(body.status, Invalid);
+    assert!(body.generation > valid.body.as_ref().unwrap().generation);
+    assert_eq!(body.source.as_bytes(), sql.as_bytes());
+    let d = body.diagnostic.unwrap();
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (PackagePart::Body, "UNKNOWN_NAME", 3, column)
+    );
+    assert!(dir.read(WAL).len() > before.len());
+    assert_eq!(
+        peer.row_snapshot(&table).unwrap().scan().next(),
+        Some(&[Number(7)][..])
+    );
+    assert_eq!(
+        owner.rollback_to("keep").unwrap_err().code(),
+        "NO_SAVEPOINT"
+    );
+}
+
+#[test]
+fn cursor_for_scalar_syntax_is_lexical_before_ddl() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut owner = db.open_session().unwrap();
+    let peer = db.open_session().unwrap();
+    owner.execute_ddl("create table app.t(id number)").unwrap();
+    let spec = "create package p as procedure q; procedure z; end;";
+    owner.execute_package_ddl(spec).unwrap();
+    let interface = owner.compile_package_specification(spec).unwrap();
+    let body = "create or replace package body p as
+        procedure q as v varchar2(8); n number; begin
+          for r in (select id from app.t) loop continue; end loop;
+          n := 1;
+        end;
+        procedure z as v varchar2(8); begin v := 'a'; end;
+    end;";
+    let old = owner.execute_package_ddl(body).unwrap();
+    assert_eq!(old.body.as_ref().unwrap().status, Valid);
+    let table = owner.table("app.t").unwrap();
+    owner.enable_transactions();
+    owner
+        .execute_insert("insert into app.t values (7)", &[])
+        .unwrap();
+    owner.savepoint("keep").unwrap();
+    let before = dir.read(WAL);
+    for (from, to) in [
+        ("v := 'a';", "v := ('a');"),
+        ("n := 1;", "v := 'a' + 1;"),
+        ("n := 1;", "v := ('a');"),
+        (
+            "n := 1;",
+            "declare x varchar2(8) := ('a'); begin v := x; end;",
+        ),
+        ("z as v varchar2(8);", "z as v varchar2(8) := ('a');"),
+        ("n := 1;", "select id into n from app.t where id = ('a');"),
+        ("continue;", "select id into n from app.t where id = r.id;"),
+        ("n := 1;", "select id into n from app.t where id = r.id;"),
+        ("n := 1;", "n := (r.id + );"),
+        ("n := 1;", "n := r.id + 'a';"),
+        ("n := 1;", "n := f(r.id);"),
+        ("v := 'a';", "v := r.id;"),
+        ("n := 1;", "n := null.id;"),
+        ("n := 1;", "n := r.id.x;"),
+        ("n := 1;", "n := r.;"),
+    ] {
+        let sql = body.replace(from, to);
+        let result = owner.execute_package_ddl(&sql);
+        let visible = peer.row_snapshot(&table).unwrap().scan().count();
+        let rollback = owner.rollback_to("keep");
+        assert_eq!(
+            result.as_ref().err().map(|e| e.code()),
+            Some("SYNTAX"),
+            "{sql}, result={result:?}, peer={visible}, rollback={rollback:?}"
+        );
+        assert_eq!(visible, 0);
+        rollback.unwrap();
+        assert_eq!(owner.row_snapshot(&table).unwrap().scan().count(), 1);
+        assert_eq!(peer.package_info("p").unwrap(), old);
+        assert_eq!(dir.read(WAL), before);
+    }
+    // Форма ссылки корректна, за границей цикла недоступно само имя записи.
+    let escaped = body.replace("n := 1;", "n := 1 + (r.id * 2);");
+    let error = owner
+        .compile_package_body(&escaped, &interface)
+        .unwrap_err();
+    assert_eq!(error.error.code(), "UNKNOWN_NAME");
+    let info = owner.execute_package_ddl(&escaped).unwrap();
+    let invalid = info.body.as_ref().unwrap();
+    assert_eq!(invalid.status, Invalid);
+    assert_eq!(invalid.diagnostic, Some(error));
+    assert_eq!(peer.row_snapshot(&table).unwrap().scan().count(), 1);
+    assert_eq!(
+        owner.rollback_to("keep").unwrap_err().code(),
+        "NO_SAVEPOINT"
+    );
 }
