@@ -28,7 +28,7 @@ impl BlockParser<'_> {
         self.error_offset = Some(offset);
         let index = self
             .local_routine(&name)
-            .filter(|_| self.local(&name).is_err())
+            .filter(|_| self.binding(&name).is_none())
             .ok_or(Error("UNKNOWN_NAME"))?;
         let returns = self.procedure.as_ref().unwrap().routines[index]
             .signature
