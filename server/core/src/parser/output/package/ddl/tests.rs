@@ -627,18 +627,15 @@ fn update_keeps_variable_and_subprogram_names_and_stays_package_only() {
     assert!(s.prepare_output(&block).is_err());
     assert!(s.prepare_extended_output(&block).is_err());
 
-    // До подключения исполнения корректная пара тоже не публикуется.
     let sql = format!(
         "create package body app.p as procedure q as
          v_old number; v_new number; p_id number; n number; {block} end;"
     );
-    assert_eq!(
-        s.compile_package_body(&sql, &spec).unwrap_err().error,
-        SYNTAX
-    );
-    assert_eq!(s.parse_package_ddl(&sql), Err(SYNTAX));
+    let body = s.compile_package_body(&sql, &spec).unwrap();
+    assert!(body.code[0].has_update && !body.code[0].has_insert);
+    let (target, replace) = s.parse_package_ddl(&sql).unwrap();
     assert_eq!(
         Context::Recovery(&|_| panic!("каталог до DDL")).parse_package_create(&sql, "APP"),
-        Err(SYNTAX)
+        Ok((target, replace.unwrap()))
     );
 }
