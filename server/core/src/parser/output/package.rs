@@ -7,7 +7,7 @@ mod ddl;
 mod signature;
 #[cfg(test)]
 mod tests;
-pub(super) use signature::check_literal;
+pub(super) use signature::{check_literal, LocalSignature};
 
 // Имя объекта в журнале уже приведено к верхнему регистру.
 // Для него действуют оба ограничения из BlockParser::member_name.
@@ -87,12 +87,19 @@ impl PackageSpecification {
     }
 }
 
+pub(super) struct LocalRoutine {
+    pub signature: LocalSignature,
+    pub code: BlockCode,
+}
+
 pub struct PackageBody {
     interface: PackageSpecification,
     // После зарезервированных слотов привязок идут закрытые переменные,
     // формальные параметры и локальные переменные конкретной процедуры.
     pub(super) initial: Vec<Value>,
     pub(super) code: Vec<BlockCode>,
+    // Тот же индекс спецификации, затем порядок объявлений в реализации.
+    pub(super) routines: Vec<Vec<LocalRoutine>>,
     dependencies: Vec<PackageDependency>,
 }
 
@@ -103,6 +110,10 @@ impl std::fmt::Debug for PackageBody {
             .field("name", &self.name())
             .field("private_count", &self.initial.len())
             .field("procedure_count", &self.code.len())
+            .field(
+                "helper_count",
+                &self.routines.iter().map(Vec::len).sum::<usize>(),
+            )
             .field("dependencies", &self.dependencies)
             .finish_non_exhaustive()
     }
@@ -137,6 +148,8 @@ impl PackageBody {
 pub(super) struct Scope {
     pub first_local: usize,
     pub dependencies: Vec<PackageDependency>,
+    pub routines: Vec<LocalRoutine>,
+    pub returns: Option<ColumnType>,
 }
 
 impl Scope {
@@ -246,7 +259,7 @@ impl Context<'_> {
 }
 
 impl BlockParser<'_> {
-    fn starts_subprogram(&self) -> bool {
+    pub(super) fn starts_subprogram(&self) -> bool {
         self.p.at(Word("FUNCTION")) || self.p.at(Word("PROCEDURE"))
     }
 
@@ -298,18 +311,21 @@ impl BlockParser<'_> {
             self.error_offset = None;
             let params = self.parameters(Some(&spec.procedures[i].params))?;
             let procedure = PackageProcedure { name, params };
-            let code = self.implementation(&procedure)?;
-            implementations[i] = Some((procedure, code));
+            let (code, routines) = self.implementation(&procedure)?;
+            implementations[i] = Some((procedure, code, routines));
             self.locals.truncate(initial.len());
         }
         if !self.p.at(Word("END")) {
             return Err(SYNTAX);
         }
         let mut code = Vec::with_capacity(implementations.len());
+        let mut routines = Vec::with_capacity(implementations.len());
         for entry in implementations {
-            let (procedure, implementation) = entry.ok_or(Error("MISSING_IMPLEMENTATION"))?;
+            let (procedure, implementation, helpers) =
+                entry.ok_or(Error("MISSING_IMPLEMENTATION"))?;
             interface.procedures.push(procedure);
             code.push(implementation);
+            routines.push(helpers);
         }
         self.end_named(&interface.name)?;
         self.p.expect(Token::End)?;
@@ -317,21 +333,109 @@ impl BlockParser<'_> {
             interface,
             initial,
             code,
+            routines,
             dependencies: self.procedure.take().unwrap_or_default().dependencies,
         })
     }
 
-    fn implementation(&mut self, procedure: &PackageProcedure) -> Result<BlockCode, Error> {
+    fn implementation(
+        &mut self,
+        procedure: &PackageProcedure,
+    ) -> Result<(BlockCode, Vec<LocalRoutine>), Error> {
         self.p.expect(Word("AS"))?;
         let scope = self.procedure.get_or_insert_default();
         scope.first_local = self.locals.len();
         self.action_count = 0;
+        self.reset_paths();
+        let mut actions = Vec::new();
+        if !self.p.at(Word("BEGIN")) && !self.starts_subprogram() {
+            self.declarations(&mut actions, false)?;
+        }
+        self.subprograms = self.starts_subprogram();
+        while self.starts_subprogram() {
+            let signature = self.local_signature()?;
+            if signature.name == procedure.name
+                || self.local(&signature.name).is_ok()
+                || self.local_routine(&signature.name).is_some()
+            {
+                self.error_offset = Some(signature.offset);
+                return Err(Error("DUPLICATE_NAME"));
+            }
+            // Вызов становится доступен только после успешного END.
+            let code = self.helper_body(&signature)?;
+            self.procedure
+                .as_mut()
+                .unwrap()
+                .routines
+                .push(LocalRoutine { signature, code });
+        }
+        let code = self.routine_body(&procedure.name, |b| b.executable(actions, 0, 0, false))?;
+        self.subprograms = false;
+        Ok((
+            code,
+            std::mem::take(&mut self.procedure.as_mut().unwrap().routines),
+        ))
+    }
+
+    fn reset_paths(&mut self) {
+        self.assigned = Some([false; PARAM_LIMIT]);
+        self.on_continue = None;
         self.on_error = [None; SELECT_ERRORS.len()];
+    }
+
+    pub(super) fn local_routine(&self, name: &str) -> Option<usize> {
+        self.procedure
+            .as_ref()?
+            .routines
+            .iter()
+            .position(|r| r.signature.name.eq_ignore_ascii_case(name))
+    }
+
+    fn helper_body(&mut self, signature: &LocalSignature) -> Result<BlockCode, Error> {
+        // В кадре помощника недоступны даже закрытые переменные пакета.
+        // Список зависимостей и счётчик команд общие для всех тел.
+        let outer = std::mem::take(&mut self.locals);
+        self.reset_paths();
+        let scope = self.procedure.as_mut().unwrap();
+        let first = std::mem::replace(&mut scope.first_local, signature.params.len());
+        scope.returns = signature.returns;
+        for (i, formal) in signature.params.iter().enumerate() {
+            self.error_offset = Some(formal.offset);
+            if i == PARAM_LIMIT {
+                return Err(Error("PARAM_LIMIT"));
+            }
+            let param = &formal.param;
+            if self.local(&param.name).is_ok() {
+                return Err(Error("DUPLICATE_NAME"));
+            }
+            if param.direction == BindDirection::Out
+                && (signature.returns.is_some() || formal.default.is_some())
+            {
+                return Err(Error("DIRECTION_MISMATCH"));
+            }
+            if let Some((offset, value)) = &formal.default {
+                self.error_offset = Some(*offset);
+                check_literal(value, param.column_type)?;
+            }
+            self.locals.push(Local {
+                // Идентификаторы ASCII, у нормализованного имени та же длина.
+                name: &self.sql[formal.offset..formal.offset + param.name.len()],
+                ty: param.column_type,
+                write_error: (param.direction == BindDirection::In).then_some(Error("WRITE_TO_IN")),
+            });
+            self.error_offset = None;
+        }
         let mut actions = Vec::new();
         if !self.p.at(Word("BEGIN")) {
             self.declarations(&mut actions, false)?;
         }
-        self.routine_body(&procedure.name, |b| b.executable(actions, 0, 0, false))
+        let code = self.routine_body(&signature.name, |b| b.executable(actions, 0, 0, false))?;
+        self.locals = outer;
+        let scope = self.procedure.as_mut().unwrap();
+        scope.first_local = first;
+        scope.returns = None;
+        self.reset_paths();
+        Ok(code)
     }
 
     // Каждый помощник, как и публичная процедура, начинает свой блок

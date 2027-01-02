@@ -1,7 +1,9 @@
 //! Слоты 0..PARAM_LIMIT отведены привязкам. Локальные значения имеют
 //! отдельные индексы и создаются заново при каждом исполнении.
 use super::*;
-use crate::{Expression, Op, OVERFLOW};
+use crate::{result::INVALID_PLAN, Binary, Expression, Op, OVERFLOW};
+
+mod subprogram;
 
 const LOCAL_LIMIT: usize = 64;
 // Число переменных кадра процедуры включает также закрытые и формальные.
@@ -22,6 +24,7 @@ pub(super) enum Expr {
     Literal(Value),
     Slot(usize),
     Arithmetic(Expression),
+    Local(Vec<Instruction>),
 }
 
 impl Expr {
@@ -29,7 +32,12 @@ impl Expr {
         let value = match self {
             Self::Literal(v) => v,
             Self::Slot(i) => &values[*i],
-            Self::Arithmetic(_) => return Ok(matches!(self.eval(values)?, Value::Null)),
+            Self::Arithmetic(_) | Self::Local(_) => {
+                let value = self.eval(values)?;
+                return Ok(
+                    matches!(value, Value::Null) || matches!(value, Value::Text(s) if s.is_empty())
+                );
+            }
         };
         Ok(matches!(value, Value::Null) || matches!(value, Value::Text(s) if s.is_empty()))
     }
@@ -39,8 +47,8 @@ impl Expr {
             Self::Literal(v) => return Ok(v.clone()),
             Self::Slot(i) => return Ok(values[*i].clone()),
             Self::Arithmetic(expr) => expr,
+            Self::Local(code) => return evaluate_local(code, values, |_, _| Err(INVALID_PLAN)),
         };
-        const INVALID_PLAN: Error = Error("INVALID_PLAN");
         let mut stack: Vec<Option<i64>> = Vec::new();
         for op in expr {
             let value = match op {
@@ -179,7 +187,12 @@ impl<'a> BlockParser<'a> {
                 ty,
                 write_error: None,
             });
-            if self.p.at(Word("BEGIN")) {
+            if self.p.at(Word("BEGIN"))
+                || (!nested
+                    && self.procedure.is_some()
+                    && !self.subprograms
+                    && self.starts_subprogram())
+            {
                 return Ok(());
             }
         }
@@ -416,8 +429,10 @@ impl<'a> BlockParser<'a> {
     ) -> Result<Expr, Error> {
         self.error_offset = Some(offset);
         if self.procedure.is_some() {
-            if let Expr::Literal(value) = &expr {
-                package::check_literal(value, ty)?;
+            match &expr {
+                Expr::Literal(value) => package::check_literal(value, ty)?,
+                Expr::Local(code) => check_local_literal(code, ty)?,
+                _ => {}
             }
         }
         if let Some(actual) = actual {
@@ -430,6 +445,11 @@ impl<'a> BlockParser<'a> {
     }
 
     fn expr(&mut self) -> Result<(Expr, Option<ColumnType>), Error> {
+        if self.subprograms {
+            let mut code = Vec::new();
+            let ty = self.local_expression(&mut code, 0, 0)?;
+            return Ok((Expr::Local(code), ty));
+        }
         if let Token::Text(raw) = self.p.current {
             let text = Value::Text(raw.replace("''", "'"));
             // Для процедуры input проверит литерал по ширине объявленной цели.
@@ -470,4 +490,85 @@ impl<'a> BlockParser<'a> {
             _ => (Expr::Arithmetic(ops), Some(Number)),
         })
     }
+}
+
+// Для SUB аргументы IN вычисляются слева направо и остаются на стеке
+// операндов. Перестановка в порядок сигнатуры нужна только при входе.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LocalCall {
+    pub index: usize,
+    pub offset: usize,
+    pub inputs: Vec<usize>,
+    // Номер формального параметра, слот и тип цели в вызывающем кадре.
+    pub outputs: Vec<(usize, usize, ColumnType)>,
+}
+
+pub(super) enum Instruction {
+    Literal(Value),
+    Load(usize),
+    Negate,
+    Binary(Binary),
+    Call(LocalCall),
+}
+
+impl Instruction {
+    // Вызов приостанавливает вычисление. Операнды до его аргументов
+    // сохраняются до возврата значения из нового кадра.
+    pub(super) fn apply(
+        &self,
+        values: &[Value],
+        stack: &mut Vec<Value>,
+    ) -> Result<Option<&LocalCall>, Error> {
+        fn number(stack: &mut Vec<Value>) -> Result<Option<i64>, Error> {
+            match stack.pop().ok_or(INVALID_PLAN)? {
+                Value::Number(n) => Ok(Some(n)),
+                Value::Null => Ok(None),
+                _ => Err(TYPE_MISMATCH),
+            }
+        }
+        let value = match self {
+            Self::Literal(value) => value.clone(),
+            Self::Load(i) => values.get(*i).ok_or(INVALID_PLAN)?.clone(),
+            Self::Negate => number(stack)?
+                .map(|n| n.checked_neg().ok_or(OVERFLOW))
+                .transpose()?
+                .map_or(Value::Null, Value::Number),
+            Self::Binary(op) => {
+                let right = number(stack)?;
+                number(stack)?
+                    .zip(right)
+                    .map(|(l, r)| op.apply(l, r))
+                    .transpose()?
+                    .map_or(Value::Null, Value::Number)
+            }
+            Self::Call(call) => return Ok(Some(call)),
+        };
+        stack.push(value);
+        Ok(None)
+    }
+}
+
+pub(super) fn evaluate_local(
+    code: &[Instruction],
+    values: &[Value],
+    mut invoke: impl FnMut(&LocalCall, &mut Vec<Value>) -> Result<Value, Error>,
+) -> Result<Value, Error> {
+    let mut stack = Vec::new();
+    for instruction in code {
+        if let Some(call) = instruction.apply(values, &mut stack)? {
+            let result = invoke(call, &mut stack)?;
+            stack.push(result);
+        }
+    }
+    if stack.len() != 1 {
+        return Err(INVALID_PLAN);
+    }
+    stack.pop().ok_or(INVALID_PLAN)
+}
+
+fn check_local_literal(code: &[Instruction], ty: ColumnType) -> Result<(), Error> {
+    if let [Instruction::Literal(value)] = code {
+        package::check_literal(value, ty)?;
+    }
+    Ok(())
 }

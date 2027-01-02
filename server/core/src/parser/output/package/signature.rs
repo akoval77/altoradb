@@ -7,7 +7,7 @@ const PRIVATE_LIMIT: usize = 64;
 // До фиксации собираем только исходную сигнатуру. При связывании те же
 // смещения нужны для диагностики повторов, направлений и значений DEFAULT.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct LocalSignature {
+pub(in crate::parser::output) struct LocalSignature {
     pub offset: usize,
     pub name: String,
     pub params: Vec<LocalParam>,
@@ -15,7 +15,7 @@ pub(super) struct LocalSignature {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct LocalParam {
+pub(in crate::parser::output) struct LocalParam {
     pub offset: usize,
     pub param: OutputParam,
     pub default: Option<(usize, Value)>,
