@@ -64,13 +64,13 @@ def execute(p, cursor, plan=1):
     p.reply(struct.pack("<BQ", 1, cursor))
 
 
-def fetch(p, cursor, rows):
-    p.request(b"F", struct.pack("<QI", cursor, 2))
+def fetch(p, cursor, rows, limit=2):
+    p.request(b"F", struct.pack("<QI", cursor, limit))
     p.reply(struct.pack("<I", len(rows)) + b"".join(bind.cell(v) for row in rows for v in row))
 
 
-def call(p, value, result):
-    p.request(b"E", struct.pack("<QIB", 2, 2, 1) + bind.cell(value) + bind.out(4))
+def call(p, value, result, plan=2):
+    p.request(b"E", struct.pack("<QIB", plan, 2, 1) + bind.cell(value) + bind.out(4))
     if isinstance(result, bytes):
         p.reply(result, 1)
     elif result is not None:
@@ -307,6 +307,27 @@ def temporary_failures():
             p.done(2)
 
 
+def tx_plans(a, b):
+    # Only the explicit Free calls may issue R. In particular no X, P
+    # or E is allowed between the first and the following F on cursor 7.
+    plan = query(a)
+    block(a, 3)
+    call(a, 0, b"NO_DATA_FOUND", 3)
+    call(b, 4, b"TOO_MANY_ROWS")
+    execute(a, 7, plan)
+    fetch(a, 7, bind.ARGS[:1], 1)
+    tx(a, b"savepoint keep")
+    tx(b, b"rollback to keep", b"NO_SAVEPOINT")
+    tx(a, b"rollback to KEEP")
+    tx(a, b"commit")
+    tx(a, b"rollback")
+    fetch(a, 7, bind.ARGS[1:])
+    fetch(a, 7, [])
+    call(a, 2, 1, 3)
+    a.release(3)
+    a.release(plan)
+
+
 def deferred(profile):
     with server("defer-" + profile, session_ids=(101, 101, 101),
                 with_listener=True) as ((a, b, other), listener):
@@ -321,8 +342,10 @@ def deferred(profile):
             bind.Client.block(p, 9, sql, slots)
             p.release(9)
             p.done(2)
+        tx(a, b"commit")
         bind.Client.block(b, 2, sql, slots)
         call(b, 4, 3)
+        tx_plans(a, b)
         call(b, 2, 1)
         b.request(b"G", DDL)
         b.reply(struct.pack("<BBII", 2, 1, 9, 14) + b"UNKNOWN_NAME")
@@ -331,16 +354,18 @@ def deferred(profile):
         b.reply(b"DDL_DISABLED", 1)
         b.request(b"G", DDL)
         b.reply(bytes([2, 0]))
-        query(a)
+        plan = query(a)
         for cursor in (3, 4):
-            execute(a, cursor)
+            execute(a, cursor, plan)
             fetch(a, cursor, bind.ARGS[:2])
+        tx(a, b"rollback")
+        fetch(a, 4, bind.ARGS[2:])
         a.request(b"X", struct.pack("<Q", 4))
         a.reply()
-        a.release(1)
+        a.release(plan)
         b.release(2)
-        a.done(7)
-        b.done(8)
+        a.done(24)
+        b.done(10)
         other.done(0)
 
 
@@ -478,5 +503,6 @@ if __name__ == "__main__":
     limits()
     loss()
     print("PASS API COMMIT ROLLBACK, two sessions and 16 plans")
+    print("PASS API SAVEPOINT, cursor continuity, Bind and Define across T")
     print("PASS API diagnostics, reprepare, plan limit and channel loss")
     print("PASS API public client, v12 handshake, Prepare, Bind, Define, Execute and Fetch")

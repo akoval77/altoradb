@@ -1087,20 +1087,31 @@ public final class PortablePackageTest {
             publishDeferred(observer, c);
         }
         // On the create path B's registration predates the new body.
-        step(c, "USE B");
+        // Keep B unassigned while A transacts across a dictionary cursor.
+        step(c, "USE A");
         try (var call = observer.prepareCall(CALL)) {
             register(call);
+            c.line(null);
+            step(c, "PREPARE");
+            var args = new DefineCursor(observer, c, "ARGUMENTS");
+            check(args.fetch(1));
+            c.command("SAVEPOINT keep", "TX OK");
+            c.compare(call, 4L, 1L, "найден", 0);
+            c.command("ROLLBACK TO KEEP", "TX OK");
+            apiOutput(c, "первый");
+            c.command("COMMIT", "TX OK");
+            c.command("ROLLBACK", "TX OK");
+            check(args.read(true).size() == 3);
+            c.compare(call, 4L, 1L, "найден", 0);
+            apiOutput(c, "повтор");
+            step(c, "USE B");
+            c.command("ROLLBACK TO keep", "TX REJECTED NO_SAVEPOINT");
             c.compare(call, 4L, 1L, "найден", 0);
             step(c, "OWNER_A");
             step(c, "USE A");
             c.line(null);
             step(c, "USE B");
             apiOutput(c, "первый");
-            step(c, "USE A");
-            step(c, "PREPARE");
-            c.compare(call, 4L, 1L, "найден", 0);
-            apiOutput(c, "первый");
-            step(c, "USE B");
             c.compare(call, 4L, 1L, "найден", 0);
             apiOutput(c, "повтор");
             step(c, "RELOGIN_B");
