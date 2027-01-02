@@ -2,6 +2,7 @@
 #define ALTORA_PACKAGE_API_INTERNAL_H
 
 #include "dictionary-wire.h"
+#include "block-wire.h"
 #include <stddef.h>
 
 struct PackageEnvironment {
@@ -28,6 +29,17 @@ static inline int package_profile_valid(PackageProfile profile) {
 typedef PackageStatus (*PackageSqlHandler)(PackageCommand *,const char *,uint32_t);
 PackageStatus package_command_sql(PackageCommand *command,const void *text,size_t bytes,
                                   PackageSqlHandler handler);
+
+// With a projection, check a SELECT. Otherwise describe a block.
+// Copy only the checked description. Even a failed R closes the channel.
+typedef union {
+    BlockDescription block;
+    DictionaryDescription select;
+} PackageDescription;
+PackageStatus package_temporary_description(const PackageEnvironment *environment,
+                                            const char *sql,uint32_t bytes,
+                                            const DictionaryDescription *projection,
+                                            PackageDescription *out,PackageResult *result);
 
 // Accept only a validated UTF-8 span as provided by package_command_sql.
 int package_dictionary_select(const char *sql,uint32_t bytes,DictionaryDescription *out);

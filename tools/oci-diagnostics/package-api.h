@@ -114,7 +114,8 @@ PackageStatus package_command_free(PackageCommand **command);
 // cursor close or failed Free. Getters and other commands do not change it.
 // PACKAGE_REJECTED supplies the server code. DDL returns PACKAGE_OK and
 // the published part, with invalid, code and one-based coordinates for
-// a warning. All other outcomes clear these fields. A saved copy remains
+// a warning. A temporary H refusal also retains BAD_VERSION. All other
+// outcomes clear these fields. A saved copy remains
 // valid after release. Transport/protocol errors invalidate every command
 // of this session. Never retry automatically after an uncertain outcome.
 PackageResult package_command_result(const PackageCommand *command);
@@ -122,7 +123,10 @@ PackageResult package_command_result(const PackageCommand *command);
 // Application SQL in the session profile. Supply bytes without a terminator.
 // A new prepare first releases any previous plan. A refused R on a live
 // plan preserves it and stops preparation. DDL is local, SELECT and blocks
-// send one P. No command is executed by Prepare.
+// send one P. With multiple active sessions and no explicit owner, use
+// a separate v12 connection for P and R, then disconnect. Only the checked
+// description and UTF-8 text survive a successful R. The block description
+// and column count are available locally. No command is executed by Prepare.
 PackageStatus package_command_prepare(PackageCommand *command,const void *text,size_t bytes);
 PackageKind package_command_kind(const PackageCommand *command);
 // PACKAGE_SPECIFICATION or PACKAGE_BODY for DDL, zero otherwise.

@@ -66,7 +66,7 @@ class Peer:
 
 
 @contextlib.contextmanager
-def server(mode, *, session_ids=None):
+def server(mode, *, session_ids=None, with_listener=False):
     with socket.socket() as listener, contextlib.ExitStack() as stack:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -80,10 +80,11 @@ def server(mode, *, session_ids=None):
                 for session in session_ids:
                     conn, _ = listener.accept()
                     peers.append(Peer(stack.enter_context(conn), session))
-                yield peers
+                yield (peers, listener) if with_listener else peers
                 assert client.wait(timeout=5) == 0, mode
                 # No automatic reconnect queued, even after a lost reply.
-                assert not select.select([listener], [], [], 0)[0]
+                if listener.fileno() >= 0:
+                    assert not select.select([listener], [], [], 0)[0]
             finally:
                 if client.poll() is None:
                     client.kill()

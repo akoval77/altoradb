@@ -26,6 +26,8 @@ struct PackageCommand {
     PackageCommand *next;
     PackageKind kind;
     PackageResult result;
+    char *pending_sql; // exact UTF-8 retained only until owner selection or reset
+    uint32_t pending_bytes;
     union {
         PackageStatement *ddl;
         BlockBindings block;
@@ -98,10 +100,22 @@ uint8_t package_command_part(const PackageCommand *command) {
     return package_command_kind(command)==PACKAGE_DDL ? package_describe(command->plan.ddl) : 0;
 }
 
-// Only after R, transport teardown or loss of the server plan. Local DDL
+static void clear_sql(char *sql,uint32_t bytes) {
+    volatile char *p=sql;
+    for (uint32_t i=0;i<bytes;i++) p[i]=0;
+    free(sql);
+}
+
+// Local preparations need no R. Discard a live plan only after release,
+// transport teardown or loss of the server plan. Local DDL
 // owns its SQL independently of the wire's block and dictionary lists.
 static void discard(PackageCommand *command) {
     if (command->kind==PACKAGE_DDL) package_release(command->plan.ddl);
+    if (command->pending_sql) {
+        clear_sql(command->pending_sql,command->pending_bytes);
+        command->pending_sql=NULL;
+        command->pending_bytes=0;
+    }
     command->kind=PACKAGE_NONE;
 }
 
@@ -262,10 +276,33 @@ PackageStatus package_command_sql(PackageCommand *command,const void *text,size_
         status=handler(command,utf8,length);
 
     // A failed conversion may already have copied part of the SQL.
-    volatile char *p=utf8;
-    for (uint32_t i=0;i<length;i++) p[i]=0;
-    free(utf8);
+    clear_sql(utf8,length);
     return status;
+}
+
+static PackageStatus prepare_unbound(PackageCommand *command,const char *sql,uint32_t bytes,
+                                     const DictionaryDescription *projection) {
+    char *copy=malloc(bytes);
+    if (!copy) return PACKAGE_INPUT;
+    PackageDescription description;
+    PackageStatus status=package_temporary_description(command->environment,sql,bytes,
+                                                       projection,&description,&command->result);
+    if (status!=PACKAGE_OK) {
+        free(copy);
+        return status;
+    }
+    memcpy(copy,sql,bytes);
+    command->pending_sql=copy;
+    command->pending_bytes=bytes;
+    bool wide=command->environment->profile==PACKAGE_UTF16LE;
+    if (projection) {
+        command->plan.select=(DictionaryDefines){.plan.description=description.select,.wide=wide};
+        command->kind=PACKAGE_SELECT;
+    } else {
+        command->plan.block=(BlockBindings){.plan.description=description.block,.wide=wide};
+        command->kind=PACKAGE_BLOCK;
+    }
+    return PACKAGE_OK;
 }
 
 static PackageStatus prepare_utf8(PackageCommand *command,const char *sql,uint32_t length) {
@@ -280,8 +317,8 @@ static PackageStatus prepare_utf8(PackageCommand *command,const char *sql,uint32
         command->kind=PACKAGE_DDL;
         return PACKAGE_OK;
     }
-    if (!session) return PACKAGE_INPUT;
     if (shape.kind==SK_PLSQL) {
+        if (!session) return prepare_unbound(command,sql,length,NULL);
         command->plan.block=(BlockBindings){0};
         PackageStatus status=block_bind_prepare(&command->plan.block,&session->wire,session->id,
                                                 sql,length,session->wide);
@@ -291,6 +328,7 @@ static PackageStatus prepare_utf8(PackageCommand *command,const char *sql,uint32
     if (shape.kind==SK_SELECT) {
         DictionaryDescription projection;
         if (!package_dictionary_select(sql,length,&projection)) return PACKAGE_INPUT;
+        if (!session) return prepare_unbound(command,sql,length,&projection);
         command->plan.select=(DictionaryDefines){0};
         PackageStatus status=dictionary_define_prepare(&command->plan.select,&session->wire,
                                                        sql,length,&projection,session->wide);
@@ -317,6 +355,12 @@ PackageStatus package_command_prepare(PackageCommand *command,const void *text,s
             command->owner=s;
         }
         if (!active) return finish(command,PACKAGE_INPUT);
+        if (!command->owner) {
+            // The short-lived channel owns its own diagnostics. Never
+            // attribute its errors or disconnect to a working session.
+            command->result=(PackageResult){0};
+            return package_command_sql(command,text,bytes,prepare_utf8);
+        }
     }
     status=package_command_sql(command,text,bytes,prepare_utf8);
     finish(command,status);
@@ -326,11 +370,13 @@ PackageStatus package_command_prepare(PackageCommand *command,const void *text,s
 
 const PackageBlockDescription *package_command_describe(const PackageCommand *command) {
     if (package_command_kind(command)!=PACKAGE_BLOCK) return NULL;
+    if (command->pending_sql) return &command->plan.block.plan.description;
     return block_describe(&command->plan.block.plan);
 }
 
 uint32_t package_command_param_count(const PackageCommand *command) {
     if (package_command_kind(command)!=PACKAGE_SELECT) return 0;
+    if (command->pending_sql) return command->plan.select.plan.description.count;
     return dictionary_param_count(&command->plan.select);
 }
 

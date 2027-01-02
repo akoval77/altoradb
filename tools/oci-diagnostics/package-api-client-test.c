@@ -459,6 +459,91 @@ static void environment(uint16_t port) {
     assert(package_command_free(&direct)==PACKAGE_OK);
 }
 
+static void temporary(uint16_t port,PackageProfile profile) {
+    PackageEnvironment *env=NULL;
+    PackageSession *sessions[2]={0};
+    PackageCommand *plans[2][16]={{0}},*ddl=NULL,*block=NULL,*query=NULL;
+    assert(package_environment_create(&env,port,5000,profile)==PACKAGE_OK);
+    for (unsigned i=0;i<2;i++) assert(package_environment_open(env,&sessions[i])==PACKAGE_OK);
+    assert(package_environment_command(env,&ddl)==PACKAGE_OK);
+    assert(package_environment_command(env,&block)==PACKAGE_OK);
+    assert(package_environment_command(env,&query)==PACKAGE_OK);
+    prepare(ddl,profile,"alter package p compile body",PACKAGE_DDL,PACKAGE_BODY);
+    prepare(query,profile,"select * from dual",PACKAGE_NONE,0);
+    // A and B have no free plan slots. Neither may be borrowed for P.
+    for (unsigned i=0;i<2;i++) {
+        for (unsigned j=0;j<16;j++) {
+            assert(package_command_create(sessions[i],&plans[i][j])==PACKAGE_OK);
+            prepare(plans[i][j],profile,block_sql,PACKAGE_BLOCK,0);
+        }
+    }
+    prepare(block,profile,"/* \xb8 */\r\nbegin p.f(:a,:b); end;",PACKAGE_BLOCK,0);
+    const PackageBlockDescription *d=package_command_describe(block);
+    assert(d && d->count==2 && !strcmp(d->slots[0].name,"A") && d->slots[0].direction==PACKAGE_IN);
+    assert(!strcmp(d->slots[1].name,"B") && d->slots[1].direction==PACKAGE_OUT);
+    prepare(query,profile,query_sql,PACKAGE_SELECT,0);
+    assert(package_command_param_count(query)==8 && package_command_describe(block)==d);
+    assert(package_command_part(ddl)==PACKAGE_BODY);
+    fetch(query,PACKAGE_INPUT,PACKAGE_FETCH_ERROR,0,0);
+    for (unsigned i=0;i<2;i++) {
+        for (unsigned j=0;j<16;j++) {
+            assert(package_command_describe(plans[i][j]));
+            assert(package_command_free(&plans[i][j])==PACKAGE_OK);
+        }
+    }
+    assert(package_command_free(&query)==PACKAGE_OK);
+    assert(package_environment_end(env,&sessions[0])==PACKAGE_OK);
+    assert(!package_command_describe(block) && package_command_kind(ddl)==PACKAGE_NONE);
+    assert(package_command_free(&block)==PACKAGE_OK);
+    assert(package_command_free(&ddl)==PACKAGE_OK);
+    package_environment_close(&env);
+}
+
+static void temporary_failures(uint16_t port) {
+    PackageEnvironment *env=NULL;
+    PackageSession *a=NULL,*b=NULL;
+    PackageCommand *cmd=NULL,*pending=NULL;
+    assert(package_environment_create(&env,port,5000,PACKAGE_CP1251)==PACKAGE_OK);
+    assert(package_environment_open(env,&a)==PACKAGE_OK);
+    assert(package_environment_open(env,&b)==PACKAGE_OK);
+    assert(package_environment_command(env,&cmd)==PACKAGE_OK);
+    assert(package_environment_command(env,&pending)==PACKAGE_OK);
+    prepare(pending,PACKAGE_CP1251,query_sql,PACKAGE_SELECT,0);
+    prepare(cmd,PACKAGE_CP1251,block_sql,PACKAGE_BLOCK,0);
+    static const struct {
+        const char *sql;
+        PackageStatus status;
+        const char *code;
+    } failures[]={
+        {block_sql,PACKAGE_BAD_VERSION,"BAD_VERSION"},
+        {block_sql,PACKAGE_REJECTED,"INVALID_PACKAGE"},
+        {query_sql,PACKAGE_REJECTED,"PLAN_BUSY"},
+        {block_sql,PACKAGE_TRANSPORT,""},
+        {query_sql,PACKAGE_PROTOCOL,""},
+        {block_sql,PACKAGE_REJECTED,"NO_STATEMENT"},
+        {query_sql,PACKAGE_TRANSPORT,""}
+    };
+    for (unsigned i=0;i<sizeof(failures)/sizeof(*failures);i++) {
+        const char *sql=failures[i].sql;
+        assert(package_command_prepare(cmd,sql,strlen(sql))==failures[i].status);
+        assert(package_command_kind(cmd)==PACKAGE_NONE && !package_command_describe(cmd));
+        assert(!package_command_param_count(cmd) && package_command_param_count(pending)==8);
+        diagnostic(cmd,failures[i].code);
+        assert(package_command_execute(cmd,a,1,0)==PACKAGE_INPUT);
+        assert(package_command_execute(cmd,b,0,0)==PACKAGE_INPUT);
+    }
+    assert(package_command_free(&cmd)==PACKAGE_OK);
+    assert(package_command_free(&pending)==PACKAGE_OK);
+    // The listener has closed, but both original connections still work.
+    PackageSession *sessions[]={a,b};
+    for (unsigned i=0;i<2;i++) {
+        assert(package_command_create(sessions[i],&cmd)==PACKAGE_OK);
+        prepare(cmd,PACKAGE_CP1251,block_sql,PACKAGE_BLOCK,0);
+        assert(package_command_free(&cmd)==PACKAGE_OK);
+    }
+    package_environment_close(&env);
+}
+
 int main(int argc,char **argv) {
     assert(argc==3);
     uint16_t port=(uint16_t)atoi(argv[1]);
@@ -467,6 +552,14 @@ int main(int argc,char **argv) {
         return 0;
     }
     PackageProfile profile=!strcmp(argv[2],"utf16le") ? PACKAGE_UTF16LE : PACKAGE_CP1251;
+    if (!strcmp(argv[2],"temp-fail")) {
+        temporary_failures(port);
+        return 0;
+    }
+    if (!strcmp(argv[2],"temp-cp1251") || !strcmp(argv[2],"temp-utf16le")) {
+        temporary(port,!strcmp(argv[2],"temp-utf16le") ? PACKAGE_UTF16LE : PACKAGE_CP1251);
+        return 0;
+    }
     PackageSession *session=NULL;
     PackageCommand *first=NULL,*second=NULL,*third=NULL;
     assert(package_session_open(&session,port,5000,0)==PACKAGE_INPUT);
