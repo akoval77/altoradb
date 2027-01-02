@@ -250,6 +250,178 @@ static void interleaved(PackageSession *session,uint16_t port) {
     package_session_close(&b.session);
 }
 
+static const char query_sql[]="select * from user_arguments order by position";
+static const char block_sql[]="begin p.f(:a,:b); end;";
+
+static void diagnostic(PackageCommand *command,const char *code) {
+    PackageResult r=package_command_result(command);
+    assert(!strcmp(r.code,code) && !r.part && !r.invalid && !r.line && !r.column);
+}
+
+static void reprepare(PackageSession *s) {
+    Commands c={.session=s};
+    setup(&c,PACKAGE_CP1251);
+    PackageCommand *q=c.query;
+    assert(package_command_execute(c.ddl,s,1,0)==PACKAGE_OK);
+    PackageResult warning=package_command_result(c.ddl);
+    assert(warning.invalid && warning.part==PACKAGE_BODY && warning.line==9 && warning.column==14);
+    assert(!strcmp(warning.code,"UNKNOWN_NAME"));
+
+    // R refused on a live plan. Keep the handle, both bindings and cursor.
+    assert(package_command_free(&c.block)==PACKAGE_REJECTED && c.block);
+    assert(package_command_execute(q,s,0,0)==PACKAGE_OK);
+    fetch(q,PACKAGE_OK,0,2,2);
+    diagnostic(c.block,"PLAN_BUSY");
+    assert(package_command_prepare(q,block_sql,sizeof(block_sql)-1)==PACKAGE_REJECTED);
+    diagnostic(q,"PLAN_BUSY");
+    assert(package_command_param_attributes(q,c.param));
+    assert(package_command_rows_fetched(q)==2 && package_command_row_count(q)==2);
+    call(&c,4,3);
+    diagnostic(c.block,"");
+    fetch(q,PACKAGE_OK,PACKAGE_NO_DATA,1,3);
+    diagnostic(q,"");
+
+    // Once R succeeds, even a local text error kills the previous cursor.
+    assert(package_command_prepare(q,"",0)==PACKAGE_INPUT);
+    assert(package_command_kind(q)==PACKAGE_NONE && !package_command_param_attributes(q,c.param));
+    fetch(q,PACKAGE_INPUT,PACKAGE_FETCH_ERROR,0,0);
+    prepare(q,PACKAGE_CP1251,query_sql,PACKAGE_SELECT,0);
+    assert(!package_command_param_attributes(q,c.param));
+    PackageBuffer b={&c.input,NULL,NULL,NULL,PACKAGE_SQLT_INT,4};
+    assert(package_command_define_by_pos(q,8,&c.define,b,1,0)==PACKAGE_INPUT);
+    assert(package_command_execute(q,s,0,0)==PACKAGE_OK);
+    fetch(q,PACKAGE_INPUT,PACKAGE_FETCH_ERROR,0,0); // no surviving arrays
+
+    assert(package_command_execute(c.block,s,1,0)==PACKAGE_REJECTED);
+    diagnostic(c.block,"STALE_PACKAGE");
+    assert(!package_command_describe(c.block) && c.output==3);
+    assert(package_command_execute(c.block,s,1,0)==PACKAGE_INPUT);
+    assert(package_command_prepare(c.block,block_sql,sizeof(block_sql)-1)==PACKAGE_REJECTED);
+    assert(package_command_kind(c.block)==PACKAGE_NONE);
+    assert(!strcmp(package_command_result(c.ddl).code,"UNKNOWN_NAME"));
+    assert(package_command_execute(c.ddl,s,1,0)==PACKAGE_REJECTED);
+    diagnostic(c.ddl,"DDL_DISABLED");
+    diagnostic(c.block,"INVALID_PACKAGE");
+    prepare(c.block,PACKAGE_CP1251,block_sql,PACKAGE_BLOCK,0);
+    diagnostic(c.block,"");
+    assert(package_command_bind_by_pos(c.block,1,&c.bind,b)==PACKAGE_INPUT);
+    assert(package_command_execute(c.block,s,1,0)==PACKAGE_INPUT);
+    assert(package_command_execute(c.ddl,s,1,0)==PACKAGE_OK);
+    PackageResult ok=package_command_result(c.ddl);
+    assert(ok.part==PACKAGE_BODY && !ok.invalid && !ok.line && !ok.column && !ok.code[0]);
+    assert(package_command_free(&c.ddl)==PACKAGE_OK);
+    assert(!strcmp(warning.code,"UNKNOWN_NAME"));
+    assert(package_command_free(&c.block)==PACKAGE_OK);
+    assert(package_command_free(&q)==PACKAGE_OK);
+    package_param_free(&c.param);
+}
+
+static void refusals(PackageSession *s) {
+    Commands c={.session=s};
+    setup(&c,PACKAGE_CP1251);
+    PackageCommand *q=c.query;
+    assert(package_command_execute(q,s,0,0)==PACKAGE_OK);
+    fetch(q,PACKAGE_REJECTED,PACKAGE_FETCH_ERROR,0,0);
+    diagnostic(q,"NO_CURSOR");
+    assert(package_command_param_attributes(q,c.param));
+    fetch(q,PACKAGE_INPUT,PACKAGE_FETCH_ERROR,0,0);
+    assert(package_command_execute(q,s,0,0)==PACKAGE_OK);
+    fetch(q,PACKAGE_OK,0,2,2);
+    assert(package_command_close_cursor(q)==PACKAGE_REJECTED);
+    diagnostic(q,"NO_STATEMENT");
+    assert(package_command_kind(q)==PACKAGE_NONE && !package_command_param_attributes(q,c.param));
+    assert(package_command_free(&q)==PACKAGE_OK);
+    package_param_free(&c.param);
+
+    prepare(c.block,PACKAGE_CP1251,"begin p.g(:t); end;",PACKAGE_BLOCK,0);
+    uint8_t text[8]={99};
+    int16_t indicator=-1;
+    PackageBuffer b={text,&indicator,NULL,NULL,PACKAGE_SQLT_STR,sizeof(text)};
+    PackageBindId id=0;
+    assert(package_command_execute(c.block,s,1,0)==PACKAGE_INPUT); // missing Bind, no E
+    assert(package_command_bind_by_pos(c.block,1,&id,b)==PACKAGE_OK);
+    assert(package_command_execute(c.block,s,1,0)==PACKAGE_OUTPUT); // E succeeded
+    assert(text[0]==99 && indicator==-1);
+    diagnostic(c.block,"");
+    assert(package_command_free(&c.block)==PACKAGE_REJECTED);
+    assert(package_command_kind(c.block)==PACKAGE_NONE);
+    diagnostic(c.block,"NO_STATEMENT");
+    assert(package_command_free(&c.block)==PACKAGE_OK);
+    assert(package_command_free(&c.ddl)==PACKAGE_OK);
+}
+
+static void limits(PackageSession **session,int excess) {
+    PackageSession *s=*session;
+    PackageCommand *plans[17]={0},*ddl=NULL;
+    for (unsigned i=0;i<17;i++) {
+        assert(package_command_create(s,&plans[i])==PACKAGE_OK);
+        if (i<16) prepare(plans[i],PACKAGE_CP1251,i%2 ? block_sql : query_sql,
+                          i%2 ? PACKAGE_BLOCK : PACKAGE_SELECT,0);
+    }
+    assert(package_command_create(s,&ddl)==PACKAGE_OK);
+    char text[257];
+    memset(text,' ',228);
+    strcpy(text+228,"alter package p compile body");
+    prepare(ddl,PACKAGE_CP1251,text,PACKAGE_DDL,PACKAGE_BODY);
+    PackageStatus status=package_command_prepare(plans[16],query_sql,sizeof(query_sql)-1);
+    if (excess) {
+        assert(status==PACKAGE_PROTOCOL && package_command_kind(ddl)==PACKAGE_NONE);
+        for (unsigned i=0;i<17;i++) assert(package_command_kind(plans[i])==PACKAGE_NONE);
+    } else {
+        assert(status==PACKAGE_REJECTED);
+        assert(package_command_execute(ddl,s,1,0)==PACKAGE_OK);
+        diagnostic(plans[16],"STATEMENT_LIMIT");
+        assert(package_command_free(&plans[1])==PACKAGE_OK);
+        prepare(plans[16],PACKAGE_CP1251,query_sql,PACKAGE_SELECT,0);
+        diagnostic(plans[16],"");
+        assert(package_command_execute(plans[0],s,0,0)==PACKAGE_OK);
+        assert(package_command_describe(plans[3]));
+    }
+    package_session_close(session);
+    for (unsigned i=0;i<17;i++) {
+        if (!plans[i]) continue;
+        assert(package_command_kind(plans[i])==PACKAGE_NONE);
+        assert(package_command_free(&plans[i])==PACKAGE_OK);
+    }
+    assert(package_command_free(&ddl)==PACKAGE_OK);
+}
+
+static void loss(PackageSession **session,const char *mode,uint16_t port) {
+    PackageSession *s=*session,*other=NULL;
+    if (!strcmp(mode,"bad-F"))
+        assert(package_session_open(&other,port,5000,PACKAGE_CP1251)==PACKAGE_OK);
+    Commands c={.session=s};
+    setup(&c,PACKAGE_CP1251);
+    assert(package_command_execute(c.query,s,0,0)==PACKAGE_OK);
+    if (!strcmp(mode,"lost-G")) assert(package_command_execute(c.ddl,s,1,0)==PACKAGE_TRANSPORT);
+    else if (!strcmp(mode,"lost-E")) assert(package_command_execute(c.block,s,1,0)==PACKAGE_TRANSPORT);
+    else fetch(c.query,PACKAGE_PROTOCOL,PACKAGE_FETCH_ERROR,0,0);
+
+    PackageCommand *fresh=NULL;
+    assert(package_command_create(s,&fresh)==PACKAGE_INPUT);
+    assert(package_command_kind(c.ddl)==PACKAGE_NONE && !package_command_part(c.ddl));
+    assert(!package_command_describe(c.block) && !package_command_param_attributes(c.query,c.param));
+    assert(package_command_execute(c.ddl,s,1,0)==PACKAGE_INPUT);
+    assert(package_command_execute(c.block,s,1,0)==PACKAGE_INPUT);
+    fetch(c.query,PACKAGE_INPUT,PACKAGE_FETCH_ERROR,0,0);
+    assert(package_command_prepare(c.query,query_sql,sizeof(query_sql)-1)==PACKAGE_INPUT);
+    package_session_close(session);
+    if (other) {
+        // The other socket has the same H session and P plan IDs.
+        assert(package_command_create(other,&fresh)==PACKAGE_OK);
+        prepare(fresh,PACKAGE_CP1251,query_sql,PACKAGE_SELECT,0);
+        assert(package_command_execute(c.query,other,0,0)==PACKAGE_INPUT);
+        assert(package_command_execute(c.ddl,other,1,0)==PACKAGE_INPUT);
+        assert(!package_command_param_attributes(fresh,c.param));
+        assert(package_command_free(&fresh)==PACKAGE_OK);
+        package_session_close(&other);
+    }
+    package_param_free(&c.param);
+    assert(package_command_free(&c.ddl)==PACKAGE_OK);
+    assert(package_command_free(&c.query)==PACKAGE_OK);
+    assert(package_command_free(&c.block)==PACKAGE_OK);
+}
+
 static void mismatch(PackageSession *session) {
     PackageCommand *query=NULL;
     assert(package_command_create(session,&query)==PACKAGE_OK);
@@ -275,6 +447,12 @@ int main(int argc,char **argv) {
     assert(package_command_free(&second)==PACKAGE_OK && !second);
     if (!strcmp(argv[2],"mismatch")) mismatch(session);
     else if (!strcmp(argv[2],"interleaved")) interleaved(session,port);
+    else if (!strcmp(argv[2],"reprepare")) reprepare(session);
+    else if (!strcmp(argv[2],"refusals")) refusals(session);
+    else if (!strcmp(argv[2],"limit") || !strcmp(argv[2],"excess"))
+        limits(&session,!strcmp(argv[2],"excess"));
+    else if (!strcmp(argv[2],"lost-G") || !strcmp(argv[2],"lost-E") || !strcmp(argv[2],"bad-F"))
+        loss(&session,argv[2],port);
     else routing(session,profile);
     package_session_close(&session);
     assert(!session);

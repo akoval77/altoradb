@@ -46,7 +46,10 @@ check-api:
 	"$$out/test"; \
 	cp package-api.h package-api-client-test.c "$$out/"; \
 	$(CC) $(COMMON) $(CFLAGS) "$$out/package-api-client-test.c" "$$out/libpackage-api.a" -o "$$out/client"; \
-	python3 -B test-package-api.py "$$out/client"
+	python3 -B test-package-api.py "$$out/client"; \
+	$(CC) $(COMMON) $(CFLAGS) "$$out/package-api-client-test.c" "$$out/libpackage-api.a" \
+	    package-short-io-test.c -Wl,--wrap=send,--wrap=recv -o "$$out/short"; \
+	python3 -B test-package-api.py "$$out/short"
 
 check: check-api
 	@set -eu; out=$$(mktemp -d); trap 'rm -f "$$out/test"; rmdir "$$out"' EXIT; \

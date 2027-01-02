@@ -14,6 +14,14 @@ typedef enum {
     PACKAGE_OUTPUT // local conversion failed after successful E or F
 } PackageStatus;
 
+enum { PACKAGE_CODE_MAX=40 };
+
+typedef struct {
+    uint8_t part,invalid;
+    uint32_t line,column;
+    char code[PACKAGE_CODE_MAX+1];
+} PackageResult;
+
 typedef enum { PACKAGE_CP1251=171, PACKAGE_UTF16LE=1000 } PackageProfile;
 
 typedef enum { PACKAGE_NONE, PACKAGE_DDL, PACKAGE_BLOCK, PACKAGE_SELECT } PackageKind;
@@ -78,6 +86,15 @@ PackageStatus package_session_open(PackageSession **session,uint16_t port,int ti
 // opens a connection. Free clears the handle on success.
 PackageStatus package_command_create(PackageSession *session,PackageCommand **command);
 PackageStatus package_command_free(PackageCommand **command);
+
+// Snapshot of this command's latest Prepare, Bind, Define, Execute, Fetch,
+// cursor close or failed Free. Getters and other commands do not change it.
+// PACKAGE_REJECTED supplies the server code. DDL returns PACKAGE_OK and
+// the published part, with invalid, code and one-based coordinates for
+// a warning. All other outcomes clear these fields. A saved copy remains
+// valid after release. Transport/protocol errors invalidate every command
+// of this session. Never retry automatically after an uncertain outcome.
+PackageResult package_command_result(const PackageCommand *command);
 
 // Application SQL in the session profile. Supply bytes without a terminator.
 // A new prepare first releases any previous plan. A refused R on a live
