@@ -326,21 +326,20 @@ impl<'a> Frame<'a> {
         body: &package::PackageBody,
         index: usize,
     ) -> Result<Option<Value>, Error> {
-        use package::PackageMember::{Function, Procedure};
         let code = &body.code[index];
         let routines = &body.routines[index];
-        let (params, returns) = match body.members()[index] {
-            Procedure(_) if routines.is_empty() && !code.has_cursor => {
-                self.run(code)?;
-                return Ok(None);
-            }
-            Procedure(i) => (body.procedures()[i].params.len(), None),
-            Function(i) => {
-                let f = &body.functions()[i];
-                (f.params.len(), Some(f.returns))
-            }
-        };
-        local::run(self, code, routines, body.initial.len() + params, returns)
+        let (_, params, returns) = body.signature(index);
+        if returns.is_none() && routines.is_empty() && !code.has_cursor {
+            self.run(code)?;
+            return Ok(None);
+        }
+        local::run(
+            self,
+            code,
+            routines,
+            body.initial.len() + params.len(),
+            returns,
+        )
     }
 
     fn run(&mut self, code: &BlockCode) -> Result<(), Error> {
@@ -520,7 +519,7 @@ impl call::Call {
         let at_call = |error| BlockError::at(&plan.sql, self.offset, error);
         let body = session.package_code(&self.package).map_err(at_call)?;
         let run = |s: &mut Session| self.execute_body(s, &body, plan, binds, execution);
-        let code = &body.code[self.procedure];
+        let code = &body.code[self.member];
         if code.has_update {
             if !session.package_update {
                 return Err(at_call(Error("PACKAGE_UPDATE_DISABLED")));
@@ -553,7 +552,7 @@ impl call::Call {
         use call::Argument;
         let at = |offset, error| BlockError::at(&plan.sql, offset, error);
         let at_call = |e| at(self.offset, e);
-        let code = &body.code[self.procedure];
+        let code = &body.code[self.member];
         let mut private = session.package_values(&self.package, &body.initial);
         let first = PARAM_LIMIT + private.len();
         let mut frame = Frame::new(session, plan, code, binds, execution)?;
@@ -570,10 +569,21 @@ impl call::Call {
                 frame.values[first + i] = value;
             }
         }
-        match frame.run_member(body, self.procedure) {
-            Ok(None) => {}
-            // У плана вызова процедуры нет слота для результата функции.
-            Ok(Some(_)) => return Err(at_call(crate::result::INVALID_PLAN)),
+        let mut results = Vec::new();
+        match frame.run_member(body, self.member) {
+            Ok(Some(value)) => {
+                let slot = self
+                    .result
+                    .ok_or_else(|| at_call(crate::result::INVALID_PLAN))?;
+                let offset = self.slot_offsets[slot];
+                check_type(&value, plan.params[slot].column_type).map_err(|e| at(offset, e))?;
+                if value_bytes(&value).map_err(|e| at(offset, e))? > binds[slot].capacity() {
+                    return Err(at(offset, Error("OUT_CAPACITY")));
+                }
+                results.push(value);
+            }
+            Ok(None) if self.result.is_none() => {}
+            Ok(None) => return Err(at_call(crate::result::INVALID_PLAN)),
             Err(error) => {
                 // При гонке с DROP/REVOKE запрос мог первым заметить изменение.
                 if matches!(error, Error("STALE_TABLE" | "ACCESS_DENIED")) {
@@ -589,7 +599,6 @@ impl call::Call {
             wrote_rows,
             ..
         } = frame;
-        let mut results = Vec::new();
         // Каждый OUT впервые и единожды встречается в своём аргументе.
         for (i, (offset, arg)) in self.args.iter().enumerate() {
             if let Argument::Out(slot) = arg {
@@ -683,10 +692,10 @@ mod tests {
             let plan = s.prepare_output("begin app.p.run(); end;").unwrap();
             let Program::Call(call) = &plan.program else {panic!()};
             let body = s.package_code(&call.package).unwrap();
-            let code = &body.code[call.procedure];
+            let code = &body.code[call.member];
             let execution = Execution::default();
             let mut frame = Frame::new(&mut s, &plan, code, &[], &execution).unwrap();
-            let result = frame.run_member(&body, call.procedure);
+            let result = frame.run_member(&body, call.member);
             assert_eq!(result, Err(Error("DUPLICATE_KEY")));
             assert_eq!(frame.offset, source.find("raise dup_val_on_index").unwrap());
             assert!(frame.caught.is_none());
@@ -725,8 +734,8 @@ mod tests {
                 panic!("Ожидался вызов пакета");
             };
             let body = s.package_code(&call.package).unwrap();
-            let code = &body.code[call.procedure];
-            let routines = &body.routines[call.procedure];
+            let code = &body.code[call.member];
+            let routines = &body.routines[call.member];
             assert_eq!(routines.is_empty(), helper.is_empty());
             let execution = Execution::default();
             s.enable_transactions();
@@ -750,7 +759,7 @@ mod tests {
                 )
                 .unwrap();
                 let mut frame = Frame::new(&mut s, &plan, code, &[], &execution).unwrap();
-                let outcome = frame.run_member(&body, call.procedure);
+                let outcome = frame.run_member(&body, call.member);
                 assert_eq!(outcome, result.map(|()| None));
                 assert_eq!(frame.values[PARAM_LIMIT..], expected);
                 s.rollback().unwrap();

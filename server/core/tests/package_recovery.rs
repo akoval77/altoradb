@@ -4228,6 +4228,19 @@ fn public_functions_never_cross_before_ddl_on_package_journals() {
                 assert_eq!(count(&s), 1);
             }
         }
+        // Опция сессии не меняет формат WAL и приоритет отказа диска.
+        s.enable_package_functions();
+        for ddl in [
+            "create or replace package p as function f(n in number) return number; end;",
+            "create or replace package body p as function f(n in number) return number as begin return n; end; end;",
+        ] {
+            assert_eq!(s.execute_package_ddl(ddl).unwrap_err().code(), "UNSUPPORTED_JOURNAL_METADATA");
+            assert_eq!(s.package_info("p").unwrap(), original);
+            assert_eq!((count(&s), count(&peer)), (1, 0));
+            s.rollback_to("keep").unwrap();
+            #[cfg(feature = "journal-test")]
+            assert_eq!(s.journal_position().unwrap(), position);
+        }
         s.commit().unwrap();
         drop((s, peer));
         let db = reopen(db, 4);

@@ -4,8 +4,8 @@ use super::Kind;
 use crate::table_catalog::DictionaryPackage;
 use crate::{
     execution::BATCH,
-    BindDirection, Checkpoint, ColumnType, Error, Execution, PackageInfo, PackagePartInfo,
-    PackageProcedure, PackageStatus,
+    BindDirection, Checkpoint, ColumnType, Error, Execution, PackageInfo, PackageMember,
+    PackagePartInfo, PackageSpecification, PackageStatus,
     Value::{self, Number, Text},
 };
 
@@ -67,12 +67,13 @@ pub(super) fn count(
         }
         if matches!(kind, Kind::Procedures | Kind::Arguments) {
             if let Some(spec) = interface {
-                for proc in spec.procedures() {
-                    count += if kind == Kind::Procedures {
-                        1
-                    } else {
-                        proc.params.len()
-                    };
+                if kind == Kind::Procedures {
+                    count += spec.members().len();
+                } else {
+                    for &member in spec.members() {
+                        let (_, params, result) = spec.signature(member);
+                        count += params.len() + usize::from(result.is_some());
+                    }
                 }
             }
             continue;
@@ -103,14 +104,13 @@ pub(super) fn rows(kind: Kind, packages: &[DictionaryPackage]) -> impl Iterator<
     packages.iter().flat_map(
         move |(info, interface)| -> Box<dyn Iterator<Item = Row<'_>> + '_> {
             if matches!(kind, Kind::Procedures | Kind::Arguments) {
-                // Видна лишь опубликованная спецификация. Замена тела, в том
-                // числе неудачная, не меняет список публичных процедур.
-                return Box::new(
-                    interface
+                // Порядок задаёт опубликованная спецификация. Замена тела,
+                // в том числе неудачная, не меняет публичные сигнатуры.
+                return Box::new(interface.iter().flat_map(move |spec| {
+                    spec.members()
                         .iter()
-                        .flat_map(|i| i.procedures())
-                        .flat_map(move |proc| signature(kind, info, proc)),
-                );
+                        .flat_map(move |&member| signature(kind, info, spec, member))
+                }));
             }
             Box::new(parts(info).flat_map(
                 move |(ty, part)| -> Box<dyn Iterator<Item = Row<'_>> + '_> {
@@ -162,43 +162,59 @@ pub(super) fn rows(kind: Kind, packages: &[DictionaryPackage]) -> impl Iterator<
 fn signature<'a>(
     kind: Kind,
     info: &'a PackageInfo,
-    proc: &'a PackageProcedure,
+    spec: &'a PackageSpecification,
+    member: PackageMember,
 ) -> impl Iterator<Item = Row<'a>> {
+    let (name, params, result) = spec.signature(member);
     let prefix = move || {
         vec![
             Text(info.schema.clone()),
             Text(info.name.clone()),
-            Text(proc.name.clone()),
+            Text(name.into()),
         ]
     };
-    let name = (kind == Kind::Procedures).then(|| Ok((prefix(), None)));
-    let args = if kind == Kind::Arguments {
-        &proc.params[..]
+    let procedure = (kind == Kind::Procedures).then(|| Ok((prefix(), None)));
+    let (result, args) = if kind == Kind::Arguments {
+        (result, params)
     } else {
-        &[]
+        (None, &[][..])
     };
-    name.into_iter()
-        .chain(args.iter().enumerate().map(move |(i, arg)| {
-            let mode = match arg.direction {
-                BindDirection::In => "IN",
-                BindDirection::Out => "OUT",
-                BindDirection::InOut => "IN OUT",
-            };
-            let (ty, length) = match arg.column_type {
-                ColumnType::Number => ("NUMBER", Value::Null),
-                ColumnType::Varchar2(n) => ("VARCHAR2", Number(n as i64)),
-                ColumnType::Decimal(_) | ColumnType::Date => {
-                    return Err(crate::result::INVALID_PLAN)
-                }
-            };
-            let mut row = prefix();
-            row.extend([
-                Text(arg.name.clone()),
-                Number((i + 1) as i64),
-                Text(mode.into()),
-                Text(ty.into()),
-                length,
-            ]);
-            Ok((row, None))
-        }))
+    // Служебное имя сохраняет обязательность ARGUMENT_NAME. Результат
+    // занимает позицию 0, нумерация формальных параметров остаётся с 1.
+    let result: Option<(&'a str, usize, BindDirection, ColumnType)> =
+        result.map(|ty| ("RETURN", 0, BindDirection::Out, ty));
+    let args = args
+        .iter()
+        .enumerate()
+        .map(|(i, arg)| (arg.name.as_str(), i + 1, arg.direction, arg.column_type));
+    procedure
+        .into_iter()
+        .chain(
+            result
+                .into_iter()
+                .chain(args)
+                .map(move |(arg, position, direction, ty)| {
+                    let mode = match direction {
+                        BindDirection::In => "IN",
+                        BindDirection::Out => "OUT",
+                        BindDirection::InOut => "IN OUT",
+                    };
+                    let (ty, length) = match ty {
+                        ColumnType::Number => ("NUMBER", Value::Null),
+                        ColumnType::Varchar2(n) => ("VARCHAR2", Number(n as i64)),
+                        ColumnType::Decimal(_) | ColumnType::Date => {
+                            return Err(crate::result::INVALID_PLAN)
+                        }
+                    };
+                    let mut row = prefix();
+                    row.extend([
+                        Text(arg.into()),
+                        Number(position as i64),
+                        Text(mode.into()),
+                        Text(ty.into()),
+                        length,
+                    ]);
+                    Ok((row, None))
+                }),
+        )
 }

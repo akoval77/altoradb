@@ -118,7 +118,10 @@ impl PackageSpecification {
         &self.members
     }
 
-    fn signature(&self, member: PackageMember) -> (&str, &[OutputParam], Option<ColumnType>) {
+    pub(crate) fn signature(
+        &self,
+        member: PackageMember,
+    ) -> (&str, &[OutputParam], Option<ColumnType>) {
         match member {
             PackageMember::Procedure(i) => {
                 let p = &self.procedures[i];
@@ -205,6 +208,10 @@ impl PackageBody {
 
     pub fn members(&self) -> &[PackageMember] {
         self.interface.members()
+    }
+
+    pub(super) fn signature(&self, index: usize) -> (&str, &[OutputParam], Option<ColumnType>) {
+        self.interface.signature(self.members()[index])
     }
 
     pub fn dependencies(&self) -> &[PackageDependency] {

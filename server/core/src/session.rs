@@ -233,6 +233,7 @@ impl Instance {
             user,
             manual: false,
             package_dictionary: false,
+            package_functions: false,
             package_insert: false,
             package_update: false,
             package_delete: false,
@@ -400,6 +401,7 @@ pub struct Session {
     instance: Arc<Instance>,
     pub(super) manual: bool,
     pub(crate) package_dictionary: bool,
+    pub(crate) package_functions: bool,
     pub(crate) package_insert: bool,
     pub(crate) package_update: bool,
     pub(crate) package_delete: bool,
@@ -437,6 +439,12 @@ impl Session {
     /// Включает словарь пакетов только для вновь подготовленных запросов.
     pub fn enable_package_dictionary(&mut self) {
         self.package_dictionary = true;
+    }
+
+    /// Разрешает публикацию и вызов публичных функций в памяти.
+    /// Не меняет поддержку формата на диске, права записи и видимость словаря.
+    pub fn enable_package_functions(&mut self) {
+        self.package_functions = true;
     }
 
     /// Разрешает вызов процедур с INSERT. Для их исполнения отдельно требуется

@@ -382,7 +382,7 @@ impl BlockParser<'_> {
             self.declarations(&mut actions, false)?;
         }
         self.p.expect(Word("BEGIN"))?;
-        let program = if !declared && self.starts_package_call() {
+        let program = if !declared && (self.starts_package_call() || self.starts_function_call()) {
             Program::Call(self.package_call(session)?)
         } else {
             Program::Block(self.executable(actions, 0, 0, false)?)
