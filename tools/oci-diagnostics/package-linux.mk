@@ -5,7 +5,7 @@ COMMON = -std=c11 -pedantic -Wall -Wextra -Werror
 WIRE = package-loopback.c package-wire.c block-wire.c dictionary-wire.c
 SOURCES = package-linux.c $(WIRE) package-statement.c sql-shape.c
 
-.PHONY: package-linux package-call-linux check
+.PHONY: package-linux package-call-linux package-dictionary-linux check
 package-linux:
 	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-linux'; exit 1; }
 	$(CC) $(COMMON) $(CFLAGS) $(SOURCES) -o "$(OUT)"
@@ -13,6 +13,10 @@ package-linux:
 package-call-linux:
 	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-call-linux'; exit 1; }
 	$(CC) $(COMMON) $(CFLAGS) package-call-linux.c $(WIRE) -o "$(OUT)"
+
+package-dictionary-linux:
+	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-dictionary-linux'; exit 1; }
+	$(CC) $(COMMON) $(CFLAGS) package-dictionary-linux.c $(WIRE) -o "$(OUT)"
 
 check:
 	@set -eu; out=$$(mktemp -d); trap 'rm -f "$$out/test"; rmdir "$$out"' EXIT; \
@@ -35,4 +39,6 @@ check:
 	$(CC) $(COMMON) $(CFLAGS) $(WIRE) dictionary-loopback-test.c -o "$$out/test"; \
 	python3 -B test-dictionary-loopback.py "$$out/test"; \
 	$(CC) $(COMMON) $(CFLAGS) $(WIRE) dictionary-loopback-test.c package-short-io-test.c -Wl,--wrap=send,--wrap=recv -o "$$out/test"; \
-	python3 -B test-dictionary-loopback.py "$$out/test" --short-io
+	python3 -B test-dictionary-loopback.py "$$out/test" --short-io; \
+	$(MAKE) -f package-linux.mk package-dictionary-linux OUT="$$out/test"; \
+	python3 -B test-package-dictionary.py "$$out/test"
