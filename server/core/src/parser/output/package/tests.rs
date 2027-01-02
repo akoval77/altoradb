@@ -382,8 +382,44 @@ fn raise_reaches_only_the_missing_row_handler_and_has_no_fallthrough() {
         before[2] = true;
         b.assigned = Some(before);
         let code = b.executable(Vec::new(), 0, 0, false).unwrap();
-        assert!(matches!(code.actions[0].action, Action::RaiseNoDataFound));
+        assert!(matches!(
+            code.actions[0].action,
+            Action::Raise(Error("NO_DATA_FOUND"))
+        ));
         assert_eq!(b.assigned, caught.then_some(before), "{tail}");
-        assert_eq!(b.on_error, [(!caught).then_some(before), None], "{tail}");
+        assert_eq!(
+            b.on_error,
+            [(!caught).then_some(before), None, None],
+            "{tail}"
+        );
+    }
+}
+
+#[test]
+fn exception_paths_distinguish_select_insert_and_named_raise() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table app.t(id number primary key)")
+        .unwrap();
+    s.execute_ddl("create table app.u(id number)").unwrap();
+    let spec = s
+        .compile_package_specification("create package app.p as procedure q; end;")
+        .unwrap();
+    for (body, normal, errors) in [
+        ("select id into n from app.t;", true, [true,true,false]),
+        ("insert into app.t values (1);", true, [false,false,true]),
+        ("insert into app.u values (1);", true, [false,false,false]),
+        ("raise dup_val_on_index; n := 1;", false, [false,false,true]),
+        ("raise dup_val_on_index; exception when no_data_found then n := 1;", false, [false,false,true]),
+        ("raise dup_val_on_index; exception when dup_val_on_index then n := 1;", true, [false,false,false]),
+        ("raise dup_val_on_index; exception when dup_val_on_index then raise no_data_found; when no_data_found then n := 1;", false, [true,false,false]),
+    ] {
+        let sql = format!("create package body app.p as procedure q as n number; begin {body} end; end;");
+        let mut b = BlockParser::new(Context::Session(&s), &sql).unwrap();
+        b.p.comparisons = true;
+        b.p.allow_binds = false;
+        b.body("APP", &spec).unwrap();
+        assert_eq!(b.assigned.is_some(), normal, "{body}");
+        assert_eq!(b.on_error.map(|path| path.is_some()), errors, "{body}");
     }
 }
