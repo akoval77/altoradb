@@ -127,6 +127,84 @@ static void stock(bool wide) {
     close_channel(&p);
 }
 
+static void signed_inputs(bool wide) {
+    const uint8_t desc[]={PREPARE,1,0,0,0,1,'N',BLOCK_IN,NUMBER};
+    const uint8_t missing[]={ID,1,0,0,0,1,0};
+    uint8_t request[22]={ID,1,0,0,0,1,1};
+    static const struct {
+        int64_t native;
+        uint8_t wire[8];
+    } values[]={
+        {INT64_MIN,           {0,0,0,0,0,0,0,128}},
+        {(int64_t)INT32_MIN-1,{255,255,255,127,255,255,255,255}},
+        {INT32_MIN,           {0,0,0,128,255,255,255,255}},
+        {0,                   {0}},
+        {INT32_MAX,           {255,255,255,127,0,0,0,0}},
+        {(int64_t)INT32_MAX+1,{0,0,0,128,0,0,0,0}},
+        {INT64_MAX,           {255,255,255,255,255,255,255,127}},
+        {INT64_C(0x0102030405060708),{8,7,6,5,4,3,2,1}}
+    };
+    Peer p;
+    prepare(&p,desc,sizeof(desc),wide);
+    _Alignas(int64_t) uint8_t data[10]={0};
+    int16_t indicator=0;
+    uint16_t length=8,rcode=99;
+    BlockBuffer b={data+1,&indicator,&length,&rcode,BLOCK_SQLT_INT,8};
+    BlockDescriptor id=0;
+    assert(block_bind_by_name(&p.bindings,":n",&id,b)==PACKAGE_OK && id);
+    for (unsigned i=0;i<sizeof(values)/sizeof(*values);i++) {
+        memcpy(data+1,&values[i].native,8);
+        memcpy(request+14,values[i].wire,8);
+        rcode=99;
+        execute(&p,request,sizeof(request));
+        assert(!rcode && !indicator && length==8);
+        assert(!memcmp(data+1,&values[i].native,8));
+    }
+
+    // A failed rebind must leave the original live storage in place.
+    int32_t other=0;
+    BlockDescriptor saved=id;
+    BlockBuffer bad={&other,NULL,NULL,NULL,BLOCK_SQLT_INT,3};
+    assert(block_bind_by_pos(&p.bindings,1,&id,bad)==PACKAGE_INPUT && id==saved);
+    execute(&p,request,sizeof(request));
+    length=4;
+    rcode=99;
+    reject(&p);
+    assert(rcode==99);
+    indicator=-1;
+    execute(&p,missing,sizeof(missing));
+    assert(!rcode && length==4 && indicator==-1);
+    length=8;
+    indicator=-2;
+    reject(&p);
+    indicator=1;
+    reject(&p);
+    b.indicator=NULL;
+    bind_at(&p,1,b);
+    length=7;
+    reject(&p);
+    length=8;
+    execute(&p,request,sizeof(request));
+    b.length=NULL;
+    bind_at(&p,1,b);
+    execute(&p,request,sizeof(request));
+
+    // The four-byte registration must sign-extend from its own span,
+    // even with unrelated bytes immediately after the registered input.
+    b.bytes=4;
+    b.length=&length;
+    bind_at(&p,1,b);
+    reject(&p); // still 8
+    length=4;
+    for (unsigned i=2;i<=4;i++) {
+        int32_t n=(int32_t)values[i].native;
+        memcpy(data+1,&n,4);
+        memcpy(request+14,values[i].wire,8);
+        execute(&p,request,sizeof(request));
+    }
+    close_channel(&p);
+}
+
 static void null_input(void) {
     // Neither the data nor the supplied length may be touched for NULL.
     void *guard=mmap(NULL,4096,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
@@ -139,6 +217,15 @@ static void null_input(void) {
     bind_at(&p,1,(BlockBuffer){guard,&indicator,guard,NULL,BLOCK_SQLT_INT,4});
     bind_at(&p,2,(BlockBuffer){guard,&indicator,guard,NULL,BLOCK_SQLT_CHR,4});
     execute(&p,request,sizeof(request));
+    bind_at(&p,1,(BlockBuffer){guard,&indicator,guard,NULL,BLOCK_SQLT_INT,8});
+    execute(&p,request,sizeof(request));
+
+    // An rcode would overwrite only the high-address half of the IN data.
+    // Reject before dereferencing even the first (protected) indicator.
+    uint16_t data[4]={0};
+    bind_at(&p,1,(BlockBuffer){data,guard,NULL,NULL,BLOCK_SQLT_INT,8});
+    bind_at(&p,2,(BlockBuffer){guard,&indicator,guard,&data[3],BLOCK_SQLT_CHR,4});
+    reject(&p);
     close_channel(&p);
     assert(!munmap(guard,4096));
 }
@@ -283,6 +370,8 @@ static void expansion(bool wide) {
 int main(void) {
     stock(false);
     stock(true);
+    signed_inputs(false);
+    signed_inputs(true);
     null_input();
     ranges();
     text_values(false);

@@ -34,7 +34,10 @@ static BlockDescriptor new_descriptor(void) {
 
 static int valid_buffer(const BlockSlot *slot,bool wide,BlockBuffer b) {
     if (!b.data || (slot->direction!=BLOCK_IN && !b.indicator)) return 0;
-    if (!slot->width) return b.type==BLOCK_SQLT_INT && b.bytes==4;
+    if (!slot->width) {
+        return b.type==BLOCK_SQLT_INT &&
+               (b.bytes==4 || (slot->direction==BLOCK_IN && b.bytes==8));
+    }
     if (!b.bytes || b.bytes>UINT16_MAX || (wide && b.bytes%2)) return 0;
     return b.type==BLOCK_SQLT_STR || (b.type==BLOCK_SQLT_CHR && b.length);
 }
@@ -171,10 +174,17 @@ static bool read_input(BlockBuffer b,bool wide,char *storage,BlockValue *v) {
     uint16_t bytes=(uint16_t)b.bytes;
     if (b.length) memcpy(&bytes,b.length,sizeof(bytes));
     if (b.type!=BLOCK_SQLT_INT) return read_text(b,wide,bytes,storage,v);
-    if (bytes!=4) return false;
-    int32_t number;
-    memcpy(&number,b.data,sizeof(number));
-    *v=(BlockValue){.tag=BLOCK_NUMBER,.number=number};
+    if (bytes!=b.bytes) return false;
+    // The application supplies a signed integer in native byte order. Use
+    // its registered type even when the address is not naturally aligned.
+    if (bytes==sizeof(int32_t)) {
+        int32_t number;
+        memcpy(&number,b.data,sizeof(number));
+        v->number=number;
+    } else if (bytes==sizeof(int64_t)) {
+        memcpy(&v->number,b.data,sizeof(v->number));
+    } else return false;
+    v->tag=BLOCK_NUMBER;
     return true;
 }
 
