@@ -145,7 +145,9 @@ impl BlockParser<'_> {
                 while !self.p.at(Word("BEGIN")) {
                     self.declaration_syntax(false)?;
                 }
+                self.returns = signature.returns;
                 self.routine_syntax(&signature.name)?;
+                self.returns = None;
             }
         }
         self.routine_syntax(&name)?;
@@ -296,6 +298,8 @@ impl BlockParser<'_> {
                 self.p.expect(Word("IF"))?;
             } else if self.starts_statement("CONTINUE")? {
                 self.continue_statement(in_loop)?;
+            } else if self.starts_statement("RAISE")? {
+                self.raise_no_data_found()?;
             } else if self.starts_statement("EXIT")? {
                 if !in_loop {
                     return Err(SYNTAX);

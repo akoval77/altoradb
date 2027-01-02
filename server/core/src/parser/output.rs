@@ -151,6 +151,7 @@ enum Action {
         call: expression::LocalCall,
     },
     Return(Option<Expr>),
+    RaiseNoDataFound,
     Select(Box<SelectInto>),
     Insert {
         table: std::sync::Arc<crate::Table>,
@@ -204,7 +205,8 @@ struct Local<'a> {
     write_error: Option<Error>,
 }
 
-const SELECT_ERRORS: [Error; 2] = [Error("NO_DATA_FOUND"), Error("TOO_MANY_ROWS")];
+const NO_DATA_FOUND: Error = Error("NO_DATA_FOUND");
+const SELECT_ERRORS: [Error; 2] = [NO_DATA_FOUND, Error("TOO_MANY_ROWS")];
 
 // None — до этой точки нет пути. На достижимом пути отмечены привязки,
 // которым уже гарантированно присвоили значение.
@@ -233,6 +235,8 @@ struct BlockParser<'a> {
     p: Parser<'a>,
     action_count: usize,
     procedure: Option<package::Scope>,
+    // Тип результата локальной функции известен уже в проходе до DDL.
+    returns: Option<ColumnType>,
     // Считаем команды и вызовы уже связанных пишущих процедур по виду записи.
     insert_count: usize,
     update_count: usize,
@@ -296,6 +300,7 @@ impl<'a> BlockParser<'a> {
         Ok(Self {
             context,
             procedure: None,
+            returns: None,
             insert_count: 0,
             update_count: 0,
             subprograms: false,
@@ -381,7 +386,7 @@ impl BlockParser<'_> {
         let cursors = self.cursor_count;
         let inserts = self.insert_count;
         let updates = self.update_count;
-        // Снимки до неудачных INTO принадлежат телу этого блока.
+        // Переходы из SELECT INTO и RAISE относятся к обработчикам этого блока.
         let outer = std::mem::take(&mut self.on_error);
         let actions = self.actions(depth, in_loop)?;
         let mut success = self.assigned;
@@ -651,8 +656,15 @@ impl BlockParser<'_> {
         Ok(keyword == "RETURN"
             && single
             && !empty
-            && (self.procedure.as_ref().is_some_and(|s| s.returns.is_some())
-                || self.local_routine(keyword).is_none()))
+            && (self.returns.is_some() || self.local_routine(keyword).is_none()))
+    }
+
+    fn raise_no_data_found(&mut self) -> Result<(), Error> {
+        if self.returns.is_some() {
+            return Err(SYNTAX);
+        }
+        self.p.expect(Word("RAISE"))?;
+        self.p.expect(Word(NO_DATA_FOUND.code()))
     }
 
     fn continue_statement(&mut self, in_loop: bool) -> Result<(), Error> {
@@ -769,7 +781,7 @@ impl BlockParser<'_> {
         privilege: crate::Privilege,
     ) -> Result<std::sync::Arc<crate::Table>, Error> {
         let scope = self.procedure.as_mut().unwrap();
-        if scope.returns.is_some() {
+        if self.returns.is_some() {
             return Err(SYNTAX);
         }
         self.error_offset = Some(target_offset);
@@ -837,6 +849,12 @@ impl BlockParser<'_> {
                 self.continue_statement(in_loop)?;
                 merge_paths(&mut self.on_continue, self.assigned.take());
                 Action::Continue
+            } else if self.procedure.is_some() && self.starts_statement("RAISE")? {
+                self.raise_no_data_found()?;
+                // У RAISE нет обычного продолжения или пути к TOO_MANY_ROWS.
+                let [missing, _] = &mut self.on_error;
+                merge_paths(missing, self.assigned.take());
+                Action::RaiseNoDataFound
             } else if self.procedure.is_some() && self.starts_statement("EXIT")? {
                 if !in_loop {
                     return Err(SYNTAX);
@@ -868,7 +886,7 @@ impl BlockParser<'_> {
                 self.bind_update(update)?
             } else if self.subprograms && self.starts_statement("RETURN")? {
                 self.p.advance()?;
-                let returns = self.procedure.as_ref().unwrap().returns;
+                let returns = self.returns;
                 if returns.is_some() == self.p.at(Symbol(b';')) {
                     self.error_offset = Some(offset);
                     return Err(TYPE_MISMATCH);

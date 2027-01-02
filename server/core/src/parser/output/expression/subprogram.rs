@@ -37,7 +37,7 @@ impl BlockParser<'_> {
             return Err(TYPE_MISMATCH);
         }
         // Все доступные помощники уже связаны, включая их собственные вызовы.
-        if scope.returns.is_some() && (routine.code.has_insert || routine.code.has_update) {
+        if self.returns.is_some() && (routine.code.has_insert || routine.code.has_update) {
             return Err(SYNTAX);
         }
         self.insert_count += usize::from(routine.code.has_insert);
