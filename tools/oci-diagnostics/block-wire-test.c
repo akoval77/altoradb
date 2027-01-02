@@ -50,7 +50,7 @@ static void close_channel(void *context) {
 
 static PackageWire channel(Peer *peer) {
     static const uint64_t session=11;
-    peer->blocks=(BlockSession){peer,&session,"",NULL};
+    peer->blocks=(BlockSession){peer,&session,"",NULL,NULL};
     return (PackageWire){peer,exchange,close_channel,&peer->blocks};
 }
 

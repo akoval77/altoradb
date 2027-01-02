@@ -54,7 +54,7 @@ static void close_channel(void *context) {
 static void prepare(Peer *p,const uint8_t *payload,uint32_t length) {
     static const uint64_t session=11;
     *p=(Peer){.wire={p,exchange,close_channel,&p->blocks},
-              .blocks={p,&session,"",NULL},.reply=payload,.length=length};
+              .blocks={p,&session,"",NULL,NULL},.reply=payload,.length=length};
     assert(block_prepare(&p->plan,&p->wire,11,"begin x; end;",13)==PACKAGE_OK);
 }
 

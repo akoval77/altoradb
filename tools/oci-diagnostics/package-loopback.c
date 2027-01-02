@@ -89,7 +89,7 @@ static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
     if (size>FRAME_LIMIT-prefix) return PACKAGE_INPUT;
     for (unsigned i=0;i<4;i++) header[i]=(uint8_t)((size+prefix)>>(8*i));
     header[4]=op;
-    if (op=='G' || op=='P' || op=='E' || op=='R' || op=='T') {
+    if (op=='G' || op=='P' || op=='E' || op=='F' || op=='X' || op=='R' || op=='T') {
         if (!c->session || c->last==UINT64_MAX) return PACKAGE_PROTOCOL;
         if (!start(c)) return PACKAGE_TRANSPORT;
         ++c->last;
@@ -105,6 +105,7 @@ static void close_channel(void *context) {
     c->fd=-1;
     c->session=0;
     block_disconnect(&c->blocks);
+    dictionary_disconnect(&c->blocks);
 }
 
 PackageStatus package_rollback(PackageLoopback *c) {
@@ -125,7 +126,7 @@ void package_disconnect(PackageLoopback *c) {
 PackageStatus package_connect(PackageLoopback *c,uint16_t port,int timeout_ms) {
     if (!c) return PACKAGE_INPUT;
     *c=(PackageLoopback){.wire={c,exchange,close_channel,&c->blocks},
-                         .blocks={c,&c->session,c->error,NULL},.fd=-1,.timeout_ms=timeout_ms};
+                         .blocks={c,&c->session,c->error,NULL,NULL},.fd=-1,.timeout_ms=timeout_ms};
     if (!port || timeout_ms<=0) return PACKAGE_INPUT;
     if (!start(c)) return PACKAGE_TRANSPORT;
     c->fd=socket(AF_INET,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);

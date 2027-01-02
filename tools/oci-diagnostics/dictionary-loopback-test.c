@@ -1,0 +1,150 @@
+// Synthetic sessions. No SQL, values or session data are printed.
+#include "package-loopback.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const char source[]="select * from user_source";
+static const DictionaryDescription columns={6,{
+    {"SCHEMA_NAME",2,1,0,0,30}, {"NAME",2,1,0,0,30}, {"TYPE",2,1,0,0,12},
+    {"LINE",1,1,19,0,8}, {"PIECE",1,1,19,0,8}, {"TEXT",2,1,0,0,4000}
+}};
+
+static PackageStatus prepare(PackageLoopback *c,DictionaryPlan *p) {
+    return dictionary_prepare(p,&c->wire,source,sizeof(source)-1,&columns);
+}
+
+static void open_cursor(PackageLoopback *c,DictionaryPlan *p) {
+    assert(prepare(c,p)==PACKAGE_OK);
+    assert(p->row_width==4110 && dictionary_limit(p)==255);
+    assert(dictionary_fetch(p,1)==PACKAGE_INPUT);
+    assert(dictionary_execute(p)==PACKAGE_OK);
+}
+
+static void interleaved(PackageLoopback *a,uint16_t port) {
+    PackageLoopback b;
+    assert(package_connect(&b,port,5000)==PACKAGE_OK);
+    DictionaryPlan x={0},y={0};
+    PackageWire wrong=a->wire;
+    wrong.context=&b;
+    assert(dictionary_prepare(&x,&wrong,source,sizeof(source)-1,&columns)==PACKAGE_INPUT);
+    open_cursor(a,&x);
+    open_cursor(&b,&y);
+    assert(x.id==y.id && x.cursor==y.cursor && x.session!=y.session);
+    DictionaryPlan copy=x;
+    assert(dictionary_fetch(&copy,1)==PACKAGE_INPUT && dictionary_release(&copy)==PACKAGE_INPUT);
+    a->session=b.session;
+    assert(!dictionary_describe(&x) && dictionary_execute(&x)==PACKAGE_INPUT);
+    assert(dictionary_fetch(&x,1)==PACKAGE_INPUT && dictionary_close_cursor(&x)==PACKAGE_INPUT);
+    assert(dictionary_release(&x)==PACKAGE_INPUT);
+    a->session=x.session;
+    assert(dictionary_fetch(&x,0)==PACKAGE_INPUT && dictionary_fetch(&x,256)==PACKAGE_INPUT);
+    assert(a->last==2 && b.last==2);
+    assert(dictionary_fetch(&x,1)==PACKAGE_OK);
+    const DictionaryBatch *first=dictionary_batch(&x);
+    assert(first && first->count==1 && first->cells[3].number==INT64_MIN);
+    assert(first->cells[5].length==4000 && first->cells[5].tag==DICTIONARY_TEXT);
+    assert(dictionary_fetch(&y,255)==PACKAGE_OK);
+    const DictionaryBatch *other=dictionary_batch(&y);
+    assert(other && other->count==2 && other->cells[3].number==INT64_MAX);
+    assert(other->cells[6+3].number==-1 && other->cells[6+5].length==2);
+    assert(first->cells[3].number==INT64_MIN && x.cursor && y.cursor);
+    assert(dictionary_fetch(&x,1)==PACKAGE_OK);
+    assert(dictionary_batch(&x) && !dictionary_batch(&x)->count && x.cursor);
+    assert(dictionary_close_cursor(&x)==PACKAGE_OK && !dictionary_batch(&x));
+    assert(dictionary_execute(&x)==PACKAGE_OK);
+    uint64_t old=x.cursor;
+    assert(dictionary_execute(&x)==PACKAGE_OK && x.cursor!=old);
+    assert(dictionary_fetch(&x,1)==PACKAGE_OK && dictionary_batch(&x)->count==1);
+    assert(dictionary_fetch(&x,1)==PACKAGE_REJECTED && !strcmp(a->error,"NO_CURSOR"));
+    assert(!dictionary_batch(&x) && !x.cursor && dictionary_describe(&x));
+    assert(dictionary_fetch(&x,1)==PACKAGE_INPUT && dictionary_close_cursor(&x)==PACKAGE_INPUT);
+    assert(dictionary_execute(&x)==PACKAGE_REJECTED && !strcmp(a->error,"NO_STATEMENT"));
+    assert(!dictionary_describe(&x) && dictionary_release(&x)==PACKAGE_INPUT);
+    assert(dictionary_batch(&y)==other && other->count==2);
+    assert(dictionary_release(&y)==PACKAGE_OK && !dictionary_batch(&y));
+    assert(a->last==10 && b.last==4);
+    package_disconnect(&b);
+}
+
+static void block(PackageLoopback *c,BlockPlan *plan) {
+    static const char sql[]="begin p.f(:s,:n); end;";
+    assert(block_prepare(plan,&c->wire,c->session,sql,sizeof(sql)-1)==PACKAGE_OK);
+}
+
+static void limits(PackageLoopback *c) {
+    BlockPlan call={0};
+    block(c,&call);
+    DictionaryPlan plans[16]={0};
+    for (unsigned i=0;i<15;i++) assert(prepare(c,&plans[i])==PACKAGE_OK);
+    assert(prepare(c,&plans[15])==PACKAGE_REJECTED && !strcmp(c->error,"STATEMENT_LIMIT"));
+    assert(!dictionary_describe(&plans[15]));
+    assert(block_release(&call,&c->wire,c->session)==PACKAGE_OK);
+    assert(prepare(c,&plans[15])==PACKAGE_OK);
+
+    DictionaryPlan *x=&plans[0],*y=&plans[1];
+    assert(dictionary_execute(x)==PACKAGE_OK && dictionary_execute(y)==PACKAGE_OK);
+    assert(dictionary_fetch(x,255)==PACKAGE_OK && dictionary_batch(x)->count==1);
+    assert(dictionary_fetch(y,1)==PACKAGE_OK && dictionary_batch(y)->count==1);
+    assert(dictionary_execute(y)==PACKAGE_REJECTED && !strcmp(c->error,"RESULT_LIMIT"));
+    assert(!dictionary_batch(y) && !y->cursor && dictionary_fetch(y,1)==PACKAGE_INPUT);
+    assert(dictionary_describe(y) && dictionary_batch(x) && x->cursor);
+    assert(dictionary_close_cursor(x)==PACKAGE_OK);
+    assert(dictionary_execute(y)==PACKAGE_OK);
+    uint32_t total=0;
+    const DictionaryBatch *batch;
+    do {
+        assert(dictionary_fetch(y,255)==PACKAGE_OK);
+        batch=dictionary_batch(y);
+        assert(batch);
+        total+=batch->count;
+    } while (batch->count==255);
+    assert(total==510 && !batch->count);
+    assert(dictionary_fetch(y,1)==PACKAGE_INPUT);
+    for (unsigned i=0;i<16;i++) assert(dictionary_release(&plans[i])==PACKAGE_OK);
+    assert(!c->blocks.plans && !c->blocks.dictionary);
+}
+
+static void failure(PackageLoopback *c,const char *mode) {
+    BlockPlan call={0};
+    block(c,&call);
+    DictionaryPlan x={0},y={0};
+    open_cursor(c,&x);
+    assert(dictionary_fetch(&x,1)==PACKAGE_OK && dictionary_batch(&x)->count==1);
+    PackageStatus expected=PACKAGE_PROTOCOL;
+    PackageStatus status;
+    if (!strcmp(mode,"X")) status=dictionary_close_cursor(&x);
+    else if (!strcmp(mode,"T")) status=package_rollback(c);
+    else if (!strcmp(mode,"duplicate")) status=prepare(c,&y);
+    else if (!strcmp(mode,"cursor")) {
+        assert(prepare(c,&y)==PACKAGE_OK);
+        status=dictionary_execute(&y);
+    } else if (!strcmp(mode,"budget")) {
+        open_cursor(c,&y);
+        assert(dictionary_fetch(&x,255)==PACKAGE_OK);
+        assert(dictionary_fetch(&x,255)==PACKAGE_OK);
+        assert(dictionary_fetch(&x,255)==PACKAGE_OK && x.exhausted);
+        status=dictionary_fetch(&y,255);
+    } else {
+        if (!strcmp(mode,"timeout")) c->timeout_ms=400;
+        if (!strcmp(mode,"eof") || !strcmp(mode,"timeout")) expected=PACKAGE_TRANSPORT;
+        status=dictionary_fetch(&x,2);
+    }
+    assert(status==expected && c->fd<0 && !c->session);
+    assert(!c->blocks.dictionary && !c->blocks.plans && !block_describe(&call));
+    assert(!dictionary_describe(&x) && !dictionary_describe(&y));
+    assert(!dictionary_batch(&x) && !dictionary_batch(&y) && !x.cursor && !y.cursor);
+    assert(dictionary_fetch(&x,1)==PACKAGE_INPUT && dictionary_release(&x)==PACKAGE_INPUT);
+}
+
+int main(int argc,char **argv) {
+    assert(argc==3);
+    uint16_t port=(uint16_t)atoi(argv[1]);
+    PackageLoopback channel;
+    assert(package_connect(&channel,port,5000)==PACKAGE_OK);
+    if (!strcmp(argv[2],"interleaved")) interleaved(&channel,port);
+    else if (!strcmp(argv[2],"limits")) limits(&channel);
+    else failure(&channel,argv[2]);
+    package_disconnect(&channel);
+    return 0;
+}

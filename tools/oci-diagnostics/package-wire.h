@@ -12,6 +12,16 @@ typedef enum {
     PACKAGE_PROTOCOL
 } PackageStatus;
 
+// One per channel. All fields and live plans must remain at stable
+// addresses until R or channel close. Serialize operations per channel.
+typedef struct BlockSession {
+    void *context;
+    const uint64_t *session;
+    const char *error;
+    struct BlockPlan *plans;
+    struct DictionaryPlan *dictionary;
+} BlockSession;
+
 typedef struct {
     void *context;
     // One synchronous exchange. The transport owns framing, request IDs (none
@@ -23,9 +33,9 @@ typedef struct {
                               uint32_t *length);
     // Invalidate the channel without another request. Safe if already closed.
     void (*close)(void *context);
-    // Required for block operations. Owned by the transport and shared by
+    // Required for block and dictionary operations. Owned by the transport and shared by
     // all wrappers of the same channel. Invalidate its plans on close.
-    struct BlockSession *blocks;
+    BlockSession *blocks;
 } PackageWire;
 
 typedef struct {

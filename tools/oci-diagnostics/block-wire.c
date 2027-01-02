@@ -1,4 +1,4 @@
-#include "block-wire.h"
+#include "package-plans.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -103,9 +103,8 @@ PackageStatus block_prepare(BlockPlan *plan,const PackageWire *wire,uint64_t ses
                                         reply,sizeof(reply),&length);
     if (status==PACKAGE_OK) {
         if (!prepared(plan,reply,length)) return finish(plan,wire,PACKAGE_PROTOCOL);
-        for (BlockPlan *p=wire->blocks->plans;p;p=p->next) {
-            if (p->id==plan->id) return finish(plan,wire,PACKAGE_PROTOCOL);
-        }
+        if (!package_plan_available(wire->blocks,plan->id))
+            return finish(plan,wire,PACKAGE_PROTOCOL);
         plan->owner=*wire;
         plan->session=session;
         plan->next=wire->blocks->plans;

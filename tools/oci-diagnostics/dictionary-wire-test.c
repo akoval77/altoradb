@@ -24,6 +24,7 @@ typedef struct {
     uint32_t length;
     PackageStatus status;
     unsigned requests,closes;
+    BlockSession session;
 } Peer;
 
 static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
@@ -38,6 +39,10 @@ static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
     } else if (op=='E') {
         static const uint8_t zero[4]={0};
         assert(size==12 && !memcmp(request,prepared,8) && !memcmp(request+8,zero,4));
+    } else if (op=='F') {
+        static const uint8_t limit[]={0,4,0,0};
+        assert(size==12 && !memcmp(request,executed+1,8) && !memcmp(request+8,limit,4));
+        assert(capacity==4+1024*9);
     } else {
         assert((op=='X' || op=='R') && size==8);
         assert(!memcmp(request,op=='X' ? executed+1 : prepared,8));
@@ -53,11 +58,14 @@ static void close_channel(void *context) {
     Peer *peer=context;
     assert(!peer->closes);
     peer->closes++;
+    dictionary_disconnect(&peer->session);
 }
 
 static PackageWire channel(Peer *peer) {
-    *peer=(Peer){source,sizeof(source)-1,'P',prepared,sizeof(prepared),PACKAGE_OK,0,0};
-    return (PackageWire){peer,exchange,close_channel,NULL};
+    static const uint64_t session=11;
+    *peer=(Peer){.sql=source,.size=sizeof(source)-1,.op='P',.payload=prepared,
+                 .length=sizeof(prepared),.session={peer,&session,"",NULL,NULL}};
+    return (PackageWire){peer,exchange,close_channel,&peer->session};
 }
 
 static PackageStatus prepare(DictionaryPlan *plan,const PackageWire *wire) {
@@ -184,6 +192,18 @@ static void nullable(void) {
     assert(dictionary_prepare(&plan,&wire,sql,sizeof(sql)-1,&args)==PACKAGE_OK);
     const DictionaryDescription *d=dictionary_describe(&plan);
     assert(d && d->count==1 && d->columns[0].nulls==2);
+    assert(plan.row_width==9 && dictionary_limit(&plan)==1024);
+    execute(&peer,&plan);
+    assert(dictionary_fetch(&plan,1025)==PACKAGE_INPUT && !dictionary_batch(&plan));
+    const uint8_t rows[]={2,0,0,0, 0, 1,16,0,0,0,0,0,0,0};
+    peer.op='F';
+    peer.payload=rows;
+    peer.length=sizeof(rows);
+    assert(dictionary_fetch(&plan,1024)==PACKAGE_OK);
+    const DictionaryBatch *batch=dictionary_batch(&plan);
+    assert(batch && batch->count==2 && batch->cells[0].tag==DICTIONARY_NULL);
+    assert(batch->cells[1].tag==DICTIONARY_NUMBER && batch->cells[1].number==16);
+    peer.payload=reply;
     peer.op='R';
     peer.length=0;
     assert(dictionary_release(&plan)==PACKAGE_OK);
@@ -238,6 +258,6 @@ int main(void) {
     nullable();
     boundaries();
     bad_replies();
-    puts("PASS dictionary P/E/X/R v12");
+    puts("PASS dictionary P/E/F/X/R v12");
     return 0;
 }
