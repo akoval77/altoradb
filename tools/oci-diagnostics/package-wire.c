@@ -48,7 +48,9 @@ PackageStatus package_hello(const PackageWire *wire,PackageHello *hello) {
 enum { MAX_SQL=65536, CODE_OFFSET=10 };
 
 // Check the original bytes without converting them or consulting the locale.
-static int valid_sql(const uint8_t *p,uint32_t size) {
+int package_sql_valid(const char *sql,uint32_t size) {
+    if (!sql || !size || size>MAX_SQL) return 0;
+    const uint8_t *p=(const uint8_t *)sql;
     const uint8_t *end=p+size;
     while (p<end) {
         uint8_t c=*p++;
@@ -107,7 +109,7 @@ PackageStatus package_ddl(const PackageWire *wire,const char *sql,uint32_t size,
     const uint8_t *text=(const uint8_t *)sql;
     if (!wire || !wire->exchange || !wire->close ||
         (expected_part!=PACKAGE_SPECIFICATION && expected_part!=PACKAGE_BODY) ||
-        !text || !size || size>MAX_SQL || !valid_sql(text,size)) return PACKAGE_INPUT;
+        !package_sql_valid(sql,size)) return PACKAGE_INPUT;
 
     uint8_t reply[CODE_OFFSET+PACKAGE_CODE_MAX]={0};
     uint32_t length=0;

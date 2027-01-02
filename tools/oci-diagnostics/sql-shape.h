@@ -66,4 +66,7 @@ typedef struct {
 
 // Only the validated local UTF-8 copy, with its exact length in bytes.
 SqlShape sql_shape(const char *text,size_t length);
+// Separate v12 routing hint, never a diagnostic trace code.
+// 0 for other commands, 1 for a specification, 2 for a body.
+uint8_t sql_package_part_v12(const char *text,size_t length);
 #endif

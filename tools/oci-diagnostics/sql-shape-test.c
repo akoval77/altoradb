@@ -69,7 +69,45 @@ static void plsql_cases(void) {
        BEGIN,NULL,NONE,0,SQL_HANDLER);
 }
 
+static void package_cases(void) {
+#define PART(sql,n) assert(sql_package_part_v12(sql,sizeof(sql)-1)==(n))
+    PART("create package p as procedure f; procedure g; end;",1);
+    PART("/* create package body */ CrEaTe or -- skip\n RePlace package Body /* schema */ .p as",1);
+    PART("create package body body.p as procedure f is begin null; end; end;",2);
+    PART("create or replace package /* . */ BoDy p as x varchar2 := q'[; BODY.]'; end;",2);
+    PART("alter package p compile specification",1);
+    PART("alter package p compile body;",2);
+    PART("ALTER PACKAGE body /* schema */ . p COMPILE -- body\n SPECIFICATION;",1);
+    PART("alter package a.p /* specification */ compile bOdY",2);
+    PART("alter package p compile",0);
+    PART("alter package p compile 'BODY'",0);
+    PART("alter package p compile bodyguard",0);
+    PART("alter package q'[p]' compile body",0);
+    PART("alter package a.b.c compile body",0);
+    PART("alter package p /* compile body",0);
+    PART("create or package body p",0);
+    PART("create package_name body p",0);
+    PART("create package 'BODY' p",0);
+    PART("create table t (x number)",0);
+    PART("commit",0);
+    PART("drop package p",0);
+    PART("select 'alter package p compile body' from dual",0);
+    PART("begin execute immediate q'[create package body p]'; end;",0);
+    PART("-- create package body p\n /* alter package p compile body */",0);
+#undef PART
+    assert(!sql_package_part_v12(NULL,1));
+    assert(!sql_package_part_v12("",0));
+    assert(!sql_package_part_v12("create package p",65537));
+    const char sql[]="alter package p compile bodyguard";
+    assert(sql_package_part_v12(sql,sizeof("alter package p compile body")-1)==2);
+    SqlShape shape=sql_shape(sql,sizeof("alter package p compile body")-1);
+    assert(shape.kind==SK_DDL && shape.direct==SD_NONE);
+    assert(sql_shape("create table t",14).direct==SD_CREATE_TABLE);
+    assert(sql_shape("commit",6).direct==SD_COMMIT);
+}
+
 int main(void) {
+    package_cases();
     plsql_cases();
     CHECK("",NONE,NONE,NONE);
     CHECK(" -- BEGIN\n /* select USER from DUAL",NONE,NONE,NONE);
