@@ -8,6 +8,9 @@ typedef struct {
     BlockSession blocks;
     unsigned exchanges,closes;
     const char *transaction;
+    const char *sql;
+    const uint8_t *description;
+    uint32_t description_bytes;
     uint32_t response_bytes;
     PackageStatus response;
 } Peer;
@@ -17,6 +20,23 @@ static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
                               uint32_t *length) {
     Peer *peer=context;
     peer->exchanges++;
+    if (op=='P') {
+        assert(peer->sql && size==strlen(peer->sql) && !memcmp(request,peer->sql,size));
+        assert(peer->description && capacity>=peer->description_bytes);
+        memcpy(reply,peer->description,peer->description_bytes);
+        *length=peer->description_bytes;
+        return PACKAGE_OK;
+    }
+    if (op=='R') {
+        assert(size==8 && !memcmp(request,peer->description,8));
+        if (peer->response==PACKAGE_REJECTED) peer->blocks.error="PLAN_BUSY";
+        *length=0;
+        return peer->response;
+    }
+    if (op=='E') {
+        peer->blocks.error="STALE_PACKAGE";
+        return PACKAGE_REJECTED;
+    }
     if (peer->transaction) {
         assert(op=='T' && !capacity && size==strlen(peer->transaction));
         assert(!memcmp(request,peer->transaction,size));
@@ -76,6 +96,8 @@ static void bad(PackageCommand *command,const void *text,size_t bytes) {
     expected.calls=0;
     assert(package_command_sql(command,text,bytes,accept_sql)==PACKAGE_INPUT);
     assert(!expected.calls);
+    assert(package_command_prepare_ex(command,text,bytes,1,PACKAGE_DEFAULT)==PACKAGE_INPUT);
+    assert(!package_command_statement_type(command) && !package_command_bind_count(command));
 }
 
 static void boundaries(PackageCommand *command,unsigned unit) {
@@ -84,7 +106,12 @@ static void boundaries(PackageCommand *command,unsigned unit) {
     memset(input,0,sizeof(input));
     memset(utf8,'a',sizeof(utf8));
     for (size_t i=0;i<=65536;i++) input[i*unit]='a';
+    static const char prefix[]="create package p as end p; -- ";
+    for (size_t i=0;i<sizeof(prefix)-1;i++) input[i*unit]=(uint8_t)prefix[i];
+    memcpy(utf8,prefix,sizeof(prefix)-1);
     good(command,input,65536*unit,utf8,sizeof(utf8));
+    assert(package_command_prepare_ex(command,input,65536*unit,1,0)==PACKAGE_OK);
+    assert(package_command_statement_type(command)==5);
     bad(command,input,65537*unit);
 
     // The same limits after expansion, with fewer than 65536 input units.
@@ -92,7 +119,107 @@ static void boundaries(PackageCommand *command,unsigned unit) {
     if (unit==2) input[65534*unit+1]=4;
     memcpy(utf8+65534,"\xd1\x91",2);
     good(command,input,65535*unit,utf8,sizeof(utf8));
+    assert(package_command_prepare(command,input,65535*unit)==PACKAGE_OK);
+    assert(package_command_statement_type(command)==5);
     bad(command,input,65536*unit);
+}
+
+static void metadata(PackageCommand *c,uint16_t type,uint32_t count) {
+    assert(package_command_statement_type(c)==type);
+    assert(package_command_bind_count(c)==count);
+}
+
+static void editor(void) {
+    static const uint8_t four[]={
+        1,0,0,0,0,0,0,0, 5, 0,0,0,0, 4,0,0,0,
+        1,'A',1,'B',1,'C',1,'D',
+        2,0,0,0,0, 1,0,0,0,0, 1,0,0,0,0, 1,0,0,0,0
+    };
+    static const uint8_t repeated[]={
+        2,0,0,0,0,0,0,0, 5, 0,0,0,0, 1,0,0,0,
+        1,'X', 3,0,0,0,0
+    };
+    static const uint8_t procedures[]={
+        3,0,0,0,0,0,0,0, 1, 3,0,0,0,
+        11,'S','C','H','E','M','A','_','N','A','M','E',
+        11,'O','B','J','E','C','T','_','N','A','M','E',
+        14,'P','R','O','C','E','D','U','R','E','_','N','A','M','E',
+        0,0,0,0, 2,1,0,0,30,0,0,0, 2,1,0,0,30,0,0,0, 2,1,0,0,30,0,0,0
+    };
+    Peer p;
+    PackageSession *s=open_peer(&p,PACKAGE_CP1251);
+    PackageCommand *c=NULL;
+    metadata(NULL,0,0);
+    assert(package_command_create(s,&c)==PACKAGE_OK);
+    metadata(c,0,0);
+    const char create[]=" /* ALTER */ CrEaTe package body.p as end p;";
+    const char body[]="create or replace package body body.p as end p;";
+    const char alter[]=" -- create\r\nALTER package body.p compile body;";
+    assert(package_command_prepare_ex(c,create,sizeof(create)-1,1,0)==PACKAGE_OK);
+    metadata(c,5,0);
+    assert(package_command_part(c)==PACKAGE_SPECIFICATION);
+    assert(package_command_prepare(c,body,sizeof(body)-1)==PACKAGE_OK);
+    metadata(c,5,0);
+    assert(package_command_part(c)==PACKAGE_BODY);
+    assert(package_command_prepare(c,alter,sizeof(alter)-1)==PACKAGE_OK);
+    metadata(c,7,0);
+    assert(package_command_part(c)==PACKAGE_BODY);
+    assert(package_command_prepare_ex(c,create,sizeof(create)-1,0,0)==PACKAGE_INPUT);
+    metadata(c,0,0);
+    assert(!p.exchanges);
+
+    const char block[]=" -- :ignored\r\n begin :a := :b + :c + :d; end; ";
+    p.sql=block;
+    p.description=four;
+    p.description_bytes=sizeof(four);
+    assert(package_command_prepare_ex(c,block,sizeof(block)-1,1,PACKAGE_DESCRIBE_ONLY)==PACKAGE_INPUT);
+    assert(package_command_prepare_ex(c,block,sizeof(block)-1,2,0)==PACKAGE_INPUT);
+    assert(!p.exchanges);
+    assert(package_command_prepare_ex(c,block,sizeof(block)-1,1,0)==PACKAGE_OK);
+    metadata(c,8,4);
+    assert(p.exchanges==1);
+    // R wins over an invalid syntax or mode. A refused R preserves metadata.
+    p.response=PACKAGE_REJECTED;
+    assert(package_command_prepare_ex(c,alter,sizeof(alter)-1,2,1)==PACKAGE_REJECTED);
+    metadata(c,8,4);
+    assert(!strcmp(package_command_result(c).code,"PLAN_BUSY") && p.exchanges==2);
+    p.response=PACKAGE_OK;
+    assert(package_command_prepare_ex(c,block,sizeof(block)-1,1,1)==PACKAGE_INPUT);
+    metadata(c,0,0);
+    assert(!package_command_result(c).code[0] && p.exchanges==3);
+
+    const char decl[]="declare k number := 1; begin /* :skip */ :x := :X + k; end;";
+    p.sql=decl;
+    p.description=repeated;
+    p.description_bytes=sizeof(repeated);
+    assert(package_command_prepare(c,decl,sizeof(decl)-1)==PACKAGE_OK);
+    metadata(c,9,1);
+    int32_t value=1;
+    int16_t ind=0;
+    PackageBuffer buffer={&value,&ind,NULL,NULL,PACKAGE_SQLT_INT,4};
+    PackageBindId id=0;
+    assert(package_command_bind_by_pos(c,1,&id,buffer)==PACKAGE_OK);
+    assert(package_command_execute(c,s,1,0)==PACKAGE_REJECTED);
+    metadata(c,0,0);
+    assert(!strcmp(package_command_result(c).code,"STALE_PACKAGE") && p.exchanges==5);
+    assert(package_command_prepare_ex(c,decl,sizeof(decl)-1,0,0)==PACKAGE_INPUT);
+    assert(p.exchanges==6);
+
+    const char query[]="select * from user_procedures order by procedure_name";
+    p.sql=query;
+    p.description=procedures;
+    p.description_bytes=sizeof(procedures);
+    assert(package_command_prepare_ex(c,query,sizeof(query)-1,1,0)==PACKAGE_OK);
+    metadata(c,1,0);
+    assert(package_command_param_count(c)==3 && p.exchanges==7);
+    assert(package_command_prepare(c,create,sizeof(create)-1)==PACKAGE_OK);
+    metadata(c,5,0);
+    assert(p.exchanges==8);
+    p.id=0;
+    metadata(c,0,0);
+    package_session_close(&s);
+    metadata(c,0,0);
+    assert(package_command_free(&c)==PACKAGE_OK);
 }
 
 static PackageSession *login(PackageEnvironment *environment,Peer *peer) {
@@ -140,6 +267,7 @@ static void environments(void) {
     // Both environments have the same port and all logins the same ID.
     assert(package_command_prepare(pending,ddl,n)==PACKAGE_OK);
     assert(package_command_part(pending)==PACKAGE_BODY);
+    metadata(pending,7,0);
     assert(package_environment_end(env,&foreign)==PACKAGE_INPUT && foreign);
     assert(package_environment_end(other,&foreign)==PACKAGE_OK && !foreign);
     assert(package_command_kind(wide)==PACKAGE_NONE && d.closes==1);
@@ -147,6 +275,7 @@ static void environments(void) {
     assert(package_command_execute(pending,one,0,0)==PACKAGE_INPUT);
     PackageSession *three=login(env,&c);
     assert(package_command_kind(pending)==PACKAGE_NONE);
+    metadata(pending,0,0);
     assert(package_command_prepare(pending,ddl,n)==PACKAGE_OK);
     package_session_close(&three);
     assert(!three && c.closes==1 && package_command_kind(pending)==PACKAGE_NONE);
@@ -198,6 +327,7 @@ static void transactions(void) {
     static const char sql[]="alter package p compile body";
     assert(package_command_prepare(ddl,sql,sizeof(sql)-1)==PACKAGE_OK);
     assert(package_command_execute(ddl,s,1,0)==PACKAGE_OK);
+    metadata(ddl,7,0);
     assert(package_command_result(ddl).part==PACKAGE_BODY);
     peer.transaction="commit";
     peer.response=PACKAGE_REJECTED;
@@ -205,6 +335,7 @@ static void transactions(void) {
     PackageTxResult failed=package_session_commit(s);
     assert(failed.status==PACKAGE_REJECTED && failed.uncertain);
     assert(!strcmp(failed.code,"JOURNAL_SYNC_FAILED"));
+    metadata(ddl,7,0);
     assert(package_command_result(ddl).part==PACKAGE_BODY);
     assert(peer.exchanges==2 && !peer.closes);
     package_session_close(&s);
@@ -228,6 +359,7 @@ static void transactions(void) {
 }
 
 int main(void) {
+    editor();
     transactions();
     environments();
     Peer first,second;

@@ -149,6 +149,15 @@ PackageResult package_command_result(const PackageCommand *command);
 // description and UTF-8 text survive a successful R. Metadata, Bind and
 // Define are available before Execute. No command is executed by Prepare.
 PackageStatus package_command_prepare(PackageCommand *command,const void *text,size_t bytes);
+// Prepare uses syntax 1 and PACKAGE_DEFAULT. Prepare_ex accepts only this
+// pair, checked after releasing the previous plan and before sending SQL.
+PackageStatus package_command_prepare_ex(PackageCommand *command,const void *text,size_t bytes,
+                                         uint32_t syntax,uint32_t mode);
+// Read-only local attributes. SELECT=1, CREATE=5, ALTER=7, BEGIN=8,
+// DECLARE=9. Count describes distinct block slots in P, not occurrences.
+// Both return zero without a usable preparation. Neither changes diagnostics.
+uint16_t package_command_statement_type(const PackageCommand *command);
+uint32_t package_command_bind_count(const PackageCommand *command);
 PackageKind package_command_kind(const PackageCommand *command);
 // PACKAGE_SPECIFICATION or PACKAGE_BODY for DDL, zero otherwise.
 uint8_t package_command_part(const PackageCommand *command);

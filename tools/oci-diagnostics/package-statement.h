@@ -9,6 +9,8 @@ typedef struct PackageStatement PackageStatement;
 // invalid input, an unrecognized header or allocation failure.
 PackageStatement *package_prepare(const char *sql,uint32_t size);
 uint8_t package_describe(const PackageStatement *statement);
+// Header already validated by sql_package_part_v12. CREATE=5, ALTER=7.
+uint16_t package_ddl_type(const PackageStatement *statement);
 
 // Pass the current channel and its nonzero session ID from H. First execute
 // binds the statement. Keep its transport context alive until release.
