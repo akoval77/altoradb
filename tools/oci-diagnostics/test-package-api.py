@@ -208,6 +208,12 @@ if __name__ == "__main__":
         peer.request(b"P", b"select * from user_errors")
         Reader.description(peer, "USER", "ERRORS", wrong="TEXT")
         peer.done(1)
+    with server("environment", session_ids=(101, 101)) as (a, b):
+        a.request(b"G", DDL)
+        a.reply(bytes([2, 0]))
+        a.done(1)
+        setup(b)
+        b.done(2)
     interleaved()
     reprepare()
     refusals()

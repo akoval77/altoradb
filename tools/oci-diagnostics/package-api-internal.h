@@ -4,11 +4,21 @@
 #include "dictionary-wire.h"
 #include <stddef.h>
 
+struct PackageEnvironment {
+    uint16_t port;
+    int timeout_ms;
+    PackageProfile profile;
+    PackageSession *sessions;
+    PackageCommand *commands; // created without an explicit owner
+};
+
 // Private interface between the transport adapter and the command layer.
 // On success the session exclusively owns this established channel, and
 // will call dispose(context) exactly once, even after a failed exchange.
 PackageStatus package_session_adopt(PackageSession **out,const PackageWire *wire,
                                     PackageProfile profile,void (*dispose)(void *));
+PackageStatus package_environment_adopt(PackageEnvironment *environment,PackageSession **out,
+                                        const PackageWire *wire,void (*dispose)(void *));
 static inline int package_profile_valid(PackageProfile profile) {
     return profile==PACKAGE_CP1251 || profile==PACKAGE_UTF16LE;
 }

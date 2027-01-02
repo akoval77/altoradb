@@ -432,9 +432,40 @@ static void mismatch(PackageSession *session) {
     assert(package_command_free(&query)==PACKAGE_OK);
 }
 
+static void environment(uint16_t port) {
+    PackageEnvironment *env=NULL;
+    PackageSession *a=NULL,*b=NULL;
+    PackageCommand *cmd=NULL,*direct=NULL;
+    assert(package_environment_create(&env,port,5000,PACKAGE_UTF16LE)==PACKAGE_OK);
+    assert(package_environment_command(env,&cmd)==PACKAGE_OK);
+    assert(package_environment_open(env,&a)==PACKAGE_OK);
+    prepare(cmd,PACKAGE_UTF16LE,"alter package p compile body",PACKAGE_DDL,PACKAGE_BODY);
+    assert(package_environment_open(env,&b)==PACKAGE_OK);
+    assert(package_environment_open(env,&b)==PACKAGE_INPUT);
+    assert(package_command_execute(cmd,b,1,0)==PACKAGE_INPUT);
+    assert(package_command_execute(cmd,a,1,0)==PACKAGE_OK);
+    assert(package_environment_end(env,&a)==PACKAGE_OK && !a);
+    assert(package_command_kind(cmd)==PACKAGE_NONE);
+    prepare(cmd,PACKAGE_UTF16LE,query_sql,PACKAGE_SELECT,0);
+    PackageParam *param=package_command_param_get(cmd,1);
+    assert(param && package_command_param_attributes(cmd,param)->charset_id==PACKAGE_UTF16LE);
+    assert(package_command_create(b,&direct)==PACKAGE_OK);
+    prepare(direct,PACKAGE_UTF16LE,block_sql,PACKAGE_BLOCK,0);
+    package_environment_close(&env);
+    assert(!env && !package_command_describe(direct));
+    assert(!package_command_param_attributes(cmd,param));
+    package_param_free(&param);
+    assert(package_command_free(&cmd)==PACKAGE_OK);
+    assert(package_command_free(&direct)==PACKAGE_OK);
+}
+
 int main(int argc,char **argv) {
     assert(argc==3);
     uint16_t port=(uint16_t)atoi(argv[1]);
+    if (!strcmp(argv[2],"environment")) {
+        environment(port);
+        return 0;
+    }
     PackageProfile profile=!strcmp(argv[2],"utf16le") ? PACKAGE_UTF16LE : PACKAGE_CP1251;
     PackageSession *session=NULL;
     PackageCommand *first=NULL,*second=NULL,*third=NULL;
