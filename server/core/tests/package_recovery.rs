@@ -1792,6 +1792,34 @@ fn column_type_checks_the_entire_ddl_before_commit_even_after_a_signature_mismat
 }
 
 #[test]
+fn rowtype_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
+    let body = BODY
+        .replace("as begin", "as r app.t%ROWTYPE; begin")
+        .replace("select n into v from app.t;", "r.n := 7; v := r.n;");
+    let mismatch = body.replace("v out number", "v in number");
+    let cases = [
+        (mismatch.replace("app.t%", "t%"), "TABLE_SCHEMA_REQUIRED"),
+        (mismatch.replace("app.t%", "app.t.n%"), "SYNTAX"),
+        (mismatch.replace("%ROWTYPE;", "%ROWTYPE := null;"), "SYNTAX"),
+        (mismatch.replace("v := r.n;", "v := r.;"), "SYNTAX"),
+        (mismatch.replace("r.n := 7", "r. := 7"), "SYNTAX"),
+        (
+            mismatch.replace("r.n := 7", "r.n := :bad"),
+            "BIND_IN_PACKAGE",
+        ),
+        (
+            mismatch.replace("end; end;", "end; end wrong;"),
+            "END_NAME_MISMATCH",
+        ),
+        (format!("{mismatch} rollback;"), "SYNTAX"),
+        // Пока SELECT INTO и связывание записи не готовы, даже корректное
+        // тело не должно попасть в каталог как Invalid.
+        (body, "SYNTAX"),
+    ];
+    check_ddl_rejections(&mismatch, &cases);
+}
+
+#[test]
 fn cursor_for_semantic_error_publishes_invalid_after_committing_pending_work() {
     let dir = Dir::create();
     let db = dir.open();
