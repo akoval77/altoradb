@@ -9,19 +9,28 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 /** Лексический проход до отправки SQL. Грамматику и права доступа проверяет сервер. */
-record JdbcSql(String text, List<String> words, List<String> parameters, boolean packageDdl) {
+record JdbcSql(String text, List<String> words, List<String> parameters, boolean packageDdl,
+               boolean functionCall) {
     private static final String NAME = "[A-Z][A-Z0-9_$]{0,29}";
+    // Первая группа — имя пакета, в том числе при указанной схеме.
+    private static final String TARGET = "(?:" + NAME + "\\s*\\.\\s*)?(" + NAME + ")\\s*\\.\\s*" + NAME;
     private static final Pattern CALL = Pattern.compile(
-            "\\s*BEGIN\\s+(?:" + NAME + "\\s*\\.\\s*)?(" + NAME + ")\\s*\\.\\s*" + NAME
+            "\\s*BEGIN\\s+" + TARGET
             + "\\s*\\(\\s*\\?(?:\\s*,\\s*\\?){1,5}\\s*\\)\\s*;\\s*END\\s*;\\s*", Pattern.CASE_INSENSITIVE);
+    private static final Pattern FUNCTION = Pattern.compile(
+            "\\s*BEGIN\\s+\\?\\s*:=\\s*" + TARGET
+            + "\\s*\\(\\s*\\?\\s*\\)\\s*;\\s*END\\s*;\\s*", Pattern.CASE_INSENSITIVE);
+
+    private static boolean matches(Pattern form, String sql) {
+        var match = form.matcher(sql);
+        return match.matches() && !match.group(1).equalsIgnoreCase("DBMS_OUTPUT");
+    }
 
     static JdbcSql call(String sql) throws SQLException {
         if (sql == null || sql.length() > 65536) throw new SQLDataException("Недопустимый текст SQL");
-        var match = CALL.matcher(sql);
-        if (!match.matches() || match.group(1).equalsIgnoreCase("DBMS_OUTPUT")) {
-            throw JdbcHandle.unsupported("Форма вызова процедуры");
-        }
-        return parse(sql, true);
+        if (matches(CALL, sql)) return parse(sql, true);
+        if (matches(FUNCTION, sql)) return parse(sql, true, true);
+        throw JdbcHandle.unsupported("Форма вызова пакета");
     }
 
     boolean ddl() { return packageDdl || words.get(0).equals("CREATE") || words.get(0).equals("DROP"); }
@@ -52,6 +61,10 @@ record JdbcSql(String text, List<String> words, List<String> parameters, boolean
     }
 
     static JdbcSql parse(String sql, boolean packages) throws SQLException {
+        return parse(sql, packages, false);
+    }
+
+    private static JdbcSql parse(String sql, boolean packages, boolean functionCall) throws SQLException {
         if (sql == null || sql.length() > 65536) throw new SQLDataException("Недопустимый текст SQL");
         List<String> words = new ArrayList<>(4);
         List<String> parameters = new ArrayList<>();
@@ -78,7 +91,7 @@ record JdbcSql(String text, List<String> words, List<String> parameters, boolean
                 parameters.add(name);
                 continue;
             } else if (ch == ':') {
-                if (!packageDdl || i == sql.length() || sql.charAt(i) != '=') {
+                if ((!packageDdl && !functionCall) || i == sql.length() || sql.charAt(i) != '=') {
                     throw JdbcHandle.unsupported("Именованные привязки");
                 }
                 i++;
@@ -100,7 +113,8 @@ record JdbcSql(String text, List<String> words, List<String> parameters, boolean
             out.append(sql, begin, i);
         }
         if (words.isEmpty()) throw new SQLSyntaxErrorException("Нет команды SQL");
-        JdbcSql result = new JdbcSql(out.toString(), List.copyOf(words), List.copyOf(parameters), packageDdl);
+        JdbcSql result = new JdbcSql(out.toString(), List.copyOf(words), List.copyOf(parameters),
+                packageDdl, functionCall);
         if ((result.ddl() || result.transaction()) && !parameters.isEmpty()) {
             throw JdbcHandle.unsupported("Параметры в DDL и управлении транзакциями");
         }

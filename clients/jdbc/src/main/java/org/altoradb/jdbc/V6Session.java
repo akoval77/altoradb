@@ -107,7 +107,7 @@ public final class V6Session implements AutoCloseable {
         List<Descriptor> descriptors() { return descriptors; }
         List<Slot> slots() { return slots; }
 
-        private boolean acceptsCall(int count) {
+        private boolean acceptsCall(int count, boolean function) {
             if (kind != Kind.OUTPUT || count < 2 || count > 6 || slots.size() != count) return false;
             int outputs = 0;
             for (int i = 0; i < count; i++) {
@@ -115,7 +115,8 @@ public final class V6Session implements AutoCloseable {
                 if (!parameters.get(i).equals("P" + (i + 1)) || slot.direction() == 3) return false;
                 if (slot.isOut()) outputs++;
             }
-            // У прежней двухпозиционной формы только одна допустимая сигнатура.
+            // Порядок определяет форма исходного вызова, до получения P.
+            if (function) return slots.equals(List.of(new Slot(2, 0), new Slot(1, 0)));
             if (count == 2) return slots.equals(List.of(new Slot(1, 0), new Slot(2, 0)));
             return outputs > 0 && outputs < count;
         }
@@ -231,12 +232,16 @@ public final class V6Session implements AutoCloseable {
         return plan;
     }
 
-    synchronized Plan prepareCall(String sql, int count) throws SQLException {
+    Plan prepareCall(String sql, int count) throws SQLException {
+        return prepareCall(sql, count, false);
+    }
+
+    synchronized Plan prepareCall(String sql, int count, boolean function) throws SQLException {
         if (!packages()) throw new SQLFeatureNotSupportedException("Вызов пакета требует v12");
         Plan plan = exchange(Wire.sql('P', sql), null, Plan::new);
-        if (!plan.acceptsCall(count)) {
+        if (!plan.acceptsCall(count, function)) {
             release(plan);
-            throw JdbcHandle.unsupported("Неподдерживаемая сигнатура процедуры");
+            throw JdbcHandle.unsupported("Неподдерживаемая сигнатура вызова");
         }
         return plan;
     }
