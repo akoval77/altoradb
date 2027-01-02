@@ -103,3 +103,27 @@ PackageStatus dictionary_define_execute(DictionaryDefines *defs,uint32_t iters,u
     defs->executed=status==PACKAGE_OK;
     return status;
 }
+
+const DictionaryArray *dictionary_define_buffer(const DictionaryDefines *defs,uint32_t position) {
+    if (!position || position>dictionary_param_count(defs)) return NULL;
+    const DictionaryArray *array=&defs->arrays[position-1];
+    return array->capacity ? array : NULL;
+}
+
+PackageStatus dictionary_define_by_pos(DictionaryDefines *defs,uint32_t position,
+                                       DictionaryDefineId *id,Buffer buffer,uint32_t bytes,
+                                       uint32_t capacity,uint32_t mode) {
+    if (!id || !position || position>dictionary_param_count(defs) ||
+        !buffer.data || !capacity || mode!=DICTIONARY_DEFAULT ||
+        bytes>UINT16_MAX || !define_size(buffer.type,bytes,defs->wide)) return PACKAGE_INPUT;
+    if (defs->plan.description.columns[position-1].tag==DICTIONARY_TEXT &&
+        buffer.type!=SQLT_CHR && buffer.type!=SQLT_STR) return PACKAGE_INPUT;
+
+    if ((id->generation || id->position) &&
+        (id->generation!=defs->generation || !dictionary_define_buffer(defs,id->position)))
+        return PACKAGE_INPUT;
+    buffer.stride=(uint16_t)bytes;
+    defs->arrays[position-1]=(DictionaryArray){buffer,capacity};
+    *id=(DictionaryDefineId){defs->generation,position};
+    return PACKAGE_OK;
+}

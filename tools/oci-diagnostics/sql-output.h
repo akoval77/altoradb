@@ -20,7 +20,7 @@ static bool define_type(uint16_t type) {
     return (type>=SQLT_CHR && type<=SQLT_VNU) || type==SQLT_UIN;
 }
 
-static bool define_size(uint16_t type,int32_t bytes,bool wide) {
+static inline bool define_size(uint16_t type,int32_t bytes,bool wide) {
     if (!define_type(type) || bytes<=0 || bytes>UINT16_MAX) return false;
     switch (type) {
     case SQLT_NUM: return bytes==21 || bytes==22;
@@ -39,7 +39,7 @@ static uint64_t magnitude(int64_t value) {
     return value<0 ? 0-(uint64_t)value : (uint64_t)value;
 }
 
-static bool fits_output(Buffer b,bool wide,int64_t value) {
+static inline bool fits_output(Buffer b,bool wide,int64_t value) {
     if (b.type==SQLT_INT && b.stride<8) {
         int64_t bound=INT64_C(1)<<(8*b.stride-1);
         return value>=-bound && value<bound;
@@ -89,7 +89,7 @@ static void finish_text(Buffer b,bool wide,unsigned char *out,unsigned bytes,boo
     }
 }
 
-static uint16_t write_output(Buffer b,bool wide,uint32_t row,int64_t value) {
+static inline uint16_t write_output(Buffer b,bool wide,uint32_t row,int64_t value) {
     unsigned char *out=(unsigned char *)b.data+row*b.stride;
     switch (b.type) {
     case SQLT_NUM: return number_bytes(out,value);
