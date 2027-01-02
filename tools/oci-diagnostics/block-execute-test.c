@@ -23,7 +23,7 @@ typedef struct {
     const uint8_t *request,*reply;
     uint32_t size,length,capacity;
     PackageStatus status;
-    const char *error;
+    BlockSession blocks;
     unsigned calls,closes;
 } Peer;
 
@@ -37,7 +37,7 @@ static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
         for (unsigned i=0;i<32;i++) assert(!block_output(&p->plan,i));
         assert(size==p->size && capacity==p->capacity);
         if (p->request) assert(!memcmp(request,p->request,size));
-        if (p->status==PACKAGE_REJECTED) p->error="OUT_CAPACITY";
+        if (p->status==PACKAGE_REJECTED) p->blocks.error="OUT_CAPACITY";
         if (p->status!=PACKAGE_OK) return p->status;
     } else assert(op=='P');
     if (p->length<=capacity) memcpy(reply,p->reply,p->length);
@@ -48,10 +48,13 @@ static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
 static void close_channel(void *context) {
     Peer *p=context;
     ++p->closes;
+    block_disconnect(&p->blocks);
 }
 
 static void prepare(Peer *p,const uint8_t *payload,uint32_t length) {
-    *p=(Peer){.wire={p,exchange,close_channel},.reply=payload,.length=length};
+    static const uint64_t session=11;
+    *p=(Peer){.wire={p,exchange,close_channel,&p->blocks},
+              .blocks={p,&session,"",NULL},.reply=payload,.length=length};
     assert(block_prepare(&p->plan,&p->wire,11,"begin x; end;",13)==PACKAGE_OK);
 }
 
@@ -87,7 +90,7 @@ static void stock_calls(void) {
     b[2].capacity=1;
     p.capacity-=15;
     p.status=PACKAGE_REJECTED;
-    assert(run(&p,b)==PACKAGE_REJECTED && !strcmp(p.error,"OUT_CAPACITY"));
+    assert(run(&p,b)==PACKAGE_REJECTED && !strcmp(p.blocks.error,"OUT_CAPACITY"));
     assert(!block_output(&p.plan,1) && !block_output(&p.plan,2) && p.calls==2);
 
     p.request=missing;

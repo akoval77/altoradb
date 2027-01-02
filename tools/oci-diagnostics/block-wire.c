@@ -59,10 +59,33 @@ static int prepared(BlockPlan *plan,const uint8_t *reply,uint32_t length) {
     return 1;
 }
 
+void block_disconnect(BlockSession *blocks) {
+    while (blocks->plans) {
+        BlockPlan *plan=blocks->plans;
+        blocks->plans=plan->next;
+        *plan=(BlockPlan){0};
+    }
+}
+
+static void forget(BlockPlan *plan) {
+    BlockPlan **link=&plan->owner.blocks->plans;
+    while (*link && *link!=plan) link=&(*link)->next;
+    if (*link) *link=plan->next;
+    *plan=(BlockPlan){0};
+}
+
 static PackageStatus finish(BlockPlan *plan,const PackageWire *wire,PackageStatus status) {
+    if (status==PACKAGE_REJECTED && plan->id) {
+        const char *code=wire->blocks->error;
+        if (!strcmp(code,"NO_STATEMENT")) forget(plan);
+        else if (!strcmp(code,"STALE_PACKAGE")) {
+            plan->available=0;
+            plan->stale=1;
+        }
+    }
     if (status==PACKAGE_PROTOCOL || status==PACKAGE_TRANSPORT) {
         wire->close(wire->context);
-        *plan=(BlockPlan){0};
+        *plan=(BlockPlan){0}; // P may have failed before registration.
     }
     return status;
 }
@@ -70,7 +93,9 @@ static PackageStatus finish(BlockPlan *plan,const PackageWire *wire,PackageStatu
 PackageStatus block_prepare(BlockPlan *plan,const PackageWire *wire,uint64_t session,
                             const char *sql,uint32_t size) {
     if (!plan || plan->id || !wire || !wire->exchange || !wire->close || !session ||
-        !package_sql_valid(sql,size)) return PACKAGE_INPUT;
+        !wire->blocks || wire->context!=wire->blocks->context ||
+        !wire->blocks->session || session!=*wire->blocks->session ||
+        !wire->blocks->error || !package_sql_valid(sql,size)) return PACKAGE_INPUT;
 
     uint8_t reply[MAX_REPLY]={0};
     uint32_t length=0;
@@ -78,20 +103,34 @@ PackageStatus block_prepare(BlockPlan *plan,const PackageWire *wire,uint64_t ses
                                         reply,sizeof(reply),&length);
     if (status==PACKAGE_OK) {
         if (!prepared(plan,reply,length)) return finish(plan,wire,PACKAGE_PROTOCOL);
+        for (BlockPlan *p=wire->blocks->plans;p;p=p->next) {
+            if (p->id==plan->id) return finish(plan,wire,PACKAGE_PROTOCOL);
+        }
         plan->owner=*wire;
         plan->session=session;
+        plan->next=wire->blocks->plans;
+        wire->blocks->plans=plan;
     }
     return finish(plan,wire,status);
 }
 
+static int registered(const BlockPlan *plan) {
+    if (!plan || !plan->id || !plan->owner.blocks) return 0;
+    for (BlockPlan *p=plan->owner.blocks->plans;p;p=p->next) {
+        if (p==plan) return 1;
+    }
+    return 0;
+}
+
 const BlockDescription *block_describe(const BlockPlan *plan) {
-    return plan && plan->id ? &plan->description : NULL;
+    return registered(plan) && !plan->stale ? &plan->description : NULL;
 }
 
 static int owns(const BlockPlan *plan,const PackageWire *wire,uint64_t session) {
-    return plan && plan->id && wire && session==plan->session &&
+    return registered(plan) && wire && session==plan->session &&
            wire->context==plan->owner.context && wire->exchange==plan->owner.exchange &&
-           wire->close==plan->owner.close;
+           wire->close==plan->owner.close && wire->blocks==plan->owner.blocks &&
+           session==*wire->blocks->session;
 }
 
 static uint8_t *write_le(uint8_t *p,uint64_t value,unsigned size) {
@@ -108,7 +147,7 @@ PackageStatus block_release(BlockPlan *plan,const PackageWire *wire,uint64_t ses
     PackageStatus status=wire->exchange(wire->context,'R',request,sizeof(request),&reply,0,&length);
     if (status==PACKAGE_OK) {
         if (length) return finish(plan,wire,PACKAGE_PROTOCOL);
-        *plan=(BlockPlan){0};
+        forget(plan);
     }
     return finish(plan,wire,status);
 }
@@ -236,7 +275,8 @@ PackageStatus block_execute(BlockPlan *plan,const PackageWire *wire,uint64_t ses
     if (!plan) return PACKAGE_INPUT;
     plan->available=0;
     CallSize size;
-    if (!owns(plan,wire,session) || count!=plan->description.count || (count && !binds) ||
+    if (plan->stale || !owns(plan,wire,session) || count!=plan->description.count ||
+        (count && !binds) ||
         !measure(&plan->description,binds,&size)) return PACKAGE_INPUT;
 
     uint8_t *request=malloc(size.request+size.reply);
@@ -253,7 +293,7 @@ PackageStatus block_execute(BlockPlan *plan,const PackageWire *wire,uint64_t ses
 }
 
 const BlockValue *block_output(const BlockPlan *plan,uint32_t slot) {
-    if (!plan || !plan->available || slot>=plan->description.count ||
+    if (!registered(plan) || !plan->available || slot>=plan->description.count ||
         plan->description.slots[slot].direction==BLOCK_IN) return NULL;
     return &plan->outputs[slot];
 }

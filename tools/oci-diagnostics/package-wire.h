@@ -23,6 +23,9 @@ typedef struct {
                               uint32_t *length);
     // Invalidate the channel without another request. Safe if already closed.
     void (*close)(void *context);
+    // Required for block operations. Owned by the transport and shared by
+    // all wrappers of the same channel. Invalidate its plans on close.
+    struct BlockSession *blocks;
 } PackageWire;
 
 typedef struct {

@@ -47,7 +47,7 @@ static void close_channel(void *context) {
 static void check(const uint8_t *payload,uint32_t length,PackageStatus status,
                   PackageStatus expected) {
     Peer peer={.payload=payload,.length=length,.status=status};
-    PackageWire wire={&peer,exchange,close_channel};
+    PackageWire wire={&peer,exchange,close_channel,NULL};
     PackageHello hello;
     memset(&hello,0xa5,sizeof(hello));
     PackageStatus result=package_hello(&wire,&hello);
@@ -66,7 +66,7 @@ static void check(const uint8_t *payload,uint32_t length,PackageStatus status,
 
 static void invalid_arguments(void) {
     Peer peer={.payload=valid,.length=31,.status=PACKAGE_OK};
-    PackageWire wire={&peer,exchange,close_channel};
+    PackageWire wire={&peer,exchange,close_channel,NULL};
     PackageHello hello;
     memset(&hello,0xa5,sizeof(hello));
     assert(package_hello(&wire,NULL)==PACKAGE_INPUT);
@@ -125,7 +125,7 @@ static PackageResult ddl(const char *sql,uint32_t size,uint8_t part,
                          const uint8_t *payload,uint32_t length,
                          PackageStatus server,PackageStatus expected) {
     Peer peer={.payload=payload,.length=length,.status=server,.sql=sql,.bytes=size};
-    PackageWire wire={&peer,exchange,close_channel};
+    PackageWire wire={&peer,exchange,close_channel,NULL};
     PackageResult result;
     memset(&result,0xa5,sizeof(result)); // No diagnostic may survive a new call.
     PackageStatus status=package_ddl(&wire,sql,size,part,&result);

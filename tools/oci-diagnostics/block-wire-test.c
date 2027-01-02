@@ -17,7 +17,7 @@ typedef struct {
     const uint8_t *payload;
     uint32_t length;
     PackageStatus status;
-    const char *error;
+    BlockSession blocks;
     unsigned prepares,releases,closes;
 } Peer;
 
@@ -29,7 +29,7 @@ static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
     if (op=='P') {
         ++peer->prepares;
         assert(size==peer->size && !memcmp(request,peer->text,size));
-        if (peer->status==PACKAGE_REJECTED) peer->error="INVALID_PACKAGE";
+        if (peer->status==PACKAGE_REJECTED) peer->blocks.error="INVALID_PACKAGE";
     } else {
         assert(op=='R' && size==8 && !memcmp(request,stock,8));
         ++peer->releases;
@@ -45,16 +45,23 @@ static void close_channel(void *context) {
     Peer *peer=context;
     assert(!peer->closes);
     ++peer->closes;
+    block_disconnect(&peer->blocks);
+}
+
+static PackageWire channel(Peer *peer) {
+    static const uint64_t session=11;
+    peer->blocks=(BlockSession){peer,&session,"",NULL};
+    return (PackageWire){peer,exchange,close_channel,&peer->blocks};
 }
 
 static void lifecycle(PackageStatus release_status,uint32_t release_length,PackageStatus expected) {
     Peer peer={.text=sql,.size=sizeof(sql)-1,.payload=stock,.length=sizeof(stock)};
-    PackageWire wire={&peer,exchange,close_channel};
+    PackageWire wire=channel(&peer);
     BlockPlan plan={0};
     assert(!block_describe(&plan));
     peer.status=PACKAGE_REJECTED;
     assert(block_prepare(&plan,&wire,11,sql,sizeof(sql)-1)==PACKAGE_REJECTED);
-    assert(!strcmp(peer.error,"INVALID_PACKAGE") && !block_describe(&plan));
+    assert(!strcmp(peer.blocks.error,"INVALID_PACKAGE") && !block_describe(&plan));
     assert(block_release(&plan,&wire,11)==PACKAGE_INPUT);
     assert(peer.prepares==1 && !peer.releases && !peer.closes);
 
@@ -70,7 +77,7 @@ static void lifecycle(PackageStatus release_status,uint32_t release_length,Packa
         assert(!strcmp(s[1].name,"P2") && s[1].direction==2 && !s[1].width);
         assert(!strcmp(s[2].name,"P3") && s[2].direction==2 && s[2].width==32767);
     }
-    PackageWire other={NULL,exchange,close_channel};
+    PackageWire other={NULL,exchange,close_channel,&peer.blocks};
     assert(block_release(&plan,&other,11)==PACKAGE_INPUT);
     assert(block_release(&plan,&wire,22)==PACKAGE_INPUT);
     assert(peer.prepares==2 && !peer.releases && !peer.closes);
@@ -83,7 +90,7 @@ static void lifecycle(PackageStatus release_status,uint32_t release_length,Packa
 
 static void invalid(const uint8_t *payload,uint32_t length,PackageStatus status) {
     Peer peer={.text=sql,.size=sizeof(sql)-1,.payload=payload,.length=length,.status=status};
-    PackageWire wire={&peer,exchange,close_channel};
+    PackageWire wire=channel(&peer);
     BlockPlan plan={0};
     PackageStatus expected=status==PACKAGE_OK ? PACKAGE_PROTOCOL : status;
     assert(block_prepare(&plan,&wire,11,sql,sizeof(sql)-1)==expected);
@@ -120,7 +127,7 @@ static void boundaries(void) {
     uint8_t bytes[17+32*(31+5)]={0};
     memcpy(bytes,stock,13);
     Peer peer={.text=large,.size=1,.payload=bytes,.length=17};
-    PackageWire wire={&peer,exchange,close_channel};
+    PackageWire wire=channel(&peer);
     BlockPlan plan={0};
     assert(block_prepare(&plan,&wire,11,NULL,1)==PACKAGE_INPUT);
     assert(block_prepare(&plan,&wire,11,large,0)==PACKAGE_INPUT);
