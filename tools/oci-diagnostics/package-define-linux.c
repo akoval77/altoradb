@@ -33,7 +33,7 @@ static void bytes(const uint8_t *data,uint32_t length) {
 static PackageStatus open_select(Client *client,Select *s,unsigned kind,const char *sql) {
     DictionaryDefines *defs=&s->defs;
     PackageStatus status=dictionary_define_prepare(defs,&client->channel.wire,sql,strlen(sql),
-                                                  &queries[kind].projection,client->wide);
+                                                  &projections[kind],client->wide);
     if (status!=PACKAGE_OK) return status;
     status=dictionary_define_execute(defs,0,DICTIONARY_DESCRIBE_ONLY);
     if (status!=PACKAGE_OK) return status;

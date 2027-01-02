@@ -5,7 +5,7 @@ COMMON = -std=c11 -pedantic -Wall -Wextra -Werror
 WIRE = package-loopback.c package-wire.c block-wire.c dictionary-wire.c
 SOURCES = package-linux.c $(WIRE) package-statement.c sql-shape.c
 API_SOURCES = package-api.c package-api-linux.c $(WIRE) package-statement.c sql-shape.c \
-              block-bind.c dictionary-define.c
+              block-bind.c dictionary-define.c dictionary-select.c
 
 .PHONY: package-linux package-call-linux package-dictionary-linux package-bind-linux package-define-linux package-api check-api check
 package-linux:
