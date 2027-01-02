@@ -1,4 +1,8 @@
 #include "package-api-internal.h"
+#include "block-bind.h"
+#include "dictionary-define.h"
+#include "package-statement.h"
+#include "sql-shape.h"
 #include <iconv.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -15,6 +19,12 @@ struct PackageSession {
 struct PackageCommand {
     PackageSession *owner;
     PackageCommand *next;
+    PackageKind kind;
+    union {
+        PackageStatement *ddl;
+        BlockBindings block;
+        DictionaryDefines select;
+    } plan;
 };
 
 PackageStatus package_session_adopt(PackageSession **out,const PackageWire *wire,
@@ -46,9 +56,43 @@ PackageStatus package_command_create(PackageSession *session,PackageCommand **ou
     return PACKAGE_OK;
 }
 
+PackageKind package_command_kind(const PackageCommand *command) {
+    if (!command || !live(command->owner)) return PACKAGE_NONE;
+    if (command->kind==PACKAGE_BLOCK && !command->plan.block.plan.id) return PACKAGE_NONE;
+    if (command->kind==PACKAGE_SELECT && !command->plan.select.plan.id) return PACKAGE_NONE;
+    return command->kind;
+}
+
+uint8_t package_command_part(const PackageCommand *command) {
+    return package_command_kind(command)==PACKAGE_DDL ? package_describe(command->plan.ddl) : 0;
+}
+
+// Only after R, transport teardown or loss of the server plan. Local DDL
+// owns its SQL independently of the wire's block and dictionary lists.
+static void discard(PackageCommand *command) {
+    if (command->kind==PACKAGE_DDL) package_release(command->plan.ddl);
+    command->kind=PACKAGE_NONE;
+}
+
+static PackageStatus release_plan(PackageCommand *command) {
+    PackageStatus status=PACKAGE_OK;
+    if (command->kind==PACKAGE_BLOCK && command->plan.block.plan.id) {
+        PackageSession *session=command->owner;
+        status=block_bind_release(&command->plan.block,&session->wire,session->id);
+        if (command->plan.block.plan.id) return status;
+    } else if (command->kind==PACKAGE_SELECT && command->plan.select.plan.id) {
+        status=dictionary_define_release(&command->plan.select);
+        if (command->plan.select.plan.id) return status;
+    }
+    discard(command);
+    return status;
+}
+
 PackageStatus package_command_free(PackageCommand **handle) {
     if (!handle || !*handle) return PACKAGE_INPUT;
     PackageCommand *command=*handle;
+    PackageStatus status=release_plan(command);
+    if (status!=PACKAGE_OK) return status;
     if (command->owner) {
         PackageCommand **link=&command->owner->commands;
         while (*link!=command) link=&(*link)->next;
@@ -66,6 +110,7 @@ void package_session_close(PackageSession **handle) {
     while (session->commands) {
         PackageCommand *command=session->commands;
         session->commands=command->next;
+        discard(command);
         command->owner=NULL;
         command->next=NULL;
     }
@@ -104,4 +149,42 @@ PackageStatus package_command_sql(PackageCommand *command,const void *text,size_
     for (uint32_t i=0;i<length;i++) p[i]=0;
     free(utf8);
     return status;
+}
+
+static PackageStatus prepare_utf8(PackageCommand *command,const char *sql,uint32_t length) {
+    PackageSession *session=command->owner;
+    SqlShape shape=sql_shape(sql,length);
+    if (shape.kind==SK_DDL) {
+        // package_prepare delegates the header to sql_package_part_v12,
+        // including the distinction between PACKAGE BODY and schema BODY.
+        PackageStatement *ddl=package_prepare(sql,length);
+        if (!ddl) return PACKAGE_INPUT;
+        command->plan.ddl=ddl;
+        command->kind=PACKAGE_DDL;
+        return PACKAGE_OK;
+    }
+    if (shape.kind==SK_PLSQL) {
+        command->plan.block=(BlockBindings){0};
+        PackageStatus status=block_bind_prepare(&command->plan.block,&session->wire,session->id,
+                                                sql,length,session->wide);
+        if (status==PACKAGE_OK) command->kind=PACKAGE_BLOCK;
+        return status;
+    }
+    if (shape.kind==SK_SELECT) {
+        DictionaryDescription projection;
+        if (!package_dictionary_select(sql,length,&projection)) return PACKAGE_INPUT;
+        command->plan.select=(DictionaryDefines){0};
+        PackageStatus status=dictionary_define_prepare(&command->plan.select,&session->wire,
+                                                       sql,length,&projection,session->wide);
+        if (status==PACKAGE_OK) command->kind=PACKAGE_SELECT;
+        return status;
+    }
+    return PACKAGE_INPUT;
+}
+
+PackageStatus package_command_prepare(PackageCommand *command,const void *text,size_t bytes) {
+    if (!command || !live(command->owner)) return PACKAGE_INPUT;
+    PackageStatus status=release_plan(command);
+    if (status!=PACKAGE_OK) return status;
+    return package_command_sql(command,text,bytes,prepare_utf8);
 }

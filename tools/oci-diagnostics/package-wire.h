@@ -40,7 +40,7 @@ typedef struct {
 PackageStatus package_hello(const PackageWire *wire,PackageHello *hello);
 void package_forget(PackageHello *hello);
 
-enum { PACKAGE_SPECIFICATION=1, PACKAGE_BODY=2, PACKAGE_CODE_MAX=40 };
+enum { PACKAGE_CODE_MAX=40 };
 
 typedef struct {
     uint8_t part,invalid;

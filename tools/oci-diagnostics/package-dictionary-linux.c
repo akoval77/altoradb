@@ -85,7 +85,7 @@ static PackageStatus collect(Table *table,unsigned kind,const DictionaryCell *c)
     } else if (kind==OBJECTS && !is(c+3,"VALID") && !is(c+3,"INVALID")) {
         return PACKAGE_PROTOCOL;
     }
-    return append(table,c,queries[kind].projection.count);
+    return append(table,c,projections[kind].count);
 }
 
 static int compare(int64_t a,int64_t b) {
@@ -137,7 +137,7 @@ static PackageStatus fetch_rows(DictionaryPlan *plan,unsigned kind,Table *table,
     PackageStatus status=dictionary_fetch(plan,limit);
     if (status!=PACKAGE_OK) return status;
     const DictionaryBatch *batch=dictionary_batch(plan);
-    uint32_t fields=queries[kind].projection.count;
+    uint32_t fields=projections[kind].count;
     for (uint32_t i=0;i<batch->count;i++) {
         status=collect(table,kind,batch->cells+i*fields);
         if (status!=PACKAGE_OK) return status;
@@ -204,7 +204,7 @@ static PackageStatus query(PackageLoopback *channel,unsigned kind,int all) {
     const Query *q=&queries[kind];
     const char *sql=all ? q->all : q->user;
     if (!sql) return PACKAGE_INPUT;
-    DictionaryDescription projection=q->projection;
+    DictionaryDescription projection=projections[kind];
     if (all) strcpy(projection.columns[0].name,"OWNER");
     DictionaryPlan plan={0};
     Table table={0};
@@ -235,7 +235,7 @@ static PackageStatus source_command(PackageLoopback *channel,Source *source,cons
         if (plan->cursor) return PACKAGE_INPUT;
         if (!plan->id)
             status=dictionary_prepare(plan,&channel->wire,body_sql,sizeof(body_sql)-1,
-                                      &queries[SOURCE].projection);
+                                      &projections[SOURCE]);
         if (status==PACKAGE_OK) status=dictionary_execute(plan);
         if (status==PACKAGE_OK) {
             source->delivered=0;

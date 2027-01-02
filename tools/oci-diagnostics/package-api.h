@@ -2,6 +2,7 @@
 #define ALTORA_PACKAGE_API_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 typedef enum {
     PACKAGE_OK,
@@ -14,6 +15,9 @@ typedef enum {
 } PackageStatus;
 
 typedef enum { PACKAGE_CP1251=171, PACKAGE_UTF16LE=1000 } PackageProfile;
+
+typedef enum { PACKAGE_NONE, PACKAGE_DDL, PACKAGE_BLOCK, PACKAGE_SELECT } PackageKind;
+enum { PACKAGE_SPECIFICATION=1, PACKAGE_BODY=2 };
 
 typedef struct PackageSession PackageSession;
 typedef struct PackageCommand PackageCommand;
@@ -29,6 +33,15 @@ PackageStatus package_session_open(PackageSession **session,uint16_t port,int ti
 // opens a connection. Free clears the handle on success.
 PackageStatus package_command_create(PackageSession *session,PackageCommand **command);
 PackageStatus package_command_free(PackageCommand **command);
+
+// Application SQL in the session profile. Supply bytes without a terminator.
+// A new prepare first releases any previous plan. A refused R on a live
+// plan preserves it and stops preparation. DDL is local, SELECT and blocks
+// send one P. No command is executed by Prepare.
+PackageStatus package_command_prepare(PackageCommand *command,const void *text,size_t bytes);
+PackageKind package_command_kind(const PackageCommand *command);
+// PACKAGE_SPECIFICATION or PACKAGE_BODY for DDL, zero otherwise.
+uint8_t package_command_part(const PackageCommand *command);
 
 // Closes the channel, clears the handle and invalidates all commands.
 // Their handles remain safe to free, even if a new session is opened.

@@ -1,7 +1,7 @@
 #ifndef ALTORA_PACKAGE_API_INTERNAL_H
 #define ALTORA_PACKAGE_API_INTERNAL_H
 
-#include "package-wire.h"
+#include "dictionary-wire.h"
 #include <stddef.h>
 
 // Private interface between the transport adapter and the command layer.
@@ -18,5 +18,8 @@ static inline int package_profile_valid(PackageProfile profile) {
 typedef PackageStatus (*PackageSqlHandler)(PackageCommand *,const char *,uint32_t);
 PackageStatus package_command_sql(PackageCommand *command,const void *text,size_t bytes,
                                   PackageSqlHandler handler);
+
+// Accept only a validated UTF-8 span as provided by package_command_sql.
+int package_dictionary_select(const char *sql,uint32_t bytes,DictionaryDescription *out);
 
 #endif
