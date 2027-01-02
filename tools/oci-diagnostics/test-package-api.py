@@ -4,7 +4,7 @@ import socket
 import struct
 from importlib import import_module
 
-from package_peer import DDL, server
+from package_peer import DDL, Peer, frame, read_exact, server
 
 # Reuse the independent synthetic P metadata for the five dictionary views.
 Reader = import_module("test-package-dictionary").Reader
@@ -200,10 +200,84 @@ def loss():
             p.done(4)
 
 
+def temporary(profile):
+    with server("temp-" + profile, session_ids=(101, 101), with_listener=True) as (peers, listener):
+        for p in peers:
+            for plan in range(1, 17):
+                block(p, plan)
+        # Match every byte in order. Require EOF on each temporary socket
+        # after R and before the next description, even with identical IDs.
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 101)
+            bind.Client.block(p, 1, "/* ё */\r\n".encode() + BLOCK, [("A", 1, 0), ("B", 2, 0)])
+            p.release(1)
+            p.done(2)
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 101)
+            p.release(query(p))
+            p.done(2)
+        for p in peers:
+            for plan in range(1, 17):
+                p.release(plan)
+        for p in peers:
+            p.done(32)
+
+
+def temporary_failures():
+    with server("temp-fail", session_ids=(101, 102), with_listener=True) as (peers, listener):
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 103)
+            p.release(query(p))
+            p.done(2)
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 103)
+            block(p, 1)
+            p.release(1)
+            p.done(2)
+        with listener.accept()[0] as conn:
+            conn.settimeout(5)
+            assert read_exact(conn, 6) == frame(b"H\x0c")
+            conn.sendall(frame(b"\x01BAD_VERSION"))
+            assert not conn.recv(1)
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 103)
+            p.request(b"P", BLOCK)
+            p.reply(b"INVALID_PACKAGE", 1)
+            p.done(1)
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 103)
+            refuse(p, b"R", query(p), b"PLAN_BUSY")
+            p.done(2)
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 103)
+            p.request(b"P", BLOCK)
+            conn.shutdown(socket.SHUT_WR)
+            p.done(1)
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 103)
+            p.request(b"P", QUERY)
+            Reader.description(p, "USER", "ARGUMENTS", wrong="SCHEMA_NAME")
+            p.done(1)
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 103)
+            block(p, 1)
+            # Make the following connect fail before the client sees this R.
+            listener.close()
+            refuse(p, b"R", 1, b"NO_STATEMENT")
+            p.done(2)
+        for p in peers:
+            block(p, 1)
+            p.release(1)
+        for p in peers:
+            p.done(2)
+
+
 if __name__ == "__main__":
     signal.alarm(15)
     for encoding in ("cp1251", "utf16le"):
         routing(encoding)
+        temporary(encoding)
+    temporary_failures()
     with server("mismatch") as (peer,):
         peer.request(b"P", b"select * from user_errors")
         Reader.description(peer, "USER", "ERRORS", wrong="TEXT")
