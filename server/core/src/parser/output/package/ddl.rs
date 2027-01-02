@@ -262,7 +262,7 @@ impl BlockParser<'_> {
 
     fn block_syntax(&mut self, depth: usize, in_loop: bool) -> Result<(), Error> {
         self.actions_syntax(depth, in_loop)?;
-        self.handlers(|parser, _| parser.actions_syntax(depth, in_loop))?;
+        self.handlers(true, |parser, _| parser.actions_syntax(depth, in_loop))?;
         Ok(())
     }
 
@@ -299,7 +299,7 @@ impl BlockParser<'_> {
             } else if self.starts_statement("CONTINUE")? {
                 self.continue_statement(in_loop)?;
             } else if self.starts_statement("RAISE")? {
-                self.raise_no_data_found()?;
+                self.named_raise()?;
             } else if self.starts_statement("EXIT")? {
                 if !in_loop {
                     return Err(SYNTAX);

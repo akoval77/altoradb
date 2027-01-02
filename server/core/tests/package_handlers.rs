@@ -293,6 +293,9 @@ fn nested_handlers_must_be_nonempty_unique_and_known_in_both_passes() {
         "when no_data_found then result := 1; when too_many_rows then",
         "when too_many_rows then result := 1; when TOO_MANY_ROWS then result := 2;",
         "when no_data_found then result := 1; when NO_DATA_FOUND then result := 2;",
+        "when dup_val_on_index then result := 1; when Dup_Val_On_Index then result := 2;",
+        "when duplicate_key then result := 1;",
+        "when dup_val_on_index or no_data_found then result := 1;",
         "when others then result := 1;",
         "when no_data_found or too_many_rows then result := 1;",
     ] {
@@ -601,6 +604,10 @@ fn raise_rejects_other_exceptions_functions_and_anonymous_blocks() {
         ("", "raise;"),
         ("", "raise other;"),
         ("", "raise too_many_rows;"),
+        ("", "raise duplicate_key;"),
+        ("", "raise dup_val_on_index(1);"),
+        ("function f return number is begin raise dup_val_on_index; return 1; end;", "v := f();"),
+        ("function f return number is begin return 1; exception when dup_val_on_index then return 2; end;", "v := f();"),
         ("", "raise no_data_found(1);"),
         ("", "raise no_data_found + 1;"),
         (
@@ -626,6 +633,8 @@ fn raise_rejects_other_exceptions_functions_and_anonymous_blocks() {
     }
     for sql in [
         "begin raise no_data_found; end;",
+        "begin raise dup_val_on_index; end;",
+        "begin :v := 1; exception when dup_val_on_index then :v := 0; end;",
         "declare raise number; begin raise no_data_found; exception when no_data_found then raise := 1; end;",
     ] {
         assert!(s.prepare_output(sql).is_err());
@@ -639,4 +648,131 @@ fn raise_rejects_other_exceptions_functions_and_anonymous_blocks() {
             .code(),
         "UNKNOWN_NAME"
     );
+}
+
+#[test]
+fn duplicate_handler_distinguishes_insert_from_select_and_skips_siblings_on_error() {
+    for locals in ["", "procedure unused is begin return; end;"] {
+        let mut s = session();
+        s.execute_ddl("create table app.requests(id number primary key, qty number not null)")
+            .unwrap();
+        s.execute_insert("insert into app.requests values (1, 7)", &[])
+            .unwrap();
+        s.execute_package_ddl(RUN).unwrap();
+        let body = format!(
+            "create package body app.p as
+          procedure run(k in number, v out number) as {locals}
+          begin
+            v := 0;
+            begin
+              if k = 2 then insert into app.requests values (1, 8);
+              elsif k = 5 then raise DuP_VaL_On_InDeX;
+              elsif k = 6 then raise no_data_found;
+              elsif k = 7 then insert into app.requests values (1, 9);
+              elsif k = 8 then insert into app.requests values (2, null);
+              elsif k = 10 then for i in 1..4096 loop v := i; end loop;
+              elsif k = 11 then insert into app.requests values (2, 7);
+              else select qty into v from app.stock where id = k;
+              end if;
+            exception
+              when DuP_Val_On_Index then
+                if k = 7 then raise no_data_found; end if;
+                v := 10;
+              when no_data_found then
+                if k = 6 then raise dup_val_on_index; end if;
+                v := 20;
+              when too_many_rows then v := 30;
+            end;
+            v := v + 1;
+          exception
+            when no_data_found then v := 40;
+            when dup_val_on_index then v := 50;
+          end; end;"
+        );
+        let installed = s.execute_package_ddl_status(&body).unwrap();
+        assert_eq!(
+            installed.status,
+            PackageStatus::Valid,
+            "{:?}",
+            installed.diagnostic
+        );
+        let plan = s.prepare_output("begin app.p.run(:k,:v); end;").unwrap();
+        let args = |k| [In(Number(k)), Out(8)];
+        s.enable_transactions();
+        assert_eq!(
+            s.execute_output(&plan, &args(2)).unwrap_err().code(),
+            "PACKAGE_INSERT_DISABLED"
+        );
+        s.enable_package_insert();
+        for (k, result) in [(1, 8), (2, 11), (4, 31), (5, 11), (6, 50), (7, 40), (9, 21)] {
+            assert_eq!(
+                s.execute_output(&plan, &args(k)).unwrap(),
+                [Number(result)],
+                "k={k}"
+            );
+        }
+        for (k, code) in [(8, "NOT_NULL"), (10, "STEP_LIMIT")] {
+            assert_eq!(s.execute_output(&plan, &args(k)).unwrap_err().code(), code);
+        }
+        let stop = |p| p == altora_core::Checkpoint::Apply;
+        let err = s
+            .execute_output_with_diagnostics(&plan, &args(11), &Execution::new(&stop, &|| false))
+            .unwrap_err();
+        assert_eq!(err.error.code(), "CANCELLED");
+        assert!(!s.has_pending_writes().unwrap());
+        let table = s.table("app.requests").unwrap();
+        assert_eq!(s.row_snapshot(&table).unwrap().scan().len(), 1);
+        assert_eq!(
+            s.row_by_key(&table, &Number(1)).unwrap().unwrap().1,
+            [Number(1), Number(7)]
+        );
+    }
+}
+
+#[test]
+fn duplicate_escapes_a_local_procedure_without_copying_out() {
+    let mut s = session();
+    s.execute_ddl("create table app.requests(id number primary key)")
+        .unwrap();
+    s.execute_insert("insert into app.requests values (1)", &[])
+        .unwrap();
+    s.execute_package_ddl(RUN).unwrap();
+    s.execute_package_ddl(
+        "create package body app.p as
+      procedure run(k in number, v out number) as
+        procedure dup_val_on_index(n in number, x out number) is
+        begin
+          x := 500;
+          if n = 1 then insert into app.requests values (1);
+          else raise dup_val_on_index; end if;
+        exception when dup_val_on_index then
+          if n = 3 then x := 80; else raise dup_val_on_index; end if;
+        end dup_val_on_index;
+      begin
+        v := k;
+        begin
+          dup_val_on_index(k,v);
+        exception when dup_val_on_index then
+          if k = 2 then raise dup_val_on_index; end if;
+          v := v + 1;
+        end;
+      end; end;",
+    )
+    .unwrap();
+    let plan = s.prepare_output("begin app.p.run(:k,:v); end;").unwrap();
+    s.enable_package_insert();
+    s.enable_transactions();
+    for (k, expected) in [(1, 2), (3, 80)] {
+        assert_eq!(
+            s.execute_output(&plan, &[In(Number(k)), Out(8)]).unwrap(),
+            [Number(expected)]
+        );
+    }
+    assert_eq!(
+        s.execute_output(&plan, &[In(Number(2)), Out(8)])
+            .unwrap_err()
+            .code(),
+        "DUPLICATE_KEY"
+    );
+    assert!(!s.has_pending_writes().unwrap());
 }

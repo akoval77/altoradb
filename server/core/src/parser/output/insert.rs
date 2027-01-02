@@ -85,6 +85,12 @@ impl BlockParser<'_> {
             });
         }
         self.error_offset = None;
+        if table.columns.iter().any(|column| column.primary_key) {
+            merge_paths(
+                &mut self.on_error[Exception::DupValOnIndex as usize],
+                self.assigned,
+            );
+        }
         Ok(Action::Insert { table, values })
     }
 }

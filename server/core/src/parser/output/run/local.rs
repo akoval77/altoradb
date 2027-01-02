@@ -352,7 +352,7 @@ impl<'c> Machine<'_, '_, 'c> {
                 self.control.push(Task::Assign(*target));
                 self.control.push(Task::Expr(expr));
             }
-            Action::RaiseNoDataFound => return Err(NO_DATA_FOUND),
+            Action::Raise(error) => return Err(*error),
             Action::Select(query) => self.frame.select(query, self.held())?,
             Action::Change {
                 table,

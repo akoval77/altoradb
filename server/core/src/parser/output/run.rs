@@ -324,7 +324,7 @@ impl<'a> Frame<'a> {
                 Action::Call { .. } | Action::Return(_) | Action::CursorFor(_) => {
                     return Err(Error("INVALID_PLAN"))
                 }
-                Action::RaiseNoDataFound => return Err(NO_DATA_FOUND),
+                Action::Raise(error) => return Err(*error),
                 Action::Select(query) => self.select(query, 0)?,
                 Action::Change {
                     table,

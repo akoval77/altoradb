@@ -146,8 +146,8 @@ impl<'a> BlockParser<'a> {
             self.prepare_query(&sql, start, source, Some((into, targets.len())))?;
         let desc = plan.describe()?;
         // Переход в обработчик возможен до записи любой цели этого SELECT.
-        for path in &mut self.on_error {
-            merge_paths(path, self.assigned);
+        for exception in [Exception::NoDataFound, Exception::TooManyRows] {
+            merge_paths(&mut self.on_error[exception as usize], self.assigned);
         }
         for (&(target, offset), &ty) in targets.iter().zip(desc.column_types) {
             self.error_offset = Some(offset);

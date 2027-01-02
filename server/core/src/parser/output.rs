@@ -152,7 +152,7 @@ enum Action {
         call: expression::LocalCall,
     },
     Return(Option<Expr>),
-    RaiseNoDataFound,
+    Raise(Error),
     Select(Box<SelectInto>),
     Insert {
         table: std::sync::Arc<crate::Table>,
@@ -206,8 +206,26 @@ struct Local<'a> {
     write_error: Option<Error>,
 }
 
-const NO_DATA_FOUND: Error = Error("NO_DATA_FOUND");
-const SELECT_ERRORS: [Error; 2] = [NO_DATA_FOUND, Error("TOO_MANY_ROWS")];
+// Индексы путей принадлежат исключениям языка. Имя WHEN может
+// отличаться от кода ядра, который возвращается вызывающему клиенту.
+#[derive(Clone, Copy)]
+enum Exception {
+    NoDataFound,
+    TooManyRows,
+    DupValOnIndex,
+}
+
+impl Exception {
+    fn error(self) -> Error {
+        match self {
+            Self::NoDataFound => Error("NO_DATA_FOUND"),
+            Self::TooManyRows => Error("TOO_MANY_ROWS"),
+            Self::DupValOnIndex => Error("DUPLICATE_KEY"),
+        }
+    }
+}
+
+type ExceptionPaths = [Path; 3];
 
 // None — до этой точки нет пути. На достижимом пути отмечены привязки,
 // которым уже гарантированно присвоили значение.
@@ -258,7 +276,7 @@ struct BlockParser<'a> {
     array: Option<&'a str>,
     assigned: Path,
     on_continue: Path,
-    on_error: [Path; SELECT_ERRORS.len()],
+    on_error: ExceptionPaths,
     error_offset: Option<usize>,
 }
 
@@ -321,7 +339,7 @@ impl<'a> BlockParser<'a> {
             array: None,
             assigned: Some([false; PARAM_LIMIT]),
             on_continue: None,
-            on_error: [None; SELECT_ERRORS.len()],
+            on_error: ExceptionPaths::default(),
             error_offset: None,
         })
     }
@@ -390,13 +408,13 @@ impl BlockParser<'_> {
         let inserts = self.insert_count;
         let updates = self.update_count;
         let deletes = self.delete_count;
-        // Переходы из SELECT INTO и RAISE относятся к обработчикам этого блока.
+        // Переходы из SELECT INTO, INSERT и RAISE относятся к обработчикам этого блока.
         let outer = std::mem::take(&mut self.on_error);
         let actions = self.actions(depth, in_loop)?;
         let mut success = self.assigned;
         // Исключения из WHEN идут сразу наружу, минуя соседние WHEN.
         let mut pending = std::mem::replace(&mut self.on_error, outer);
-        let handlers = self.handlers(|parser, index| {
+        let handlers = self.handlers(self.procedure.is_some(), |parser, index| {
             parser.assigned = pending[index].take();
             // Обычный анонимный блок учитывает чтения даже в WHEN без SELECT.
             if !parser.supports_blocks() {
@@ -445,8 +463,21 @@ impl BlockParser<'_> {
         Ok(Action::Block(Box::new(code)))
     }
 
+    fn exception_name(&self, package: bool) -> Result<Exception, Error> {
+        if self.p.at(Word("NO_DATA_FOUND")) {
+            Ok(Exception::NoDataFound)
+        } else if self.p.at(Word("TOO_MANY_ROWS")) {
+            Ok(Exception::TooManyRows)
+        } else if package && self.returns.is_none() && self.p.at(Word("DUP_VAL_ON_INDEX")) {
+            Ok(Exception::DupValOnIndex)
+        } else {
+            Err(SYNTAX)
+        }
+    }
+
     fn handlers<T>(
         &mut self,
+        package: bool,
         mut branch: impl FnMut(&mut Self, usize) -> Result<T, Error>,
     ) -> Result<Vec<(Error, T)>, Error> {
         let mut handlers = Vec::new();
@@ -455,17 +486,14 @@ impl BlockParser<'_> {
         }
         loop {
             self.p.expect(Word("WHEN"))?;
-            let index = SELECT_ERRORS
-                .iter()
-                .position(|code| self.p.at(Word(code.code())))
-                .ok_or(SYNTAX)?;
-            let code = SELECT_ERRORS[index];
+            let exception = self.exception_name(package)?;
+            let code = exception.error();
             if handlers.iter().any(|(e, _)| *e == code) {
                 return Err(SYNTAX);
             }
             self.p.advance()?;
             self.p.expect(Word("THEN"))?;
-            handlers.push((code, branch(self, index)?));
+            handlers.push((code, branch(self, exception as usize)?));
             if !self.p.at(Word("WHEN")) {
                 return Ok(handlers);
             }
@@ -664,12 +692,17 @@ impl BlockParser<'_> {
             && (self.returns.is_some() || self.local_routine(keyword).is_none()))
     }
 
-    fn raise_no_data_found(&mut self) -> Result<(), Error> {
+    fn named_raise(&mut self) -> Result<Exception, Error> {
         if self.returns.is_some() {
             return Err(SYNTAX);
         }
         self.p.expect(Word("RAISE"))?;
-        self.p.expect(Word(NO_DATA_FOUND.code()))
+        let exception = self.exception_name(true)?;
+        if matches!(exception, Exception::TooManyRows) {
+            return Err(SYNTAX);
+        }
+        self.p.advance()?;
+        Ok(exception)
     }
 
     fn continue_statement(&mut self, in_loop: bool) -> Result<(), Error> {
@@ -855,11 +888,10 @@ impl BlockParser<'_> {
                 merge_paths(&mut self.on_continue, self.assigned.take());
                 Action::Continue
             } else if self.procedure.is_some() && self.starts_statement("RAISE")? {
-                self.raise_no_data_found()?;
-                // У RAISE нет обычного продолжения или пути к TOO_MANY_ROWS.
-                let [missing, _] = &mut self.on_error;
-                merge_paths(missing, self.assigned.take());
-                Action::RaiseNoDataFound
+                let exception = self.named_raise()?;
+                // Именованный RAISE оставляет только один путь, без продолжения.
+                merge_paths(&mut self.on_error[exception as usize], self.assigned.take());
+                Action::Raise(exception.error())
             } else if self.procedure.is_some() && self.starts_statement("EXIT")? {
                 if !in_loop {
                     return Err(SYNTAX);

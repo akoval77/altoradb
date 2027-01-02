@@ -1733,6 +1733,25 @@ fn check_ddl_rejections(mismatch: &str, cases: &[(String, &str)]) {
 }
 
 #[test]
+fn invalid_duplicate_handlers_reject_ddl_before_commit_despite_a_signature_mismatch() {
+    let mismatch = BODY.replace("v out number", "v in number");
+    let cases = [
+        "when dup_val_on_index then v := 1; when DUP_VAL_ON_INDEX then v := 2;",
+        "when duplicate_key then v := 1;",
+        "when dup_val_on_index then",
+        "when dup_val_on_index or no_data_found then v := 1;",
+        "when dup_val_on_index then raise duplicate_key;",
+    ]
+    .map(|branches| {
+        (
+            mismatch.replace("end; end;", &format!("exception {branches} end; end;")),
+            "SYNTAX",
+        )
+    });
+    check_ddl_rejections(&mismatch, &cases);
+}
+
+#[test]
 fn delete_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
     let body = BODY.replace(
         "select n into v from app.t;",

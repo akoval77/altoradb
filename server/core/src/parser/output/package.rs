@@ -385,7 +385,7 @@ impl BlockParser<'_> {
     fn reset_paths(&mut self) {
         self.assigned = Some([false; PARAM_LIMIT]);
         self.on_continue = None;
-        self.on_error = [None; SELECT_ERRORS.len()];
+        self.on_error = ExceptionPaths::default();
     }
 
     pub(super) fn local_routine(&self, name: &str) -> Option<usize> {
