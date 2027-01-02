@@ -176,3 +176,167 @@ fn elsif_steps_keep_their_own_keyword_offsets() {
             .collect::<Vec<_>>()
     );
 }
+
+const SUB: &str = "
+    create or replace package body altora.pricing as
+      procedure quote(p_amount in number, p_code in number, p_net out number) as
+        total number := 0;
+        function discounted(x in number, pct in number default 5) return number is
+        begin
+          return x - x * pct / 100;
+        end discounted;
+        procedure apply_rate(a in number, k in number, z out number) as
+          r number;
+        begin
+          select rate into r from altora.rates where code = k;
+          z := discounted(pct => r, x => a);
+        exception when no_data_found then
+          z := discounted(a);
+        end;
+      begin
+        apply_rate(p_amount, p_code, z => p_net);
+      end quote;
+    end pricing;";
+
+#[test]
+fn subprograms_parse_complete_bodies_before_looking_up_names_or_types() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let s = db.open_session().unwrap();
+    let syntax = |sql: &str| s.package_ddl_syntax(sql, true);
+    let (key, replace) = syntax(SUB).unwrap();
+    assert_eq!(key.part, PackagePart::Body);
+    assert_eq!(replace, Some(true));
+    assert_eq!(s.parse_package_ddl(SUB), Err(SYNTAX));
+    for (from, to) in [
+        ("return number is", "return number as"),
+        ("z out number) as", "z out number) is"),
+        ("pct in number default 5", "pct out number default 'ёж'"),
+        ("default 5", "default NULL"),
+        ("pct => r, x => a", "pct => r, pct => 'текст'"),
+        ("pct => r, x => a", "p => 'текст'"),
+        ("discounted(a)", "absent()"),
+        ("discounted(a)", "discounted(1, 2, 3)"),
+        (
+            "discounted(a)",
+            "1 + discounted(x => -(a + discounted(7))) * 2",
+        ),
+        ("r number;", "r number := discounted(a);"),
+        (
+            "end quote;",
+            "exception when too_many_rows then apply_rate(1,2,total); end quote;",
+        ),
+        (
+            "return x",
+            "for i in 1..discounted(x) loop continue; end loop; return x",
+        ),
+        (
+            "return x",
+            "if discounted(x) is null then return null; end if; return x",
+        ),
+        (
+            "return x",
+            "declare v number := discounted(x); begin return v; end; return x",
+        ),
+    ] {
+        syntax(&SUB.replace(from, to)).unwrap_or_else(|e| panic!("{to}: {e:?}"));
+    }
+}
+
+#[test]
+fn subprograms_are_local_to_one_implementation_and_one_declaration_level() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let mut s = db.open_session().unwrap();
+    let syntax = |sql: &str| s.package_ddl_syntax(sql, true);
+    let helper = "procedure save_n is begin return; end save_n;";
+    let sibling = "procedure q as begin save_n(); end q;";
+    let one =
+        format!("create package body p as procedure run as {helper} begin save_n(); end; end;");
+    syntax(&one).unwrap();
+    for sql in [
+        one.replace("procedure run", &format!("{sibling} procedure run")),
+        one.replace("end; end;", &format!("end; {sibling} end;")),
+        one.replace("begin return;", "begin end save_n; begin return;"),
+        one.replace("begin return;", &format!("{helper} begin return;")),
+        one.replace("begin save_n();", "v number; begin save_n();"),
+        one.replace(
+            "begin save_n();",
+            &format!("begin declare {helper} begin return; end;"),
+        ),
+        one.replace(helper, "procedure save_n;"),
+        one.replace(helper, "function f return number is begin end;"),
+        one.replace(
+            "begin return;",
+            "begin return; exception when no_data_found then",
+        ),
+        SUB.replace("code = k", "code = discounted(k)"),
+        SUB.replace("z := discounted(a);", "z := other.discounted(a);"),
+        SUB.replace("x in number", "x in out number"),
+        SUB.replace("return number is", "is"),
+        SUB.replace("default 5", "default 1+2"),
+        SUB.replace("return number is", "return number"),
+    ] {
+        assert_eq!(syntax(&sql), Err(SYNTAX), "{sql}");
+    }
+
+    let spec = "create package p as procedure run; end;";
+    let body = "create package body p as procedure run as
+      return number; default number; is number; continue number;
+      begin return /*ёж*/ := 1; default := return; is := default;
+            continue /* имя */ := is; end; end;";
+    syntax(body).unwrap();
+    syntax(&body.replace(
+        "begin return /*ёж*/",
+        &format!("{helper} begin return /*ёж*/"),
+    ))
+    .unwrap();
+    s.execute_package_ddl(spec).unwrap();
+    assert_eq!(
+        s.execute_package_ddl_status(body).unwrap().status,
+        crate::PackageStatus::Valid
+    );
+}
+
+#[test]
+fn subprogram_call_and_expression_parentheses_share_a_depth_limit() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let s = db.open_session().unwrap();
+    let nested = |n| {
+        let expr = format!(
+            "{}{}x{}",
+            "f(".repeat(n),
+            "(".repeat(16),
+            ")".repeat(16 + n)
+        );
+        s.package_ddl_syntax(&SUB.replace("return x", &format!("return {expr}")), true)
+    };
+    nested(16).unwrap();
+    assert_eq!(nested(17), Err(Error("NESTING_LIMIT")));
+}
+
+#[test]
+fn subprogram_signature_keeps_offsets_and_distinguishes_null_from_missing_default() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let s = db.open_session().unwrap();
+    let source = "function /*ёж*/ f(x in number,\r\n pct in number default null, msg in varchar2(8) default 'я') return varchar2(8) is begin";
+    let mut parser = BlockParser::new(Context::Session(&s), source).unwrap();
+    let signature = parser.local_signature().unwrap();
+    assert_eq!(signature.name, "F");
+    assert_eq!(signature.offset, source.find("f(").unwrap());
+    assert_eq!(signature.returns, Some(ColumnType::Varchar2(8)));
+    assert_eq!(signature.params.len(), 3);
+    assert_eq!(signature.params[0].default, None);
+    assert_eq!(signature.params[1].offset, source.find("pct").unwrap());
+    assert_eq!(
+        signature.params[1].default,
+        Some((source.find("null").unwrap(), Value::Null))
+    );
+    let msg = &signature.params[2];
+    assert_eq!(msg.param.name, "MSG");
+    assert_eq!(msg.param.direction, BindDirection::In);
+    assert_eq!(msg.param.column_type, ColumnType::Varchar2(8));
+    assert_eq!(
+        msg.default,
+        Some((source.find("'я'").unwrap(), Value::Text("я".into())))
+    );
+    assert!(parser.p.at(Word("BEGIN")));
+}
