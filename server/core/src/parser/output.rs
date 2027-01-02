@@ -141,6 +141,19 @@ enum Action {
         target: usize,
         expr: Expr,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "ALT-300 подключит исполнение локальных команд")
+    )]
+    Call {
+        inputs: Vec<expression::Instruction>,
+        call: expression::LocalCall,
+    },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "ALT-300 подключит исполнение локальных команд")
+    )]
+    Return(Option<Expr>),
     Select(Box<SelectInto>),
     PutLine(Expr),
     GetLine {
@@ -703,6 +716,18 @@ impl BlockParser<'_> {
                 self.array_assignment()?
             } else if self.p.at(Word("SELECT")) {
                 self.select_into()?
+            } else if self.subprograms && self.starts_statement("RETURN")? {
+                self.p.advance()?;
+                let returns = self.procedure.as_ref().unwrap().returns;
+                if returns.is_some() == self.p.at(Symbol(b';')) {
+                    self.error_offset = Some(offset);
+                    return Err(TYPE_MISMATCH);
+                }
+                let result = returns.map(|ty| self.input(ty)).transpose()?;
+                self.assigned = None;
+                Action::Return(result)
+            } else if self.subprograms && self.starts_local_call()? {
+                self.local_procedure_call()?
             } else {
                 let target = self.target()?;
                 self.p.expect(Token::Assign)?;

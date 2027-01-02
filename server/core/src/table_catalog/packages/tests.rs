@@ -280,7 +280,7 @@ const LOCAL_BODY: &str = concat!(
 );
 
 // До подключения исполнения проверяем новый синтаксис на заведомо
-// несовместимой сигнатуре. Дальше идёт обычный путь фиксации и публикации.
+// ошибочной сигнатуре или неверном вызове. Дальше идёт обычный путь фиксации и публикации.
 fn subprogram_ddl(s: &Session, sql: &str) -> Result<Arc<PackageInfo>, Error> {
     let parsed = s.package_ddl_syntax(sql, true)?;
     s.publish_parsed_package(sql, parsed, || {})
@@ -383,4 +383,28 @@ fn subprogram_semantic_errors_commit_only_on_ddl_and_keep_character_positions() 
         assert!(sees_row(&peer));
         assert_eq!(owner.rollback_to("s"), Err(Error("NO_SAVEPOINT")));
     }
+}
+
+#[test]
+fn subprogram_unknown_named_argument_has_a_body_diagnostic_after_commit() {
+    let (_, mut owner, peer) = setup();
+    let sql = LOCAL_BODY.replace("b => v", "/*ёж*/ absent => v");
+    let prefix = sql.lines().nth(6).unwrap().split_once("absent").unwrap().0;
+    pending_row(&mut owner);
+    let info = subprogram_ddl(&owner, &sql).unwrap();
+    let body = info.body.as_ref().unwrap();
+    assert_eq!(body.status, PackageStatus::Invalid);
+    let d = body.diagnostic.unwrap();
+    assert_eq!(
+        (d.part, d.error, d.line, d.column),
+        (
+            PackagePart::Body,
+            Error("UNKNOWN_NAME"),
+            7,
+            prefix.chars().count() + 1
+        )
+    );
+    assert!(definition(&peer).code.is_none());
+    assert!(sees_row(&peer));
+    assert_eq!(owner.rollback_to("s"), Err(Error("NO_SAVEPOINT")));
 }
