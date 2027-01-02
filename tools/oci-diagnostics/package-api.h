@@ -117,8 +117,11 @@ PackageStatus package_command_define_by_pos(PackageCommand *command,uint32_t pos
 
 // Supply the owning session. DDL and block require one iteration, DEFAULT.
 // SELECT requires zero iterations. DESCRIBE_ONLY closes any existing
-// cursor without executing. PACKAGE_OUTPUT means execution succeeded
-// but conversion failed. No automatic retries or partial publication.
+// cursor without executing. Invalid SELECT iterations or mode on the
+// owning session reset both counters and disable Fetch until a new Execute.
+// A foreign session leaves the cursor untouched. PACKAGE_OUTPUT means
+// execution succeeded but conversion failed. No automatic retries or
+// partial publication.
 PackageStatus package_command_execute(PackageCommand *command,PackageSession *session,
                                      uint32_t iterations,uint32_t mode);
 

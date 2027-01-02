@@ -239,11 +239,8 @@ PackageStatus package_command_execute(PackageCommand *command,PackageSession *se
                                      uint32_t iterations,uint32_t mode) {
     if (!command || !session || command->owner!=session) return PACKAGE_INPUT;
     PackageKind kind=package_command_kind(command);
-    if (kind==PACKAGE_SELECT) {
-        if (iterations || (mode!=PACKAGE_DEFAULT && mode!=PACKAGE_DESCRIBE_ONLY))
-            return PACKAGE_INPUT;
+    if (kind==PACKAGE_SELECT)
         return dictionary_define_execute(&command->plan.select,iterations,mode);
-    }
     if (iterations!=1 || mode!=PACKAGE_DEFAULT) return PACKAGE_INPUT;
     if (kind==PACKAGE_BLOCK)
         return block_bind_execute(&command->plan.block,&session->wire,session->id);

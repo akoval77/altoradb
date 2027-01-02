@@ -188,11 +188,24 @@ static void call(Commands *c,int32_t value,int32_t expected) {
     assert(!c->indicator && !c->rcode && c->length==4 && c->output==expected);
 }
 
-static void execute(Commands *c) {
+static void invalid_execute(Commands *c,uint32_t iterations,uint32_t mode) {
+    PackageCommand *q=c->query;
+    assert(package_command_execute(q,c->session,0,PACKAGE_DEFAULT)==PACKAGE_OK);
+    fetch(q,PACKAGE_OK,0,2,2);
+    assert(package_command_execute(q,c->session,iterations,mode)==PACKAGE_INPUT);
+    assert(!package_command_rows_fetched(q) && !package_command_row_count(q));
+    fetch(q,PACKAGE_INPUT,PACKAGE_FETCH_ERROR,0,0);
+}
+
+static void execute(Commands *c,PackageSession *other) {
     PackageCommand *q=c->query;
     PackageSession *s=c->session;
+    invalid_execute(c,1,PACKAGE_DEFAULT);
+    invalid_execute(c,0,1);
     assert(package_command_execute(q,s,0,PACKAGE_DEFAULT)==PACKAGE_OK);
     fetch(q,PACKAGE_OK,0,2,2);
+    assert(package_command_execute(q,other,0,PACKAGE_DEFAULT)==PACKAGE_INPUT);
+    assert(package_command_rows_fetched(q)==2 && package_command_row_count(q)==2);
     assert(c->columns[4].data[0]==1 && c->columns[4].data[1]==2);
     assert(c->columns[7].indicator[0]==-1 && c->columns[7].indicator[1]==-1);
     Column before[8];
@@ -232,8 +245,8 @@ static void interleaved(PackageSession *session,uint16_t port) {
     setup(&b,PACKAGE_UTF16LE);
     check_ownership(&a,&b);
     check_ownership(&b,&a);
-    execute(&a);
-    execute(&b);
+    execute(&a,b.session);
+    execute(&b,a.session);
     package_session_close(&b.session);
 }
 

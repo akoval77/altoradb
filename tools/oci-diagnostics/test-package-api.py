@@ -60,6 +60,11 @@ def interleaved():
                 p.request(b"E", struct.pack("<QIB", 2, 2, 1) + bind.cell(value) + bind.out(4))
                 p.reply(bind.result(result))
 
+            # A bad iteration count, then a bad mode on an active cursor.
+            # Neither the refused Execute nor its subsequent Fetch sends data.
+            for cursor in (10, 11):
+                execute(cursor)
+                fetch(cursor, bind.ARGS[:2])
             execute(3)
             fetch(3, bind.ARGS[:2])
             call(4, 3)
@@ -77,7 +82,7 @@ def interleaved():
             p.release(2)
             p.release(1)
         for p in peers:
-            p.done(15)
+            p.done(19)
 
 
 if __name__ == "__main__":
