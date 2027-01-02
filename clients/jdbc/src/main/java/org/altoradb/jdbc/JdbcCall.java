@@ -20,7 +20,7 @@ final class JdbcCall extends JdbcHandle<CallableStatement> {
         super(connection.session, CallableStatement.class);
         this.connection = connection;
         int count = sql.parameters().size();
-        plan = session.prepareCall(sql.text(), count);
+        plan = session.prepareCall(sql.text(), count, sql.functionCall());
         inputs = new Object[count];
         ready = new boolean[count];
     }

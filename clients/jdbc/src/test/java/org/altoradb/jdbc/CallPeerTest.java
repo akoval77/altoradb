@@ -20,6 +20,8 @@ import static org.altoradb.jdbc.V9PeerTest.*;
 final class CallPeerTest {
     private static final String CALL = "BEGIN altora.tally.add_n(?, ?); END;";
     private static final String LOCAL = " begin\n tally . ADD_N ( ? ,? ) ; end ; ";
+    private static final String FUNCTION = "begin ? := altora.warehouse.free_qty(?); end;";
+    private static final String LOCAL_FUNCTION = " BeGiN\r\n ?:=warehouse . FREE_QTY ( ? ) ; End ; ";
     private static final String THREE = "begin inventory.status( ?,?, ? ); end;";
     private static final String FOUR = "BEGIN altora.inventory.lookup(?, ?, ?, ?); END;";
     private static final String FIVE = "begin inventory.find_zone(?, ?, ?, ?, ?); end;";
@@ -115,6 +117,119 @@ final class CallPeerTest {
                 failed(() -> s.getLong(2), "HY010");
                 s.setLong(1, Long.MIN_VALUE);
                 check(!s.execute() && s.getLong(2) == 0 && !s.wasNull());
+            }
+        });
+    }
+
+    private static ByteBuffer functionPlan(int request) {
+        // Оба слота NUMBER. P1 принимает результат, P2 передаёт единственный аргумент.
+        return plan(request).put(32, (byte) 2).put(37, (byte) 1);
+    }
+
+    private static void functionInput(Socket socket, int request, Long value) throws Exception {
+        var e = read(socket, 'E', request);
+        check(e.getLong() == 1 && e.getInt() == 2);
+        check(e.get() == 2 && e.getInt() == Long.BYTES && e.get() == 1);
+        if (value == null) check(e.get() == 0);
+        else check(e.get() == 1 && e.getLong() == value);
+        check(!e.hasRemaining());
+    }
+
+    private static void functionError(CallableStatement s, String code) throws SQLException {
+        try {
+            s.execute();
+            throw new AssertionError("Ожидалась ошибка функции " + code);
+        } catch (V6Session.ServerError expected) {
+            check(expected.code().equals(code) && !s.isClosed());
+        }
+        failed(() -> s.getLong(1), "HY010");
+        failed(s::wasNull, "HY010");
+    }
+
+    private static void functionValues() throws Exception {
+        test(12, socket -> {
+            send(socket, hello(12, 4095));
+            prepare(socket, 1, FUNCTION);
+            send(socket, functionPlan(1));
+            functionInput(socket, 2, WIDE);
+            send(socket, number(2, WIDE - 1));
+            functionInput(socket, 3, WIDE);
+            send(socket, error(3, "TOO_MANY_ROWS"));
+            functionInput(socket, 4, null);
+            send(socket, ok(4).put((byte) 3).putInt(1).put((byte) 0));
+            functionInput(socket, 5, 2L);
+            send(socket, number(5, 0));
+            functionInput(socket, 6, 2L);
+            send(socket, error(6, "STALE_PACKAGE"));
+            finish(socket, 7);
+        }, port -> {
+            try (var c = connect(port, 12); var s = c.prepareCall(FUNCTION)) {
+                c.setAutoCommit(false);
+                failed(() -> s.getLong(1), "HY010");
+                failed(() -> s.getLong(2), "07009");
+                failed(() -> s.setLong(1, 1), "07009");
+                failed(() -> s.registerOutParameter(2, Types.NUMERIC), "07009");
+                unsupported(() -> s.registerOutParameter(1, Types.VARCHAR));
+                unsupported(() -> s.setString(2, "1"));
+                unsupported(() -> s.setNull(2, Types.VARCHAR));
+                s.setLong(2, WIDE);
+                failed(s::execute, "07001");
+                s.registerOutParameter(1, Types.NUMERIC);
+                check(!s.execute() && s.getResultSet() == null && s.getUpdateCount() == -1);
+                failed(s::wasNull, "HY010");
+                check(s.getLong(1) == WIDE - 1 && !s.wasNull());
+                functionError(s, "TOO_MANY_ROWS");
+                s.setNull(2, Types.NUMERIC);
+                check(!s.execute() && s.getLong(1) == 0 && s.wasNull());
+                s.clearParameters();
+                failed(() -> s.getLong(1), "HY010");
+                failed(s::wasNull, "HY010");
+                failed(s::execute, "07001");
+                s.setLong(2, 2);
+                check(!s.execute() && s.getLong(1) == 0 && !s.wasNull());
+                functionError(s, "STALE_PACKAGE");
+            }
+        });
+    }
+
+    private static void functionForms() throws Exception {
+        String missing = "begin ? := warehouse.missing(?); end;";
+        test(12, socket -> {
+            send(socket, hello(12, 4095));
+            // Первый P идёт только для синтаксически допустимого вызова.
+            prepare(socket, 1, missing);
+            send(socket, error(1, "UNKNOWN_NAME"));
+            prepare(socket, 2, LOCAL_FUNCTION);
+            send(socket, functionPlan(2));
+            functionInput(socket, 3, 1L);
+            send(socket, number(3, 5));
+            finish(socket, 4);
+        }, port -> {
+            try (var c = connect(port, 12); var statement = c.createStatement()) {
+                unsupported(() -> c.prepareStatement(FUNCTION));
+                unsupported(() -> statement.execute(FUNCTION));
+                for (String sql : List.of("{? = call warehouse.free_qty(?)}", "begin ? := f(?); end;",
+                        "begin ? := a.b.c.d(?); end;", "begin ? := dbms_output.f(?); end;",
+                        "begin ? := sys.DBMS_OUTPUT.f(?); end;", "begin ? := a.b(); end;",
+                        "begin ? := a.b(?, ?); end;", "begin ? := a.b(1); end;", "begin ? := a.b(:p); end;",
+                        "begin :r := a.b(?); end;", "begin ? = a.b(?); end;", "begin ? : = a.b(?); end;",
+                        "begin ? := a.b(? + 1); end;", "begin ? := a.b(?) + 1; end;",
+                        "begin ? := a.b(?); null; end;", "begin ? := a.b(?); end",
+                        "begin ? := /* x */ a.b(?); end;", "declare x number; " + FUNCTION,
+                        "begin ? := " + "a".repeat(31) + ".b(?); end;", FUNCTION + CALL)) {
+                    unsupported(() -> c.prepareCall(sql));
+                }
+                try {
+                    c.prepareCall(missing).close();
+                    throw new AssertionError("Потерян отказ P");
+                } catch (V6Session.ServerError expected) {
+                    check(expected.code().equals("UNKNOWN_NAME") && !c.isClosed());
+                }
+                try (var s = c.prepareCall(LOCAL_FUNCTION)) {
+                    s.registerOutParameter(1, Types.NUMERIC);
+                    s.setLong(2, 1);
+                    check(!s.execute() && s.getLong(1) == 5 && !s.wasNull());
+                }
             }
         });
     }
@@ -378,7 +493,7 @@ final class CallPeerTest {
                 send(socket, ok(1));
             }, port -> {
                 try (var c = connect(port, version)) {
-                    for (String sql : List.of(CALL, THREE, FOUR, FIVE, SIX)) {
+                    for (String sql : List.of(CALL, THREE, FOUR, FIVE, SIX, FUNCTION, LOCAL_FUNCTION)) {
                         unsupported(() -> c.prepareCall(sql));
                     }
                 }
@@ -466,6 +581,8 @@ final class CallPeerTest {
 
     static void run() throws Exception {
         values();
+        functionValues();
+        functionForms();
         three();
         four();
         five();
@@ -483,6 +600,15 @@ final class CallPeerTest {
                 threePlan().put(35, (byte) 3), threePlan().put(40, (byte) 2),
                 threePlan().put(35, (byte) 1).put(45, (byte) 1))) {
             mismatch(THREE, wrong);
+        }
+        // Два числовых слота в обратном порядке относятся к другой форме SQL.
+        mismatch(CALL, functionPlan(1));
+        for (var wrong : List.of(plan(1), threePlan(),
+                functionPlan(1).put(28, (byte) '3'), functionPlan(1).put(31, (byte) '3'),
+                functionPlan(1).put(32, (byte) 1), functionPlan(1).put(37, (byte) 2),
+                functionPlan(1).put(32, (byte) 3), functionPlan(1).put(37, (byte) 3),
+                functionPlan(1).putInt(33, 32767), functionPlan(1).putInt(38, 32767))) {
+            mismatch(FUNCTION, wrong);
         }
         mismatch(FOUR, threePlan());
         mismatch(FIVE, sixPlan());
@@ -503,5 +629,6 @@ final class CallPeerTest {
             broken(plan(1), bad);
         }
         System.out.println("OK JDBC v12, позиционные вызовы пакетов через CallableStatement");
+        System.out.println("OK JDBC v12, P1 OUT и P2 IN функции, проверка P/E/R");
     }
 }

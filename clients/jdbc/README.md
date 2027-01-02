@@ -56,7 +56,19 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 
 Передавайте каждую часть отдельно без разделителя `/`. Проверьте предупреждение сразу после каждой команды. При INVALID драйвер возвращает SQLWarning с кодом и позицией ошибки. Исправьте определение через CREATE OR REPLACE и заново подготовьте вызов. Старый план может вернуть STALE_PACKAGE. Ошибка DDL после предварительной фиксации может оставить прежние изменения уже записанными.
 
-Вариант с двумя позициями принимает IN NUMBER и OUT NUMBER в таком порядке. В v12 для 3–6 позиций допустимы NUMBER и VARCHAR2 в любом порядке. Нужны хотя бы один IN и один OUT. Параметры IN OUT не поддерживаются. Для NUMBER доступен диапазон знакового i64. Метод prepareCall принимает только показанную форму блока, без комментариев и литералов, с необязательным именем схемы. Для NULL используйте `setNull(1, Types.NUMERIC)` и проверяйте wasNull сразу после getLong. Поддержка функций, произвольных блоков и перегрузок не заявлена. Переменные пакета принадлежат сессии, переживают ROLLBACK и не сохраняются при перезапуске. Определение пакета хранится в дисковой базе. [Сквозной тест](src/test/java/org/altoradb/jdbc/PackageServerTest.java) проверяет состояние пакета, а [тест кадров P/E/R](src/test/java/org/altoradb/jdbc/CallPeerTest.java) проверяет допустимые сигнатуры.
+У процедуры с двумя позициями сначала идёт IN NUMBER, затем OUT NUMBER.
+Для 3–6 позиций допустимы NUMBER и VARCHAR2 в любом порядке. Нужны хотя бы
+один IN и один OUT. Параметры IN OUT не поддерживаются. Для NUMBER доступен
+диапазон знакового i64. Передайте NULL через `setNull(1, Types.NUMERIC)`
+и проверяйте `wasNull()` сразу после чтения OUT.
+
+В `prepareCall` укажите один вызов процедуры либо одно
+[присваивание результата функции](#публичная-функция-пакета-в-v12).
+Имя схемы можно опустить. Комментарии, литералы, произвольные блоки
+и перегрузки не поддерживаются. Переменные пакета принадлежат сессии,
+переживают ROLLBACK и сбрасываются при перезапуске. Определение пакета
+с одними публичными процедурами можно сохранить на диске.
+[Сквозной тест](src/test/java/org/altoradb/jdbc/PackageServerTest.java) проверяет состояние пакета, а [тест кадров P/E/R](src/test/java/org/altoradb/jdbc/CallPeerTest.java) проверяет допустимые сигнатуры.
 
 ### Чтение остатка через SELECT INTO
 
@@ -966,6 +978,89 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 * Для `CAST(... AS NUMBER(p,s))` метаданные сообщают NUMERIC, точность и масштаб. `getBigDecimal` сохраняет масштаб, `getString` возвращает десятичную запись без экспоненты. Дробное значение при чтении целым или выход за границы целевого типа дают SQLState 22003. Значение можно перечитать.
 * Для `TO_DATE` с маской из примера имя типа DATE, тип JDBC TIMESTAMP, точность 19. Через `getObject` доступен LocalDateTime без пересчёта часового пояса, через `getString` — дата и время до секунды, включая полночь. Календарные перегрузки и `getTimestamp` пока недоступны.
 * `CAST(NULL AS NUMBER(5,2))` и `CAST(NULL AS DATE)` сохраняют метаданные типа. После геттера проверяйте `wasNull()`. Драйвер проверяет всю полученную порцию до выдачи её первой строки. При повреждении ответа он закрывает соединение с SQLState 08006.
+
+### Публичная функция пакета в v12
+
+Функция `warehouse.free_qty` читает количество товара и резерв в текущей
+транзакции. Для семи единиц с резервом две она вернёт пять. Нулевой
+остаток отличается от NULL, который означает, что посчитать остаток нельзя.
+
+Запустите отдельную пустую базу в памяти. Пример создаёт собственную
+`altora.stock` и читает словарь. Для вызова без чтения словаря достаточно
+`--allow-package-ddl`. На диске публикация публичной функции отклоняется
+с `UNSUPPORTED_JOURNAL_METADATA` до предварительной фиксации.
+
+```sh
+cargo run --locked --manifest-path server/altorad/Cargo.toml -- --port 0 --typed-memory --allow-package-ddl --package-dictionary
+```
+
+Подставьте в `port` число из READY. Передайте две части пакета по отдельности.
+В словаре результат имеет позицию 0. В JDBC параметры нумеруются с единицы,
+поэтому зарегистрируйте OUT на месте первого `?` и передайте ключ на месте второго.
+
+```java
+var options = new java.util.Properties();
+options.setProperty("protocolVersion", "12");
+String url = "jdbc:altoradb://127.0.0.1:" + port;
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    s.execute("create table altora.stock(id number not null, qty number, held number, zone varchar2(16))");
+    s.executeUpdate("insert into altora.stock values (1,7,2,'юг')");
+    s.executeUpdate("insert into altora.stock values (2,8,8,'север')");
+    s.executeUpdate("insert into altora.stock values (3,null,0,'юг')");
+    c.commit();
+    s.execute("create package altora.warehouse as "
+            + "function free_qty(p_id in number) return number; end warehouse;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("""
+            create package body altora.warehouse as
+              function free_qty(p_id in number) return number as
+                q number;
+                h number;
+              begin
+                if p_id is null or p_id <= 0 then return null; end if;
+                select qty, held into q, h from altora.stock where id = p_id;
+                if q is null or h is null or q < 0 or h < 0 or h > q then return null; end if;
+                return q - h;
+              exception when no_data_found then return null;
+              end free_qty;
+            end warehouse;""");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    try (var rows = s.executeQuery("select * from user_arguments where object_name='FREE_QTY' order by position")) {
+        if (!rows.next() || !"RETURN".equals(rows.getString(4)) || rows.getLong(5) != 0
+                || rows.wasNull() || !"OUT".equals(rows.getString(6))) throw new AssertionError();
+        if (!rows.next() || !"P_ID".equals(rows.getString(4)) || rows.getLong(5) != 1
+                || !"IN".equals(rows.getString(6)) || rows.next()) throw new AssertionError();
+    }
+    try (var call = c.prepareCall("begin ? := altora.warehouse.free_qty(?); end;")) {
+        call.registerOutParameter(1, java.sql.Types.NUMERIC);
+        call.setLong(2, 1);
+        call.execute();
+        if (call.getLong(1) != 5 || call.wasNull()) throw new AssertionError();
+        call.setLong(2, 2);
+        call.execute();
+        if (call.getLong(1) != 0 || call.wasNull()) throw new AssertionError();
+        call.setLong(2, 3);
+        call.execute();
+        if (call.getLong(1) != 0 || !call.wasNull()) throw new AssertionError();
+        call.setNull(2, java.sql.Types.NUMERIC);
+        call.execute();
+        if (call.getLong(1) != 0 || !call.wasNull()) throw new AssertionError();
+    }
+}
+```
+
+При двух строках с одним положительным ключом вызов вернёт ошибку
+`TOO_MANY_ROWS`. После исправления данных повторите вызов на том же плане.
+После замены тела старый план даст `STALE_PACKAGE`. В этом случае закройте
+его и заново вызовите `prepareCall`. Обе ошибки сбрасывают прежний результат.
+Попытка прочитать его через `getLong(1)` даст SQLState HY010.
+
+[Проверка на двух соединениях](src/test/java/org/altoradb/jdbc/WarehouseFunctionServerTest.java)
+также устанавливает в пакет процедуру `read_qty`, проверяет предупреждение
+01000 и координаты в USER_ERRORS, видимость UPDATE до и после COMMIT
+и ROLLBACK и результат 4294967296.
 
 ### Точные числа и даты в таблицах
 
