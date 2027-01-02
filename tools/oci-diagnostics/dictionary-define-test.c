@@ -7,7 +7,7 @@
 typedef struct {
     const char *sql;
     DictionaryDescription projection;
-    uint8_t prepared[43];
+    uint8_t prepared[59];
     uint32_t length;
 } Query;
 
@@ -33,8 +33,20 @@ static const Query arguments={
      1,2,19,0,8,0,0,0},37
 };
 
+static const Query argument_lengths={
+    "select argument_name,data_length from user_arguments",
+    {2,{{"ARGUMENT_NAME",DICTIONARY_TEXT,DICTIONARY_REQUIRED,0,0,30},
+        {"DATA_LENGTH",DICTIONARY_NUMBER,DICTIONARY_NULLABLE,19,0,8}}},
+    {1,0,0,0,0,0,0,0, 1,2,0,0,0,
+     13,'A','R','G','U','M','E','N','T','_','N','A','M','E',
+     11,'D','A','T','A','_','L','E','N','G','T','H', 0,0,0,0,
+     2,1,0,0,30,0,0,0, 1,2,19,0,8,0,0,0},59
+};
+
 typedef struct {
     BlockSession session;
+    const uint8_t *rows;
+    uint32_t bytes;
     const Query *query;
     const char *expected;
     PackageStatus status;
@@ -60,6 +72,11 @@ static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
         assert(capacity>=sizeof(executed));
         memcpy(reply,executed,sizeof(executed));
         *length=sizeof(executed);
+    } else if (op=='F') {
+        assert(size==12 && !memcmp(request,executed+1,8));
+        assert(peer->rows && peer->bytes<=capacity);
+        memcpy(reply,peer->rows,peer->bytes);
+        *length=peer->bytes;
     } else {
         assert((op=='X' || op=='R') && size==8);
         assert(!memcmp(request,op=='X' ? executed+1 : q->prepared,8));
@@ -384,6 +401,185 @@ static void foreign_ids(void) {
     assert(dictionary_define_release(&a)==PACKAGE_OK && !*peer.expected);
 }
 
+typedef struct {
+    uint8_t data[3*24];
+    int16_t indicator[3];
+    uint16_t length[3],rcode[3];
+} Output;
+
+static Buffer output(Output *a,uint16_t type) {
+    return (Buffer){a->data,a->indicator,a->length,a->rcode,type,0};
+}
+
+static void define(DictionaryDefines *defs,unsigned pos,Buffer b,unsigned bytes,unsigned rows) {
+    DictionaryDefineId id={0};
+    assert(dictionary_define_by_pos(defs,pos,&id,b,bytes,rows,0)==PACKAGE_OK);
+}
+
+static void fetch(Peer *peer,DictionaryDefines *defs,const uint8_t *rows,uint32_t bytes) {
+    peer->rows=rows;
+    peer->bytes=bytes;
+    assert(dictionary_fetch(&defs->plan,2)==PACKAGE_OK);
+}
+
+static void numbers(bool wide) {
+    static const uint8_t rows[]={2,0,0,0,
+        2,1,0,0,0,'A', 1,0x80,255,255,255,255,255,255,255,
+        2,1,0,0,0,'B', 1,0x7f,0,0,0,0,0,0,0};
+    static const uint8_t nullable[]={2,0,0,0,
+        2,1,0,0,0,'A', 1,16,0,0,0,0,0,0,0, 2,1,0,0,0,'B', 0};
+    Peer peer;
+    PackageWire wire=channel(&peer,"PEFFR");
+    DictionaryDefines defs={0};
+    assert(prepare(&defs,&wire,&argument_lengths,wide)==PACKAGE_OK);
+    Output name,n;
+    memset(&name,0x55,sizeof(name));
+    memset(&n,0x55,sizeof(n));
+    define(&defs,1,output(&name,SQLT_CHR),4,3);
+    define(&defs,2,output(&n,SQLT_INT),1,3);
+    assert(dictionary_define_execute(&defs,0,0)==PACKAGE_OK);
+    assert(dictionary_define_deliver(&defs)==PACKAGE_INPUT);
+    fetch(&peer,&defs,rows,sizeof(rows));
+    define(&defs,2,output(&n,SQLT_INT),1,1);
+    assert(dictionary_define_deliver(&defs)==PACKAGE_INPUT);
+    Buffer alias=output(&n,SQLT_INT);
+    alias.rcode=name.length+1;
+    define(&defs,2,alias,1,3);
+    assert(dictionary_define_deliver(&defs)==PACKAGE_INPUT);
+    assert(name.data[0]==0x55 && name.length[1]==0x5555 && n.data[0]==0x55);
+    define(&defs,2,output(&n,SQLT_INT),1,3);
+    assert(dictionary_define_deliver(&defs)==PACKAGE_OK);
+    assert(n.data[0]==0x80 && n.data[1]==0x7f && n.data[2]==0x55);
+    assert(name.data[0]=='A' && name.data[4]=='B');
+    for (unsigned i=0;i<2;i++) {
+        assert(!n.indicator[i] && n.length[i]==1 && !n.rcode[i]);
+        assert(!name.indicator[i] && name.length[i]==(wide ? 2 : 1) && !name.rcode[i]);
+    }
+    assert(n.indicator[2]==0x5555 && n.length[2]==0x5555 && n.rcode[2]==0x5555);
+    fetch(&peer,&defs,nullable,sizeof(nullable));
+    for (unsigned prefix=0;prefix<=1;prefix++) {
+        memset(&n,0x55,sizeof(n));
+        define(&defs,2,output(&n,prefix ? SQLT_VNU : SQLT_NUM),22,3);
+        assert(dictionary_define_deliver(&defs)==PACKAGE_OK);
+        if (prefix) assert(n.data[0]==2);
+        assert(n.data[prefix]==0xc1 && n.data[prefix+1]==0x11);
+        assert(!n.indicator[0] && n.length[0]==2+prefix && !n.rcode[0]);
+        assert(n.indicator[1]==-1 && !n.length[1] && !n.rcode[1]);
+        for (unsigned i=2+prefix;i<44;i++) assert(n.data[i]==0x55);
+    }
+    assert(dictionary_define_release(&defs)==PACKAGE_OK && !*peer.expected);
+    assert(dictionary_define_deliver(&defs)==PACKAGE_INPUT);
+}
+
+static void strings(bool wide) {
+    static const uint8_t rows[]={2,0,0,0,
+        1,1,0,0,0,0,0,0,0, 2,4,0,0,0,0xd1,0x91,0xd0,0xb6,
+        1,2,0,0,0,0,0,0,0, 2,0,0,0,0};
+    static const uint8_t narrow[]={0xb8,0xe6},utf16[]={0x51,4,0x36,4};
+    unsigned unit=wide ? 2 : 1;
+    Peer peer;
+    PackageWire wire=channel(&peer,"PEFFR");
+    DictionaryDefines defs={0};
+    assert(prepare(&defs,&wire,&source,wide)==PACKAGE_OK);
+    Output n,t;
+    memset(&n,0x55,sizeof(n));
+    memset(&t,0x55,sizeof(t));
+    define(&defs,1,output(&n,SQLT_INT),4,3);
+    define(&defs,2,output(&t,SQLT_STR),4*unit,3);
+    assert(dictionary_define_execute(&defs,0,0)==PACKAGE_OK);
+    fetch(&peer,&defs,rows,sizeof(rows));
+    assert(dictionary_define_deliver(&defs)==PACKAGE_OK);
+    assert(!memcmp(t.data,wide ? utf16 : narrow,2*unit));
+    assert(!t.indicator[0] && t.length[0]==2*unit && !t.rcode[0]);
+    assert(!t.indicator[1] && !t.length[1] && !t.rcode[1]);
+    for (unsigned i=2*unit;i<8*unit;i++) {
+        bool zero=i<3*unit || (i>=4*unit && i<5*unit);
+        assert(t.data[i]==(zero ? 0 : 0x55));
+    }
+
+    Buffer text=output(&t,SQLT_CHR);
+    text.length=NULL;
+    define(&defs,2,text,4*unit,3);
+    assert(dictionary_define_deliver(&defs)==PACKAGE_OK);
+    assert(!memcmp(t.data,wide ? utf16 : narrow,2*unit));
+    for (unsigned i=2*unit;i<8*unit;i++)
+        assert(t.data[i]==(wide && i%2 ? 0 : ' '));
+
+    uint8_t full[4+9+5+4000]={1,0,0,0, 1,1,0,0,0,0,0,0,0, 2,0xa0,0x0f,0,0};
+    memset(full+18,'a',4000);
+    fetch(&peer,&defs,full,sizeof(full));
+    uint8_t data[8004];
+    memset(data,0x55,sizeof(data));
+    text=(Buffer){.type=SQLT_STR,.data=data,.length=t.length};
+    define(&defs,2,text,4000*unit,1);
+    assert(dictionary_define_deliver(&defs)==PACKAGE_OUTPUT);
+    assert(t.length[0]==2*unit);
+    for (unsigned i=0;i<sizeof(data);i++) assert(data[i]==0x55);
+    define(&defs,2,text,4001*unit,1);
+    assert(dictionary_define_deliver(&defs)==PACKAGE_OK && t.length[0]==4000*unit);
+    for (unsigned i=0;i<4000*unit;i++) assert(data[i]==(wide && i%2 ? 0 : 'a'));
+    for (unsigned i=4000*unit;i<sizeof(data);i++) assert(data[i]==(i<4001*unit ? 0 : 0x55));
+    assert(dictionary_define_release(&defs)==PACKAGE_OK && !*peer.expected);
+}
+
+static void last_cell(bool wide) {
+    static const uint8_t overflow[]={2,0,0,0,
+        2,1,0,0,0,'A', 1,1,0,0,0,0,0,0,0,
+        2,1,0,0,0,'B', 1,128,0,0,0,0,0,0,0};
+    static const uint8_t missing[]={2,0,0,0,
+        2,1,0,0,0,'A', 1,1,0,0,0,0,0,0,0,
+        2,1,0,0,0,'B', 0};
+    static const uint8_t short_text[]={2,0,0,0,
+        1,1,0,0,0,0,0,0,0, 2,1,0,0,0,'A',
+        1,2,0,0,0,0,0,0,0, 2,2,0,0,0,'B','C'};
+    static const uint8_t tag[]={2,0,0,0,
+        1,1,0,0,0,0,0,0,0, 2,1,0,0,0,'A',
+        1,2,0,0,0,0,0,0,0, 2,5,0,0,0,'B',0xf3,0xa0,0x80,0x81};
+    static const uint8_t emoji[]={2,0,0,0,
+        1,1,0,0,0,0,0,0,0, 2,1,0,0,0,'A',
+        1,2,0,0,0,0,0,0,0, 2,4,0,0,0,0xf0,0x9f,0x98,0x80};
+    Peer peer;
+    PackageWire wire=channel(&peer,wide ? "PEFFRPEFFR" : "PEFFRPEFFFR");
+    DictionaryDefines defs={0};
+    Output app[2],before[2];
+    memset(app,0x55,sizeof(app));
+    memcpy(before,app,sizeof(before));
+    assert(prepare(&defs,&wire,&argument_lengths,wide)==PACKAGE_OK);
+    Buffer text=output(&app[0],SQLT_CHR),number=output(&app[1],SQLT_INT);
+    define(&defs,1,text,4,2);
+    define(&defs,2,number,1,2);
+    assert(dictionary_define_execute(&defs,0,0)==PACKAGE_OK);
+    fetch(&peer,&defs,overflow,sizeof(overflow));
+    assert(dictionary_define_deliver(&defs)==PACKAGE_OUTPUT && !memcmp(app,before,sizeof(app)));
+    number.indicator=NULL;
+    define(&defs,2,number,1,2);
+    fetch(&peer,&defs,missing,sizeof(missing));
+    assert(dictionary_define_deliver(&defs)==PACKAGE_OUTPUT && !memcmp(app,before,sizeof(app)));
+    assert(dictionary_define_release(&defs)==PACKAGE_OK);
+
+    assert(prepare(&defs,&wire,&source,wide)==PACKAGE_OK);
+    define(&defs,1,output(&app[0],SQLT_INT),4,2);
+    text=output(&app[1],SQLT_STR);
+    define(&defs,2,text,wide ? 4 : 2,2);
+    assert(dictionary_define_execute(&defs,0,0)==PACKAGE_OK);
+    fetch(&peer,&defs,short_text,sizeof(short_text));
+    assert(dictionary_define_deliver(&defs)==PACKAGE_OUTPUT && !memcmp(app,before,sizeof(app)));
+    define(&defs,2,text,8,2);
+    if (!wide) {
+        fetch(&peer,&defs,tag,sizeof(tag));
+        assert(dictionary_define_deliver(&defs)==PACKAGE_OUTPUT && !memcmp(app,before,sizeof(app)));
+    }
+    fetch(&peer,&defs,emoji,sizeof(emoji));
+    if (!wide) {
+        assert(dictionary_define_deliver(&defs)==PACKAGE_OUTPUT && !memcmp(app,before,sizeof(app)));
+    } else {
+        static const uint8_t pair[]={0x3d,0xd8,0,0xde,0,0};
+        assert(dictionary_define_deliver(&defs)==PACKAGE_OK && app[1].length[1]==4);
+        assert(!memcmp(app[1].data+8,pair,sizeof(pair)));
+    }
+    assert(dictionary_define_release(&defs)==PACKAGE_OK && !*peer.expected);
+}
+
 int main(void) {
     for (int wide=0;wide<=1;wide++) {
         metadata(&source,wide);
@@ -392,10 +588,13 @@ int main(void) {
         lifecycle(wide);
         registration(wide);
         formats(wide);
+        numbers(wide);
+        strings(wide);
+        last_cell(wide);
     }
     ownership();
     foreign_ids();
     failures();
-    puts("dictionary define metadata and registration: ok");
+    puts("dictionary define metadata, registration and output: ok");
     return 0;
 }

@@ -10,7 +10,7 @@ typedef enum {
     PACKAGE_REJECTED,
     PACKAGE_TRANSPORT,
     PACKAGE_PROTOCOL,
-    PACKAGE_OUTPUT // local bind conversion failed after successful E
+    PACKAGE_OUTPUT // local conversion failed after successful E or F
 } PackageStatus;
 
 // One per channel. All fields and live plans must remain at stable
