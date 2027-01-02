@@ -1,17 +1,7 @@
 #ifndef ALTORA_PACKAGE_WIRE_H
 #define ALTORA_PACKAGE_WIRE_H
 
-#include <stdint.h>
-
-typedef enum {
-    PACKAGE_OK,
-    PACKAGE_INPUT,
-    PACKAGE_BAD_VERSION,
-    PACKAGE_REJECTED,
-    PACKAGE_TRANSPORT,
-    PACKAGE_PROTOCOL,
-    PACKAGE_OUTPUT // local conversion failed after successful E or F
-} PackageStatus;
+#include "package-api.h"
 
 // One per channel. All fields and live plans must remain at stable
 // addresses until R or channel close. Serialize operations per channel.

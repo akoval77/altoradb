@@ -4,8 +4,10 @@ CFLAGS = -O2
 COMMON = -std=c11 -pedantic -Wall -Wextra -Werror
 WIRE = package-loopback.c package-wire.c block-wire.c dictionary-wire.c
 SOURCES = package-linux.c $(WIRE) package-statement.c sql-shape.c
+API_SOURCES = package-api.c package-api-linux.c $(WIRE) package-statement.c sql-shape.c \
+              block-bind.c dictionary-define.c
 
-.PHONY: package-linux package-call-linux package-dictionary-linux package-bind-linux package-define-linux check
+.PHONY: package-linux package-call-linux package-dictionary-linux package-bind-linux package-define-linux package-api check-api check
 package-linux:
 	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-linux'; exit 1; }
 	$(CC) $(COMMON) $(CFLAGS) $(SOURCES) -o "$(OUT)"
@@ -26,7 +28,27 @@ package-define-linux:
 	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-define-linux'; exit 1; }
 	$(CC) $(COMMON) $(CFLAGS) package-define-linux.c dictionary-define.c block-bind.c $(WIRE) -o "$(OUT)"
 
-check:
+# Build a fresh archive in a private directory, never update an old archive
+# in place (it might still contain objects no longer present in API_SOURCES).
+package-api:
+	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/libpackage-api.a'; exit 1; }
+	@set -eu; out=$$(mktemp -d); trap 'rm -rf -- "$$out"' EXIT; \
+	for src in $(API_SOURCES); do \
+	    $(CC) $(COMMON) $(CFLAGS) -c "$$src" -o "$$out/$${src%.c}.o"; \
+	done; \
+	$(AR) rcs "$$out/libpackage-api.a" "$$out"/*.o; \
+	mv "$$out/libpackage-api.a" "$(OUT)"
+
+check-api:
+	@set -eu; out=$$(mktemp -d); trap 'rm -rf -- "$$out"' EXIT; \
+	$(MAKE) -f package-linux.mk package-api OUT="$$out/libpackage-api.a"; \
+	$(CC) $(COMMON) $(CFLAGS) package-api-test.c "$$out/libpackage-api.a" -o "$$out/test"; \
+	"$$out/test"; \
+	cp package-api.h package-api-client-test.c "$$out/"; \
+	$(CC) $(COMMON) $(CFLAGS) "$$out/package-api-client-test.c" "$$out/libpackage-api.a" -o "$$out/client"; \
+	python3 -B test-package-api.py "$$out/client"
+
+check: check-api
 	@set -eu; out=$$(mktemp -d); trap 'rm -f "$$out/test"; rmdir "$$out"' EXIT; \
 	run_test() { $(CC) $(COMMON) $(CFLAGS) "$$@" -o "$$out/test"; "$$out/test"; }; \
 	$(MAKE) -f package-linux.mk package-call-linux OUT="$$out/test"; \
