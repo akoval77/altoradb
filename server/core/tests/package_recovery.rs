@@ -3900,3 +3900,270 @@ fn recover_release(typed: bool, snapshot: bool) {
     assert_eq!(s.package_info(package).unwrap(), fixed);
     check(&s, 2, remaining);
 }
+
+#[path = "common/submit_sql.rs"]
+mod submit_sql;
+
+#[test]
+fn submit_once_recovers_exact_handler_diagnostics_and_only_the_committed_first_zone() {
+    recovery_cases(|typed, snapshot| {
+        for local in [false, true] {
+            recover_submit_once(typed, snapshot, local);
+        }
+    });
+}
+
+fn recover_submit_once(typed: bool, snapshot: bool, local: bool) {
+    use altora_core::{
+        OutputBind::{In, Out},
+        Value::Text,
+    };
+    use submit_sql::{ONCE, QUEUE, SEED, STOCK, SUBMIT};
+
+    let (db, reopen) = recovery_database(typed, snapshot);
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl(STOCK).unwrap();
+    s.execute_ddl(QUEUE).unwrap();
+    for sql in SEED {
+        s.execute_insert(sql, &[]).unwrap();
+    }
+    let stock = "altora.stock";
+    let queue = "altora.pick_request";
+    let package = "altora.pick_api";
+    let stock_version = s.table(stock).unwrap().version;
+    let queue_version = s.table(queue).unwrap().version;
+    let rows = |s: &Session, zone: &str, ids: &[i64]| {
+        let requests = s.table(queue).unwrap();
+        let bins = s.table(stock).unwrap();
+        assert_eq!(
+            (bins.version, requests.version),
+            (stock_version, queue_version)
+        );
+        let view = s.row_snapshot(&bins).unwrap();
+        assert_eq!(view.scan().len(), 2);
+        for expected in [
+            [Number(1), Number(7), Number(2), Text(zone.into())],
+            [Number(2), Number(8), Number(0), Text("север".into())],
+        ] {
+            assert!(view.scan().any(|row| row == expected));
+        }
+        assert_eq!(s.row_snapshot(&requests).unwrap().scan().len(), ids.len());
+        for &id in ids {
+            let expected_zone = if id == 101 { "юг" } else { zone };
+            assert_eq!(
+                s.row_by_key(&requests, &Number(id)).unwrap().unwrap().1,
+                [Number(id), Number(1), Number(5), Text(expected_zone.into())]
+            );
+        }
+    };
+    let (spec, template) = submit_sql::package(local);
+    let source = template.replace('\n', "\r\n");
+    let typo = source.replace("/* ёж */ v_missing := 1", "/* ёж */ v_misssing := 1");
+    let before = typo.split_once("v_misssing").unwrap().0;
+    let signature = s.execute_package_ddl(&spec).unwrap();
+    assert_eq!(
+        (
+            signature.specification.status,
+            signature.specification.generation
+        ),
+        (Valid, 5)
+    );
+    assert_eq!(signature.specification.source.as_bytes(), spec.as_bytes());
+    let invalid = s.execute_package_ddl(&typo).unwrap();
+    assert_eq!(invalid.specification, signature.specification);
+    let bad = invalid.body.as_ref().unwrap();
+    assert_eq!((bad.status, bad.generation), (Invalid, 6));
+    assert_eq!(bad.source.as_bytes(), typo.as_bytes());
+    assert_eq!(bad.specification_generation, None);
+    assert_eq!(bad.invalidation, None);
+    assert!(bad.dependencies.is_empty());
+    let d = bad.diagnostic.unwrap();
+    assert_eq!(
+        (d.part, d.error.code()),
+        (PackagePart::Body, "UNKNOWN_NAME")
+    );
+    assert_eq!(
+        (d.line, d.column),
+        (
+            before.lines().count(),
+            before.lines().last().unwrap().chars().count() + 1
+        )
+    );
+    drop(s);
+
+    let db = reopen(db, 6);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), invalid);
+    assert_eq!(
+        s.prepare_output(ONCE).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    rows(&s, "юг", &[]);
+    let fixed = s.execute_package_ddl(&source).unwrap();
+    assert_eq!(fixed.specification, signature.specification);
+    let body = fixed.body.as_ref().unwrap();
+    assert_eq!((body.status, body.generation), (Valid, 7));
+    assert_eq!(body.source.as_bytes(), source.as_bytes());
+    assert_eq!(body.specification_generation, Some(5));
+    assert_eq!(body.diagnostic, None);
+    assert_eq!(body.invalidation, None);
+    let dependencies =
+        [("STOCK", stock_version), ("PICK_REQUEST", queue_version)].map(|(name, version)| {
+            PackageDependency {
+                schema: "ALTORA".into(),
+                name: name.into(),
+                version,
+            }
+        });
+    assert_eq!(body.dependencies.as_ref(), dependencies);
+    drop(s);
+
+    // После открытия исправленного тела ни одна процедура ещё не вызвана.
+    let db = reopen(db, 7);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), fixed);
+    rows(&s, "юг", &[]);
+    let args = |req, id, need| [In(Number(req)), In(Number(id)), In(Number(need)), Out(16)];
+    let call = |s: &mut Session, plan: &altora_core::OutputPlan, req, status: &str| {
+        assert_eq!(
+            s.execute_output(plan, &args(req, 1, 5)).unwrap(),
+            [Text(status.into())]
+        );
+    };
+    s.enable_transactions();
+    s.enable_package_insert();
+    let plan = s.prepare_output(ONCE).unwrap();
+    call(&mut s, &plan, 101, "очередь");
+    s.savepoint("keep").unwrap();
+    call(&mut s, &plan, 101, "повтор");
+    call(&mut s, &plan, 102, "очередь");
+    rows(&s, "юг", &[101, 102]);
+    s.rollback_to("keep").unwrap();
+    rows(&s, "юг", &[101]);
+    rows(&db.open_session().unwrap(), "юг", &[]);
+    s.commit().unwrap();
+    let update = s
+        .prepare_dml("update altora.stock set zone='запад' where id=1")
+        .unwrap();
+    assert_eq!(s.execute_dml(&update, &[]).unwrap(), 1);
+    s.commit().unwrap();
+    call(&mut s, &plan, 102, "очередь");
+    rows(&s, "запад", &[101, 102]);
+    rows(&db.open_session().unwrap(), "запад", &[101]);
+    drop(plan);
+    drop(s);
+
+    // 8 — фиксация заявки 101, 9 — смена зоны. 102 не фиксировалась.
+    let db = reopen(db, 9);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), fixed);
+    rows(&s, "запад", &[101]);
+    s.enable_transactions();
+    let plan = s.prepare_output(ONCE).unwrap();
+    assert_eq!(
+        s.execute_output(&plan, &args(102, 1, 5))
+            .unwrap_err()
+            .code(),
+        "PACKAGE_INSERT_DISABLED"
+    );
+    assert!(!s.has_pending_writes().unwrap());
+    s.enable_package_insert();
+    call(&mut s, &plan, 101, "повтор");
+    assert!(!s.has_pending_writes().unwrap());
+    rows(&s, "запад", &[101]);
+    for attempt in [args(101, 1, 4), args(101, 2, 5)] {
+        assert_eq!(
+            s.execute_output(&plan, &attempt).unwrap_err().code(),
+            "DUPLICATE_KEY"
+        );
+        assert!(!s.has_pending_writes().unwrap());
+        call(&mut s, &plan, 101, "повтор");
+        rows(&s, "запад", &[101]);
+    }
+    let legacy = s.prepare_output(SUBMIT).unwrap();
+    assert_eq!(
+        s.execute_output(&legacy, &args(101, 1, 5))
+            .unwrap_err()
+            .code(),
+        "DUPLICATE_KEY"
+    );
+    for p in [&legacy, &plan] {
+        assert_eq!(
+            s.execute_output(p, &args(102, 99, 1)).unwrap(),
+            [Text("пропуск".into())]
+        );
+    }
+    s.execute_insert(SEED[1], &[]).unwrap();
+    for p in [&legacy, &plan] {
+        assert_eq!(
+            s.execute_output(p, &args(102, 2, 1)).unwrap(),
+            [Text("дубль".into())]
+        );
+    }
+    s.rollback().unwrap();
+    call(&mut s, &plan, 102, "очередь");
+    rows(&s, "запад", &[101, 102]);
+    s.rollback().unwrap();
+    drop(legacy);
+    drop(plan);
+    drop(s);
+
+    let db = reopen(db, 9);
+    let s = db.open_session().unwrap();
+    rows(&s, "запад", &[101]);
+    assert_eq!(s.package_info(package).unwrap(), fixed);
+}
+
+#[test]
+fn raise_and_dup_val_on_index_keep_their_identifier_roles_beside_handlers_after_reopen() {
+    recovery_cases(|typed, snapshot| {
+        for (decl, action) in [
+            (
+                "raise number; dup_val_on_index number;",
+                "raise /* dup_val_on_index */ := 4;
+                 dup_val_on_index := raise + 1; v := dup_val_on_index;",
+            ),
+            (
+                "procedure raise(x out number) is begin x := 5; end raise;
+                 procedure dup_val_on_index(y out number) is
+                 begin raise /* dup_val_on_index */ (y); end dup_val_on_index;",
+                "dup_val_on_index(v);",
+            ),
+        ] {
+            let (db, reopen) = recovery_database(typed, snapshot);
+            let mut s = db.open_session().unwrap();
+            s.execute_package_ddl(SPEC).unwrap();
+            let source = format!(
+                "create package body p as procedure q(v out number) as {decl}
+                 begin
+                   {action}
+                   begin
+                     begin raise dup_val_on_index;
+                     exception when dup_val_on_index then
+                       begin raise no_data_found;
+                       exception when no_data_found then v := v + 2; end;
+                       raise;
+                     end;
+                   exception when dup_val_on_index then v := v + 3;
+                             when no_data_found then v := 0;
+                   end;
+                 end q; end p;"
+            );
+            let original = s.execute_package_ddl(&source).unwrap();
+            let body = original.body.as_ref().unwrap();
+            assert_eq!((body.status, body.generation), (Valid, 2));
+            assert!(body.dependencies.is_empty());
+            assert_eq!(body.source.as_bytes(), source.as_bytes());
+            drop(s);
+            let db = reopen(db, 2);
+            let mut s = db.open_session().unwrap();
+            assert_eq!(s.package_info("p").unwrap(), original);
+            let plan = s.prepare_output("begin p.q(:v); end;").unwrap();
+            assert_eq!(
+                s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+                [Number(10)]
+            );
+            assert!(!s.has_pending_writes().unwrap());
+        }
+    });
+}

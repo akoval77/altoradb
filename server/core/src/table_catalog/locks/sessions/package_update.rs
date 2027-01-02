@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod package_delete;
+mod package_submit_once;
 
 const BALANCE: &str = "altora.stock_balance";
 const HOLD: &str = "altora.stock_hold";
