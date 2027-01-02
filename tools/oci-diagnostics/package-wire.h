@@ -36,4 +36,19 @@ typedef struct {
 PackageStatus package_hello(const PackageWire *wire,PackageHello *hello);
 void package_forget(PackageHello *hello);
 
+enum { PACKAGE_SPECIFICATION=1, PACKAGE_BODY=2, PACKAGE_CODE_MAX=40 };
+
+typedef struct {
+    uint8_t part,invalid;
+    uint32_t line,column;
+    char code[PACKAGE_CODE_MAX+1];
+} PackageResult;
+
+// One G on an established v12 channel. sql is UTF-8 without a terminator.
+// PACKAGE_OK means published, even when invalid is set (one-based location
+// and code). Other results clear all fields. Only protocol/transport errors
+// invalidate the channel. Never resend G after an uncertain outcome.
+PackageStatus package_ddl(const PackageWire *wire,const char *sql,uint32_t size,
+                          uint8_t expected_part,PackageResult *result);
+
 #endif
