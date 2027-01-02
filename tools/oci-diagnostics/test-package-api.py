@@ -158,6 +158,28 @@ def refusals():
         p.done(11)
 
 
+def tx(p, text, rejection=None):
+    p.request(b"T", text)
+    if rejection is None:
+        p.reply()
+    else:
+        p.reply(rejection, 1)
+
+
+def transactions(profile):
+    # Even identical session IDs must not redirect a T. No statements,
+    # temporary connections or implicit retries are part of this route.
+    with server("tx-" + profile, session_ids=(101, 101)) as (a, b):
+        tx(a, b"commit")
+        tx(b, b"rollback")
+        tx(a, b"rollback")
+        tx(b, b"commit")
+        tx(a, b"commit", b"TX_DISABLED")
+        tx(a, b"rollback")
+        a.done(4)
+        b.done(2)
+
+
 def limits():
     for mode in ("limit", "excess"):
         with server(mode) as (p,):
@@ -170,12 +192,14 @@ def limits():
                 continue
             p.request(b"P", QUERY)
             p.reply(b"STATEMENT_LIMIT", 1)
+            tx(p, b"commit")
+            tx(p, b"rollback")
             p.request(b"G", DDL.rjust(256))
             p.reply(bytes([2, 0]))
             p.release(2)
             query(p)
             execute(p, 30)
-            p.done(21)
+            p.done(23)
 
 
 def loss():
@@ -420,6 +444,7 @@ if __name__ == "__main__":
     signal.alarm(15)
     for encoding in ("cp1251", "utf16le"):
         routing(encoding)
+        transactions(encoding)
         temporary(encoding)
         deferred(encoding)
     changed()
@@ -441,5 +466,6 @@ if __name__ == "__main__":
     refusals()
     limits()
     loss()
+    print("PASS API COMMIT ROLLBACK, two sessions and 16 plans")
     print("PASS API diagnostics, reprepare, plan limit and channel loss")
     print("PASS API public client, v12 handshake, Prepare, Bind, Define, Execute and Fetch")

@@ -46,6 +46,11 @@ int package_code_valid(const uint8_t *code,uint32_t length);
 // Check the exact UTF-8 span before retaining a copy or sending it.
 int package_sql_valid(const char *sql,uint32_t size);
 
+// One T on an established v12 channel. Only fixed operations, no caller
+// SQL. On refusal read blocks->error before the next exchange.
+typedef enum { PACKAGE_TX_COMMIT, PACKAGE_TX_ROLLBACK } PackageTxOperation;
+PackageStatus package_transaction(const PackageWire *wire,PackageTxOperation operation);
+
 // One G on an established v12 channel. sql is UTF-8 without a terminator.
 // PACKAGE_OK means published, even when invalid is set (one-based location
 // and code). Other results clear all fields. Only protocol/transport errors

@@ -7,6 +7,9 @@ typedef struct {
     uint64_t id;
     BlockSession blocks;
     unsigned exchanges,closes;
+    const char *transaction;
+    uint32_t response_bytes;
+    PackageStatus response;
 } Peer;
 
 static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
@@ -14,6 +17,12 @@ static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
                               uint32_t *length) {
     Peer *peer=context;
     peer->exchanges++;
+    if (peer->transaction) {
+        assert(op=='T' && !capacity && size==strlen(peer->transaction));
+        assert(!memcmp(request,peer->transaction,size));
+        *length=peer->response_bytes;
+        return peer->response;
+    }
     static const char ddl[]="alter package p compile body";
     assert(op=='G' && size==sizeof(ddl)-1 && !memcmp(request,ddl,size));
     assert(capacity>=2);
@@ -168,7 +177,53 @@ static void environments(void) {
     package_environment_close(&other);
 }
 
+static void no_transaction(PackageSession *session) {
+    PackageTxResult commit=package_session_commit(session);
+    PackageTxResult rollback=package_session_rollback(session);
+    assert(commit.status==PACKAGE_INPUT && !commit.code[0] && !commit.uncertain);
+    assert(rollback.status==PACKAGE_INPUT && !rollback.code[0] && !rollback.uncertain);
+}
+
+static void transactions(void) {
+    no_transaction(NULL);
+    Peer peer;
+    PackageSession *s=open_peer(&peer,PACKAGE_CP1251);
+    PackageCommand *ddl=NULL;
+    assert(package_command_create(s,&ddl)==PACKAGE_OK);
+    static const char sql[]="alter package p compile body";
+    assert(package_command_prepare(ddl,sql,sizeof(sql)-1)==PACKAGE_OK);
+    assert(package_command_execute(ddl,s,1,0)==PACKAGE_OK);
+    assert(package_command_result(ddl).part==PACKAGE_BODY);
+    peer.transaction="commit";
+    peer.response=PACKAGE_REJECTED;
+    peer.blocks.error="JOURNAL_SYNC_FAILED";
+    PackageTxResult failed=package_session_commit(s);
+    assert(failed.status==PACKAGE_REJECTED && failed.uncertain);
+    assert(!strcmp(failed.code,"JOURNAL_SYNC_FAILED"));
+    assert(package_command_result(ddl).part==PACKAGE_BODY);
+    assert(peer.exchanges==2 && !peer.closes);
+    package_session_close(&s);
+    assert(package_command_free(&ddl)==PACKAGE_OK);
+
+    s=open_peer(&peer,PACKAGE_UTF16LE);
+    peer.transaction="rollback";
+    // A faulty transport reports success with data despite zero capacity.
+    peer.response_bytes=1;
+    PackageTxResult malformed=package_session_rollback(s);
+    assert(malformed.status==PACKAGE_PROTOCOL && malformed.uncertain && !malformed.code[0]);
+    no_transaction(s);
+    assert(peer.exchanges==1 && peer.closes==1);
+    package_session_close(&s);
+
+    s=open_peer(&peer,PACKAGE_CP1251);
+    peer.id=0;
+    no_transaction(s);
+    assert(!peer.exchanges);
+    package_session_close(&s);
+}
+
 int main(void) {
+    transactions();
     environments();
     Peer first,second;
     PackageSession *cp=open_peer(&first,PACKAGE_CP1251);

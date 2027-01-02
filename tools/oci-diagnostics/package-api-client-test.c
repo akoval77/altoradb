@@ -25,7 +25,7 @@ static void prepare(PackageCommand *command,PackageProfile profile,const char *s
 
 static void routing(PackageSession *session,PackageProfile profile) {
     static const char *const rejected[]={
-        "/* begin */", "commit", "update t set x=1", "create table t(x number)",
+        "/* begin */", "commit", "ROLLBACK", "update t set x=1", "create table t(x number)",
         "call p()", "drop package p", "alter package p compile unknown",
         "select 'create package p' from dual", "select * from user_source_suffix",
         "select * from all_errors", "select * from sys.user_source", "select * from user_users",
@@ -355,6 +355,30 @@ static void refusals(PackageSession *s) {
     assert(package_command_free(&c.ddl)==PACKAGE_OK);
 }
 
+static void tx_ok(PackageTxResult result) {
+    assert(result.status==PACKAGE_OK && !result.uncertain && !result.code[0]);
+}
+
+static void transactions(uint16_t port,PackageProfile profile) {
+    PackageEnvironment *env=NULL;
+    PackageSession *a=NULL,*b=NULL;
+    assert(package_environment_create(&env,port,5000,profile)==PACKAGE_OK);
+    assert(package_environment_open(env,&a)==PACKAGE_OK);
+    assert(package_environment_open(env,&b)==PACKAGE_OK);
+    tx_ok(package_session_commit(a));
+    tx_ok(package_session_rollback(b));
+    tx_ok(package_session_rollback(a));
+    tx_ok(package_session_commit(b));
+
+    // Each channel has one transient code buffer. Keep a copy through
+    // another exchange, even after both sessions have gone away.
+    PackageTxResult refused=package_session_commit(a);
+    assert(refused.status==PACKAGE_REJECTED && !refused.uncertain);
+    tx_ok(package_session_rollback(a));
+    package_environment_close(&env);
+    assert(!strcmp(refused.code,"TX_DISABLED"));
+}
+
 static void limits(PackageSession **session,int excess) {
     PackageSession *s=*session;
     PackageCommand *plans[17]={0},*ddl=NULL;
@@ -374,6 +398,9 @@ static void limits(PackageSession **session,int excess) {
         for (unsigned i=0;i<17;i++) assert(package_command_kind(plans[i])==PACKAGE_NONE);
     } else {
         assert(status==PACKAGE_REJECTED);
+        tx_ok(package_session_commit(s));
+        tx_ok(package_session_rollback(s));
+        diagnostic(plans[16],"STATEMENT_LIMIT");
         assert(package_command_execute(ddl,s,1,0)==PACKAGE_OK);
         diagnostic(plans[16],"STATEMENT_LIMIT");
         assert(package_command_free(&plans[1])==PACKAGE_OK);
@@ -807,6 +834,10 @@ static void owner_loss(uint16_t port,const char *mode) {
 int main(int argc,char **argv) {
     assert(argc==3);
     uint16_t port=(uint16_t)atoi(argv[1]);
+    if (!strcmp(argv[2],"tx-cp1251") || !strcmp(argv[2],"tx-utf16le")) {
+        transactions(port,!strcmp(argv[2],"tx-utf16le") ? PACKAGE_UTF16LE : PACKAGE_CP1251);
+        return 0;
+    }
     if (!strcmp(argv[2],"environment")) {
         environment(port);
         return 0;

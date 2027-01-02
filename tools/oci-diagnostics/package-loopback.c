@@ -109,14 +109,7 @@ static void close_channel(void *context) {
 }
 
 PackageStatus package_rollback(PackageLoopback *c) {
-    if (!c || !c->session) return PACKAGE_INPUT;
-    const uint8_t sql[]="rollback";
-    uint8_t reply;
-    uint32_t length=0;
-    PackageStatus status=exchange(c,'T',sql,sizeof(sql)-1,&reply,0,&length);
-    if (status==PACKAGE_OK && length) status=PACKAGE_PROTOCOL;
-    if (status==PACKAGE_PROTOCOL || status==PACKAGE_TRANSPORT) close_channel(c);
-    return status;
+    return c ? package_transaction(&c->wire,PACKAGE_TX_ROLLBACK) : PACKAGE_INPUT;
 }
 
 void package_disconnect(PackageLoopback *c) {

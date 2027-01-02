@@ -22,6 +22,12 @@ typedef struct {
     char code[PACKAGE_CODE_MAX+1];
 } PackageResult;
 
+typedef struct {
+    PackageStatus status;
+    char code[PACKAGE_CODE_MAX+1]; // server code for PACKAGE_REJECTED, otherwise empty
+    uint8_t uncertain; // the operation may have taken effect despite the error
+} PackageTxResult;
+
 typedef enum { PACKAGE_CP1251=171, PACKAGE_UTF16LE=1000 } PackageProfile;
 
 typedef enum { PACKAGE_NONE, PACKAGE_DDL, PACKAGE_BLOCK, PACKAGE_SELECT } PackageKind;
@@ -103,6 +109,14 @@ void package_environment_close(PackageEnvironment **environment);
 // The timeout covers connect plus H, then each exchange separately.
 PackageStatus package_session_open(PackageSession **session,uint16_t port,int timeout_ms,
                                    PackageProfile profile);
+
+// One explicit transaction operation on a live standalone or environment
+// session. No statement handle or Prepare is needed. A NULL or disconnected
+// handle returns PACKAGE_INPUT locally. Never reuse a freed handle.
+// The result is independent of all commands and later exchanges. Check
+// uncertain even on a server rejection. Verify the outcome before any retry.
+PackageTxResult package_session_commit(PackageSession *session);
+PackageTxResult package_session_rollback(PackageSession *session);
 
 // Explicit creation permanently binds to the specified session, including
 // a session opened through an environment. Neither operation
