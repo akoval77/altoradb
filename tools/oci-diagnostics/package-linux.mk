@@ -31,6 +31,15 @@ package-define-linux:
 	cp package-api.h package-define-linux.c "$$out/"; \
 	$(CC) $(COMMON) $(CFLAGS) "$$out/package-define-linux.c" "$$out/libpackage-api.a" -o "$(OUT)"
 
+# Keep the observer out of both the library and the ordinary client.
+LOSS_FLAGS = -DPACKAGE_LOSS_TEST package-loss-test.c -Wl,--wrap=recv,--wrap=send,--wrap=connect
+.PHONY: package-define-loss-linux
+package-define-loss-linux:
+	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-define-loss-linux'; exit 1; }
+	@set -eu; out=$$(mktemp -d); trap 'rm -rf -- "$$out"' EXIT; \
+	$(MAKE) -f package-linux.mk package-api OUT="$$out/libpackage-api.a"; \
+	$(CC) $(COMMON) $(CFLAGS) $(LOSS_FLAGS) package-define-linux.c "$$out/libpackage-api.a" -o "$(OUT)"
+
 # Build a fresh archive in a private directory, never update an old archive
 # in place (it might still contain objects no longer present in API_SOURCES).
 package-api:
@@ -49,7 +58,8 @@ check-api:
 	"$$out/test"; \
 	cp package-api.h package-api-client-test.c "$$out/"; \
 	$(CC) $(COMMON) $(CFLAGS) "$$out/package-api-client-test.c" "$$out/libpackage-api.a" -o "$$out/client"; \
-	python3 -B test-package-api.py "$$out/client"; \
+	$(CC) $(COMMON) $(CFLAGS) $(LOSS_FLAGS) package-define-linux.c "$$out/libpackage-api.a" -o "$$out/loss"; \
+	python3 -B test-package-api.py "$$out/client" "$$out/loss"; \
 	$(CC) $(COMMON) $(CFLAGS) "$$out/package-api-client-test.c" "$$out/libpackage-api.a" \
 	    package-short-io-test.c -Wl,--wrap=send,--wrap=recv -o "$$out/short"; \
 	python3 -B test-package-api.py "$$out/short"
