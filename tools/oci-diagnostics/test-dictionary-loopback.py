@@ -86,6 +86,31 @@ def limits():
         p.done(45)
 
 
+def define_failure(mode):
+    with server("define-" + mode) as (p,):
+        p.prepare(1)
+        prepare(p, 7)
+        execute(p, 7, 8)
+        fetch(p, 8, 255, [row(i, "ё".encode()) for i in range(1, 256)])
+        p.request(b"F", struct.pack("<QI", 8, 2))
+        if mode in ("NO_CURSOR", "NO_STATEMENT"):
+            p.reply(mode.encode(), 1)
+            if mode == "NO_CURSOR":
+                execute(p, 7, 9)
+                fetch(p, 9, 2, [row()])
+                p.release(7)
+            p.release(1)
+            p.done(9 if mode == "NO_CURSOR" else 6)
+        else:
+            if mode == "eof":
+                p.conn.sendall(struct.pack("<I", 100) + bytes(1))
+                p.conn.shutdown(socket.SHUT_WR)
+            else:
+                # Only the last cell of the second row is invalid.
+                p.reply(struct.pack("<I", 2) + row(256) + row(257, b"\xc0\xaf"))
+            p.done(5)
+
+
 def failure(mode):
     with server(mode) as (p,):
         p.prepare(1)
@@ -138,6 +163,8 @@ if __name__ == "__main__":
     signal.alarm(30)
     interleaved()
     limits()
+    for case in ("NO_CURSOR", "NO_STATEMENT", "eof", "utf8"):
+        define_failure(case)
     if "--short-io" in sys.argv:
         print("PASS dictionary loopback short I/O")
     else:
