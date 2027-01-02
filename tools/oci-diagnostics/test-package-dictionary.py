@@ -59,13 +59,15 @@ class Reader(Peer):
     def expect(self, line):
         assert self.process.stdout.readline() == line.encode() + b"\n", "unexpected command reply"
 
-    def command(self, group, view):
-        self.process.stdin.write(f"{group}_{view}\n".encode())
+    def send(self, command):
+        self.process.stdin.write((command + "\n").encode())
         self.process.stdin.flush()
+
+    def command(self, group, view):
+        self.send(f"{group}_{view}")
         self.request(b"P", sql(group, view).encode())
 
-    def query(self, group, view, rows, expected, wrong=None, reject_second=False):
-        self.command(group, view)
+    def description(self, group, view, wrong=None):
         columns = VIEWS[view]
         if view != "OBJECT_TYPE":
             schema = "SCHEMA_NAME" if group == "USER" else "OWNER"
@@ -81,8 +83,13 @@ class Reader(Peer):
                 desc.extend(struct.pack("<BBBBI", 1, 2 if name == "DATA_LENGTH" else 1, 19, 0, 8))
                 width += 9
         plan = self.count
-        cursor = plan + 1
         self.reply(struct.pack("<QBI", plan, 1, len(columns)) + names + bytes(4) + desc)
+        return plan, width, len(columns)
+
+    def query(self, group, view, rows, expected, wrong=None, reject_second=False):
+        self.command(group, view)
+        plan, width, fields = self.description(group, view, wrong)
+        cursor = plan + 1
         if wrong:
             self.expect("PROTOCOL")
             return
@@ -102,7 +109,7 @@ class Reader(Peer):
             self.expect("PROTOCOL")
             return
         self.release(plan)
-        count = 4 if view == "SOURCE" else len(columns)
+        count = 4 if view == "SOURCE" else fields
         self.expect(f"OK {len(expected)} {count}" + "".join(field(v) for row in expected for v in row))
 
 
@@ -184,6 +191,70 @@ def catalog():
             p.query(group, "ARGUMENTS", [args[i] for i in (4, 1, 2, 3, 0)], args)
 
 
+def open_source(p, cursor, plan=None):
+    p.send("OPEN_SOURCE")
+    if plan is None:
+        p.request(b"P", b"select * from user_source where type='PACKAGE BODY' order by line")
+        plan, _, _ = p.description("USER", "SOURCE")
+    p.request(b"E", struct.pack("<QI", plan, 0))
+    p.reply(struct.pack("<BQ", 1, cursor))
+    p.expect("OPEN_SOURCE OK")
+    return plan
+
+
+def fetch_piece(p, cursor, line, content):
+    p.request(b"F", struct.pack("<QI", cursor, 1))
+    if content is None:
+        p.reply(bytes(4))
+    else:
+        row = BODY + (line, 1, content)
+        p.reply(struct.pack("<I", 1) + b"".join(cell(v) for v in row))
+
+
+def cursor_reuse():
+    with reader() as p:
+        plan = None
+        for cursor, lines in [(7, [b"first\r\n", b"second"]), (8, [b"replaced"])]:
+            plan = open_source(p, cursor, plan)
+            if cursor == 7:
+                p.send("FETCH_SOURCE")
+                fetch_piece(p, cursor, 1, lines[0])
+                p.expect("FETCH_SOURCE OK 1")
+            p.send("READ_SOURCE")
+            for i in range(1 if cursor == 7 else 0, len(lines)):
+                fetch_piece(p, cursor, i + 1, lines[i])
+            fetch_piece(p, cursor, 0, None)
+            p.expect("OK 1 4" + "".join(field(v) for v in BODY + (b"".join(lines),)))
+            p.send("CLOSE_SOURCE")
+            p.request(b"X", struct.pack("<Q", cursor))
+            p.reply()
+            p.expect("CLOSE_SOURCE OK")
+        p.send("RELEASE_SOURCE")
+        p.release(plan)
+        p.expect("RELEASE_SOURCE OK")
+
+    with reader() as p:
+        plan = open_source(p, 7)
+        p.send("FETCH_SOURCE")
+        fetch_piece(p, 7, 1, b"first")
+        p.expect("FETCH_SOURCE OK 1")
+        p.send("READ_SOURCE")
+        p.request(b"F", struct.pack("<QI", 7, 1))
+        p.reply(b"NO_CURSOR", 1)
+        p.release(plan)
+        p.expect("REJECTED NO_CURSOR")
+
+    with reader(True) as p:
+        open_source(p, 7)
+        p.send("FETCH_SOURCE")
+        fetch_piece(p, 7, 1, b"first")
+        p.expect("FETCH_SOURCE OK 1")
+        p.send("READ_SOURCE")
+        fetch_piece(p, 7, 1, b"duplicate")
+        fetch_piece(p, 7, 0, None)
+        p.expect("PROTOCOL")
+
+
 def malformed():
     a = SPEC + (1, 1, b"start")
     for other in [(1, 1), (1, 3), (3, 1), (2, 2), (0, 1), (2, 0)]:
@@ -202,5 +273,6 @@ def malformed():
 if __name__ == "__main__":
     signal.alarm(30)
     catalog()
+    cursor_reuse()
     malformed()
     print("PASS package dictionary USER/SYS.ALL, source assembly and signatures")
