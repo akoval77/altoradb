@@ -183,5 +183,6 @@ public final class ServerTest {
         FulfillmentServerTest.run(args[0]);
         StockAuditServerTest.run(args[0]);
         DiscountServerTest.run(args[0]);
+        StockCursorServerTest.run(args[0]);
     }
 }
