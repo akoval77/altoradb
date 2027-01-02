@@ -153,6 +153,7 @@ enum Action {
     },
     Return(Option<Expr>),
     Raise(Error),
+    Reraise,
     Select(Box<SelectInto>),
     Insert {
         table: std::sync::Arc<crate::Table>,
@@ -277,6 +278,7 @@ struct BlockParser<'a> {
     assigned: Path,
     on_continue: Path,
     on_error: ExceptionPaths,
+    handling: Option<Exception>,
     error_offset: Option<usize>,
 }
 
@@ -340,6 +342,7 @@ impl<'a> BlockParser<'a> {
             assigned: Some([false; PARAM_LIMIT]),
             on_continue: None,
             on_error: ExceptionPaths::default(),
+            handling: None,
             error_offset: None,
         })
     }
@@ -493,7 +496,12 @@ impl BlockParser<'_> {
             }
             self.p.advance()?;
             self.p.expect(Word("THEN"))?;
-            handlers.push((code, branch(self, exception as usize)?));
+            // Область RAISE без имени — только тело этой ветви. Вложенный
+            // WHEN временно заменяет исключение внешнего обработчика.
+            let outer = self.handling.replace(exception);
+            let actions = branch(self, exception as usize);
+            self.handling = outer;
+            handlers.push((code, actions?));
             if !self.p.at(Word("WHEN")) {
                 return Ok(handlers);
             }
@@ -692,17 +700,20 @@ impl BlockParser<'_> {
             && (self.returns.is_some() || self.local_routine(keyword).is_none()))
     }
 
-    fn named_raise(&mut self) -> Result<Exception, Error> {
+    fn raise_statement(&mut self) -> Result<(Exception, Action), Error> {
         if self.returns.is_some() {
             return Err(SYNTAX);
         }
         self.p.expect(Word("RAISE"))?;
+        if self.p.at(Symbol(b';')) {
+            return Ok((self.handling.ok_or(SYNTAX)?, Action::Reraise));
+        }
         let exception = self.exception_name(true)?;
         if matches!(exception, Exception::TooManyRows) {
             return Err(SYNTAX);
         }
         self.p.advance()?;
-        Ok(exception)
+        Ok((exception, Action::Raise(exception.error())))
     }
 
     fn continue_statement(&mut self, in_loop: bool) -> Result<(), Error> {
@@ -888,10 +899,10 @@ impl BlockParser<'_> {
                 merge_paths(&mut self.on_continue, self.assigned.take());
                 Action::Continue
             } else if self.procedure.is_some() && self.starts_statement("RAISE")? {
-                let exception = self.named_raise()?;
-                // Именованный RAISE оставляет только один путь, без продолжения.
+                let (exception, action) = self.raise_statement()?;
+                // Оба варианта RAISE оставляют только один путь, без продолжения.
                 merge_paths(&mut self.on_error[exception as usize], self.assigned.take());
-                Action::Raise(exception.error())
+                action
             } else if self.procedure.is_some() && self.starts_statement("EXIT")? {
                 if !in_loop {
                     return Err(SYNTAX);

@@ -81,6 +81,9 @@ enum Task<'c> {
     Steps(&'c [Step]),
     Begin(&'c BlockCode),
     Handle(&'c [(Error, Vec<Step>)]),
+    // Маркер под шагами WHEN. Снимается вместе с ними при любом
+    // выходе из ветви, в том числе при переходе к следующей итерации.
+    Caught(Caught),
     Leave(usize),
     Expr(&'c Expr),
     Instructions(&'c [Instruction]),
@@ -223,6 +226,10 @@ impl<'c> Machine<'_, '_, 'c> {
     }
 
     fn catch(&mut self, error: Error) -> Result<(), Error> {
+        let caught = Caught {
+            error,
+            offset: self.frame.offset,
+        };
         loop {
             // У границы блока нет незаконченных выражений. Остаток аргументов
             // и операнды прерванного сравнения не должны попасть в обработчик.
@@ -233,6 +240,7 @@ impl<'c> Machine<'_, '_, 'c> {
                     Task::Handle(handlers) => {
                         if let Some((_, steps)) = handlers.iter().find(|h| h.0 == error) {
                             // Сами WHEN уже сняты. Их ошибки пойдут наружу.
+                            self.control.push(Task::Caught(caught));
                             self.control.steps(steps);
                             return Ok(());
                         }
@@ -245,6 +253,8 @@ impl<'c> Machine<'_, '_, 'c> {
             };
             // Аварийный выход, OUT остаются нетронутыми.
             self.restore(caller);
+            // При ошибке сохраняем позицию команды помощника, а не вызова.
+            self.frame.offset = caught.offset;
         }
     }
 
@@ -353,6 +363,20 @@ impl<'c> Machine<'_, '_, 'c> {
                 self.control.push(Task::Expr(expr));
             }
             Action::Raise(error) => return Err(*error),
+            Action::Reraise => {
+                // Ищем только в текущем вызове. Продолжения вызывающей
+                // процедуры до возврата лежат отдельно в callers.
+                let caught = self
+                    .control
+                    .pending
+                    .iter()
+                    .rev()
+                    .find_map(|task| match task {
+                        Task::Caught(caught) => Some(*caught),
+                        _ => None,
+                    });
+                return Err(self.frame.reraise(caught));
+            }
             Action::Select(query) => self.frame.select(query, self.held())?,
             Action::Change {
                 table,
@@ -448,7 +472,7 @@ impl<'c> Machine<'_, '_, 'c> {
                 }
                 self.control.steps(&code.actions);
             }
-            Task::Handle(_) => {}
+            Task::Handle(_) | Task::Caught(_) => {}
             Task::Leave(first) => self.leave(first),
             Task::Expr(Expr::Local(ops)) => self.control.push(Task::Instructions(ops)),
             Task::Expr(expr) => self.control.operands.push(expr.eval(&self.frame.values)?),

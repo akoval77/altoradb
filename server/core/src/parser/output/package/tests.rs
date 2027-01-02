@@ -412,6 +412,8 @@ fn exception_paths_distinguish_select_insert_and_named_raise() {
         ("raise dup_val_on_index; n := 1;", false, [false,false,true]),
         ("raise dup_val_on_index; exception when no_data_found then n := 1;", false, [false,false,true]),
         ("raise dup_val_on_index; exception when dup_val_on_index then n := 1;", true, [false,false,false]),
+        ("raise dup_val_on_index; exception when dup_val_on_index then begin raise no_data_found; exception when no_data_found then n := 0; end; raise;", false, [false,false,true]),
+        ("select id into n from app.t; exception when no_data_found then n := 0; when too_many_rows then raise;", true, [false,true,false]),
         ("raise dup_val_on_index; exception when dup_val_on_index then raise no_data_found; when no_data_found then n := 1;", false, [true,false,false]),
     ] {
         let sql = format!("create package body app.p as procedure q as n number; begin {body} end; end;");
