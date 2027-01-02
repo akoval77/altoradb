@@ -1216,8 +1216,7 @@ fn select_in_an_uncalled_local_function_requires_and_tracks_select() {
     check_skipped_select(UNUSED_HELPER);
 }
 
-#[test]
-fn local_declarations_do_not_bypass_the_wal_v1_or_v2_guard() {
+fn check_wal_v1_and_v2_guard(sql: &str) {
     for version in [1, 2] {
         let path = Dir::path();
         let storage = if version == 1 {
@@ -1234,15 +1233,17 @@ fn local_declarations_do_not_bypass_the_wal_v1_or_v2_guard() {
         let before = dir.files();
         #[cfg(feature = "journal-test")]
         let position = peer.journal_position().unwrap();
-        rejected(
-            s.execute_package_ddl(UNUSED_HELPER),
-            "UNSUPPORTED_JOURNAL_METADATA",
-        );
+        rejected(s.execute_package_ddl(sql), "UNSUPPORTED_JOURNAL_METADATA");
         #[cfg(feature = "journal-test")]
         assert_eq!(peer.journal_position().unwrap(), position);
         assert_eq!(dir.files(), before);
         still_pending(&mut s, &peer, "app.t");
     }
+}
+
+#[test]
+fn local_declarations_do_not_bypass_the_wal_v1_or_v2_guard() {
+    check_wal_v1_and_v2_guard(UNUSED_HELPER);
 }
 
 #[test]
@@ -1368,31 +1369,7 @@ fn replacing_the_only_table_of_a_skipped_cursor_requires_explicit_recompilation(
 
 #[test]
 fn cursor_for_respects_the_wal_v1_and_v2_guard_before_commit() {
-    for version in [1, 2] {
-        let path = Dir::path();
-        let storage = if version == 1 {
-            wal_v1::create(&path)
-        } else {
-            Database::create(&path).unwrap()
-        };
-        let dir = Dir(path);
-        let db = Instance::new(storage).unwrap();
-        let mut s = db.open_session().unwrap();
-        let peer = db.open_session().unwrap();
-        s.execute_ddl(TABLE).unwrap();
-        pending(&mut s, "app.t");
-        let before = dir.files();
-        #[cfg(feature = "journal-test")]
-        let position = peer.journal_position().unwrap();
-        rejected(
-            s.execute_package_ddl(SKIPPED_CURSOR),
-            "UNSUPPORTED_JOURNAL_METADATA",
-        );
-        #[cfg(feature = "journal-test")]
-        assert_eq!(peer.journal_position().unwrap(), position);
-        assert_eq!(dir.files(), before);
-        still_pending(&mut s, &peer, "app.t");
-    }
+    check_wal_v1_and_v2_guard(SKIPPED_CURSOR);
 }
 
 #[test]
@@ -1405,4 +1382,136 @@ fn both_anonymous_profiles_reject_cursor_for_even_without_field_references() {
         assert!(s.prepare_output(&sql).is_err(), "{sql}");
         assert!(s.prepare_extended_output(&sql).is_err(), "{sql}");
     }
+}
+
+const SKIPPED_COLUMN_TYPE: &str = concat!(
+    "CREATE OR REPLACE PACKAGE BODY p AS\r\n",
+    "  PROCEDURE read_n(v OUT NUMBER) AS\r\n",
+    "    FUNCTION pick(k IN NUMBER) RETURN NUMBER IS\r\n",
+    "    BEGIN IF k = 1 THEN DECLARE\r\n",
+    "      /*ёж*/ x app.pick_list.zone%TYPE;\r\n",
+    "      BEGIN x := 'вход'; RETURN 1; END;\r\n",
+    "    END IF; RETURN 7; END pick;\r\n",
+    "  BEGIN v := pick(0); END read_n; END p;"
+);
+
+#[test]
+fn skipped_column_type_requires_select_and_tracks_only_the_declared_table() {
+    let mut f = setup();
+    let source = SKIPPED_COLUMN_TYPE;
+    let call = "begin ada.p.read_n(:v); end;";
+    let args = [OutputBind::Out(8)];
+    f.admin
+        .execute_ddl("create table app.pick_list(zone varchar2(8))")
+        .unwrap();
+    let list = f.admin.table("app.pick_list").unwrap();
+    f.admin.grant(&list, "ADA", &[Metadata]).unwrap();
+    f.admin.grant(&list, "BEN", &[Select]).unwrap();
+    let signature = f.ada.execute_package_ddl(SPEC).unwrap();
+    let spec = signature.specification.generation;
+    let denied = f.ada.execute_package_ddl(source).unwrap();
+    let table_column = "      /*ёж*/ x ".chars().count() + 1;
+    failed_body(&denied, source, spec + 1, "NO_TABLE", table_column);
+    assert_eq!(f.peer.package_info("p").unwrap(), denied);
+
+    f.admin.revoke(&list, "ADA", &[Metadata]).unwrap();
+    f.admin.grant(&list, "ADA", &[Select]).unwrap();
+    assert!(f.ada.has_privilege(&list, Select).unwrap());
+    assert!(!f.ada.has_privilege(&list, Metadata).unwrap());
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    let deps = &[("APP", "PICK_LIST", list.version)];
+    let first = f.ada.execute_package_ddl(COMPILE).unwrap();
+    bound_body(&first, source, spec + 4, spec, deps, None);
+    rejected(f.ben.package_info("ada.p"), "NO_PACKAGE");
+    rejected(f.ben.prepare_output(call), "NO_PACKAGE");
+    let old = f.peer.prepare_output(call).unwrap();
+    assert_eq!(f.peer.execute_output(&old, &args).unwrap(), [Number(7)]);
+
+    f.admin.revoke(&list, "ADA", &[Select]).unwrap();
+    let revoked = f.peer.package_info("p").unwrap();
+    bound_body(&revoked, source, spec + 4, spec, deps, Some(SelectRevoked));
+    rejected(f.peer.execute_output(&old, &args), "STALE_PACKAGE");
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    f.admin.grant(&list, "ADA", &[Select]).unwrap();
+    assert_eq!(f.peer.package_info("p").unwrap(), revoked);
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    let restored = f.ada.execute_package_ddl(COMPILE).unwrap();
+    bound_body(&restored, source, spec + 7, spec, deps, None);
+    rejected(f.peer.execute_output(&old, &args), "STALE_PACKAGE");
+    let plan = f.peer.prepare_output(call).unwrap();
+    assert_eq!(f.peer.execute_output(&plan, &args).unwrap(), [Number(7)]);
+
+    let drop_list = "drop table app.pick_list";
+    f.admin.execute_ddl(drop_list).unwrap();
+    let dropped = f.peer.package_info("p").unwrap();
+    bound_body(&dropped, source, spec + 7, spec, deps, Some(TableDropped));
+    rejected(f.peer.execute_output(&plan, &args), "STALE_PACKAGE");
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    f.admin
+        .execute_ddl("create table app.pick_list(other_zone varchar2(12))")
+        .unwrap();
+    let missing = f.admin.table("app.pick_list").unwrap();
+    f.admin.grant(&missing, "ADA", &[Select]).unwrap();
+    assert_eq!(f.peer.package_info("p").unwrap(), dropped);
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    let broken = f.ada.execute_package_ddl(COMPILE).unwrap();
+    let field_column = "      /*ёж*/ x app.pick_list.".chars().count() + 1;
+    failed_body(&broken, source, spec + 11, "UNKNOWN_NAME", field_column);
+    assert_eq!(broken.specification, signature.specification);
+    assert_eq!(f.peer.package_info("p").unwrap(), broken);
+
+    f.admin.execute_ddl(drop_list).unwrap();
+    f.admin
+        .execute_ddl("create table app.pick_list(zone varchar2(12))")
+        .unwrap();
+    let wide = f.admin.table("app.pick_list").unwrap();
+    assert_ne!(wide.version, missing.version);
+    assert_ne!(wide.version, list.version);
+    f.admin.grant(&wide, "ADA", &[Select]).unwrap();
+    assert_eq!(f.peer.package_info("p").unwrap(), broken);
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    let fixed = f.ada.execute_package_ddl(COMPILE).unwrap();
+    assert_eq!(fixed.specification, signature.specification);
+    bound_body(
+        &fixed,
+        source,
+        spec + 15,
+        spec,
+        &[("APP", "PICK_LIST", wide.version)],
+        None,
+    );
+    rejected(f.peer.execute_output(&plan, &args), "STALE_PACKAGE");
+    let fresh = f.peer.prepare_output(call).unwrap();
+    assert_eq!(f.peer.execute_output(&fresh, &args).unwrap(), [Number(7)]);
+}
+
+#[test]
+fn column_type_is_rejected_before_commit_on_wal_v1_and_v2() {
+    check_wal_v1_and_v2_guard(
+        "create package body p as procedure read_n(v out number) as
+         x app.t.n%type; begin x := 7; v := x; end; end;",
+    );
+}
+
+#[test]
+fn column_type_rejected_in_both_anonymous_profiles_keeps_the_transaction() {
+    let mut f = setup();
+    pending(&mut f.ada, "ada.u");
+    let before = f.peer.package_info("q").unwrap();
+    #[cfg(feature = "journal-test")]
+    let position = f.peer.journal_position().unwrap();
+    let outer = "declare x ada.u.n%type; begin x := 7; :v := x; end;";
+    let nested = "begin declare x ada.u.n%type; begin x := 7; :v := x; end; end;";
+    rejected(f.ada.prepare_output(outer), "SYNTAX");
+    // Вложенный DECLARE входит только в расширенный профиль.
+    for sql in [outer, nested] {
+        assert_eq!(
+            f.ada.prepare_extended_output(sql).unwrap_err().error.code(),
+            "SYNTAX"
+        );
+    }
+    #[cfg(feature = "journal-test")]
+    assert_eq!(f.peer.journal_position().unwrap(), position);
+    assert_eq!(f.peer.package_info("q").unwrap(), before);
+    still_pending(&mut f.ada, &f.peer, "ada.u");
 }
