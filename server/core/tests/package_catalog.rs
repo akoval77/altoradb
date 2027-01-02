@@ -1840,3 +1840,171 @@ fn package_insert_respects_the_wal_v1_and_v2_guard_before_commit() {
          begin insert into app.t values (7); v := 7; end; end;",
     );
 }
+
+#[test]
+fn rowtype_select_and_update_share_one_dependency_and_rebind_reordered_columns() {
+    for database in [Database::new(), Database::new_typed()] {
+        check_balance_dependency(database.unwrap(), false);
+    }
+}
+
+#[test]
+fn skipped_update_alone_requires_the_table_and_its_primary_key() {
+    for database in [Database::new(), Database::new_typed()] {
+        check_balance_dependency(database.unwrap(), true);
+    }
+}
+
+fn check_balance_dependency(database: Database, skipped: bool) {
+    use altora_core::{
+        OutputBind::{In, Out},
+        Value::Text,
+    };
+
+    let db = Instance::new(database).unwrap();
+    let mut owner = db.open_session().unwrap();
+    let mut peer = db.open_session().unwrap();
+    let name = "altora.stock_balance";
+    let table = concat!(
+        "create table altora.stock_balance(id number primary key, ",
+        "qty number, held number, zone varchar2(16))"
+    );
+    let drop_target = "drop table altora.stock_balance";
+    let package = "altora.reserve_api";
+    let header = "procedure change_n(p_id in number, n out number)";
+    let spec = format!("create package {package} as {header}; end;");
+    let compile = "alter package altora.reserve_api compile body";
+    let call = "begin altora.reserve_api.change_n(:id,:n); end;";
+    let args = [In(Number(1)), Out(8)];
+    // В пропущенной ветви единственная ссылка на таблицу — сама цель UPDATE.
+    let (declaration, read, condition) = if skipped {
+        ("", "", "0 = 1")
+    } else {
+        (
+            "v_bin altora.stock_balance%rowtype;",
+            concat!(
+                "select * into v_bin from altora.stock_balance where id = p_id; ",
+                "v_old := v_bin.held; v_qty := v_bin.qty; v_zone := v_bin.zone;"
+            ),
+            "1 = 1",
+        )
+    };
+    let prefix = "/*ёж*/ update ";
+    let source = format!(
+        "create or replace package body {package} as\r\n\
+         {header} as\r\n\
+         {declaration} v_qty number; v_old number; v_new number; v_zone varchar2(16);\r\n\
+         begin n := 0; {read} if {condition} then v_new := v_old + 3;\r\n\
+         {prefix}altora.stock_balance set held = v_new\r\n\
+         where id = p_id and qty = v_qty and held = v_old and zone = v_zone;\r\n\
+         n := sql%rowcount; end if; end change_n; end reserve_api;"
+    );
+    let run = |s: &mut Session, plan: &altora_core::OutputPlan, reordered: bool| {
+        let table = s.table(name).unwrap();
+        let check = |s: &Session, held| {
+            let (_, row) = s.row_by_key(&table, &Number(1)).unwrap().unwrap();
+            let (second, third) = if reordered { (held, 7) } else { (7, held) };
+            assert_eq!(
+                row,
+                [Number(1), Number(second), Number(third), Text("юг".into())]
+            );
+        };
+        check(s, 2);
+        assert_eq!(
+            s.execute_output(plan, &args).unwrap(),
+            [Number(i64::from(!skipped))]
+        );
+        assert_eq!(s.has_pending_writes().unwrap(), !skipped);
+        check(s, if skipped { 2 } else { 5 });
+        s.rollback().unwrap();
+        check(s, 2);
+    };
+
+    owner.execute_ddl(table).unwrap();
+    owner
+        .execute_insert("insert into altora.stock_balance values (1,7,2,'юг')", &[])
+        .unwrap();
+    let version = owner.table(name).unwrap().version;
+    let signature = owner.execute_package_ddl(&spec).unwrap();
+    let generation = signature.specification.generation;
+    let installed = owner.execute_package_ddl(&source).unwrap();
+    let deps = &[("ALTORA", "STOCK_BALANCE", version)];
+    bound_body(&installed, &source, generation + 1, generation, deps, None);
+    peer.enable_transactions();
+    peer.enable_package_update();
+    let old = peer.prepare_output(call).unwrap();
+    run(&mut peer, &old, false);
+
+    owner.execute_ddl(drop_target).unwrap();
+    let dropped = peer.package_info(package).unwrap();
+    bound_body(
+        &dropped,
+        &source,
+        generation + 1,
+        generation,
+        deps,
+        Some(TableDropped),
+    );
+    rejected(peer.execute_output(&old, &args), "STALE_PACKAGE");
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+
+    // Все столбцы для чтения сохранены. Перекомпиляцию останавливает именно UPDATE.
+    owner
+        .execute_ddl(&table.replace("primary key", "not null"))
+        .unwrap();
+    let keyless = owner.table(name).unwrap().version;
+    assert_ne!(keyless, version);
+    assert_eq!(peer.package_info(package).unwrap(), dropped);
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+    let broken = owner.execute_package_ddl(compile).unwrap();
+    failed_body(
+        &broken,
+        &source,
+        generation + 4,
+        "NO_PRIMARY_KEY",
+        prefix.chars().count() + 1,
+    );
+    assert_eq!(broken.specification, signature.specification);
+    assert_eq!(peer.package_info(package).unwrap(), broken);
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+    rejected(peer.execute_output(&old, &args), "STALE_PACKAGE");
+
+    owner.execute_ddl(drop_target).unwrap();
+    owner
+        .execute_ddl(&table.replace("qty number, held", "held number, qty"))
+        .unwrap();
+    owner
+        .execute_insert("insert into altora.stock_balance values (1,2,7,'юг')", &[])
+        .unwrap();
+    let restored = owner.table(name).unwrap().version;
+    assert_ne!(restored, version);
+    assert_ne!(restored, keyless);
+    assert_eq!(peer.package_info(package).unwrap(), broken);
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+    let fixed = owner.execute_package_ddl(compile).unwrap();
+    assert_eq!(fixed.specification, signature.specification);
+    bound_body(
+        &fixed,
+        &source,
+        generation + 8,
+        generation,
+        &[("ALTORA", "STOCK_BALANCE", restored)],
+        None,
+    );
+    assert_eq!(peer.package_info(package).unwrap(), fixed);
+    rejected(peer.execute_output(&old, &args), "STALE_PACKAGE");
+    let fresh = peer.prepare_output(call).unwrap();
+    run(&mut peer, &fresh, true);
+}
+
+#[test]
+fn package_update_respects_the_wal_v1_and_v2_guard_before_commit() {
+    check_wal_v1_and_v2_guard(
+        "create package body app.p as procedure read_n(v out number) as
+           k number; old_n number; new_n number;
+         begin
+           update app.t set n = new_n where id = k and n = old_n;
+           v := sql%rowcount;
+         end; end;",
+    );
+}

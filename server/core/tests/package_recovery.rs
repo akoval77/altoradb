@@ -3255,3 +3255,343 @@ fn insert_as_a_variable_and_local_procedure_survives_wal_and_checkpoint_recovery
         }
     });
 }
+
+#[test]
+fn package_update_recovers_diagnostics_versions_and_only_committed_reservations() {
+    recovery_cases(recover_reservation);
+}
+
+fn recover_reservation(typed: bool, snapshot: bool) {
+    use altora_core::{
+        OutputBind::{In, Out},
+        Value::Text,
+    };
+
+    let (db, reopen) = recovery_database(typed, snapshot);
+    let mut s = db.open_session().unwrap();
+    let balance = "altora.stock_balance";
+    let hold = "altora.stock_hold";
+    s.execute_ddl(concat!(
+        "create table altora.stock_balance(id number primary key, ",
+        "qty number, held number, zone varchar2(16))"
+    ))
+    .unwrap();
+    s.execute_ddl(concat!(
+        "create table altora.stock_hold(request_id number primary key, ",
+        "stock_id number not null, need number not null, zone varchar2(16) not null)"
+    ))
+    .unwrap();
+    for row in ["1,7,0,'юг'", "6,9,1,'север'", "7,8,2,'запад'"] {
+        s.execute_insert(&format!("insert into {balance} values ({row})"), &[])
+            .unwrap();
+    }
+    let balance_version = s.table(balance).unwrap().version;
+    let hold_version = s.table(hold).unwrap().version;
+    let rows = |s: &Session, held: [i64; 3], expected: &[(i64, i64, i64, &str)]| {
+        let stock = s.table(balance).unwrap();
+        let requests = s.table(hold).unwrap();
+        assert_eq!(stock.version, balance_version);
+        assert_eq!(requests.version, hold_version);
+        let bins = [(1, 7, "юг"), (6, 9, "север"), (7, 8, "запад")];
+        assert_eq!(s.row_snapshot(&stock).unwrap().scan().len(), bins.len());
+        for ((id, qty, zone), n) in bins.into_iter().zip(held) {
+            let (_, row) = s.row_by_key(&stock, &Number(id)).unwrap().unwrap();
+            assert_eq!(row, [Number(id), Number(qty), Number(n), Text(zone.into())]);
+        }
+        assert_eq!(
+            s.row_snapshot(&requests).unwrap().scan().len(),
+            expected.len()
+        );
+        for &(request, id, need, zone) in expected {
+            let (_, row) = s.row_by_key(&requests, &Number(request)).unwrap().unwrap();
+            assert_eq!(
+                row,
+                [Number(request), Number(id), Number(need), Text(zone.into())]
+            );
+        }
+    };
+
+    let package = "altora.reserve_api";
+    let header = concat!(
+        "procedure place(p_request in number, p_id in number, p_need in number, ",
+        "p_changed out number, p_free out number, p_status out varchar2(16))"
+    );
+    let call = "begin altora.reserve_api.place(:req,:id,:need,:changed,:free,:status); end;";
+    let spec = format!("create package {package} as {header}; end;");
+    let source = format!(
+        "create or replace package body {package} as
+         {header} as
+           v_bin altora.stock_balance%rowtype;
+           v_qty number; v_old number; v_new number; v_count number;
+           v_zone altora.stock_hold.zone%type;
+         begin
+           p_changed := 0; p_free := null;
+           if p_request is null or p_request <= 0 or p_id is null or p_id <= 0
+              or p_need is null or p_need <= 0 then
+             p_status := 'ввод';
+           else
+             select * into v_bin from altora.stock_balance where id = p_id;
+             if v_bin.qty is null or v_bin.held is null or v_bin.qty < 0
+                or v_bin.held < 0 or v_bin.held > v_bin.qty then
+               p_status := 'сверка';
+             elsif v_bin.qty - v_bin.held < p_need then
+               p_status := 'мало';
+             elsif v_bin.zone is null then
+               p_status := 'без зоны';
+             else
+               v_qty := v_bin.qty; v_old := v_bin.held; v_zone := v_bin.zone;
+               v_new := v_old + p_need;
+               update altora.stock_balance set held = v_new
+                 where id = p_id and qty = v_qty and held = /*ёж*/ v_old and zone = v_zone;
+               v_count := sql%rowcount;
+               p_changed := v_count;
+               if v_count = 0 then
+                 p_status := 'повтор';
+               else
+                 insert into altora.stock_hold values (p_request, p_id, p_need, v_zone);
+                 p_free := v_qty - v_new;
+                 p_status := 'резерв';
+               end if;
+             end if;
+           end if;
+         exception when no_data_found then p_status := 'пропуск';
+         end place; end reserve_api;"
+    )
+    .replace('\n', "\r\n");
+    let typo = source.replace("/*ёж*/ v_old", "/*ёж*/ v_oldd");
+    let signature = s.execute_package_ddl(&spec).unwrap();
+    assert_eq!(signature.specification.generation, 6);
+    assert_eq!(signature.specification.status, Valid);
+    assert_eq!(signature.specification.source.as_bytes(), spec.as_bytes());
+    let invalid = s.execute_package_ddl(&typo).unwrap();
+    assert_eq!(invalid.specification, signature.specification);
+    let bad = invalid.body.as_ref().unwrap();
+    assert_eq!((bad.status, bad.generation), (Invalid, 7));
+    assert_eq!(bad.source.as_bytes(), typo.as_bytes());
+    assert_eq!(bad.specification_generation, None);
+    assert_eq!(bad.invalidation, None);
+    assert!(bad.dependencies.is_empty());
+    let d = bad.diagnostic.unwrap();
+    let (prefix, _) = typo.split_once("v_oldd").unwrap();
+    let line = prefix.lines().count();
+    let column = prefix.lines().last().unwrap().chars().count() + 1;
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (PackagePart::Body, "UNKNOWN_NAME", line, column)
+    );
+    rows(&s, [0, 1, 2], &[]);
+    drop(s);
+
+    let db = reopen(db, 7);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), invalid);
+    rows(&s, [0, 1, 2], &[]);
+    assert_eq!(
+        s.prepare_output(call).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    let fixed = s.execute_package_ddl(&source).unwrap();
+    assert_eq!(fixed.specification, signature.specification);
+    let body = fixed.body.as_ref().unwrap();
+    assert_eq!((body.status, body.generation), (Valid, 8));
+    assert_eq!(body.source.as_bytes(), source.as_bytes());
+    assert_eq!(body.specification_generation, Some(6));
+    assert_eq!(body.diagnostic, None);
+    assert_eq!(body.invalidation, None);
+    assert_eq!(body.dependencies.len(), 2);
+    for (name, version) in [
+        ("STOCK_BALANCE", balance_version),
+        ("STOCK_HOLD", hold_version),
+    ] {
+        assert!(body.dependencies.contains(&PackageDependency {
+            schema: "ALTORA".into(),
+            name: name.into(),
+            version,
+        }));
+    }
+    rows(&s, [0, 1, 2], &[]);
+
+    let args = |[request, id, need]: [i64; 3]| {
+        [
+            In(Number(request)),
+            In(Number(id)),
+            In(Number(need)),
+            Out(8),
+            Out(8),
+            Out(16),
+        ]
+    };
+    let place = |s: &mut Session, plan: &altora_core::OutputPlan, input, free| {
+        assert_eq!(
+            s.execute_output(plan, &args(input)).unwrap(),
+            [Number(1), Number(free), Text("резерв".into())]
+        );
+    };
+    s.enable_transactions();
+    s.enable_package_update();
+    s.enable_package_insert();
+    let plan = s.prepare_output(call).unwrap();
+    let committed = (201, 1, 3, "юг");
+    place(&mut s, &plan, [201, 1, 3], 4);
+    s.savepoint("keep").unwrap();
+    place(&mut s, &plan, [202, 1, 4], 0);
+    rows(&s, [7, 1, 2], &[committed, (202, 1, 4, "юг")]);
+    s.rollback_to("keep").unwrap();
+    rows(&s, [3, 1, 2], &[committed]);
+    // Неудачный INSERT откатывает изменение другого остатка внутри той же транзакции.
+    assert_eq!(
+        s.execute_output(&plan, &args([201, 6, 1]))
+            .unwrap_err()
+            .code(),
+        "DUPLICATE_KEY"
+    );
+    rows(&s, [3, 1, 2], &[committed]);
+    rows(&db.open_session().unwrap(), [0, 1, 2], &[]);
+    s.commit().unwrap();
+    rows(&db.open_session().unwrap(), [3, 1, 2], &[committed]);
+    place(&mut s, &plan, [203, 6, 5], 3);
+    rows(&s, [3, 6, 2], &[committed, (203, 6, 5, "север")]);
+    s.rollback().unwrap();
+    rows(&s, [3, 1, 2], &[committed]);
+    place(&mut s, &plan, [204, 7, 2], 4);
+    rows(&s, [3, 1, 4], &[committed, (204, 7, 2, "запад")]);
+    drop(plan);
+    drop(s);
+
+    // Восьмая группа исправила тело, девятая содержит обе записи резерва 201.
+    let db = reopen(db, 9);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), fixed);
+    rows(&s, [3, 1, 2], &[committed]);
+    assert!(!s.has_pending_writes().unwrap());
+    s.enable_transactions();
+    s.enable_package_insert();
+    let plan = s.prepare_output(call).unwrap();
+    assert_eq!(
+        s.execute_output(&plan, &args([202, 1, 4]))
+            .unwrap_err()
+            .code(),
+        "PACKAGE_UPDATE_DISABLED"
+    );
+    rows(&s, [3, 1, 2], &[committed]);
+    assert!(!s.has_pending_writes().unwrap());
+    s.enable_package_update();
+    place(&mut s, &plan, [202, 1, 4], 0);
+    rows(&s, [7, 1, 2], &[committed, (202, 1, 4, "юг")]);
+    s.rollback().unwrap();
+    drop(plan);
+    drop(s);
+
+    let db = reopen(db, 9);
+    let s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), fixed);
+    rows(&s, [3, 1, 2], &[committed]);
+}
+
+#[test]
+fn update_and_sql_identifiers_keep_their_old_meaning_after_recovery() {
+    recovery_cases(|typed, snapshot| {
+        for (code, expected) in [
+            (
+                "update number; sql number;
+                 begin update /* set */ := 6; sql := update + 1; v := sql;",
+                7,
+            ),
+            (
+                "procedure update(sql out number) is begin sql := 8; end update;
+                 begin update /* set */ (v);",
+                8,
+            ),
+        ] {
+            let (db, reopen) = recovery_database(typed, snapshot);
+            let mut s = db.open_session().unwrap();
+            s.execute_package_ddl(SPEC).unwrap();
+            let source = format!(
+                "create package body p as procedure q(v out number) as {code} end q; end p;"
+            );
+            let original = s.execute_package_ddl(&source).unwrap();
+            let body = original.body.as_ref().unwrap();
+            assert_eq!((body.status, body.generation), (Valid, 2));
+            assert_eq!(body.source.as_bytes(), source.as_bytes());
+            assert!(body.dependencies.is_empty());
+            drop(s);
+
+            let db = reopen(db, 2);
+            let mut s = db.open_session().unwrap();
+            assert_eq!(s.package_info("p").unwrap(), original);
+            // Прежний помощник не требует ни флага записи, ни ручной транзакции.
+            let plan = s.prepare_output("begin p.q(:v); end;").unwrap();
+            assert_eq!(
+                s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+                [Number(expected)]
+            );
+            assert!(!s.has_pending_writes().unwrap());
+        }
+    });
+}
+
+#[test]
+fn recovered_insert_only_package_needs_no_update_permission() {
+    use altora_core::OutputBind::{In, Out};
+    recovery_cases(|typed, snapshot| {
+        let (db, reopen) = recovery_database(typed, snapshot);
+        let mut s = db.open_session().unwrap();
+        let target = "altora.pick_request";
+        let package = "altora.pick_api";
+        let header = "procedure submit(p_request in number, result_n out number)";
+        s.execute_ddl("create table altora.pick_request(request_id number primary key)")
+            .unwrap();
+        let version = s.table(target).unwrap().version;
+        s.execute_package_ddl(&format!("create package {package} as {header}; end;"))
+            .unwrap();
+        let source = format!(
+            "create package body {package} as {header} as
+             begin insert into altora.pick_request values (p_request);
+             result_n := p_request; end submit; end pick_api;"
+        );
+        let original = s.execute_package_ddl(&source).unwrap();
+        let body = original.body.as_ref().unwrap();
+        assert_eq!((body.status, body.generation), (Valid, 3));
+        assert_eq!(body.source.as_bytes(), source.as_bytes());
+        assert_eq!(
+            body.dependencies.as_ref(),
+            [PackageDependency {
+                schema: "ALTORA".into(),
+                name: "PICK_REQUEST".into(),
+                version,
+            }]
+        );
+        drop(s);
+
+        let db = reopen(db, 3);
+        let mut s = db.open_session().unwrap();
+        assert_eq!(s.package_info(package).unwrap(), original);
+        let t = s.table(target).unwrap();
+        assert_eq!(t.version, version);
+        let plan = s
+            .prepare_output("begin altora.pick_api.submit(:req,:n); end;")
+            .unwrap();
+        let args = [In(Number(101)), Out(8)];
+        s.enable_transactions();
+        assert_eq!(
+            s.execute_output(&plan, &args).unwrap_err().code(),
+            "PACKAGE_INSERT_DISABLED"
+        );
+        assert!(!s.has_pending_writes().unwrap());
+        assert_eq!(s.row_snapshot(&t).unwrap().scan().len(), 0);
+        s.enable_package_insert();
+        assert_eq!(s.execute_output(&plan, &args).unwrap(), [Number(101)]);
+        s.commit().unwrap();
+        drop(plan);
+        drop(s);
+
+        let db = reopen(db, 4);
+        let s = db.open_session().unwrap();
+        assert_eq!(s.package_info(package).unwrap(), original);
+        let t = s.table(target).unwrap();
+        assert_eq!(t.version, version);
+        assert_eq!(s.row_snapshot(&t).unwrap().scan().len(), 1);
+        let (_, row) = s.row_by_key(&t, &Number(101)).unwrap().unwrap();
+        assert_eq!(row, [Number(101)]);
+    });
+}

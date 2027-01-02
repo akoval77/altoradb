@@ -8,6 +8,8 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod package_update;
+
 const LIMIT: Duration = Duration::from_secs(5);
 const CREATE: &str = "create table t (id number primary key, v number)";
 const ONE: &str = "update t set v=11 where id=1";
