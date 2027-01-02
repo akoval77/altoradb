@@ -1187,8 +1187,7 @@ public final class PortablePackageTest {
             check(!s.execute(sql) && s.getUpdateCount() == 0 && s.getWarnings() == null);
         }
 
-        static void seed(Connection observer) throws SQLException {
-            stage = "P4 SESSIONS RESERVE SEED";
+        static void seedTables(Connection observer) throws SQLException {
             try (var s = observer.createStatement()) {
                 ddl(s, "create table altora.stock_balance(id number primary key, "
                         + "qty number, held number, zone varchar2(16))");
@@ -1196,6 +1195,13 @@ public final class PortablePackageTest {
                         + "stock_id number not null, need number not null, zone varchar2(16) not null)");
                 check(s.executeUpdate("insert into altora.stock_balance values (1,7,0,'юг')") == 1);
                 observer.commit();
+            }
+        }
+
+        static void seed(Connection observer) throws SQLException {
+            stage = "P4 SESSIONS RESERVE SEED";
+            seedTables(observer);
+            try (var s = observer.createStatement()) {
                 ddl(s, SPEC);
                 ddl(s, BODY);
             }
@@ -1254,6 +1260,284 @@ public final class PortablePackageTest {
                 observer.rollback();
             }
             state(observer, false);
+        }
+    }
+
+    // A and B share a C environment and manage separate transactions.
+    // The JDBC connection has a separate v12 session and its own transaction.
+    private static final class TxProfiles {
+        private static final String VIEW = "procedure inspect(p_id in number, p_request in number, "
+                + "p_held out number, p_need out number)";
+        private static final String VIEW_SPEC = "create package altora.reserve_view as " + VIEW + "; end;";
+        private static final String VIEW_BODY = """
+                create package body altora.reserve_view as
+                  @view@ as
+                    v_stock number;
+                    v_need number;
+                  begin
+                    select held into p_held from altora.stock_balance where id = p_id;
+                    begin
+                      select stock_id, need into v_stock, v_need from altora.stock_hold
+                        where request_id = p_request;
+                      if v_stock = p_id then
+                        p_need := v_need;
+                      else
+                        p_need := null;
+                      end if;
+                    exception
+                      when no_data_found then p_need := null;
+                    end;
+                  end inspect;
+                end reserve_view;
+                """.replace("@view@", VIEW);
+        private static final String RELEASE_CALL = "begin altora.reserve_api.release_hold(?, ?, ?, ?, ?); end;";
+
+        private record Hold(int request, int need) {}
+
+        private static final List<Hold> EMPTY = List.of();
+        private static final List<Hold> FIRST = List.of(new Hold(201, 3));
+        private static final List<Hold> BOTH = List.of(new Hold(201, 3), new Hold(202, 2));
+        private static final List<Hold> ONLY_301 = List.of(new Hold(301, 2));
+        private static final List<Hold> PENDING = List.of(new Hold(301, 2), new Hold(302, 1));
+
+        private static void install(Connection db) throws SQLException {
+            stage = "P4 TX SEED";
+            Reserve.seedTables(db);
+            try (var s = db.createStatement()) {
+                stage = "P4 TX INSTALL RESERVE";
+                Reserve.ddl(s, StockReleaseServerTest.SPEC);
+                Reserve.ddl(s, StockReleaseServerTest.BODY);
+                stage = "P4 TX INSTALL VIEW";
+                Reserve.ddl(s, VIEW_SPEC);
+                Reserve.ddl(s, VIEW_BODY);
+            }
+            jdbc(db, EMPTY);
+        }
+
+        private static int held(List<Hold> expected) {
+            return expected.stream().mapToInt(Hold::need).sum();
+        }
+
+        // Always open fresh result sets. Check the complete tables, including
+        // the zone and any unexpected keys, even when both plans return NULL.
+        private static void jdbc(Connection db, List<Hold> expected) throws SQLException {
+            stage = "P4 TX JDBC BALANCE";
+            try (var s = db.createStatement();
+                 var rs = s.executeQuery("select * from altora.stock_balance order by id")) {
+                check(rs.next() && "1".equals(rs.getString(1)) && "7".equals(rs.getString(2)));
+                check(Integer.toString(held(expected)).equals(rs.getString(3)));
+                check("юг".equals(rs.getString(4)) && !rs.next());
+            }
+            stage = "P4 TX JDBC HOLDS";
+            try (var s = db.createStatement();
+                 var rs = s.executeQuery("select * from altora.stock_hold order by request_id")) {
+                for (var h : expected) {
+                    check(rs.next() && Integer.toString(h.request()).equals(rs.getString(1)));
+                    check("1".equals(rs.getString(2)) && Integer.toString(h.need()).equals(rs.getString(3)));
+                    check("юг".equals(rs.getString(4)));
+                }
+                check(!rs.next());
+            }
+        }
+
+        private static void inspect(BindClient c, String side, int first, List<Hold> expected)
+                throws Exception {
+            step(c, "USE " + side);
+            for (int request = first; request <= first + 1; request++) {
+                String need = " -1 0 0";
+                for (var h : expected) {
+                    if (h.request() == request) need = " 0 4 " + h.need();
+                }
+                c.command("INSPECT 1 " + request, "INSPECT OK 0 4 " + held(expected) + need);
+            }
+        }
+
+        private static void visible(BindClient c, Connection db, int first, List<Hold> a,
+                                    List<Hold> b, List<Hold> observer) throws Exception {
+            inspect(c, "A", first, a);
+            inspect(c, "B", first, b);
+            jdbc(db, observer);
+        }
+
+        private static void tx(BindClient c, String side, String command) throws Exception {
+            step(c, "USE " + side);
+            c.command(command, "TX OK");
+        }
+
+        private static void place(BindClient c, String side, int request, int need, long free)
+                throws Exception {
+            step(c, "USE " + side);
+            c.command("PLACE " + request + " 1 " + need, "PLACE OK 0 4 1" + c.result(free, "резерв"));
+        }
+
+        private static void release(BindClient c, String side, int request) throws Exception {
+            step(c, "USE " + side);
+            c.command("RELEASE_HOLD " + request + " 1", "RELEASE_HOLD OK 0 4 1" + c.result(7L, "снято"));
+        }
+
+        private static void route(BindClient c, Connection db) throws Exception {
+            for (String side : List.of("A", "B")) {
+                step(c, "USE " + side);
+                step(c, "PREPARE_INSPECT");
+                step(c, "RESERVE");
+                step(c, "PREPARE_RELEASE");
+            }
+            visible(c, db, 201, EMPTY, EMPTY, EMPTY);
+            // Longest RELEASE_HOLD input and a NULL free count on no match.
+            step(c, "USE B");
+            c.command("RELEASE_HOLD 2147483647 2147483647", "RELEASE_HOLD OK 0 4 0" + c.result(null, "сверка"));
+            visible(c, db, 201, EMPTY, EMPTY, EMPTY);
+            place(c, "A", 201, 3, 4);
+            visible(c, db, 201, FIRST, EMPTY, EMPTY);
+            tx(c, "A", "SAVEPOINT KEEP");
+            visible(c, db, 201, FIRST, EMPTY, EMPTY);
+            step(c, "USE B");
+            c.command("ROLLBACK TO KEEP", "TX REJECTED NO_SAVEPOINT");
+            visible(c, db, 201, FIRST, EMPTY, EMPTY);
+            tx(c, "B", "SAVEPOINT KEEP");
+            visible(c, db, 201, FIRST, EMPTY, EMPTY);
+            place(c, "A", 202, 2, 2);
+            visible(c, db, 201, BOTH, EMPTY, EMPTY);
+            // Failed lookup must preserve the non-NULL outputs of the last
+            // inspection and leave A's reservations and savepoint intact.
+            step(c, "USE A");
+            c.command("INSPECT 2147483647 2147483647", "REJECTED NO_DATA_FOUND");
+            visible(c, db, 201, BOTH, EMPTY, EMPTY);
+            tx(c, "B", "ROLLBACK TO KEEP");
+            visible(c, db, 201, BOTH, EMPTY, EMPTY);
+            tx(c, "A", "ROLLBACK TO KEEP");
+            visible(c, db, 201, FIRST, EMPTY, EMPTY);
+            tx(c, "A", "COMMIT");
+            visible(c, db, 201, FIRST, FIRST, FIRST);
+            tx(c, "B", "ROLLBACK TO KEEP");
+            visible(c, db, 201, FIRST, FIRST, FIRST);
+            release(c, "B", 201);
+            visible(c, db, 201, FIRST, EMPTY, FIRST);
+            tx(c, "B", "ROLLBACK");
+            visible(c, db, 201, FIRST, FIRST, FIRST);
+            release(c, "B", 201);
+            visible(c, db, 201, FIRST, EMPTY, FIRST);
+            tx(c, "B", "COMMIT");
+            visible(c, db, 201, EMPTY, EMPTY, EMPTY);
+        }
+
+        private static void jdbcCall(Connection db, boolean create, int request, int need, int free)
+                throws SQLException {
+            stage = create ? "P4 TX JDBC PLACE" : "P4 TX JDBC RELEASE";
+            try (var p = db.prepareCall(create ? Reserve.CALL : RELEASE_CALL)) {
+                int out = create ? 4 : 3;
+                p.registerOutParameter(out, java.sql.Types.NUMERIC);
+                p.registerOutParameter(out + 1, java.sql.Types.NUMERIC);
+                p.registerOutParameter(out + 2, java.sql.Types.VARCHAR);
+                p.setLong(1, request);
+                p.setLong(2, 1);
+                if (create) p.setLong(3, need);
+                check(!p.execute() && p.getUpdateCount() == -1);
+                check(p.getLong(out) == 1 && !p.wasNull());
+                check(p.getLong(out + 1) == free && !p.wasNull());
+                check((create ? "резерв" : "снято").equals(p.getString(out + 2)) && !p.wasNull());
+            }
+        }
+
+        private static void swap(BindClient c, Connection db) throws Exception {
+            var fromJdbc = List.of(new Hold(401, 3));
+            var fromC = List.of(new Hold(402, 2));
+            jdbcCall(db, true, 401, 3, 4);
+            visible(c, db, 401, EMPTY, EMPTY, fromJdbc);
+            db.commit();
+            visible(c, db, 401, fromJdbc, fromJdbc, fromJdbc);
+            release(c, "A", 401);
+            visible(c, db, 401, EMPTY, fromJdbc, fromJdbc);
+            tx(c, "A", "COMMIT");
+            visible(c, db, 401, EMPTY, EMPTY, EMPTY);
+
+            place(c, "B", 402, 2, 5);
+            visible(c, db, 401, EMPTY, fromC, EMPTY);
+            tx(c, "B", "COMMIT");
+            visible(c, db, 401, fromC, fromC, fromC);
+            jdbcCall(db, false, 402, 0, 7);
+            visible(c, db, 401, fromC, fromC, EMPTY);
+            db.rollback();
+            visible(c, db, 401, fromC, fromC, fromC);
+            jdbcCall(db, false, 402, 0, 7);
+            visible(c, db, 401, fromC, fromC, EMPTY);
+            db.commit();
+            visible(c, db, 401, EMPTY, EMPTY, EMPTY);
+        }
+
+        private static void lost(BindClient c, Connection db) throws Exception {
+            for (String side : List.of("A", "B")) {
+                step(c, "USE " + side);
+                step(c, "PREPARE_INSPECT");
+            }
+            // Keep B's inspection plan live across the loss of A.
+            visible(c, db, 301, EMPTY, EMPTY, EMPTY);
+            step(c, "USE A");
+            step(c, "RESERVE");
+            place(c, "A", 301, 2, 5);
+            visible(c, db, 301, ONLY_301, EMPTY, EMPTY);
+            step(c, "USE A");
+            c.command("COMMIT_LOST", "TX UNKNOWN");
+            // No retry or new login. Resolve the outcome on B and JDBC.
+            inspect(c, "B", 301, ONLY_301);
+            jdbc(db, ONLY_301);
+            // Only now prepare B's place command. An unowned preparation
+            // from before the disconnect would have been invalidated.
+            step(c, "RESERVE");
+            place(c, "B", 302, 1, 4);
+            inspect(c, "B", 301, PENDING);
+            jdbc(db, ONLY_301);
+            step(c, "DROP_B");
+            jdbc(db, ONLY_301);
+        }
+
+        private static ProcessBuilder serverProcess(String executable, String mode, String db) {
+            return new ProcessBuilder(executable, "--port", "0", mode, db, "--allow-package-ddl",
+                    "--package-dictionary", "--allow-package-insert", "--allow-package-update",
+                    "--allow-package-delete");
+        }
+
+        static void run(String server, String definer, String lossDefiner, String prefix) throws Exception {
+            for (String profile : List.of("cp1251", "utf16le")) {
+                Charset encoding = profile.equals("cp1251") ? Charset.forName("windows-1251") : UTF_16LE;
+                String db = prefix + "-tx-" + profile;
+                String label = "P4 TX " + profile + " ";
+                stage = label + "CREATE";
+                ServerTest.serve(serverProcess(server, "--create-typed", db), port -> {
+                    try (var observer = connect(port, 12)) {
+                        observer.setAutoCommit(false);
+                        install(observer);
+                        client(definer, port, true, profile, true, io -> {
+                            var c = new BindClient(io, encoding);
+                            route(c, observer);
+                            System.out.println(label + "SAVEPOINT RELEASE OK");
+                            swap(c, observer);
+                        });
+                        jdbc(observer, EMPTY);
+                        System.out.println(label + "JDBC SWAP OK");
+                        client(lossDefiner, port, true, profile, true,
+                                io -> lost(new BindClient(io, encoding), observer));
+                        jdbc(observer, ONLY_301);
+                    }
+                });
+                System.out.println(label + "COMMIT UNKNOWN VERIFIED OK");
+                stage = label + "OPEN";
+                ServerTest.serve(serverProcess(server, "--open-typed", db), port -> {
+                    try (var observer = connect(port, 12)) {
+                        observer.setAutoCommit(false);
+                        jdbc(observer, ONLY_301);
+                        client(definer, port, true, profile, true, io -> {
+                            var c = new BindClient(io, encoding);
+                            for (String side : List.of("A", "B")) {
+                                step(c, "USE " + side);
+                                step(c, "PREPARE_INSPECT");
+                            }
+                            visible(c, observer, 301, ONLY_301, ONLY_301, ONLY_301);
+                        });
+                    }
+                });
+                System.out.println(label + "REOPEN OK");
+            }
         }
     }
 
@@ -1413,12 +1697,14 @@ public final class PortablePackageTest {
 
     public static void main(String[] args) {
         try {
-            check(args.length == 8 || args.length == 9);
+            check(args.length >= 8 && args.length <= 10);
             run(args[0], args[1], args[2], args[3], args[4], args[5],
                     Path.of(args[6]).toAbsolutePath().toString());
             api(args[0], args[5], Path.of(args[7]).toAbsolutePath().toString());
-            if (args.length == 9) {
-                sessionProfiles(args[0], args[5], Path.of(args[8]).toAbsolutePath().toString());
+            if (args.length >= 9) {
+                String prefix = Path.of(args[8]).toAbsolutePath().toString();
+                sessionProfiles(args[0], args[5], prefix);
+                if (args.length == 10) TxProfiles.run(args[0], args[5], args[9], prefix);
             }
             System.out.println("PASS P4");
         } catch (Exception | AssertionError failure) {

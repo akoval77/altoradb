@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 enum { ROWS=2, MAX_FIELDS=8, PAIR_CAPACITY=12, RESERVE_CAPACITY=16 };
-enum { QUERY, SEARCH, GET, ENABLE, RESERVE, PENDING, COMMANDS };
+enum { QUERY, SEARCH, GET, ENABLE, RESERVE, RELEASE_HOLD, INSPECT, PENDING, COMMANDS };
 
 typedef struct {
     int32_t number;
@@ -30,12 +30,14 @@ typedef struct {
     uint32_t count;
 } Select;
 
+// All three stock procedures have two numeric outputs. Only the
+// writers have a final text slot. Each plan owns its own live buffers.
 typedef struct {
-    int32_t input[3],changed;
+    int32_t input[3],first; // CHANGED for writers, HELD for inspection
     int16_t indicator;
     uint16_t length,rcode;
-    Pair remaining;
-} Reservation;
+    Pair result; // FREE and STATUS for writers, NEED for inspection
+} StockCall;
 
 typedef struct {
     PackageEnvironment *environment; // NULL for the original single-session path
@@ -46,7 +48,7 @@ typedef struct {
     int32_t input;
     int16_t input_ind;
     Pair search,line;
-    Reservation reservation;
+    StockCall place,release_hold,inspect;
 } Client;
 
 static void clear(Select *s) {
@@ -167,11 +169,14 @@ static PackageStatus bind_pair(Client *c,unsigned role) {
     return package_command_bind_by_name(cmd,d->slots[t].name,&str,text);
 }
 
+static bool valid_number(const Pair *p,const Pair *before) {
+    if (p->number_rc) return false;
+    if (p->number_ind==-1) return !p->number_len && p->number==before->number;
+    return !p->number_ind && p->number_len==4;
+}
+
 static bool valid_pair(const Pair *p,const Pair *before,unsigned unit,unsigned capacity) {
-    if (p->number_rc || p->text_rc) return false;
-    if (p->number_ind==-1) {
-        if (p->number_len || p->number!=before->number) return false;
-    } else if (p->number_ind || p->number_len!=4) return false;
+    if (!valid_number(p,before) || p->text_rc) return false;
     if (p->text_ind==-1) {
         if (p->text_len || memcmp(before->text,p->text,sizeof(p->text))) return false;
     } else {
@@ -202,23 +207,31 @@ static PackageStatus pair(Client *c,unsigned role) {
     return PACKAGE_OK;
 }
 
-static PackageStatus bind_reserve(Client *c) {
-    PackageCommand *cmd=c->commands[RESERVE];
+static StockCall *stock_buffers(Client *c,unsigned role) {
+    return role==RESERVE ? &c->place : role==RELEASE_HOLD ? &c->release_hold : &c->inspect;
+}
+
+static PackageStatus bind_stock(Client *c,unsigned role) {
+    PackageCommand *cmd=c->commands[role];
     const PackageBlockDescription *d=package_command_describe(cmd);
-    if (!d || d->count!=6) return PACKAGE_PROTOCOL;
-    Reservation *r=&c->reservation;
-    Pair *p=&r->remaining;
-    PackageBuffer buffers[]={
-        {&r->input[0],NULL,NULL,NULL,PACKAGE_SQLT_INT,4},
-        {&r->input[1],NULL,NULL,NULL,PACKAGE_SQLT_INT,4},
-        {&r->input[2],NULL,NULL,NULL,PACKAGE_SQLT_INT,4},
-        {&r->changed,&r->indicator,&r->length,&r->rcode,PACKAGE_SQLT_INT,4},
-        {&p->number,&p->number_ind,&p->number_len,&p->number_rc,PACKAGE_SQLT_INT,4},
-        {p->text,&p->text_ind,&p->text_len,&p->text_rc,PACKAGE_SQLT_STR,(RESERVE_CAPACITY+1)*c->unit}
-    };
-    for (unsigned i=0;i<6;i++) {
-        if (d->slots[i].direction!=(i<3 ? PACKAGE_IN : PACKAGE_OUT) ||
-            d->slots[i].width!=(i==5 ? PACKAGE_MAX_TEXT : 0u)) return PACKAGE_PROTOCOL;
+    unsigned inputs=role==RESERVE ? 3 : 2;
+    unsigned count=inputs+(role==INSPECT ? 2 : 3);
+    if (!d || d->count!=count) return PACKAGE_PROTOCOL;
+    StockCall *r=stock_buffers(c,role);
+    Pair *p=&r->result;
+    PackageBuffer buffers[6];
+    for (unsigned i=0;i<inputs;i++)
+        buffers[i]=(PackageBuffer){&r->input[i],NULL,NULL,NULL,PACKAGE_SQLT_INT,4};
+    buffers[inputs]=(PackageBuffer){&r->first,&r->indicator,&r->length,&r->rcode,PACKAGE_SQLT_INT,4};
+    buffers[inputs+1]=(PackageBuffer){&p->number,&p->number_ind,&p->number_len,&p->number_rc,
+                                      PACKAGE_SQLT_INT,4};
+    if (role!=INSPECT)
+        buffers[inputs+2]=(PackageBuffer){p->text,&p->text_ind,&p->text_len,&p->text_rc,
+                                          PACKAGE_SQLT_STR,(RESERVE_CAPACITY+1)*c->unit};
+    for (unsigned i=0;i<count;i++) {
+        bool text=role!=INSPECT && i==count-1;
+        if (d->slots[i].direction!=(i<inputs ? PACKAGE_IN : PACKAGE_OUT) ||
+            d->slots[i].width!=(text ? PACKAGE_MAX_TEXT : 0u)) return PACKAGE_PROTOCOL;
         PackageBindId id=0;
         PackageStatus status=package_command_bind_by_pos(cmd,i+1,&id,buffers[i]);
         if (status!=PACKAGE_OK) return status;
@@ -226,25 +239,33 @@ static PackageStatus bind_reserve(Client *c) {
     return PACKAGE_OK;
 }
 
-static PackageStatus place(Client *c,const char *args) {
-    c->active=RESERVE;
-    Reservation *r=&c->reservation;
-    for (unsigned i=0;i<3;i++) {
+static PackageStatus stock(Client *c,unsigned role,const char *args) {
+    c->active=role;
+    StockCall *r=stock_buffers(c,role);
+    unsigned inputs=role==RESERVE ? 3 : 2;
+    for (unsigned i=0;i<inputs;i++) {
         if (*args<'0' || *args>'9') return PACKAGE_INPUT;
         char *end;
         unsigned long value=strtoul(args,&end,10);
-        if (value>INT32_MAX || *end!=(i<2 ? ' ' : '\0')) return PACKAGE_INPUT;
+        if (value>INT32_MAX || *end!=(i+1<inputs ? ' ' : '\0')) return PACKAGE_INPUT;
         r->input[i]=(int32_t)value;
         args=end+1;
     }
-    Reservation before;
+    StockCall before;
     memcpy(&before,r,sizeof(before));
-    PackageStatus status=package_command_execute(c->commands[RESERVE],c->session,1,0);
+    PackageStatus status=package_command_execute(c->commands[role],c->session,1,PACKAGE_DEFAULT);
     if (status!=PACKAGE_OK) return memcmp(&before,r,sizeof(before)) ? PACKAGE_PROTOCOL : status;
-    if (r->indicator || r->length!=4 || r->rcode ||
-        !valid_pair(&r->remaining,&before.remaining,c->unit,RESERVE_CAPACITY)) return PACKAGE_PROTOCOL;
-    printf("PLACE OK %d %u %" PRId32,r->indicator,(unsigned)r->length,r->changed);
-    write_pair(&r->remaining);
+    if (r->indicator || r->length!=4 || r->rcode) return PACKAGE_PROTOCOL;
+    Pair *p=&r->result;
+    if (role==INSPECT) {
+        if (!valid_number(p,&before.result)) return PACKAGE_PROTOCOL;
+        printf("INSPECT OK 0 4 %" PRId32 " %d %u %" PRId32 "\n",r->first,
+               p->number_ind,(unsigned)p->number_len,p->number_ind ? 0 : p->number);
+    } else {
+        if (!valid_pair(p,&before.result,c->unit,RESERVE_CAPACITY)) return PACKAGE_PROTOCOL;
+        printf("%s OK 0 4 %" PRId32,role==RESERVE ? "PLACE" : "RELEASE_HOLD",r->first);
+        write_pair(p);
+    }
     return PACKAGE_OK;
 }
 
@@ -278,7 +299,7 @@ static PackageStatus submit(Client *c,const void *sql,size_t length,unsigned blo
     *pending=NULL;
     if (role==QUERY) return open_select(c);
     if (role==ENABLE) return PACKAGE_OK;
-    if (role==RESERVE) return bind_reserve(c);
+    if (role==RESERVE || role==RELEASE_HOLD || role==INSPECT) return bind_stock(c,role);
     status=bind_pair(c,role);
     if (status==PACKAGE_OK && role==SEARCH) puts("PREPARE OK");
     return status;
@@ -421,9 +442,15 @@ static PackageStatus session_command(Client *clients,Client **current,const char
         status=reject_search(b,a->session,!strcmp(line,"INVALID_A") ? PACKAGE_DESCRIBE_ONLY : PACKAGE_DEFAULT);
     } else if (c==b && (!strcmp(line,"RELOGIN_B") || !strcmp(line,"DROP_B"))) {
         status=end_b(b,!strcmp(line,"RELOGIN_B"));
-    } else if (c==b && !strcmp(line,"RESERVE")) {
-        status=fixed(b,"begin altora.reserve_api.place(:p1,:p2,:p3,:p4,:p5,:p6); end;",RESERVE);
-    } else if (c==b && !strncmp(line,"PLACE ",6)) return place(b,line+6);
+    } else if (!strcmp(line,"RESERVE")) {
+        status=fixed(c,"begin altora.reserve_api.place(:p1,:p2,:p3,:p4,:p5,:p6); end;",RESERVE);
+    } else if (!strcmp(line,"PREPARE_RELEASE")) {
+        status=fixed(c,"begin altora.reserve_api.release_hold(:p1,:p2,:p3,:p4,:p5); end;",RELEASE_HOLD);
+    } else if (!strcmp(line,"PREPARE_INSPECT")) {
+        status=fixed(c,"begin altora.reserve_view.inspect(:p1,:p2,:p3,:p4); end;",INSPECT);
+    } else if (!strncmp(line,"PLACE ",6)) return stock(c,RESERVE,line+6);
+    else if (!strncmp(line,"RELEASE_HOLD ",13)) return stock(c,RELEASE_HOLD,line+13);
+    else if (!strncmp(line,"INSPECT ",8)) return stock(c,INSPECT,line+8);
     else return command(c,line);
     if (status==PACKAGE_OK) printf("%s OK\n",line);
     return status;
