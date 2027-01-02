@@ -23,6 +23,10 @@ pub(super) struct Slot {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum DeclarationType {
     Scalar(ColumnType),
+    Row {
+        table: crate::parser::ddl::TableName,
+        table_offset: usize,
+    },
     Column {
         table: crate::parser::ddl::TableName,
         table_offset: usize,
@@ -122,34 +126,55 @@ impl<'a> BlockParser<'a> {
             return self.scalar_type().map(DeclarationType::Scalar);
         }
         self.p.percent_suffix = true;
-        let reference = self.column_type_reference();
+        let reference = self.table_type_reference();
         self.p.percent_suffix = false;
         reference
     }
 
-    fn column_type_reference(&mut self) -> Result<DeclarationType, Error> {
+    fn table_type_reference(&mut self) -> Result<DeclarationType, Error> {
         let table_offset = self.offset();
         let table = self.p.table_name()?;
-        if table.has_schema() && self.p.consume(Symbol(b'%'))? {
-            self.p.expect(Word("TYPE"))?;
+        let column = if self.p.consume(Symbol(b'.'))? {
+            let offset = self.offset();
+            Some((self.p.ddl_name()?, offset))
+        } else {
+            None
+        };
+        self.p.expect(Symbol(b'%'))?;
+        if column.is_none() && table.has_schema() && self.p.consume(Word("TYPE"))? {
             // В t.c%TYPE оба имени уже поглощены table_name.
             return Err(Error("TABLE_SCHEMA_REQUIRED"));
         }
-        self.p.expect(Symbol(b'.'))?;
-        let column_offset = self.offset();
-        let column = self.p.ddl_name()?;
-        self.p.expect(Symbol(b'%'))?;
-        self.p.expect(Word("TYPE"))?;
+        self.p.expect(if column.is_some() {
+            Word("TYPE")
+        } else {
+            Word("ROWTYPE")
+        })?;
+        if !table.has_schema() {
+            return Err(Error("TABLE_SCHEMA_REQUIRED"));
+        }
         if table.is_builtin_source() {
             self.error_offset = Some(table_offset);
             return Err(SYNTAX);
         }
-        Ok(DeclarationType::Column {
-            table,
-            table_offset,
-            column,
-            column_offset,
-        })
+        if let Some((column, column_offset)) = column {
+            Ok(DeclarationType::Column {
+                table,
+                table_offset,
+                column,
+                column_offset,
+            })
+        } else {
+            // Запись не допускает инициализатора в обоих проходах.
+            if self.p.at(Token::Assign) {
+                return Err(SYNTAX);
+            }
+            self.rowtype_syntax = true;
+            Ok(DeclarationType::Row {
+                table,
+                table_offset,
+            })
+        }
     }
 
     fn local_type(&mut self) -> Result<ColumnType, Error> {
@@ -158,6 +183,11 @@ impl<'a> BlockParser<'a> {
         }
         match self.declaration_type()? {
             DeclarationType::Scalar(ty) => Ok(ty),
+            // Прямой compile_package_body может миновать проход DDL.
+            DeclarationType::Row { table_offset, .. } => {
+                self.error_offset = Some(table_offset);
+                Err(SYNTAX)
+            }
             DeclarationType::Column {
                 table,
                 table_offset,

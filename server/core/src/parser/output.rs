@@ -222,6 +222,9 @@ struct BlockParser<'a> {
     // Разность до и после разбора блока учитывает вложенные циклы и WHEN.
     cursor_count: usize,
     cursor_syntax: CursorSyntax,
+    // В обоих проходах включаем грамматику полей с первого объявления
+    // %ROWTYPE. Видимость конкретных имён проверяется при связывании.
+    rowtype_syntax: bool,
     records: Vec<Record<'a>>,
     slots: Vec<Slot>,
     links: Vec<(usize, usize, usize)>,
@@ -277,6 +280,7 @@ impl<'a> BlockParser<'a> {
             subprograms: false,
             cursor_count: 0,
             cursor_syntax: CursorSyntax::None,
+            rowtype_syntax: false,
             records: Vec::new(),
             sql,
             p,
@@ -573,7 +577,11 @@ impl BlockParser<'_> {
     }
 
     fn local_expressions(&self) -> bool {
-        self.subprograms || self.cursor_syntax == CursorSyntax::InLoop
+        self.subprograms || self.rowtype_syntax || self.cursor_syntax == CursorSyntax::InLoop
+    }
+
+    fn allows_fields(&self) -> bool {
+        self.rowtype_syntax || self.cursor_syntax != CursorSyntax::None
     }
 
     fn starts_statement(&self, keyword: &'static str) -> Result<bool, Error> {
@@ -582,7 +590,7 @@ impl BlockParser<'_> {
         }
         let mut tail = self.p.rest;
         let (next, mut tail) = super::scan(&mut tail, true)?;
-        if self.cursor_syntax != CursorSyntax::None && next == Symbol(b'.') {
+        if self.allows_fields() && next == Symbol(b'.') {
             return Ok(false);
         }
         if !self.subprograms || next != Symbol(b'(') {

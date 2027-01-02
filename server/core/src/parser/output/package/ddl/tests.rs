@@ -311,3 +311,165 @@ fn column_type_rejects_broken_references_and_tails_before_binding() {
         );
     }
 }
+
+const ROW_BODY: &str = "create or replace package body p as
+  procedure q(v out number) as
+    r altora.stock%ROWTYPE;
+    n altora.stock.qty%TYPE := r.qty;
+  begin
+    select * into r from altora.stock where id = n;
+    if r.qty is not null and (r.held + n) <= r.qty then
+      r.qty := r.qty - r.held;
+    end if;
+    for i in r.held..r.qty loop v := v + i; end loop;
+    v := r.qty;
+  end;
+end;";
+
+fn row_shape(sql: &str) -> Result<(), Error> {
+    let context = Context::Recovery(&|_| panic!("каталог до фиксации DDL"));
+    let mut parser = BlockParser::new(context, sql).unwrap();
+    parser.create_syntax("ALTORA")?;
+    assert!(parser.rowtype_syntax);
+    Ok(())
+}
+
+#[test]
+fn rowtype_keeps_table_offset_and_checks_all_local_declaration_sites_without_lookup() {
+    let sql = "/* ёж */\r\n  AlToRa /* . */ . StOcK -- %\r\n % /* . */ rOwTyPe;";
+    let mut parser = BlockParser::new(Context::Recovery(&|_| unreachable!()), sql).unwrap();
+    assert_eq!(
+        parser.declaration_type().unwrap(),
+        expression::DeclarationType::Row {
+            table: crate::parser::ddl::name("ALTORA.STOCK").unwrap(),
+            table_offset: sql.find("AlToRa").unwrap(),
+        }
+    );
+    parser.p.expect(Symbol(b';')).unwrap();
+    parser.p.expect(Token::End).unwrap();
+    row_shape(ROW_BODY).unwrap();
+    row_shape(
+        "create package body p as procedure q(v out number) as
+        function f return number is r a.b%rowtype; begin return r.x; end;
+        procedure g is r a.b%rowtype; begin r.x := f(); end;
+        begin declare rowtype a.rowtype%ROWTYPE; begin
+          select n into rowtype.x from a.b;
+          v := rowtype /* . */ . x + f();
+        end; end; end;",
+    )
+    .unwrap();
+    for name in [
+        "for", "continue", "while", "exit", "elsif", "rowtype", "reverse",
+    ] {
+        let body = ROW_BODY
+            .replace("r altora", &format!("{name} altora"))
+            .replace("into r ", &format!("into {name} "))
+            .replace("r.", &format!("{name}."));
+        assert_eq!(row_shape(&body), Ok(()), "{name}");
+    }
+}
+
+#[test]
+fn rowtype_fields_use_the_same_grammar_in_the_binding_pass_without_enabling_calls() {
+    // До связывания с каталогом даём разбору команд готовые слоты записи.
+    let parse = |sql: &str| -> Result<(), Error> {
+        let mut b = BlockParser::new(Context::Recovery(&|_| unreachable!()), sql).unwrap();
+        b.p.comparisons = true;
+        b.procedure = Some(Scope::default());
+        b.declaration_syntax(false)?;
+        b.records.push(Record {
+            name: "for",
+            first: PARAM_LIMIT,
+            fields: vec!["QTY".into(), "HELD".into()],
+        });
+        for _ in 0..2 {
+            b.locals.push(Local {
+                name: "",
+                ty: Number,
+                write_error: None,
+            });
+        }
+        b.routine_body("q", |b| b.actions(0, false))?;
+        b.p.expect(Token::End)
+    };
+    let body = "for app.stock%rowtype; begin
+        if for.qty > for.held then for.qty := for.qty - for.held; end if;
+        for i in for.held..for.qty loop for.held := i; end loop; end;";
+    parse(body).unwrap();
+    assert_eq!(
+        parse(&body.replace("for.held := i", "for.held := f(i)")),
+        Err(SYNTAX)
+    );
+}
+
+#[test]
+fn rowtype_rejects_malformed_declarations_fields_sql_and_calls() {
+    for bad in [
+        "altora.stock.qty%ROWTYPE",
+        "altora.stock%ROWTYPE := null",
+        "altora.stock%ROWTYPE(1)",
+        "altora.stock ROWTYPE",
+        "altora.stock%%ROWTYPE",
+        "sys.user_tables%ROWTYPE",
+        "app.dual%ROWTYPE",
+    ] {
+        assert_eq!(
+            row_shape(&ROW_BODY.replace("altora.stock%ROWTYPE", bad)),
+            Err(SYNTAX),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        row_shape(&ROW_BODY.replace("altora.stock%ROWTYPE", "stock%rowtype")),
+        Err(Error("TABLE_SCHEMA_REQUIRED"))
+    );
+    for bad in [
+        "v := r.;",
+        "r. := 0;",
+        "v := r..qty;",
+        "v := r.qty.x;",
+        "v := f(r.qty);",
+        "f(r.qty);",
+        "v := r.qty();",
+        "for i in r.qty. .n loop continue; end loop;",
+        "select n into r. from a.b;",
+        "select r.qty into n from a.b;",
+        "select n into v from a.b where id = r.qty;",
+    ] {
+        assert_eq!(
+            row_shape(&ROW_BODY.replace("v := r.qty;", bad)),
+            Err(SYNTAX),
+            "{bad}"
+        );
+    }
+    for bad in [
+        "create package p as procedure q(v in a.b%rowtype); end;",
+        "create package body p as r a.b%rowtype; end;",
+        "create package body p as procedure q(v out a.b%rowtype) as begin v := 1; end; end;",
+        "create package body p as procedure q as procedure h(v in a.b%rowtype) is begin v := 1; end; begin h(1); end; end;",
+    ] {
+        assert_eq!(row_shape(bad), Err(SYNTAX), "{bad}");
+    }
+}
+
+#[test]
+fn rowtype_stays_internal_and_is_still_an_ordinary_identifier() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let s = db.open_session().unwrap();
+    let anonymous = "declare r a.b%rowtype; begin r.x := 1; end;";
+    assert!(s.prepare_output(anonymous).is_err());
+    assert!(s.prepare_extended_output(anonymous).is_err());
+    let spec = s
+        .compile_package_specification("create package p as procedure q(v out number); end;")
+        .unwrap();
+    assert_eq!(s.parse_package_ddl(ROW_BODY), Err(SYNTAX));
+    assert_eq!(column_shape(ROW_BODY), Err(SYNTAX));
+    assert_eq!(
+        s.compile_package_body(ROW_BODY, &spec).unwrap_err().error,
+        SYNTAX
+    );
+    let old = "create package body p as procedure q(v out number) as
+        rowtype number := 1; begin v := ROWTYPE; end; end;";
+    s.parse_package_ddl(old).unwrap();
+    s.compile_package_body(old, &spec).unwrap();
+}
