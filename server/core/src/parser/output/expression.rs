@@ -201,9 +201,6 @@ impl<'a> BlockParser<'a> {
                 table_offset,
             } => {
                 self.error_offset = Some(table_offset);
-                if !self.bind_rowtype {
-                    return Err(SYNTAX);
-                }
                 let table = self.context.lookup_select_table(table)?;
                 self.declaration_dependency(&table)?;
                 let first = PARAM_LIMIT + self.locals.len();

@@ -225,8 +225,6 @@ struct BlockParser<'a> {
     // В обоих проходах включаем грамматику полей с первого объявления
     // %ROWTYPE. Видимость конкретных имён проверяется при связывании.
     rowtype_syntax: bool,
-    // До готовности SELECT INTO связывание доступно только внутренним тестам.
-    bind_rowtype: bool,
     records: Vec<Record<'a>>,
     slots: Vec<Slot>,
     links: Vec<(usize, usize, usize)>,
@@ -283,7 +281,6 @@ impl<'a> BlockParser<'a> {
             cursor_count: 0,
             cursor_syntax: CursorSyntax::None,
             rowtype_syntax: false,
-            bind_rowtype: false,
             records: Vec::new(),
             sql,
             p,

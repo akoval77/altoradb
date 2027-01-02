@@ -59,6 +59,27 @@ impl<'a> BlockParser<'a> {
         self.p.advance()
     }
 
+    // Поле остаётся скалярной целью. Весь ряд слотов доступен только
+    // для локальной записи, у индекса курсора прежние правила target().
+    fn record_target(&self) -> Result<Option<std::ops::Range<usize>>, Error> {
+        let Word(name) = self.p.current else {
+            return Ok(None);
+        };
+        let Some(expression::Binding::Record(index)) = self.binding(name) else {
+            return Ok(None);
+        };
+        let record = &self.records[index];
+        let mut tail = self.p.rest;
+        if self.locals[record.first - PARAM_LIMIT]
+            .write_error
+            .is_some()
+            || crate::parser::scan(&mut tail, true)?.0 == Symbol(b'.')
+        {
+            return Ok(None);
+        }
+        Ok(Some(record.first..record.first + record.fields.len()))
+    }
+
     pub(super) fn select_into(&mut self) -> Result<Action, Error> {
         let start = self.offset();
         self.p.advance()?;
@@ -75,6 +96,17 @@ impl<'a> BlockParser<'a> {
             let offset = self.offset();
             if targets.len() == 32 {
                 return Err(Error("COLUMN_LIMIT"));
+            }
+            if let Some(fields) = self.record_target()? {
+                self.p.advance()?;
+                if !targets.is_empty() || self.p.at(Symbol(b',')) {
+                    self.error_offset = Some(offset);
+                    return Err(TYPE_MISMATCH);
+                }
+                // Та же позиционная проверка числа и типов, что у списка
+                // скаляров. Диагностика каждого поля указывает на запись.
+                targets.extend(fields.map(|slot| (slot, offset)));
+                break;
             }
             let target = self.target()?;
             if self.procedure.is_some() && targets.iter().any(|&(t, _)| target == t) {
