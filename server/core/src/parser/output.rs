@@ -657,6 +657,12 @@ impl BlockParser<'_> {
         self.rowtype_syntax || self.cursor_syntax != CursorSyntax::None
     }
 
+    // RETURN доступен в функции без помощников. В прежней процедуре
+    // без локальных подпрограмм это по-прежнему обычное имя.
+    fn starts_return(&self) -> Result<bool, Error> {
+        Ok((self.returns.is_some() || self.subprograms) && self.starts_statement("RETURN")?)
+    }
+
     fn starts_statement(&self, keyword: &'static str) -> Result<bool, Error> {
         if !self.p.at(Word(keyword)) {
             return Ok(false);
@@ -932,9 +938,7 @@ impl BlockParser<'_> {
             } else if self.procedure.is_some() && self.starts_change()? {
                 let change = self.change_syntax()?;
                 self.bind_change(change)?
-            } else if (self.subprograms || self.returns.is_some())
-                && self.starts_statement("RETURN")?
-            {
+            } else if self.starts_return()? {
                 self.p.advance()?;
                 let returns = self.returns;
                 if returns.is_some() == self.p.at(Symbol(b';')) {

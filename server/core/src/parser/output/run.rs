@@ -319,6 +319,30 @@ impl<'a> Frame<'a> {
         self.steps.take()
     }
 
+    // Код и помощники расположены в порядке members(), а параметры —
+    // в отдельном списке каждого вида. Результат не занимает слот IN.
+    fn run_member(
+        &mut self,
+        body: &package::PackageBody,
+        index: usize,
+    ) -> Result<Option<Value>, Error> {
+        use package::PackageMember::{Function, Procedure};
+        let code = &body.code[index];
+        let routines = &body.routines[index];
+        let (params, returns) = match body.members()[index] {
+            Procedure(_) if routines.is_empty() && !code.has_cursor => {
+                self.run(code)?;
+                return Ok(None);
+            }
+            Procedure(i) => (body.procedures()[i].params.len(), None),
+            Function(i) => {
+                let f = &body.functions()[i];
+                (f.params.len(), Some(f.returns))
+            }
+        };
+        local::run(self, code, routines, body.initial.len() + params, returns)
+    }
+
     fn run(&mut self, code: &BlockCode) -> Result<(), Error> {
         match self.run_block(code)? {
             Flow::Next => Ok(()),
@@ -546,19 +570,18 @@ impl call::Call {
                 frame.values[first + i] = value;
             }
         }
-        let routines = &body.routines[self.procedure];
-        let outcome = if routines.is_empty() && !code.has_cursor {
-            frame.run(code)
-        } else {
-            local::run(&mut frame, code, routines, private.len() + self.args.len())
-        };
-        if let Err(error) = outcome {
-            // При гонке с DROP/REVOKE запрос мог первым заметить изменение.
-            if matches!(error, Error("STALE_TABLE" | "ACCESS_DENIED")) {
-                session.package_code(&self.package).map_err(at_call)?;
+        match frame.run_member(body, self.procedure) {
+            Ok(None) => {}
+            // У плана вызова процедуры нет слота для результата функции.
+            Ok(Some(_)) => return Err(at_call(crate::result::INVALID_PLAN)),
+            Err(error) => {
+                // При гонке с DROP/REVOKE запрос мог первым заметить изменение.
+                if matches!(error, Error("STALE_TABLE" | "ACCESS_DENIED")) {
+                    session.package_code(&self.package).map_err(at_call)?;
+                }
+                // Смещения шагов относятся к тексту тела, а не вызывающего блока.
+                return Err(at_call(error));
             }
-            // Смещения шагов относятся к тексту тела, а не вызывающего блока.
-            return Err(at_call(error));
         }
         let Frame {
             mut values,
@@ -661,10 +684,9 @@ mod tests {
             let Program::Call(call) = &plan.program else {panic!()};
             let body = s.package_code(&call.package).unwrap();
             let code = &body.code[call.procedure];
-            let routines = &body.routines[call.procedure];
             let execution = Execution::default();
             let mut frame = Frame::new(&mut s, &plan, code, &[], &execution).unwrap();
-            let result = if routines.is_empty() { frame.run(code) } else { local::run(&mut frame, code, routines, 0) };
+            let result = frame.run_member(&body, call.procedure);
             assert_eq!(result, Err(Error("DUPLICATE_KEY")));
             assert_eq!(frame.offset, source.find("raise dup_val_on_index").unwrap());
             assert!(frame.caught.is_none());
@@ -728,15 +750,14 @@ mod tests {
                 )
                 .unwrap();
                 let mut frame = Frame::new(&mut s, &plan, code, &[], &execution).unwrap();
-                let outcome = if routines.is_empty() {
-                    frame.run(code)
-                } else {
-                    local::run(&mut frame, code, routines, 0)
-                };
-                assert_eq!(outcome, result);
+                let outcome = frame.run_member(&body, call.procedure);
+                assert_eq!(outcome, result.map(|()| None));
                 assert_eq!(frame.values[PARAM_LIMIT..], expected);
                 s.rollback().unwrap();
             }
         }
     }
 }
+
+#[cfg(test)]
+mod functions;

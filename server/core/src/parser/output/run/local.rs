@@ -1,5 +1,5 @@
-//! Исполнение процедуры с курсорами или локальными подпрограммами. Единственный Frame
-//! владеет бюджетами и очередью. При вызове меняются только слоты и продолжения.
+//! Публичные функции и процедуры с курсорами или локальными подпрограммами.
+//! Один Frame владеет бюджетами и очередью. При вызове меняются слоты и продолжения.
 use super::*;
 use crate::{result::INVALID_PLAN, session::InnerCursor};
 use expression::{Instruction, LocalCall};
@@ -13,7 +13,8 @@ pub(super) fn run(
     code: &BlockCode,
     routines: &[LocalRoutine],
     first_local: usize,
-) -> Result<(), Error> {
+    returns: Option<ColumnType>,
+) -> Result<Option<Value>, Error> {
     let active = code
         .local_types
         .len()
@@ -28,7 +29,7 @@ pub(super) fn run(
         control: Control::default(),
     };
     machine.control.block(code);
-    machine.run()
+    machine.run(returns)
 }
 
 fn check_locals(active: usize) -> Result<(), Error> {
@@ -144,7 +145,7 @@ impl<'c> Control<'c> {
 }
 
 impl<'c> Machine<'_, '_, 'c> {
-    fn run(&mut self) -> Result<(), Error> {
+    fn run(&mut self, returns: Option<ColumnType>) -> Result<Option<Value>, Error> {
         loop {
             let flow = match self.control.pending.pop() {
                 Some(task) => self.resume(task),
@@ -157,17 +158,16 @@ impl<'c> Machine<'_, '_, 'c> {
                 Ok(Flow::Return(value)) => {
                     self.frame.execution.check(Checkpoint::Output)?;
                     if self.callers.is_empty() {
-                        // RETURN внешней процедуры мог произойти внутри DECLARE или FOR.
+                        // RETURN внешнего члена мог произойти внутри DECLARE или FOR.
                         while let Some(task) = self.control.pending.pop() {
                             if let Task::Leave(first) = task {
                                 self.leave(first);
                             }
                         }
-                        return if value.is_none() {
-                            Ok(())
-                        } else {
-                            Err(INVALID_PLAN)
-                        };
+                        let mut result = value;
+                        let bytes = return_bytes(returns, &mut result)?;
+                        self.frame.charge(bytes)?;
+                        return Ok(result);
                     }
                     if let Err(error) = self.finish(value) {
                         self.catch(error)?;
@@ -322,18 +322,13 @@ impl<'c> Machine<'_, '_, 'c> {
     fn finish(&mut self, mut result: Option<Value>) -> Result<(), Error> {
         let caller = self.callers.last().ok_or(INVALID_PLAN)?;
         let call = caller.call;
-        let mut bytes = 0;
-        match (self.routines[call.index].signature.returns, result.as_mut()) {
-            (Some(ty), Some(value)) => bytes = transfer(value, ty)?,
-            (Some(_), None) => return Err(Error("MISSING_RETURN")),
-            (None, Some(_)) => return Err(INVALID_PLAN),
-            (None, None) => {
-                for &(i, target, ty) in &call.outputs {
-                    if target < PARAM_LIMIT || caller.types.get(target - PARAM_LIMIT) != Some(&ty) {
-                        return Err(INVALID_PLAN);
-                    }
-                    bytes += transfer(&mut self.frame.values[PARAM_LIMIT + i], ty)?;
+        let mut bytes = return_bytes(self.routines[call.index].signature.returns, &mut result)?;
+        if result.is_none() {
+            for &(i, target, ty) in &call.outputs {
+                if target < PARAM_LIMIT || caller.types.get(target - PARAM_LIMIT) != Some(&ty) {
+                    return Err(INVALID_PLAN);
                 }
+                bytes += transfer(&mut self.frame.values[PARAM_LIMIT + i], ty)?;
             }
         }
         // Все проверки, включая общий бюджет текста, предшествуют
@@ -638,6 +633,17 @@ impl<'c> Machine<'_, '_, 'c> {
             }
         }
         Ok(())
+    }
+}
+
+// И локальная, и публичная функция могут вернуть SQL NULL.
+// Только отсутствие самого результата означает выход через END.
+fn return_bytes(returns: Option<ColumnType>, result: &mut Option<Value>) -> Result<usize, Error> {
+    match (returns, result.as_mut()) {
+        (Some(ty), Some(value)) => transfer(value, ty),
+        (Some(_), None) => Err(Error("MISSING_RETURN")),
+        (None, Some(_)) => Err(INVALID_PLAN),
+        (None, None) => Ok(0),
     }
 }
 
