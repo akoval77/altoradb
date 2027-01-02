@@ -19,7 +19,17 @@ import static org.altoradb.jdbc.V7PeerTest.connect;
 public final class PortablePackageTest {
     private static final String COMPILE = "alter package altora.stock_search compile body";
     private static final String INVALID = "BODY INVALID UNKNOWN_NAME 9 14";
-    private static final String CHANGED = BODY.replace("v_qty > 0", "v_qty >= 0");
+    private static final String CHANGED = BODY.replace("v_qty > 0", "v_qty >= 0")
+            .replace("  procedure", "  n number := 0;\n  procedure")
+            .replace("    p_id := null;", "    n := n + 1;\n    p_id := null;")
+            .replace("    end loop;", """
+                        end loop;
+                        if n = 1 then
+                          dbms_output.put_line('первый');
+                        else
+                          dbms_output.put_line('повтор');
+                        end if;
+                        dbms_output.put_line(p_status);""");
     private static String stage = "START";
 
     private static void check(boolean ok) {
@@ -63,6 +73,15 @@ public final class PortablePackageTest {
             command("RELEASE", "RELEASE OK");
         }
 
+        void line(String expected) throws Exception {
+            command("GET_LINE", "GET_LINE OK " + (expected == null ? "1" : "0") + text(expected));
+        }
+
+        void enable() throws Exception {
+            command("ENABLE", "ENABLE OK");
+            line(null);
+        }
+
         void send(String step, String sql, String expected) throws Exception {
             byte[] text = sql.getBytes(UTF_8);
             stage = step + " " + text.length;
@@ -76,13 +95,88 @@ public final class PortablePackageTest {
         }
     }
 
-    private static void changed(Connection observer, String step) throws SQLException {
+    private static String text(String value) {
+        if (value == null) return " 1 0";
+        byte[] bytes = value.getBytes(UTF_8);
+        return " 0 " + bytes.length + (bytes.length == 0 ? "" : " " + HexFormat.of().formatHex(bytes));
+    }
+
+    private static void valid(Connection observer) throws SQLException {
+        try (var s = observer.createStatement();
+             var rows = s.executeQuery("select object_type,status from user_objects " +
+                     "where object_name='STOCK_SEARCH' order by object_type")) {
+            for (String part : new String[]{"PACKAGE", "PACKAGE BODY"}) {
+                check(rows.next() && part.equals(rows.getString(1)));
+                check("VALID".equals(rows.getString(2)));
+            }
+            check(!rows.next());
+        }
+    }
+
+    private static void fresh(int port, Client reader, String step) throws Exception {
         stage = step;
-        try (var fresh = observer.prepareCall(CALL)) {
-            register(fresh);
-            search(fresh, 4L, 1L, "найден");
+        try (var observer = connect(port, 12)) {
+            observer.setAutoCommit(false);
+            valid(observer);
+            reader.enable();
+            reader.prepare();
+            try (var call = observer.prepareCall(CALL)) {
+                register(call);
+                compare(reader, call, 4L, 1L, "найден");
+            }
+            reader.line("первый");
+            reader.line("найден");
+            reader.line(null);
+            reader.release();
         }
         System.out.println(step + " OK");
+    }
+
+    private static void emptyLine(Client reader) throws Exception {
+        stage = "C EMPTY LINE";
+        reader.enable();
+        reader.command("PUT_EMPTY", "PUT_EMPTY OK");
+        reader.line("");
+        reader.line(null);
+        System.out.println("C EMPTY LINE OK");
+    }
+
+    private static void sessions(Connection observer, Client a, Client b) throws Exception {
+        stage = "C ENABLE";
+        a.enable();
+        b.enable();
+        a.prepare();
+        b.prepare();
+        try (var call = observer.prepareCall(CALL)) {
+            register(call);
+            stage = "C OUT_CAPACITY";
+            check("найден".getBytes(UTF_8).length == 12);
+            a.command("SEARCH 4 11", "REJECTED OUT_CAPACITY");
+            a.line(null);
+            System.out.println("C OUT_CAPACITY OK");
+
+            stage = "JDBC REPREPARE";
+            compare(a, call, 4L, 1L, "найден", 12);
+            System.out.println("JDBC REPREPARE OK");
+            stage = "C SESSION B";
+            compare(b, call, 4L, 1L, "найден", 12);
+            b.line("первый");
+            b.line("найден");
+            b.line(null);
+
+            stage = "C ROLLBACK";
+            a.command("ROLLBACK", "ROLLBACK OK");
+            compare(a, call, 4L, 1L, "найден", 12);
+            a.line("первый");
+            a.line("найден");
+            a.line("повтор");
+            a.line("найден");
+            a.line(null);
+            b.line(null);
+        }
+        a.release();
+        b.release();
+        System.out.println("C SESSIONS OK");
     }
 
     private static void signature(Connection observer) throws SQLException {
@@ -105,16 +199,20 @@ public final class PortablePackageTest {
 
     private static void compare(Client reader, CallableStatement call, Long last,
                                 Long expected, String status) throws Exception {
+        compare(reader, call, last, expected, status, null);
+    }
+
+    private static void compare(Client reader, CallableStatement call, Long last,
+                                Long expected, String status, Integer capacity) throws Exception {
         search(call, last, expected, status);
         long id = call.getLong(2);
         boolean missing = call.wasNull();
         String value = call.getString(3);
         boolean nullStatus = call.wasNull();
-        byte[] bytes = nullStatus ? new byte[0] : value.getBytes(UTF_8);
-        String result = "SEARCH OK " + (missing ? "1 0 " : "0 8 ") + id
-                + (nullStatus ? " 1 " : " 0 ") + bytes.length
-                + (bytes.length == 0 ? "" : " " + HexFormat.of().formatHex(bytes));
-        reader.command("SEARCH " + (last == null ? "NULL" : last), result);
+        check(nullStatus == (value == null));
+        String result = "SEARCH OK " + (missing ? "1 0 " : "0 8 ") + id + text(value);
+        String command = "SEARCH " + (last == null ? "NULL" : last);
+        reader.command(capacity == null ? command : command + " " + capacity, result);
     }
 
     private static void repeated(Client reader, Connection observer, CallableStatement call)
@@ -157,7 +255,7 @@ public final class PortablePackageTest {
         System.out.println("C STATEMENT_LIMIT OK");
     }
 
-    private static void publish(int port, Client writer, Client reader) throws Exception {
+    private static void publish(int port, String caller, Client writer, Client reader) throws Exception {
         stage = "JDBC OBSERVER";
         try (var observer = connect(port, 12)) {
             observer.setAutoCommit(false);
@@ -187,13 +285,16 @@ public final class PortablePackageTest {
             try (var call = observer.prepareCall(CALL)) {
                 register(call);
                 repeated(reader, observer, call);
-                reader.release();
                 writer.send("REPLACE", CHANGED, "BODY VALID");
+                stage = "C STALE";
+                reader.command("SEARCH 4", "REJECTED STALE_PACKAGE");
+                reader.release();
+                System.out.println("C STALE_PACKAGE");
                 stage = "JDBC STALE";
                 stale(call);
                 System.out.println("JDBC STALE_PACKAGE");
             }
-            changed(observer, "JDBC REPREPARE");
+            client(caller, port, true, other -> sessions(observer, reader, other));
         }
     }
 
@@ -236,16 +337,15 @@ public final class PortablePackageTest {
                 "--allow-package-ddl", "--package-dictionary"), port -> {
             seed(port);
             client(publisher, port, true, writer ->
-                    client(caller, port, true, reader -> publish(port, writer, reader)));
+                    client(caller, port, true, reader -> publish(port, caller, writer, reader)));
             client(caller, port, true, PortablePackageTest::limit);
+            client(caller, port, true, PortablePackageTest::emptyLine);
+            client(caller, port, true, reader -> fresh(port, reader, "P4 RECONNECT"));
         });
         stage = "OPEN";
         ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--open-typed", db,
                 "--allow-package-ddl", "--package-dictionary"), port -> {
-            try (var observer = connect(port, 12)) {
-                observer.setAutoCommit(false);
-                changed(observer, "JDBC REOPEN");
-            }
+            client(caller, port, true, reader -> fresh(port, reader, "JDBC REOPEN"));
         });
     }
 

@@ -49,35 +49,98 @@ static PackageStatus prepare(Client *client) {
     return PACKAGE_OK;
 }
 
-static PackageStatus search(PackageLoopback *c,Search *call,const char *last) {
+static void print_text(const BlockValue *text) {
+    printf(" %d %" PRIu32,text->tag==BLOCK_NULL,text->length);
+    if (text->length) putchar(' ');
+    for (uint32_t i=0;i<text->length;i++) printf("%02x",(unsigned char)text->text[i]);
+    putchar('\n');
+}
+
+static PackageStatus search(PackageLoopback *c,Search *call,char *last) {
+    int64_t capacity=sizeof(call->status);
+    char *size=strchr(last,' ');
+    if (size) {
+        *size++=0;
+        if (!integer(size,&capacity) || capacity<0 || capacity>(int64_t)sizeof(call->status))
+            return PACKAGE_INPUT;
+    }
     BlockBind binds[3]={0};
     if (strcmp(last,"NULL")) {
         binds[0].input.tag=BLOCK_NUMBER;
         if (!integer(last,&binds[0].input.number)) return PACKAGE_INPUT;
     }
     binds[1].capacity=8;
-    binds[2].capacity=sizeof(call->status);
+    binds[2].capacity=(uint32_t)capacity;
     binds[2].output=call->status;
     BlockPlan *plan=&call->plan;
     PackageStatus status=block_execute(plan,&c->wire,c->session,binds,3);
-    if (status!=PACKAGE_OK) return status;
+    if (status!=PACKAGE_OK) {
+        if (block_output(plan,1) || block_output(plan,2)) return PACKAGE_PROTOCOL;
+        return status;
+    }
     const BlockValue *id=block_output(plan,1),*text=block_output(plan,2);
     if (!id || !text) return PACKAGE_PROTOCOL;
     // Both NULL flags are explicit. Lengths are in bytes before hex encoding.
     int missing=id->tag==BLOCK_NULL;
-    printf("SEARCH OK %d %d %" PRId64 " %d %" PRIu32,missing,missing ? 0 : 8,
-           id->number,text->tag==BLOCK_NULL,text->length);
-    if (text->length) putchar(' ');
-    for (uint32_t i=0;i<text->length;i++) printf("%02x",(unsigned char)text->text[i]);
-    putchar('\n');
+    printf("SEARCH OK %d %d %" PRId64,missing,missing ? 0 : 8,id->number);
+    print_text(text);
     return PACKAGE_OK;
 }
 
-static PackageStatus command(Client *client,const char *line) {
+// Keep the temporary plan alive until R or disconnect, even on error.
+// Copy the result before R. Only the text bytes live in our own buffer.
+static PackageStatus output(PackageLoopback *c,const char *command,const char *label) {
+    int get=!strcmp(label,"GET_LINE");
+    BlockPlan plan={0};
+    PackageStatus status=block_prepare(&plan,&c->wire,c->session,command,(uint32_t)strlen(command));
+    if (status!=PACKAGE_OK) return status;
+    const BlockDescription *d=block_describe(&plan);
+    if (!d || d->count!=(get ? 2u : 0u) ||
+        (get && (strcmp(d->slots[0].name,"S") || d->slots[0].direction!=BLOCK_OUT ||
+                 d->slots[0].width!=BLOCK_MAX_TEXT || strcmp(d->slots[1].name,"N") ||
+                 d->slots[1].direction!=BLOCK_OUT || d->slots[1].width))) {
+        package_disconnect(c);
+        return PACKAGE_PROTOCOL;
+    }
+    char bytes[BLOCK_MAX_TEXT];
+    BlockBind binds[]={{.capacity=sizeof(bytes),.output=bytes},{.capacity=4}};
+    status=block_execute(&plan,&c->wire,c->session,get ? binds : NULL,d->count);
+    BlockValue line={0};
+    int64_t code=0;
+    if (status==PACKAGE_OK && get) {
+        const BlockValue *text=block_output(&plan,0),*n=block_output(&plan,1);
+        if (!text || !n || n->tag!=BLOCK_NUMBER || n->number!=(text->tag==BLOCK_NULL))
+            status=PACKAGE_PROTOCOL;
+        else {
+            line=*text;
+            code=n->number;
+        }
+    }
+    if (status==PACKAGE_OK) status=block_release(&plan,&c->wire,c->session);
+    if (status!=PACKAGE_OK) {
+        package_disconnect(c);
+        return status;
+    }
+    if (get) {
+        printf("GET_LINE OK %" PRId64,code);
+        print_text(&line);
+    } else printf("%s OK\n",label);
+    return PACKAGE_OK;
+}
+
+static PackageStatus command(Client *client,char *line) {
+    PackageLoopback *c=&client->channel;
+    if (!strcmp(line,"ENABLE")) return output(c,"begin dbms_output.enable(null); end;",line);
+    if (!strcmp(line,"PUT_EMPTY")) return output(c,"begin dbms_output.put_line(null); end;",line);
+    if (!strcmp(line,"GET_LINE")) return output(c,"begin dbms_output.get_line(:s,:n); end;",line);
+    if (!strcmp(line,"ROLLBACK")) {
+        PackageStatus status=package_rollback(c);
+        if (status==PACKAGE_OK) puts("ROLLBACK OK");
+        return status;
+    }
     if (!strcmp(line,"PREPARE")) return prepare(client);
     if (!client->count) return PACKAGE_INPUT;
     Search *call=&client->stack[client->count-1];
-    PackageLoopback *c=&client->channel;
     PackageStatus status;
     if (!strcmp(line,"RELEASE")) {
         status=block_release(&call->plan,&c->wire,c->session);
@@ -108,7 +171,7 @@ static int commands(Client *client) {
                  status==PACKAGE_TRANSPORT ? "TRANSPORT" : "INPUT");
             return EXIT_FAILURE;
         }
-        if (fflush(stdout) || ferror(stdout)) return EXIT_FAILURE;
+        if (fflush(stdout) || ferror(stdout) || !client->channel.session) return EXIT_FAILURE;
     }
     return length || ferror(stdin) ? EXIT_FAILURE : EXIT_SUCCESS;
 }
