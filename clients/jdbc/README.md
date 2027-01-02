@@ -588,6 +588,102 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 проверяет повтор ключа, откат, замену направления сортировки и открытие
 сохранённой базы. После замены тела используйте новый CallableStatement.
 
+### Проверка зоны по типу столбца
+
+Процедура `stock_pick.preview` выбирает первый по номеру товар с достаточным
+остатком. С помощью [`%TYPE`](../../server/core/packages.md#тип-переменной-по-столбцу)
+она проверяет, поместятся ли номер и зона в лист отбора, оставляя лист пустым.
+Оба результата равны NULL, если количество не задано, неположительно или
+подходящего товара нет. Для товара без зоны процедура подставляет «вход».
+
+Используйте `url` и `options` из [примера v12](#процедура-пакета-в-v12).
+Для совместимости с предыдущими примерами таблица остатков называется
+`pick_stock`. Запускайте код в тестовой базе. Он пересоздаёт пустой лист
+`pick_list`, чтобы изменить ширину зоны с 8 до 12 байт UTF-8.
+
+```java
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    s.execute("create table altora.pick_stock(id number primary key, qty number, zone varchar2(16))");
+    String list = "create table altora.pick_list(stock_id number not null, zone varchar2(%d))";
+    s.execute(list.formatted(8));
+    for (String row : new String[]{"4,7,null", "9,12,'север'", "1,3,'юг'", "2,null,'запад'"}) {
+        s.executeUpdate("insert into altora.pick_stock values (" + row + ")");
+    }
+    c.commit();
+    String signature = "procedure preview(p_need in number, p_id out number, p_zone out varchar2(16))";
+    s.execute("create package altora.stock_pick as " + signature + "; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("""
+        create package body altora.stock_pick as
+          @signature@ as
+            v_id altora.pick_list.stock_id%TYPE;
+            v_zone altora.pick_list.zone%TYPE;
+          begin
+            p_id := null;
+            p_zone := null;
+            if p_need > 0 then
+              for r in (select id, zone from altora.pick_stock
+                        where qty >= p_need order by id asc) loop
+                v_id := r.id;
+                v_zone := r.zone;
+                if v_zone is null then v_zone := 'вход'; end if;
+                p_id := v_id;
+                p_zone := v_zone;
+                exit when v_id is not null;
+              end loop;
+            end if;
+          end preview;
+        end stock_pick;
+        """.replace("@signature@", signature));
+    if (s.getWarnings() != null) throw s.getWarnings();
+
+    String call = "begin altora.stock_pick.preview(?, ?, ?); end;";
+    try (var p = c.prepareCall(call)) {
+        p.registerOutParameter(2, java.sql.Types.NUMERIC);
+        p.registerOutParameter(3, java.sql.Types.VARCHAR);
+        p.setLong(1, 4);
+        p.execute();
+        if (p.getLong(2) != 4 || p.wasNull()) throw new AssertionError();
+        if (!"вход".equals(p.getString(3)) || p.wasNull()) throw new AssertionError();
+        p.setLong(1, 8);
+        try {
+            p.execute();
+            throw new AssertionError("Ожидался STRING_LENGTH");
+        } catch (org.altoradb.jdbc.V6Session.ServerError e) {
+            if (!"STRING_LENGTH".equals(e.code())) throw e;
+        }
+    }
+    s.execute("drop table altora.pick_list");
+    s.execute(list.formatted(12));
+    s.execute("alter package altora.stock_pick compile body");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    try (var p = c.prepareCall(call)) {
+        p.registerOutParameter(2, java.sql.Types.NUMERIC);
+        p.registerOutParameter(3, java.sql.Types.VARCHAR);
+        p.setLong(1, 8);
+        p.execute();
+        if (p.getLong(2) != 9 || p.wasNull()) throw new AssertionError();
+        if (!"север".equals(p.getString(3)) || p.wasNull()) throw new AssertionError();
+    }
+}
+```
+
+Строка «вход» занимает 8 байт, «север» — 10. При первом запросе восьми единиц
+присваивание `v_zone := r.zone` завершается ошибкой STRING_LENGTH.
+После DROP старый план возвращает STALE_PACKAGE. В обоих случаях чтение
+любого OUT даёт SQLState HY010. После пересоздания листа подготовка вызова
+даёт INVALID_PACKAGE до явной перекомпиляции тела. Параметр `p_zone`
+сохраняет ширину 16 байт после перекомпиляции.
+
+[Сквозной тест](src/test/java/org/altoradb/jdbc/StockPickServerTest.java)
+использует два соединения и сервер с флагами `--allow-package-ddl --package-dictionary`
+при создании базы через `--create-typed DIR` и при открытии через `--open-typed DIR`.
+Для опечатки `altora.pick_list.absent%TYPE` тест получает SQLWarning
+(SQLState 01000) и сверяет позицию ошибки с USER_ERRORS и текстом в USER_SOURCE. После исправления
+и повторного открытия проверяет USER_ARGUMENTS, оба выхода и пустой лист.
+
 ### Выбор версии для одного подключения
 
 По умолчанию или со свойством `protocolVersion=6` драйвер запрашивает v6. Для точных чисел и дат в SELECT из DUAL передайте строку `"7"` через Properties. URL остаётся прежним. Версию нельзя изменить в открытом соединении. Если сервер отказал, драйвер передаёт ошибку приложению без повторного подключения. На обычном сервере клиенты v6 и v7 могут работать одновременно.

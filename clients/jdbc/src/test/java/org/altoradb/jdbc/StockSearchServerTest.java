@@ -62,11 +62,15 @@ final class StockSearchServerTest {
     }
 
     static void stale(CallableStatement p) throws SQLException {
+        failedCall(p, "STALE_PACKAGE");
+    }
+
+    static void failedCall(CallableStatement p, String code) throws SQLException {
         try {
             p.execute();
-            throw new AssertionError("План пережил замену тела пакета");
+            throw new AssertionError("Ожидался " + code);
         } catch (V6Session.ServerError e) {
-            if (!"STALE_PACKAGE".equals(e.code())) throw e;
+            if (!code.equals(e.code())) throw e;
         }
         for (int index : new int[]{2, 3}) {
             try {
