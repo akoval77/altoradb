@@ -3649,3 +3649,235 @@ fn recovered_insert_only_package_needs_no_update_permission() {
         assert_eq!(row, [Number(101)]);
     });
 }
+
+#[path = "common/release_sql.rs"]
+mod release_sql;
+
+#[test]
+fn release_recovers_only_the_committed_update_delete_pair_and_exact_body() {
+    recovery_cases(recover_release);
+}
+
+fn recover_release(typed: bool, snapshot: bool) {
+    use altora_core::{
+        OutputBind::{In, Out},
+        Value::{Null, Text},
+    };
+    use release_sql::{BODY, DELETE, PLACE_HEADER, RELEASE, RELEASE_HEADER};
+
+    let (db, reopen) = recovery_database(typed, snapshot);
+    let mut s = db.open_session().unwrap();
+    let package = "altora.reserve_api";
+    let balance = "altora.stock_balance";
+    let hold = "altora.stock_hold";
+    s.execute_ddl(
+        "create table altora.stock_balance(id number primary key, qty number,
+                    held number, zone varchar2(16))",
+    )
+    .unwrap();
+    s.execute_ddl(
+        "create table altora.stock_hold(request_id number primary key, stock_id number not null,
+                    need number not null, zone varchar2(16) not null)",
+    )
+    .unwrap();
+    s.execute_insert("insert into altora.stock_balance values (1,7,0,'юг')", &[])
+        .unwrap();
+    let balance_version = s.table(balance).unwrap().version;
+    let hold_version = s.table(hold).unwrap().version;
+    let check = |s: &Session, held: i64, requests: &[(i64, i64)]| {
+        let b = s.table(balance).unwrap();
+        let h = s.table(hold).unwrap();
+        assert_eq!((b.version, h.version), (balance_version, hold_version));
+        assert_eq!(s.row_snapshot(&b).unwrap().scan().len(), 1);
+        assert_eq!(
+            s.row_by_key(&b, &Number(1)).unwrap().unwrap().1,
+            [Number(1), Number(7), Number(held), Text("юг".into())]
+        );
+        assert_eq!(s.row_snapshot(&h).unwrap().scan().len(), requests.len());
+        for &(req, need) in requests {
+            assert_eq!(
+                s.row_by_key(&h, &Number(req)).unwrap().unwrap().1,
+                [Number(req), Number(1), Number(need), Text("юг".into())]
+            );
+        }
+    };
+    let spec = format!(
+        "create package {package} as {PLACE_HEADER}; {RELEASE_HEADER};
+         procedure set_miss(n in number); procedure read_calls(n out number); end;"
+    );
+    let source = BODY
+        .replacen("create package body", "create or replace package body", 1)
+        .replace("@place@", PLACE_HEADER)
+        .replace("@release@", RELEASE_HEADER)
+        .replace("@helper@", "")
+        .replace("@delete@", DELETE)
+        .replace("and need = v_need", "and need = /*ёж*/ v_need")
+        .replace('\n', "\r\n");
+    let typo = source.replace("/*ёж*/ v_need", "/*ёж*/ v_needd");
+    let signature = s.execute_package_ddl(&spec).unwrap();
+    assert_eq!(signature.specification.generation, 4);
+    let invalid = s.execute_package_ddl(&typo).unwrap();
+    let bad = invalid.body.as_ref().unwrap();
+    assert_eq!((bad.status, bad.generation), (Invalid, 5));
+    assert_eq!(bad.source.as_bytes(), typo.as_bytes());
+    assert!(bad.dependencies.is_empty());
+    let before = typo.split_once("v_needd").unwrap().0;
+    let d = bad.diagnostic.unwrap();
+    assert_eq!(
+        (d.part, d.error.code()),
+        (PackagePart::Body, "UNKNOWN_NAME")
+    );
+    assert_eq!(
+        (d.line, d.column),
+        (
+            before.lines().count(),
+            before.lines().last().unwrap().chars().count() + 1
+        )
+    );
+    drop(s);
+
+    let db = reopen(db, 5);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), invalid);
+    assert_eq!(
+        s.prepare_output(RELEASE).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    check(&s, 0, &[]);
+    let fixed = s.execute_package_ddl(&source).unwrap();
+    assert_eq!(fixed.specification, signature.specification);
+    let body = fixed.body.as_ref().unwrap();
+    assert_eq!((body.status, body.generation), (Valid, 6));
+    assert_eq!(body.source.as_bytes(), source.as_bytes());
+    assert_eq!(body.specification_generation, Some(4));
+    assert_eq!(body.dependencies.len(), 2);
+    for (name, version) in [
+        ("STOCK_BALANCE", balance_version),
+        ("STOCK_HOLD", hold_version),
+    ] {
+        assert!(body.dependencies.contains(&PackageDependency {
+            schema: "ALTORA".into(),
+            name: name.into(),
+            version,
+        }));
+    }
+
+    // Заполнение доступно с прежними флагами, без DELETE. Обе заявки в одной группе.
+    s.enable_transactions();
+    s.enable_package_update();
+    s.enable_package_insert();
+    let place = s
+        .prepare_output("begin altora.reserve_api.place(:req,:id,:need,:ok,:free,:status); end;")
+        .unwrap();
+    for (req, need, free) in [(201, 3, 4), (202, 2, 2)] {
+        let input = [
+            In(Number(req)),
+            In(Number(1)),
+            In(Number(need)),
+            Out(8),
+            Out(8),
+            Out(16),
+        ];
+        assert_eq!(
+            s.execute_output(&place, &input).unwrap(),
+            [Number(1), Number(free), Text("резерв".into())]
+        );
+    }
+    s.commit().unwrap();
+    drop(place);
+    let both = &[(201, 3), (202, 2)];
+    let remaining = &[(202, 2)];
+    let args = |req| [In(Number(req)), In(Number(1)), Out(8), Out(8), Out(16)];
+    let release = |s: &mut Session, plan: &altora_core::OutputPlan, req, free| {
+        assert_eq!(
+            s.execute_output(plan, &args(req)).unwrap(),
+            [Number(1), Number(free), Text("снято".into())]
+        );
+    };
+    s.enable_package_delete();
+    let plan = s.prepare_output(RELEASE).unwrap();
+    s.savepoint("keep").unwrap();
+    release(&mut s, &plan, 201, 5);
+    check(&s, 2, remaining);
+    s.rollback_to("keep").unwrap();
+    check(&s, 5, both);
+    s.rollback().unwrap();
+    drop(plan);
+    drop(s);
+
+    // Новый вход не наследует ни флаги, ни состояние предыдущего вызова.
+    let db = reopen(db, 7);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), fixed);
+    check(&s, 5, both);
+    assert!(!s.has_pending_writes().unwrap());
+    s.enable_transactions();
+    s.enable_package_update();
+    let plan = s.prepare_output(RELEASE).unwrap();
+    assert_eq!(
+        s.execute_output(&plan, &args(201)).unwrap_err().code(),
+        "PACKAGE_DELETE_DISABLED"
+    );
+    check(&s, 5, both);
+    assert!(!s.has_pending_writes().unwrap());
+    s.enable_package_delete();
+    let mismatch = s
+        .prepare_output("begin altora.reserve_api.set_miss(:n); end;")
+        .unwrap();
+    assert!(s
+        .execute_output(&mismatch, &[In(Number(1))])
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        s.execute_output(&plan, &args(201)).unwrap_err().code(),
+        "NO_DATA_FOUND"
+    );
+    check(&s, 5, both);
+    assert!(!s.has_pending_writes().unwrap());
+    assert!(s
+        .execute_output(&mismatch, &[In(Number(0))])
+        .unwrap()
+        .is_empty());
+    drop(mismatch);
+    release(&mut s, &plan, 201, 5);
+    check(&s, 2, remaining);
+    check(&db.open_session().unwrap(), 5, both);
+    s.commit().unwrap();
+    check(&db.open_session().unwrap(), 2, remaining);
+    release(&mut s, &plan, 202, 7);
+    check(&s, 0, &[]);
+    drop(plan);
+    drop(s);
+
+    // Восьмая группа — уменьшение held и удаление 201. Незавершённая
+    // отмена 202 отсутствует. До первого явного вызова проверяем обе таблицы.
+    let db = reopen(db, 8);
+    let mut s = db.open_session().unwrap();
+    check(&s, 2, remaining);
+    assert_eq!(s.package_info(package).unwrap(), fixed);
+    s.enable_transactions();
+    s.enable_package_delete();
+    let plan = s.prepare_output(RELEASE).unwrap();
+    assert_eq!(
+        s.execute_output(&plan, &args(202)).unwrap_err().code(),
+        "PACKAGE_UPDATE_DISABLED"
+    );
+    assert!(!s.has_pending_writes().unwrap());
+    s.enable_package_update();
+    assert_eq!(
+        s.execute_output(&plan, &args(201)).unwrap(),
+        [Number(0), Null, Text("нет".into())]
+    );
+    assert!(!s.has_pending_writes().unwrap());
+    release(&mut s, &plan, 202, 7);
+    check(&s, 0, &[]);
+    s.rollback().unwrap();
+    check(&s, 2, remaining);
+    drop(plan);
+    drop(s);
+
+    let db = reopen(db, 8);
+    let s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), fixed);
+    check(&s, 2, remaining);
+}
