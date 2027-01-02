@@ -362,7 +362,7 @@ impl<'c> Machine<'_, '_, 'c> {
                 count_offset,
             } => self
                 .frame
-                .update(table, *assignment, predicates, *count_slot, *count_offset)?,
+                .change(table, *assignment, predicates, *count_slot, *count_offset)?,
             Action::Insert { table, values } => self.frame.insert(table, values)?,
             Action::PutLine(item) => {
                 self.control.push(Task::PutLine);

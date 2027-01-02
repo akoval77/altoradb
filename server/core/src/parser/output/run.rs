@@ -185,7 +185,7 @@ impl<'a> Frame<'a> {
     }
 
     fn insert(&mut self, table: &crate::Table, values: &[Expr]) -> Result<(), Error> {
-        // В смешанной процедуре отказ здесь отменяет и предшествующий UPDATE.
+        // В смешанной процедуре отказ здесь отменяет и предшествующие записи.
         if !self.session.package_insert {
             return Err(Error("PACKAGE_INSERT_DISABLED"));
         }
@@ -203,7 +203,7 @@ impl<'a> Frame<'a> {
         Ok(())
     }
 
-    fn update(
+    fn change(
         &mut self,
         table: &crate::Table,
         assignment: Option<(usize, usize)>,
@@ -213,18 +213,24 @@ impl<'a> Frame<'a> {
     ) -> Result<(), Error> {
         // Значения и расход байтов фиксируем один раз. После каждого ожидания
         // write_rows заново передаёт видимые строки для проверки всех равенств.
-        let assignment = assignment.ok_or(Error("INVALID_PLAN"))?;
-        let change = (assignment.0, self.values[assignment.1].clone());
+        let (privilege, change) = match assignment {
+            Some((column, slot)) => (
+                crate::Privilege::Update,
+                Some((column, self.values[slot].clone())),
+            ),
+            None if self.session.package_delete => (crate::Privilege::Delete, None),
+            None => return Err(Error("PACKAGE_DELETE_DISABLED")),
+        };
         let mut tests = Vec::with_capacity(predicates.len());
         for &(column, slot) in predicates {
             tests.push((column, self.write_value(self.values[slot].clone())?));
         }
         let count = self.session.write_rows(
             crate::table_catalog::Target::Plan(table),
-            crate::Privilege::Update,
+            privilege,
             self.execution,
             |table, rows, view, next| {
-                rows.change(table, view, next, Some(&change), self.execution, |row| {
+                rows.change(table, view, next, change.as_ref(), self.execution, |row| {
                     tests
                         .iter()
                         .all(|(column, value)| Comparison::Eq.matches(&row[*column], value))
@@ -326,7 +332,7 @@ impl<'a> Frame<'a> {
                     predicates,
                     count_slot,
                     count_offset,
-                } => self.update(table, *assignment, predicates, *count_slot, *count_offset)?,
+                } => self.change(table, *assignment, predicates, *count_slot, *count_offset)?,
                 Action::Insert { table, values } => self.insert(table, values)?,
                 Action::Enable(None) => self.output.enable(),
                 Action::Enable(Some(size)) => {
@@ -476,6 +482,12 @@ impl call::Call {
             // Для прежних процедур с INSERT проверка остаётся до входа в тело.
             if !session.package_insert {
                 return Err(at_call(Error("PACKAGE_INSERT_DISABLED")));
+            }
+        } else if code.has_delete {
+            // В смешанном вызове разрешение DELETE проверяется только
+            // в исполняемой ветви, внутри общей границы отката.
+            if !session.package_delete {
+                return Err(at_call(Error("PACKAGE_DELETE_DISABLED")));
             }
         } else {
             return run(session);
