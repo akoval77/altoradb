@@ -55,16 +55,17 @@ impl<'a> Context<'a> {
         }
     }
 
-    pub(super) fn lookup_insert_table(
+    pub(super) fn lookup_write_table(
         self,
         name: TableName,
         schema: &str,
+        privilege: crate::Privilege,
     ) -> Result<Arc<crate::Table>, Error> {
         if !name.in_schema(schema) {
             return Err(Error("NO_TABLE"));
         }
         match self {
-            Self::Session(session) => session.lookup_table(name, crate::Privilege::Insert),
+            Self::Session(session) => session.lookup_table(name, privilege),
             Self::Recovery(lookup) => lookup(name),
         }
     }
@@ -127,7 +128,7 @@ fn user_table(p: &mut Parser<'_>) -> Result<bool, Error> {
     Ok(false)
 }
 
-fn resolve(fields: &[TableColumn], name: &str) -> Result<usize, Error> {
+pub(super) fn resolve(fields: &[TableColumn], name: &str) -> Result<usize, Error> {
     fields
         .iter()
         .position(|c| c.name == name)

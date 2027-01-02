@@ -353,6 +353,7 @@ impl<'c> Machine<'_, '_, 'c> {
                 self.control.push(Task::Expr(expr));
             }
             Action::Select(query) => self.frame.select(query, self.held())?,
+            Action::Update { .. } => return Err(INVALID_PLAN),
             Action::Insert { table, values } => self.frame.insert(table, values)?,
             Action::PutLine(item) => {
                 self.control.push(Task::PutLine);

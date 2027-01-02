@@ -59,19 +59,12 @@ impl BlockParser<'_> {
     }
 
     pub(super) fn bind_insert(&mut self, source: InsertSource) -> Result<Action, Error> {
-        let scope = self.procedure.as_mut().unwrap();
-        if scope.returns.is_some() {
-            return Err(SYNTAX);
-        }
+        let table = self.bind_write_target(
+            source.target_offset,
+            source.target,
+            crate::Privilege::Insert,
+        )?;
         self.insert_count += 1;
-        self.error_offset = Some(source.target_offset);
-        let table = self
-            .context
-            .lookup_insert_table(source.target, &scope.schema)?;
-        if table.has_exact_columns() {
-            return Err(Error("UNSUPPORTED_COLUMN_TYPE"));
-        }
-        scope.depend_on(&table)?;
         if table.columns.len() != source.values.len() {
             self.error_offset = Some(source.values_offset);
             return Err(Error("COLUMN_COUNT"));

@@ -189,7 +189,15 @@ impl Session {
         sql: &str,
         spec: &PackageSpecification,
     ) -> Result<PackageBody, PackageError> {
-        Context::Session(self).compile_package_body_in(sql, self.current_schema(), spec)
+        Context::Session(self).package_unit(sql, PackagePart::Body, |b, _| {
+            let body = b.body(self.current_schema(), spec)?;
+            // Публичная компиляция закрыта и для невызванных помощников
+            // до подключения исполнения UPDATE.
+            if b.update_count != 0 {
+                return Err(SYNTAX);
+            }
+            Ok(body)
+        })
     }
 
     /// Разобрать команду повторной компиляции без поиска и изменения пакета.

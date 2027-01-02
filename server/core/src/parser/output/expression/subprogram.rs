@@ -37,12 +37,11 @@ impl BlockParser<'_> {
             return Err(TYPE_MISMATCH);
         }
         // Все доступные помощники уже связаны, включая их собственные вызовы.
-        if routine.code.has_insert {
-            if scope.returns.is_some() {
-                return Err(SYNTAX);
-            }
-            self.insert_count += 1;
+        if scope.returns.is_some() && (routine.code.has_insert || routine.code.has_update) {
+            return Err(SYNTAX);
         }
+        self.insert_count += usize::from(routine.code.has_insert);
+        self.update_count += usize::from(routine.code.has_update);
         if function {
             // Вызов процедуры уже учтён отдельной командой.
             self.count_action()?;
