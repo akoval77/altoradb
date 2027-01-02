@@ -560,9 +560,13 @@ public final class PortablePackageTest {
         }
 
         String source(String expected, boolean release) throws Exception {
+            return source("STOCK_SEARCH", expected, release);
+        }
+
+        String source(String name, String expected, boolean release) throws Exception {
             var pieces = new ArrayList<Fragment>();
             for (var cells : read(release)) {
-                check(cells.get(0).equals("ALTORA") && cells.get(1).equals("STOCK_SEARCH"));
+                check(cells.get(0).equals("ALTORA") && cells.get(1).equals(name));
                 check(cells.get(2).equals(part));
                 pieces.add(new Fragment(Integer.parseInt(cells.get(3)), Integer.parseInt(cells.get(4)),
                         cells.get(5)));
@@ -1836,10 +1840,207 @@ public final class PortablePackageTest {
         });
     }
 
+    // A separate in-memory server for each encoding. The package source
+    // and JDBC call are shared with the server-side integration test.
+    private static final class WarehouseProfiles {
+        private static final String BLOCK = "begin :p1 := altora.warehouse.free_qty(:p2); end;";
+        private static final String EMITTING = WarehouseFunctionServerTest.BODY.replace(
+                "    return q - h;", "    dbms_output.put_line('склад');\n    return q - h;");
+        private static final long LARGE_ID = 4294967297L;
+        private static final long LARGE_FREE = 4294967296L;
+
+        private static void source(Connection db, BindClient c, String command, String expected)
+                throws Exception {
+            new DefineCursor(db, c, command).source("WAREHOUSE", expected, true);
+        }
+
+        private static void arguments(Connection db, BindClient c) throws Exception {
+            // The C dictionary subset filters by PACKAGE_NAME. Keep the order
+            // within each member without assuming a tie-break for POSITION 1.
+            var rows = new DefineCursor(db, c, "ARGUMENTS", "WAREHOUSE").read(true);
+            check(rows.size() == 4);
+            check(rows.stream().filter(r -> "FREE_QTY".equals(r.get(2))).toList().equals(List.of(
+                    row("ALTORA", "WAREHOUSE", "FREE_QTY", "RETURN", "0", "OUT", "NUMBER", null),
+                    row("ALTORA", "WAREHOUSE", "FREE_QTY", "P_ID", "1", "IN", "NUMBER", null))));
+            check(rows.stream().filter(r -> "READ_QTY".equals(r.get(2))).toList().equals(List.of(
+                    row("ALTORA", "WAREHOUSE", "READ_QTY", "P_ID", "1", "IN", "NUMBER", null),
+                    row("ALTORA", "WAREHOUSE", "READ_QTY", "P_QTY", "2", "OUT", "NUMBER", null))));
+        }
+
+        private static void publish(Connection db, BindClient c) throws Exception {
+            step(c, "USE A");
+            stage = "P4 WAREHOUSE SPEC";
+            c.sql(WarehouseFunctionServerTest.SPEC, "SPECIFICATION VALID");
+            stage = "P4 WAREHOUSE INVALID";
+            c.sql(WarehouseFunctionServerTest.BAD, "BODY INVALID UNKNOWN_NAME 11 17");
+            step(c, "USE B");
+            source(db, c, "SPEC", WarehouseFunctionServerTest.SPEC);
+            source(db, c, "BODY", WarehouseFunctionServerTest.BAD);
+            var errors = new DefineCursor(db, c, "ERRORS").read(true);
+            check(errors.equals(List.of(
+                    row("ALTORA", "WAREHOUSE", "PACKAGE BODY", "11", "17", "UNKNOWN_NAME"))));
+            int line = Integer.parseInt(errors.get(0).get(3));
+            int column = Integer.parseInt(errors.get(0).get(4));
+            String target = WarehouseFunctionServerTest.BAD.lines().skip(line - 1).findFirst().orElseThrow();
+            check(target.startsWith("held_typo ", target.offsetByCodePoints(0, column - 1)));
+            // Inspect the publication from C before recompiling via JDBC.
+            stage = "P4 WAREHOUSE JDBC WARNING";
+            try (var s = db.createStatement()) {
+                check(!s.execute("alter package altora.warehouse compile body") && s.getUpdateCount() == 0);
+                var warning = s.getWarnings();
+                check(warning != null && warning.getNextWarning() == null && "01000".equals(warning.getSQLState()));
+                check("PACKAGE BODY INVALID UNKNOWN_NAME (строка 11, столбец 17)".equals(warning.getMessage()));
+            }
+            step(c, "USE A");
+            stage = "P4 WAREHOUSE REPAIR";
+            c.sql(WarehouseFunctionServerTest.BODY, "BODY VALID");
+            step(c, "USE B");
+            source(db, c, "BODY", WarehouseFunctionServerTest.BODY);
+            check(new DefineCursor(db, c, "ERRORS").read(true).isEmpty());
+            arguments(db, c);
+        }
+
+        private static void compare(CallableStatement call, BindClient c, Long id, int width, Long expected)
+                throws Exception {
+            stage = "P4 WAREHOUSE JDBC VALUE";
+            if (id == null) call.setNull(2, java.sql.Types.NUMERIC);
+            else call.setLong(2, id);
+            check(!call.execute());
+            long value = call.getLong(1);
+            boolean missing = call.wasNull();
+            check(missing == (expected == null) && value == (expected == null ? 0L : expected));
+            c.scalar(id, missing ? null : value, width);
+        }
+
+        private static void failed(CallableStatement call, long id, String code) throws SQLException {
+            stage = "P4 WAREHOUSE JDBC " + code;
+            call.setLong(2, id);
+            try {
+                call.execute();
+                throw new AssertionError();
+            } catch (V6Session.ServerError e) {
+                if (!code.equals(e.code())) throw e;
+            }
+            try {
+                call.getLong(1);
+                throw new AssertionError();
+            } catch (SQLException e) {
+                if (!"HY010".equals(e.getSQLState())) throw e;
+            }
+            try {
+                call.wasNull();
+                throw new AssertionError();
+            } catch (SQLException e) {
+                if (!"HY010".equals(e.getSQLState())) throw e;
+            }
+        }
+
+        private static void duplicates(Connection db, CallableStatement call, BindClient c) throws Exception {
+            stage = "P4 WAREHOUSE DUPLICATES";
+            try (var s = db.createStatement()) {
+                check(s.executeUpdate("insert into altora.stock values (55,9,2,'юг')") == 1);
+                check(s.executeUpdate("insert into altora.stock values (55,5,1,'север')") == 1);
+                db.commit();
+                failed(call, 55, "TOO_MANY_ROWS");
+                c.command("SCALAR_EXEC 55", "REJECTED TOO_MANY_ROWS");
+                check(s.executeUpdate("delete from altora.stock where id=55") == 2);
+                db.commit();
+            }
+            // Neither caller prepares again after the cardinality error.
+            compare(call, c, 55L, 8, null);
+            compare(call, c, 1L, 8, 5L);
+        }
+
+        private static void exercise(Connection db, BindClient c) throws Exception {
+            publish(db, c);
+            enableBoth(c);
+            try (var call = db.prepareCall(WarehouseFunctionServerTest.CALL)) {
+                call.registerOutParameter(1, java.sql.Types.NUMERIC);
+                step(c, "USE A");
+                c.prepareScalar(BLOCK);
+                compare(call, c, 1L, 4, 5L);
+                step(c, "USE B");
+                c.prepareScalar(BLOCK);
+                compare(call, c, 2L, 4, 0L);
+                c.command("SCALAR_EXEC " + LARGE_ID, "REJECTED OUT_CAPACITY");
+                c.widenScalar();
+                compare(call, c, LARGE_ID, 8, LARGE_FREE);
+                compare(call, c, 2L, 8, 0L);
+                compare(call, c, 3L, 8, null);
+                compare(call, c, null, 8, null);
+                compare(call, c, 1L, 8, 5L);
+                duplicates(db, call, c);
+
+                // Keep the selected A plan alive. Prepare and bind a new
+                // command on the B side without choosing an owner yet.
+                step(c, "RELEASE_SCALAR");
+                c.line(null);
+                step(c, "USE A");
+                compare(call, c, 1L, 4, 5L);
+                c.line(null);
+                step(c, "USE B");
+                c.prepareScalar(BLOCK);
+                c.widenScalar();
+                stage = "P4 WAREHOUSE REPLACE";
+                check(!EMITTING.equals(WarehouseFunctionServerTest.BODY));
+                c.sql(EMITTING, "BODY VALID");
+                c.line(null);
+                failed(call, 1, "STALE_PACKAGE");
+                step(c, "USE A");
+                c.command("SCALAR_EXEC 1", "REJECTED STALE_PACKAGE");
+                c.line(null);
+                step(c, "RELEASE_SCALAR");
+            }
+
+            try (var fresh = db.prepareCall(WarehouseFunctionServerTest.CALL)) {
+                fresh.registerOutParameter(1, java.sql.Types.NUMERIC);
+                // The first final P on B must preserve the eight-byte registration.
+                step(c, "USE B");
+                compare(fresh, c, LARGE_ID, 8, LARGE_FREE);
+                c.line("склад");
+                c.line(null);
+                step(c, "RELEASE_SCALAR");
+                step(c, "USE A");
+                c.line(null);
+                c.prepareScalar(BLOCK);
+                compare(fresh, c, 1L, 4, 5L);
+                c.line("склад");
+                c.line(null);
+                step(c, "RELEASE_SCALAR");
+                step(c, "USE B");
+                c.line(null);
+                source(db, c, "BODY", EMITTING);
+                check(new DefineCursor(db, c, "ERRORS").read(true).isEmpty());
+                arguments(db, c);
+            }
+        }
+
+        static void run(String server, String definer) throws Exception {
+            for (String profile : List.of("cp1251", "utf16le")) {
+                Charset encoding = profile.equals("cp1251") ? Charset.forName("windows-1251") : UTF_16LE;
+                stage = "P4 WAREHOUSE " + profile + " START";
+                ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--typed-memory",
+                        "--allow-package-ddl", "--package-dictionary"), port -> {
+                    try (var db = connect(port, 12)) {
+                        db.setAutoCommit(false);
+                        seedScalar(db);
+                        client(definer, port, true, profile, true, io ->
+                                exercise(db, new BindClient(io, encoding)));
+                    }
+                });
+                System.out.println("P4 WAREHOUSE " + profile + " INT64 STALE_PACKAGE OUTPUT OK");
+            }
+        }
+    }
+
     public static void main(String[] args) {
         try {
             if (args.length == 3 && args[0].equals("--scalar")) {
                 scalarProfiles(args[1], args[2]);
+                return;
+            }
+            if (args.length == 3 && args[0].equals("--function")) {
+                WarehouseProfiles.run(args[1], args[2]);
                 return;
             }
             check(args.length >= 8 && args.length <= 10);
