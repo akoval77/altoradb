@@ -695,7 +695,7 @@ fn delete_requires_a_qualified_target_and_two_to_thirty_two_equalities_then_rowc
 }
 
 #[test]
-fn delete_is_not_published_before_execution_is_available() {
+fn delete_requires_package_context_and_unused_helpers_still_bind_the_target() {
     let db = Instance::new(Database::new().unwrap()).unwrap();
     let mut s = db.open_session().unwrap();
     s.execute_ddl("create table app.t(id number primary key, held number)")
@@ -717,14 +717,13 @@ fn delete_is_not_published_before_execution_is_available() {
             "create package body app.p as procedure q as {prefix}
             v_old number; p_id number; n number; {block} {suffix} end;"
         );
-        assert_eq!(
-            s.compile_package_body(&sql, &spec).unwrap_err().error,
-            SYNTAX
-        );
-        assert_eq!(s.parse_package_ddl(&sql), Err(SYNTAX));
+        let body = s.compile_package_body(&sql, &spec).unwrap();
+        assert_eq!(body.code[0].has_delete, prefix.is_empty());
+        assert_eq!(body.dependencies().len(), 1);
+        let (target, replace) = s.parse_package_ddl(&sql).unwrap();
         assert_eq!(
             Context::Recovery(&|_| panic!("каталог до DDL")).parse_package_create(&sql, "APP"),
-            Err(SYNTAX)
+            Ok((target, replace.unwrap()))
         );
     }
 }

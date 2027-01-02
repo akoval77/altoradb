@@ -1756,10 +1756,9 @@ fn delete_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() 
             ),
             (format!("{mismatch} rollback;"), "SYNTAX"),
             (body.replace("sql%rowcount", "sql%rowcount + 1"), "SYNTAX"),
-            // До подключения исполнения даже полная пара не пересекает границу DDL.
-            (body, "SYNTAX"),
         ],
     );
+    check_bound_change_after_ddl(mismatch, body);
 }
 
 #[test]
@@ -1793,6 +1792,10 @@ fn update_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() 
     ];
     check_ddl_rejections(&mismatch, &cases);
 
+    check_bound_change_after_ddl(mismatch, body);
+}
+
+fn check_bound_change_after_ddl(mismatch: String, body: String) {
     // Полная пара проходит синтаксическую проверку. Ошибки сигнатуры
     // и привязки к таблице без ключа теперь публикуются как INVALID.
     let dir = Dir::create();

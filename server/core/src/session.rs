@@ -235,6 +235,7 @@ impl Instance {
             package_dictionary: false,
             package_insert: false,
             package_update: false,
+            package_delete: false,
             #[cfg(any(test, feature = "journal-test"))]
             request: None,
             #[cfg(any(test, feature = "journal-test"))]
@@ -401,6 +402,7 @@ pub struct Session {
     pub(crate) package_dictionary: bool,
     pub(crate) package_insert: bool,
     pub(crate) package_update: bool,
+    pub(crate) package_delete: bool,
     #[cfg(any(test, feature = "journal-test"))]
     pub(super) request: Option<(u64, u64)>,
     #[cfg(any(test, feature = "journal-test"))]
@@ -444,9 +446,15 @@ impl Session {
     }
 
     /// Разрешает условный UPDATE из процедуры при ручной фиксации.
-    /// Для INSERT в той же процедуре требуется отдельное разрешение.
+    /// Для INSERT и DELETE в той же процедуре нужны отдельные разрешения.
     pub fn enable_package_update(&mut self) {
         self.package_update = true;
+    }
+
+    /// Разрешает условный DELETE из процедуры при ручной фиксации.
+    /// Флаги INSERT и UPDATE при этом не меняются.
+    pub fn enable_package_delete(&mut self) {
+        self.package_delete = true;
     }
 
     /// Состояние SYS.DBMS_OUTPUT сохраняется до DISABLE или закрытия сессии.
