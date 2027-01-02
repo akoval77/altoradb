@@ -182,7 +182,7 @@ impl Catalog {
     }
 
     // Существующая транзакция без записей может содержать точки клиента.
-    fn call_mark(&self, session: SessionId) -> Option<(u64, usize)> {
+    pub(super) fn call_mark(&self, session: SessionId) -> Option<(u64, usize)> {
         self.active.get(&session).map(|tx| (tx.id, tx.undo.len()))
     }
 
@@ -236,7 +236,7 @@ impl Session {
         result
     }
 
-    fn call_mark(&self) -> Result<Option<(u64, usize)>, Error> {
+    pub(super) fn call_mark(&self) -> Result<Option<(u64, usize)>, Error> {
         Ok(self
             .tables()
             .0

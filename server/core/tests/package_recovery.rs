@@ -1733,7 +1733,7 @@ fn check_ddl_rejections(mismatch: &str, cases: &[(String, &str)]) {
 }
 
 #[test]
-fn insert_checks_the_entire_ddl_and_rejects_publication_before_commit() {
+fn insert_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
     let body = BODY.replace(
         "select n into v from app.t;",
         "insert into app.t values (7);",
@@ -1752,11 +1752,55 @@ fn insert_checks_the_entire_ddl_and_rejects_publication_before_commit() {
             "BIND_IN_PACKAGE",
         ),
         (format!("{mismatch} rollback;"), "SYNTAX"),
-        (mismatch.clone(), "SYNTAX"),
-        (body.replace("(7)", "(unknown_name)"), "SYNTAX"),
-        (body, "SYNTAX"),
+        (mismatch.replace("(7)", "(v.id)"), "SYNTAX"),
+        (body.replace("(7)", "(unknown_name,)"), "SYNTAX"),
+        (body.replace("(7)", "(7) returning n into v"), "SYNTAX"),
     ];
     check_ddl_rejections(&mismatch, &cases);
+}
+
+#[test]
+fn complete_insert_ddl_publishes_diagnostics_and_does_not_execute_the_body() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut owner = db.open_session().unwrap();
+    let mut peer = db.open_session().unwrap();
+    owner.set_current_schema("app").unwrap();
+    peer.set_current_schema("app").unwrap();
+    owner.execute_ddl(TABLE).unwrap();
+    owner.execute_package_ddl(SPEC).unwrap();
+    let table = owner.table("app.t").unwrap();
+    owner.enable_transactions();
+    let body = BODY.replace(
+        "select n into v from app.t;",
+        "insert into app.t values (7);",
+    );
+    for (sql, expected) in [
+        (
+            body.replace("v out number", "v in number"),
+            Some("DIRECTION_MISMATCH"),
+        ),
+        (body.replace("(7)", "(unknown_name)"), Some("UNKNOWN_NAME")),
+        (body, None),
+    ] {
+        owner
+            .execute_insert("insert into app.t values (9)", &[])
+            .unwrap();
+        let before = dir.read(WAL);
+        let info = owner.execute_package_ddl(&sql).unwrap();
+        assert_eq!(peer.package_info("p").unwrap(), info);
+        let installed = info.body.as_ref().unwrap();
+        assert_eq!(installed.diagnostic.map(|d| d.error.code()), expected);
+        assert_eq!(
+            installed.status,
+            if expected.is_some() { Invalid } else { Valid }
+        );
+        assert!(dir.read(WAL).len() > before.len());
+        assert!(!owner.has_pending_writes().unwrap());
+        let visible = peer.row_snapshot(&table).unwrap();
+        assert!(visible.scan().all(|row| row == [Number(9)]));
+    }
+    assert_eq!(peer.row_snapshot(&table).unwrap().scan().len(), 3);
 }
 
 #[test]

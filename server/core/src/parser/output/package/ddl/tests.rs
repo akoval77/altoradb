@@ -470,7 +470,6 @@ fn insert_syntax_checks_qualified_target_and_one_full_row_without_lookup() {
         );
         let mut parser =
             BlockParser::new(Context::Recovery(&|_| panic!("каталог до DDL")), &sql).unwrap();
-        parser.allow_insert = true;
         parser.create_syntax("APP")?;
         Ok(parser.insert_count != 0)
     };

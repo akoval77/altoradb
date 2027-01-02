@@ -308,6 +308,10 @@ fn declarations_and_protocol_boundaries() {
         4,
         12,
     );
+    let insert = BODY.replace("p_out := p_in;", "insert into app.t values(1,null);");
+    let plan = s.compile_package_body(&insert, &spec).unwrap();
+    assert_eq!(plan.dependencies().len(), 1);
+    assert_eq!(plan.dependencies()[0].name, "T");
     for stmt in [
         "dbms_output.enable;",
         "dbms_output.get_line(p_out,p_in);",
@@ -316,7 +320,8 @@ fn declarations_and_protocol_boundaries() {
         "select 1 into p_out from sys.dual;",
         "select table_name into p_out from sys.user_tables;",
         "select id into p_out from app.t join app.t on t.id = t.id;",
-        "insert into app.t values(1,null);",
+        "insert into app.t(id,label) values(1,null);",
+        "insert into app.t values(1,null) returning id into p_out;",
         "drop table app.t;",
         "commit;",
         "rollback;",

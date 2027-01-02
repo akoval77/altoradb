@@ -99,6 +99,7 @@ struct Frame<'a> {
     output: DbmsOutput,
     lines: Vec<String>,
     remaining: usize,
+    inserted: bool,
     offset: usize,
 }
 
@@ -132,6 +133,7 @@ impl<'a> Frame<'a> {
             values,
             lines: Vec::new(),
             remaining: SESSION_BYTES,
+            inserted: false,
             steps: StepBudget(MAX_STEPS),
             offset: 0,
         })
@@ -170,6 +172,30 @@ impl<'a> Frame<'a> {
                 _ => Err(TYPE_MISMATCH),
             })
             .collect()
+    }
+
+    fn insert(&mut self, table: &crate::Table, values: &[Expr]) -> Result<(), Error> {
+        // Оба исполнителя уже списали шаг. При ожидании ключа write_rows
+        // повторяет подготовку изменений, но не вычисление и учёт значений.
+        let mut row = Vec::with_capacity(values.len());
+        for expr in values {
+            let mut value = expr.eval(&self.values)?;
+            if let Value::Text(text) = &value {
+                self.charge(text.len())?;
+                if text.is_empty() {
+                    value = Value::Null;
+                }
+            }
+            row.push(value);
+        }
+        self.session.write_rows(
+            crate::table_catalog::Target::Plan(table),
+            crate::Privilege::Insert,
+            self.execution,
+            |table, rows, _, next| rows.insert(table, &row, next),
+        )?;
+        self.inserted = true;
+        Ok(())
     }
 
     fn select(&mut self, query: &SelectInto, held: usize) -> Result<(), Error> {
@@ -253,10 +279,7 @@ impl<'a> Frame<'a> {
                     return Err(Error("INVALID_PLAN"))
                 }
                 Action::Select(query) => self.select(query, 0)?,
-                Action::Insert { table, values } => {
-                    debug_assert_eq!(table.columns.len(), values.len());
-                    return Err(Error("INVALID_PLAN"));
-                }
+                Action::Insert { table, values } => self.insert(table, values)?,
                 Action::Enable(None) => self.output.enable(),
                 Action::Enable(Some(size)) => {
                     self.output
@@ -397,6 +420,9 @@ impl call::Call {
         let body = session.package_code(&self.package).map_err(at_call)?;
         let run = |s: &mut Session| self.execute_body(s, &body, plan, binds, execution);
         if body.code[self.procedure].has_insert {
+            if !session.package_insert {
+                return Err(at_call(Error("PACKAGE_INSERT_DISABLED")));
+            }
             session.with_call_rollback(at_call, run)
         } else {
             run(session)
@@ -446,7 +472,10 @@ impl call::Call {
             return Err(at_call(error));
         }
         let Frame {
-            mut values, output, ..
+            mut values,
+            output,
+            inserted,
+            ..
         } = frame;
         let mut results = Vec::new();
         // Каждый OUT впервые и единожды встречается в своём аргументе.
@@ -461,7 +490,7 @@ impl call::Call {
         }
         values[PARAM_LIMIT..first].swap_with_slice(&mut private);
         session
-            .publish_call(&self.package, private, output, execution)
+            .publish_call(&self.package, private, output, inserted, execution)
             .map_err(at_call)?;
         Ok(results)
     }

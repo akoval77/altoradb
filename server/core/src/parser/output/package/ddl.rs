@@ -95,10 +95,6 @@ impl BlockParser<'_> {
         };
         self.end_named(&name)?;
         self.p.expect(Token::End)?;
-        // Запрещаем публикацию только после проверки всего хвоста DDL.
-        if self.insert_count != 0 && !self.allow_insert {
-            return Err(SYNTAX);
-        }
         Ok((AlterPackage { schema, name, part }, replace))
     }
 

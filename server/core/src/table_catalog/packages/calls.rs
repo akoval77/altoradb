@@ -143,9 +143,18 @@ impl Session {
         package: &PackageRef,
         values: Vec<Value>,
         output: DbmsOutput,
+        inserted: bool,
         execution: &Execution<'_>,
     ) -> Result<(), Error> {
         let actor = self.principal_id();
+        let id = self.id();
+        // Авария WAL другой сессии может удалить даже нашу транзакцию.
+        // Сверяем её под той же блокировкой, что и поколение пакета.
+        let expected = if inserted {
+            Some(self.call_mark()?.ok_or(crate::journal::file::RECOVERY)?)
+        } else {
+            None
+        };
         let (tables, states, queue) = self.package_resources();
         let bytes = values.iter().try_fold(0usize, |sum, value| {
             let n = match value {
@@ -178,6 +187,9 @@ impl Session {
         execution.check(Checkpoint::Publish)?;
         let catalog = tables.0.read().map_err(|_| UNAVAILABLE)?;
         catalog.current_package(actor, package)?;
+        if expected.is_some() && catalog.call_mark(id) != expected {
+            return Err(crate::journal::file::RECOVERY);
+        }
         execution.check_flag(Checkpoint::Apply)?;
         states.0.insert(key, state);
         *queue = output;
