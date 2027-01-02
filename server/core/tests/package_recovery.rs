@@ -1691,8 +1691,7 @@ fn local_code_and_frames_do_not_extend_the_package_image() {
     }
 }
 
-#[test]
-fn cursor_for_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
+fn check_ddl_rejections(mismatch: &str, cases: &[(String, &str)]) {
     let dir = Dir::create();
     let db = dir.open();
     let mut owner = db.open_session().unwrap();
@@ -1707,21 +1706,40 @@ fn cursor_for_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatc
         .unwrap();
     owner.savepoint("keep").unwrap();
     let wal = dir.read(WAL);
-    let cursor = BODY.replace(
-        "select n into v from app.t;",
-        "for r in (select n from app.t order by 1) loop v := r.n; end loop;",
-    );
-    let mismatch = cursor.replace("v out number", "v in number");
     let spec = owner.compile_package_specification(SPEC).unwrap();
     assert_eq!(
         owner
-            .compile_package_body(&mismatch, &spec)
+            .compile_package_body(mismatch, &spec)
             .unwrap_err()
             .error
             .code(),
         "DIRECTION_MISMATCH"
     );
-    for (sql, code) in [
+    for (sql, code) in cases {
+        assert_eq!(
+            owner.execute_package_ddl(sql).unwrap_err().code(),
+            *code,
+            "{sql}"
+        );
+        assert_eq!(peer.package_info("p").unwrap(), old);
+        assert_eq!(dir.read(WAL), wal);
+        assert!(peer.row_snapshot(&table).unwrap().scan().next().is_none());
+        owner.rollback_to("keep").unwrap();
+        assert_eq!(
+            owner.row_snapshot(&table).unwrap().scan().next(),
+            Some(&[Number(7)][..])
+        );
+    }
+}
+
+#[test]
+fn cursor_for_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
+    let cursor = BODY.replace(
+        "select n into v from app.t;",
+        "for r in (select n from app.t order by 1) loop v := r.n; end loop;",
+    );
+    let mismatch = cursor.replace("v out number", "v in number");
+    let cases = [
         (mismatch.replace("order by 1", "order by 1, n"), "SYNTAX"),
         (
             mismatch.replace("app.t order", "t order"),
@@ -1747,21 +1765,30 @@ fn cursor_for_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatc
         ),
         (format!("{mismatch} rollback;"), "SYNTAX"),
         (cursor.replace("select n", "select *"), "SYNTAX"),
-    ] {
-        assert_eq!(
-            owner.execute_package_ddl(&sql).unwrap_err().code(),
-            code,
-            "{sql}"
-        );
-        assert_eq!(peer.package_info("p").unwrap(), old);
-        assert_eq!(dir.read(WAL), wal);
-        assert!(peer.row_snapshot(&table).unwrap().scan().next().is_none());
-        owner.rollback_to("keep").unwrap();
-        assert_eq!(
-            owner.row_snapshot(&table).unwrap().scan().next(),
-            Some(&[Number(7)][..])
-        );
-    }
+    ];
+    check_ddl_rejections(&mismatch, &cases);
+}
+
+#[test]
+fn column_type_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
+    let body = BODY.replace("as begin", "as x app.t.n%TYPE; begin");
+    let mismatch = body.replace("v out number", "v in number");
+    let cases = [
+        (body, "SYNTAX"),
+        (mismatch.replace("app.t.n", "t.n"), "TABLE_SCHEMA_REQUIRED"),
+        (mismatch.replace("%TYPE", "%ROWTYPE"), "SYNTAX"),
+        (mismatch.replace("%TYPE", "%TYPE(8)"), "SYNTAX"),
+        (
+            mismatch.replace("end; end;", "end; end wrong;"),
+            "END_NAME_MISMATCH",
+        ),
+        (
+            mismatch.replace("end; end;", "x := :bad; end; end;"),
+            "BIND_IN_PACKAGE",
+        ),
+        (format!("{mismatch} rollback;"), "SYNTAX"),
+    ];
+    check_ddl_rejections(&mismatch, &cases);
 }
 
 #[test]

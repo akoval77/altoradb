@@ -57,6 +57,14 @@ fn quoted(input: &str) -> Result<(Token<'_>, &str), Error> {
 }
 
 fn scan<'a>(start: &mut &'a str, comparisons: bool) -> Result<(Token<'a>, &'a str), Error> {
+    scan_next(start, comparisons, false)
+}
+
+fn scan_next<'a>(
+    start: &mut &'a str,
+    comparisons: bool,
+    percent_suffix: bool,
+) -> Result<(Token<'a>, &'a str), Error> {
     let mut input = start.trim_ascii_start();
     loop {
         *start = input;
@@ -94,6 +102,7 @@ fn scan<'a>(start: &mut &'a str, comparisons: bool) -> Result<(Token<'a>, &'a st
             }
             Ok((Token::Word(word), rest))
         }
+        b'%' if percent_suffix => Ok((Token::Symbol(first), &input[1..])),
         b':' if comparisons && input.starts_with(":=") => Ok((Token::Assign, &input[2..])),
         b':' => {
             let (name, rest) = identifier(&input[1..], false)?;
@@ -120,6 +129,8 @@ struct Parser<'a> {
     local_refs: Option<Vec<(&'a str, usize)>>,
     rest: &'a str,
     comparisons: bool,
+    // Только при чтении имени столбца в объявлении локальной переменной.
+    percent_suffix: bool,
     predicates: PredicateOptions,
     // Хранимые процедуры получают только формальные параметры.
     allow_binds: bool,
@@ -212,6 +223,7 @@ fn parser(sql: &str) -> Result<Parser<'_>, Error> {
         local_refs: None,
         rest,
         comparisons: false,
+        percent_suffix: false,
         predicates: PredicateOptions::default(),
         allow_binds: true,
         unbound_name: None,
@@ -231,7 +243,8 @@ impl<'a> Parser<'a> {
 
     fn advance(&mut self) -> Result<(), Error> {
         self.start = self.rest;
-        (self.current, self.rest) = scan(&mut self.start, self.comparisons)?;
+        (self.current, self.rest) =
+            scan_next(&mut self.start, self.comparisons, self.percent_suffix)?;
         if !self.allow_binds && matches!(self.current, Token::Bind(_)) {
             return Err(Error("BIND_IN_PACKAGE"));
         }
