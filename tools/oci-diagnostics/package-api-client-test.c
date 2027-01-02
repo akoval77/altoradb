@@ -571,7 +571,7 @@ static void deferred(uint16_t port,PackageProfile profile) {
     assert(package_command_execute(c.query,b,0,1)==PACKAGE_INPUT);
     fetch(c.query,PACKAGE_INPUT,PACKAGE_FETCH_ERROR,0,0);
 
-    uint16_t bytes=3;
+    uint16_t bytes=4;
     PackageBuffer in={&c.input,NULL,&bytes,NULL,PACKAGE_SQLT_INT,4};
     PackageBuffer out={&c.output,&c.indicator,&c.length,&c.rcode,PACKAGE_SQLT_INT,4};
     PackageBindId id=0;
@@ -583,6 +583,7 @@ static void deferred(uint16_t port,PackageProfile profile) {
     assert(package_command_execute(c.block,a,1,0)==PACKAGE_INPUT); // alias
     out.data=&c.output;
     assert(package_command_bind_by_pos(c.block,2,&id,out)==PACKAGE_OK);
+    bytes=3;
     assert(package_command_execute(c.block,a,1,0)==PACKAGE_INPUT); // bad input length
     bytes=4;
     assert(package_command_execute(c.block,a,0,0)==PACKAGE_INPUT);
