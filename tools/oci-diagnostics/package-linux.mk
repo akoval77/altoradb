@@ -14,6 +14,7 @@ check:
 	run_test() { $(CC) $(COMMON) $(CFLAGS) "$$@" -o "$$out/test"; "$$out/test"; }; \
 	run_test package-wire.c package-wire-test.c; \
 	run_test package-wire.c block-wire.c block-wire-test.c; \
+	run_test package-wire.c block-wire.c block-execute-test.c; \
 	run_test sql-shape.c sql-shape-test.c; \
 	run_test package-wire.c sql-shape.c package-statement.c package-statement-test.c; \
 	$(MAKE) -f package-linux.mk package-linux OUT="$$out/test"; \
