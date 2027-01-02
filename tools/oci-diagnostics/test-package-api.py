@@ -170,14 +170,25 @@ def transactions(profile):
     # Even identical session IDs must not redirect a T. No statements,
     # temporary connections or implicit retries are part of this route.
     with server("tx-" + profile, session_ids=(101, 101)) as (a, b):
+        tx(a, b"savepoint " + b"x" * 30)
+        tx(a, b"rollback to " + b"x" * 30)
+        tx(a, b"savepoint S_1$")
+        tx(b, b"rollback to s_1$", b"NO_SAVEPOINT")
+        tx(b, b"savepoint s_1$")
+        tx(b, b"savepoint select", b"SYNTAX")
+        tx(b, b"rollback to S_1$")
+        tx(a, b"savepoint SAVEPOINT")
+        tx(a, b"rollback to savepoint")
+        tx(a, b"rollback to s_1$")
+        tx(a, b"rollback to S_1$")
         tx(a, b"commit")
         tx(b, b"rollback")
         tx(a, b"rollback")
         tx(b, b"commit")
         tx(a, b"commit", b"TX_DISABLED")
         tx(a, b"rollback")
-        a.done(4)
-        b.done(2)
+        a.done(11)
+        b.done(6)
 
 
 def limits():

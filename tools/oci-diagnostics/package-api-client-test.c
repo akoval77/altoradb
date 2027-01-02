@@ -359,12 +359,49 @@ static void tx_ok(PackageTxResult result) {
     assert(result.status==PACKAGE_OK && !result.uncertain && !result.code[0]);
 }
 
+static void invalid_name(PackageSession *s,const char *name,size_t bytes) {
+    PackageTxResult save=package_session_savepoint(s,name,bytes);
+    PackageTxResult back=package_session_rollback_to(s,name,bytes);
+    assert(save.status==PACKAGE_INPUT && !save.code[0] && !save.uncertain);
+    assert(back.status==PACKAGE_INPUT && !back.code[0] && !back.uncertain);
+}
+
+static void savepoints(PackageSession *a,PackageSession *b) {
+    const char *bad[]={"","1","_1","$"," A","A ","A\t","A\n","A.B","A;",
+                       "A--","A/**/","A#","A'","A\"","A\x80","\xc3\xa9"};
+    for (size_t i=0;i<sizeof(bad)/sizeof(bad[0]);i++) invalid_name(a,bad[i],strlen(bad[i]));
+    invalid_name(a,NULL,1);
+    invalid_name(a,"A",SIZE_MAX);
+    invalid_name(a,"A\0B",3);
+    invalid_name(a,"A",2);
+    // Neither span ends with NUL. The invalid suffix must not be read.
+    char name[31];
+    memset(name,'x',sizeof(name));
+    invalid_name(a,name,31);
+    name[30]=';';
+    tx_ok(package_session_savepoint(a,name,30));
+    tx_ok(package_session_rollback_to(a,name,30));
+    tx_ok(package_session_savepoint(a,"S_1$",4));
+    PackageTxResult absent=package_session_rollback_to(b,"s_1$",4);
+    assert(absent.status==PACKAGE_REJECTED && !absent.uncertain);
+    tx_ok(package_session_savepoint(b,"s_1$",4));
+    PackageTxResult keyword=package_session_savepoint(b,"select",6);
+    assert(keyword.status==PACKAGE_REJECTED && !keyword.uncertain);
+    tx_ok(package_session_rollback_to(b,"S_1$",4));
+    assert(!strcmp(absent.code,"NO_SAVEPOINT") && !strcmp(keyword.code,"SYNTAX"));
+    tx_ok(package_session_savepoint(a,"SAVEPOINT",9));
+    tx_ok(package_session_rollback_to(a,"savepoint",9));
+    tx_ok(package_session_rollback_to(a,"s_1$",4));
+    tx_ok(package_session_rollback_to(a,"S_1$",4));
+}
+
 static void transactions(uint16_t port,PackageProfile profile) {
     PackageEnvironment *env=NULL;
     PackageSession *a=NULL,*b=NULL;
     assert(package_environment_create(&env,port,5000,profile)==PACKAGE_OK);
     assert(package_environment_open(env,&a)==PACKAGE_OK);
     assert(package_environment_open(env,&b)==PACKAGE_OK);
+    savepoints(a,b);
     tx_ok(package_session_commit(a));
     tx_ok(package_session_rollback(b));
     tx_ok(package_session_rollback(a));

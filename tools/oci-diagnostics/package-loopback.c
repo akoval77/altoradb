@@ -109,7 +109,7 @@ static void close_channel(void *context) {
 }
 
 PackageStatus package_rollback(PackageLoopback *c) {
-    return c ? package_transaction(&c->wire,PACKAGE_TX_ROLLBACK) : PACKAGE_INPUT;
+    return c ? package_transaction(&c->wire,PACKAGE_TX_ROLLBACK,NULL,0) : PACKAGE_INPUT;
 }
 
 void package_disconnect(PackageLoopback *c) {

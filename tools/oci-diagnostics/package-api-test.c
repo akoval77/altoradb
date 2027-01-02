@@ -178,10 +178,15 @@ static void environments(void) {
 }
 
 static void no_transaction(PackageSession *session) {
-    PackageTxResult commit=package_session_commit(session);
-    PackageTxResult rollback=package_session_rollback(session);
-    assert(commit.status==PACKAGE_INPUT && !commit.code[0] && !commit.uncertain);
-    assert(rollback.status==PACKAGE_INPUT && !rollback.code[0] && !rollback.uncertain);
+    PackageTxResult results[]={
+        package_session_commit(session),
+        package_session_rollback(session),
+        package_session_savepoint(session,"X",1),
+        package_session_rollback_to(session,"X",1)
+    };
+    for (size_t i=0;i<sizeof(results)/sizeof(results[0]);i++) {
+        assert(results[i].status==PACKAGE_INPUT && !results[i].code[0] && !results[i].uncertain);
+    }
 }
 
 static void transactions(void) {

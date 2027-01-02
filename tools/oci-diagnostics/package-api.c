@@ -155,12 +155,14 @@ static void end_login(PackageSession *session) {
     if (session->environment) invalidate(session->environment,session);
 }
 
-static PackageTxResult transaction(PackageSession *session,PackageTxOperation operation) {
+static PackageTxResult transaction(PackageSession *session,PackageTxOperation operation,
+                                   const char *name,size_t name_bytes) {
     if (!live(session)) return (PackageTxResult){.status=PACKAGE_INPUT};
 
     // Do not route T through a command. Its diagnostics belong to this
     // operation and must outlive the channel's shared error buffer.
-    PackageTxResult result={.status=package_transaction(&session->wire,operation)};
+    PackageStatus status=package_transaction(&session->wire,operation,name,name_bytes);
+    PackageTxResult result={.status=status};
     if (result.status==PACKAGE_REJECTED) {
         const char *code=session->wire.blocks->error;
         size_t bytes=strlen(code);
@@ -177,11 +179,19 @@ static PackageTxResult transaction(PackageSession *session,PackageTxOperation op
 }
 
 PackageTxResult package_session_commit(PackageSession *session) {
-    return transaction(session,PACKAGE_TX_COMMIT);
+    return transaction(session,PACKAGE_TX_COMMIT,NULL,0);
 }
 
 PackageTxResult package_session_rollback(PackageSession *session) {
-    return transaction(session,PACKAGE_TX_ROLLBACK);
+    return transaction(session,PACKAGE_TX_ROLLBACK,NULL,0);
+}
+
+PackageTxResult package_session_savepoint(PackageSession *session,const char *name,size_t bytes) {
+    return transaction(session,PACKAGE_TX_SAVEPOINT,name,bytes);
+}
+
+PackageTxResult package_session_rollback_to(PackageSession *session,const char *name,size_t bytes) {
+    return transaction(session,PACKAGE_TX_ROLLBACK_TO,name,bytes);
 }
 
 PackageResult package_command_result(const PackageCommand *command) {
