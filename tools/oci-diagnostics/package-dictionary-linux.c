@@ -168,18 +168,22 @@ static PackageStatus assemble(const Table *pieces,Table *parts) {
     return PACKAGE_OK;
 }
 
-static PackageStatus read_rows(DictionaryPlan *plan,unsigned kind,Table *table) {
+static PackageStatus fetch_rows(DictionaryPlan *plan,unsigned kind,Table *table,uint32_t limit) {
+    PackageStatus status=dictionary_fetch(plan,limit);
+    if (status!=PACKAGE_OK) return status;
+    const DictionaryBatch *batch=dictionary_batch(plan);
     uint32_t fields=queries[kind].projection.count;
-    uint32_t limit=dictionary_limit(plan);
-    for (;;) {
-        PackageStatus status=dictionary_fetch(plan,limit);
+    for (uint32_t i=0;i<batch->count;i++) {
+        status=collect(table,kind,batch->cells+i*fields);
         if (status!=PACKAGE_OK) return status;
-        const DictionaryBatch *batch=dictionary_batch(plan);
-        for (uint32_t i=0;i<batch->count;i++) {
-            status=collect(table,kind,batch->cells+i*fields);
-            if (status!=PACKAGE_OK) return status;
-        }
-        if (batch->count<limit) break;
+    }
+    return PACKAGE_OK;
+}
+
+static PackageStatus read_rows(DictionaryPlan *plan,unsigned kind,Table *table,uint32_t limit) {
+    while (!plan->exhausted) {
+        PackageStatus status=fetch_rows(plan,kind,table,limit);
+        if (status!=PACKAGE_OK) return status;
     }
     if (table->count>1 && (kind==SOURCE || kind==ERRORS || kind==ARGUMENTS))
         qsort(table->rows,table->count,sizeof(*table->rows),coordinates);
@@ -211,6 +215,26 @@ static void field(const DictionaryCell *cell) {
     for (uint32_t i=0;i<length;i++) printf("%02x",(unsigned char)text[i]);
 }
 
+static void output(const Table *table,uint32_t fields) {
+    printf("OK %zu %" PRIu32,table->count,fields);
+    for (size_t i=0;i<table->count;i++)
+        for (uint32_t j=0;j<fields;j++) field(&table->rows[i]->cell[j]);
+    putchar('\n');
+}
+
+// R clears the channel error. Preserve the original E/F refusal.
+static PackageStatus rejected(PackageLoopback *channel,DictionaryPlan *plan) {
+    char code[PACKAGE_CODE_MAX+1];
+    strcpy(code,channel->error);
+    PackageStatus status=dictionary_release(plan);
+    if (status!=PACKAGE_OK) {
+        package_disconnect(channel);
+        return status;
+    }
+    strcpy(channel->error,code);
+    return PACKAGE_REJECTED;
+}
+
 static PackageStatus query(PackageLoopback *channel,unsigned kind,int all) {
     const Query *q=&queries[kind];
     const char *sql=all ? q->all : q->user;
@@ -221,31 +245,70 @@ static PackageStatus query(PackageLoopback *channel,unsigned kind,int all) {
     Table table={0};
     PackageStatus status=dictionary_prepare(&plan,&channel->wire,sql,(uint32_t)strlen(sql),&projection);
     if (status==PACKAGE_OK) status=dictionary_execute(&plan);
-    if (status==PACKAGE_OK) status=read_rows(&plan,kind,&table);
+    if (status==PACKAGE_OK) status=read_rows(&plan,kind,&table,dictionary_limit(&plan));
     if (status==PACKAGE_OK) status=dictionary_release(&plan);
-    else if (status==PACKAGE_REJECTED && plan.id) {
-        // R clears the channel error. Preserve the original E/F refusal.
-        char code[PACKAGE_CODE_MAX+1];
-        strcpy(code,channel->error);
-        PackageStatus cleanup=dictionary_release(&plan);
-        if (cleanup==PACKAGE_OK) strcpy(channel->error,code);
-        else status=cleanup;
-    }
+    else if (status==PACKAGE_REJECTED && plan.id) status=rejected(channel,&plan);
     if (plan.id) package_disconnect(channel); // Never outlive the stack plan.
-    if (status==PACKAGE_OK) {
-        uint32_t fields=kind==SOURCE ? 4 : projection.count;
-        printf("OK %zu %" PRIu32,table.count,fields);
-        for (size_t i=0;i<table.count;i++)
-            for (uint32_t j=0;j<fields;j++) field(&table.rows[i]->cell[j]);
-        putchar('\n');
-    }
+    if (status==PACKAGE_OK) output(&table,kind==SOURCE ? 4 : projection.count);
     clear(&table);
     return status;
 }
 
-static PackageStatus command(PackageLoopback *channel,const char *line) {
+// Keep the SELECT alive across commands. FETCH_SOURCE acknowledges exactly
+// one F; only READ_SOURCE returns bytes, after validating the entire snapshot.
+typedef struct {
+    DictionaryPlan plan;
+    Table pieces;
+    int delivered;
+} Source;
+
+static PackageStatus source_command(PackageLoopback *channel,Source *source,const char *line) {
+    static const char sql[]="select * from user_source where type='PACKAGE BODY' order by line";
+    DictionaryPlan *plan=&source->plan;
+    Table *pieces=&source->pieces;
+    PackageStatus status=PACKAGE_OK;
+    if (!strcmp(line,"OPEN_SOURCE")) {
+        if (plan->cursor) return PACKAGE_INPUT;
+        if (!plan->id)
+            status=dictionary_prepare(plan,&channel->wire,sql,sizeof(sql)-1,&queries[SOURCE].projection);
+        if (status==PACKAGE_OK) status=dictionary_execute(plan);
+        if (status==PACKAGE_OK) {
+            source->delivered=0;
+            puts("OPEN_SOURCE OK");
+        }
+    } else if (!strcmp(line,"CLOSE_SOURCE") || !strcmp(line,"RELEASE_SOURCE")) {
+        int release=!strcmp(line,"RELEASE_SOURCE");
+        status=release ? dictionary_release(plan) : dictionary_close_cursor(plan);
+        clear(pieces);
+        if (status==PACKAGE_OK) printf("%s OK\n",line);
+        else if (plan->cursor) package_disconnect(channel);
+        return status;
+    } else if (!plan->cursor || source->delivered) {
+        return PACKAGE_INPUT;
+    } else if (!strcmp(line,"FETCH_SOURCE")) {
+        status=fetch_rows(plan,SOURCE,pieces,1);
+        if (status==PACKAGE_OK) printf("FETCH_SOURCE OK %" PRIu32 "\n",dictionary_batch(plan)->count);
+    } else if (!strcmp(line,"READ_SOURCE")) {
+        status=read_rows(plan,SOURCE,pieces,1);
+        if (status==PACKAGE_OK && pieces->count &&
+            (pieces->count!=1 || !is(pieces->rows[0]->cell+2,"PACKAGE BODY")))
+            status=PACKAGE_PROTOCOL;
+        if (status==PACKAGE_OK) {
+            output(pieces,4);
+            source->delivered=1;
+        }
+        clear(pieces);
+    } else return PACKAGE_INPUT;
+    if (status==PACKAGE_REJECTED) {
+        clear(pieces);
+        if (plan->id) return rejected(channel,plan);
+    }
+    return status;
+}
+
+static PackageStatus command(PackageLoopback *channel,Source *source,const char *line) {
     int all=!strncmp(line,"SYS.ALL_",8);
-    if (!all && strncmp(line,"USER_",5)) return PACKAGE_INPUT;
+    if (!all && strncmp(line,"USER_",5)) return source_command(channel,source,line);
     const char *name=line+(all ? 8 : 5);
     for (unsigned i=0;i<sizeof(queries)/sizeof(*queries);i++) {
         if (!strcmp(name,queries[i].name)) return query(channel,i,all);
@@ -253,7 +316,7 @@ static PackageStatus command(PackageLoopback *channel,const char *line) {
     return PACKAGE_INPUT;
 }
 
-static int commands(PackageLoopback *channel) {
+static int commands(PackageLoopback *channel,Source *source) {
     char line[32];
     size_t length=0;
     int ch;
@@ -265,7 +328,7 @@ static int commands(PackageLoopback *channel) {
         }
         line[length]=0;
         length=0;
-        PackageStatus status=command(channel,line);
+        PackageStatus status=command(channel,source,line);
         if (status==PACKAGE_REJECTED) printf("REJECTED %s\n",channel->error);
         else if (status!=PACKAGE_OK) {
             puts(status==PACKAGE_PROTOCOL ? "PROTOCOL" :
@@ -290,7 +353,9 @@ int main(int argc,char **argv) {
         return EXIT_FAILURE;
     }
     puts("H OK");
-    int rc=fflush(stdout) ? EXIT_FAILURE : commands(&channel);
+    Source source={0};
+    int rc=fflush(stdout) ? EXIT_FAILURE : commands(&channel,&source);
     package_disconnect(&channel);
+    clear(&source.pieces);
     return rc;
 }

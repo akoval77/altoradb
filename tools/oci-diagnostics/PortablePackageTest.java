@@ -409,8 +409,8 @@ public final class PortablePackageTest {
         System.out.println("C STATEMENT_LIMIT OK");
     }
 
-    private static void publish(int port, String caller, Client writer, Client reader,
-                                Client dictionary) throws Exception {
+    private static void publish(int port, Client writer, Client reader, Client dictionary)
+            throws Exception {
         stage = "JDBC OBSERVER";
         try (var observer = connect(port, 12)) {
             observer.setAutoCommit(false);
@@ -436,7 +436,32 @@ public final class PortablePackageTest {
                 check("INVALID_PACKAGE".equals(e.code()));
             }
             System.out.println("JDBC INVALID_PACKAGE");
+        }
+    }
 
+    private static void replace(Client dictionary, Client writer) throws Exception {
+        stage = "P4 FIRST FETCH";
+        dictionary.command("OPEN_SOURCE", "OPEN_SOURCE OK");
+        dictionary.command("FETCH_SOURCE", "FETCH_SOURCE OK 1");
+        writer.send("REPLACE", CHANGED, "BODY VALID");
+        stage = "P4 OLD CURSOR";
+        compareRows(dictionary, "READ_SOURCE", 4,
+                List.of(row("ALTORA", "STOCK_SEARCH", "PACKAGE BODY", BODY)));
+        dictionary.command("CLOSE_SOURCE", "CLOSE_SOURCE OK");
+        stage = "P4 REEXECUTE";
+        dictionary.command("OPEN_SOURCE", "OPEN_SOURCE OK");
+        compareRows(dictionary, "READ_SOURCE", 4,
+                List.of(row("ALTORA", "STOCK_SEARCH", "PACKAGE BODY", CHANGED)));
+        dictionary.command("CLOSE_SOURCE", "CLOSE_SOURCE OK");
+        dictionary.command("RELEASE_SOURCE", "RELEASE_SOURCE OK");
+        System.out.println("P4 CURSOR REUSE OK");
+    }
+
+    private static void repair(int port, String caller, Client writer, Client reader,
+                               Client dictionary) throws Exception {
+        try (var observer = connect(port, 12)) {
+            observer.setAutoCommit(false);
+            catalog(observer, dictionary, "REOPEN INVALID", true, SPEC, BAD);
             writer.send("REPAIR", BODY, "BODY VALID");
             catalog(observer, dictionary, "REPAIR", true, SPEC, BODY);
             writer.send("COMPILE VALID", COMPILE, "BODY VALID");
@@ -448,7 +473,7 @@ public final class PortablePackageTest {
             try (var call = observer.prepareCall(CALL)) {
                 register(call);
                 repeated(reader, observer, call);
-                writer.send("REPLACE", CHANGED, "BODY VALID");
+                replace(dictionary, writer);
                 stage = "C STALE";
                 reader.command("SEARCH 4", "REJECTED STALE_PACKAGE");
                 reader.release();
@@ -457,7 +482,23 @@ public final class PortablePackageTest {
                 stale(call);
                 System.out.println("JDBC STALE_PACKAGE");
             }
+            catalog(observer, dictionary, "REPLACED", true, SPEC, CHANGED);
             client(caller, port, true, other -> sessions(observer, reader, other));
+        }
+    }
+
+    private static void boundary(int port, Client writer, Client dictionary) throws Exception {
+        // Split before a multibyte letter, then inside CRLF, then in a long comment.
+        int at = SPEC.indexOf(" as ") + 4;
+        String head = SPEC.substring(0, at) + "\r\n\r\n/*" + "x".repeat(3997)
+                + "ё*/\r/*" + "y".repeat(3995) + "*/\r\n/*";
+        String tail = "*/\n" + SPEC.substring(at);
+        String ddl = head + "z".repeat(65536 - (head + tail).getBytes(UTF_8).length) + tail;
+        check(ddl.getBytes(UTF_8).length == 65536);
+        writer.send("P4 BOUNDARY", ddl, "SPECIFICATION VALID");
+        try (var observer = connect(port, 12)) {
+            observer.setAutoCommit(false);
+            catalog(observer, dictionary, "BOUNDARY", false, ddl, null);
         }
     }
 
@@ -505,14 +546,33 @@ public final class PortablePackageTest {
             client(dictionary, port, true, catalog ->
                     client(publisher, port, true, writer ->
                             client(caller, port, true, reader ->
-                                    publish(port, caller, writer, reader, catalog))));
+                                    publish(port, writer, reader, catalog))));
+        });
+        stage = "OPEN INVALID";
+        var open = new ProcessBuilder(server, "--port", "0", "--open-typed", db,
+                "--allow-package-ddl", "--package-dictionary");
+        ServerTest.serve(open, port -> {
+            client(dictionary, port, true, catalog ->
+                    client(publisher, port, true, writer ->
+                            client(caller, port, true, reader ->
+                                    repair(port, caller, writer, reader, catalog))));
             client(caller, port, true, PortablePackageTest::limit);
             client(caller, port, true, PortablePackageTest::emptyLine);
             client(caller, port, true, reader -> fresh(port, reader, "P4 RECONNECT"));
         });
-        stage = "OPEN";
-        ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--open-typed", db,
-                "--allow-package-ddl", "--package-dictionary"), port -> {
+        stage = "BOUNDARY";
+        ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--create-typed", db + "-boundary",
+                "--allow-package-ddl", "--package-dictionary"), port ->
+                client(dictionary, port, true, catalog ->
+                        client(publisher, port, true, writer -> boundary(port, writer, catalog))));
+        stage = "OPEN REPLACED";
+        ServerTest.serve(open, port -> {
+            client(dictionary, port, true, reader -> {
+                try (var observer = connect(port, 12)) {
+                    observer.setAutoCommit(false);
+                    catalog(observer, reader, "REOPEN REPLACED", true, SPEC, CHANGED);
+                }
+            });
             client(caller, port, true, reader -> fresh(port, reader, "JDBC REOPEN"));
         });
     }
