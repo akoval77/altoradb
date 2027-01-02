@@ -15,10 +15,11 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 make -s -C "$tools" -f package-linux.mk package-linux OUT="$work/package-linux"
+make -s -C "$tools" -f package-linux.mk package-call-linux OUT="$work/package-call-linux"
 mkdir "$work/classes"
 "$JAVAC" --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$work/classes" \
     "$jdbc"/main/java/org/altoradb/jdbc/*.java \
     "$jdbc"/test/java/org/altoradb/jdbc/*.java \
     "$tools/PortablePackageTest.java"
 "$JAVA" -ea -cp "$work/classes:$jdbc/main/resources" org.altoradb.jdbc.PortablePackageTest \
-    "$server" "$work/package-linux" "$work/db"
+    "$server" "$work/package-linux" "$work/package-call-linux" "$work/db"

@@ -5,14 +5,19 @@ COMMON = -std=c11 -pedantic -Wall -Wextra -Werror
 WIRE = package-loopback.c package-wire.c block-wire.c
 SOURCES = package-linux.c $(WIRE) package-statement.c sql-shape.c
 
-.PHONY: package-linux check
+.PHONY: package-linux package-call-linux check
 package-linux:
 	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-linux'; exit 1; }
 	$(CC) $(COMMON) $(CFLAGS) $(SOURCES) -o "$(OUT)"
 
+package-call-linux:
+	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-call-linux'; exit 1; }
+	$(CC) $(COMMON) $(CFLAGS) package-call-linux.c $(WIRE) -o "$(OUT)"
+
 check:
 	@set -eu; out=$$(mktemp -d); trap 'rm -f "$$out/test"; rmdir "$$out"' EXIT; \
 	run_test() { $(CC) $(COMMON) $(CFLAGS) "$$@" -o "$$out/test"; "$$out/test"; }; \
+	$(MAKE) -f package-linux.mk package-call-linux OUT="$$out/test"; \
 	run_test package-wire.c package-wire-test.c; \
 	run_test package-wire.c block-wire.c block-wire-test.c; \
 	run_test package-wire.c block-wire.c block-execute-test.c; \
