@@ -63,11 +63,13 @@ fn options() -> Option<(u16, Storage, PackageMode)> {
             let mut dictionary = false;
             let mut insert = false;
             let mut update = false;
+            let mut delete = false;
             for flag in args {
                 match flag.to_str()? {
                     "--package-dictionary" if !dictionary => dictionary = true,
                     "--allow-package-insert" if !insert => insert = true,
                     "--allow-package-update" if !update => update = true,
+                    "--allow-package-delete" if !delete => delete = true,
                     _ => return None,
                 }
             }
@@ -75,6 +77,7 @@ fn options() -> Option<(u16, Storage, PackageMode)> {
                 dictionary,
                 insert,
                 update,
+                delete,
             }
         }
         _ => return None,
@@ -163,7 +166,7 @@ fn main() -> ExitCode {
     let Some((port, storage, packages)) = options() else {
         eprintln!(
             "usage: altorad --port <0..65535> [--create DIR | --open DIR | \
-             (--typed-memory | --create-typed DIR | --open-typed DIR) [--allow-package-ddl [--package-dictionary] [--allow-package-insert] [--allow-package-update]]]"
+             (--typed-memory | --create-typed DIR | --open-typed DIR) [--allow-package-ddl [--package-dictionary] [--allow-package-insert] [--allow-package-update] [--allow-package-delete]]]"
         );
         return ExitCode::from(2);
     };

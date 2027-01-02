@@ -188,5 +188,6 @@ public final class ServerTest {
         StockQuoteServerTest.run(args[0]);
         PickRequestServerTest.run(args[0]);
         StockReserveServerTest.run(args[0]);
+        StockReleaseServerTest.run(args[0]);
     }
 }
