@@ -33,7 +33,7 @@ check:
 	run_test package-wire.c block-wire.c block-bind.c block-bind-output-test.c; \
 	run_test package-wire.c block-wire.c block-execute-test.c; \
 	run_test package-wire.c dictionary-wire.c dictionary-wire-test.c; \
-	run_test package-wire.c dictionary-wire.c dictionary-define.c dictionary-define-test.c; \
+	run_test package-wire.c block-wire.c block-bind.c dictionary-wire.c dictionary-define.c dictionary-define-test.c; \
 	run_test sql-shape.c sql-shape-test.c; \
 	run_test package-wire.c sql-shape.c package-statement.c package-statement-test.c; \
 	$(MAKE) -f package-linux.mk package-linux OUT="$$out/test"; \

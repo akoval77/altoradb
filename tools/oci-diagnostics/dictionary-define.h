@@ -2,10 +2,22 @@
 #define ALTORA_DICTIONARY_DEFINE_H
 
 #include "dictionary-wire.h"
-#include <stdbool.h>
+#include "sql-output.h"
 
 enum { DICTIONARY_DEFAULT=0, DICTIONARY_DESCRIBE_ONLY=16 };
-enum { DICTIONARY_SQLT_CHR=1, DICTIONARY_SQLT_NUM=2 };
+enum { DICTIONARY_SQLT_CHR=SQLT_CHR, DICTIONARY_SQLT_NUM=SQLT_NUM };
+
+// Keep both parts together. A scalar Bind ID or a parameter pointer
+// cannot identify a Define, even if its value matches the generation.
+typedef struct {
+    uint64_t generation;
+    uint32_t position;
+} DictionaryDefineId;
+
+typedef struct {
+    Buffer buffer;
+    uint32_t capacity; // Rows in data and each supplied auxiliary array.
+} DictionaryArray;
 
 // Initialize with {0}. Keep the wrapper at a stable address, use only
 // these P/E/R wrappers and serialize operations with the channel.
@@ -14,6 +26,7 @@ typedef struct {
     uint64_t generation;
     uint32_t fetched,total;
     bool wide,executed;
+    DictionaryArray arrays[DICTIONARY_MAX_COLUMNS];
 } DictionaryDefines;
 
 typedef struct DictionaryParam DictionaryParam;
@@ -34,6 +47,17 @@ PackageStatus dictionary_define_release(DictionaryDefines *defs);
 // Zero iterations only. DESCRIBE_ONLY closes an existing cursor without
 // executing the SELECT. Fetch requires a successful DEFAULT execution.
 PackageStatus dictionary_define_execute(DictionaryDefines *defs,uint32_t iters,uint32_t mode);
+
+// Local only. Pass {0} or a live Define ID of any position of this P.
+// Supply bytes separately, before narrowing to Buffer.stride. The input
+// stride is ignored. On success replace just this position and return its
+// ID. Keep all supplied arrays live until replacement, R or disconnect.
+// Failure changes neither the ID nor any registration.
+PackageStatus dictionary_define_by_pos(DictionaryDefines *defs,uint32_t position,
+                                       DictionaryDefineId *id,Buffer buffer,uint32_t bytes,
+                                       uint32_t capacity,uint32_t mode);
+// Borrow by one-based position until replacement, R or disconnect.
+const DictionaryArray *dictionary_define_buffer(const DictionaryDefines *defs,uint32_t position);
 
 // Local metadata from P. Count is zero without a live preparation.
 // Get returns an independent descriptor or NULL for failure. Positions

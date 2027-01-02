@@ -1,4 +1,5 @@
 #include "dictionary-define.h"
+#include "block-bind.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -72,6 +73,7 @@ static void close_channel(void *context) {
     assert(!peer->closed);
     peer->closed=true;
     dictionary_disconnect(&peer->session);
+    block_disconnect(&peer->session);
 }
 
 static PackageWire channel(Peer *peer,const char *expected) {
@@ -200,15 +202,200 @@ static void failures(void) {
     assert(!defs.executed && !dictionary_param_count(&defs) && peer.closed && !*peer.expected);
 }
 
+static bool same(DictionaryDefineId a,DictionaryDefineId b) {
+    return a.generation==b.generation && a.position==b.position;
+}
+
+static void check_array(const DictionaryDefines *defs,uint32_t pos,Buffer b,
+                        uint32_t bytes,uint32_t capacity) {
+    const DictionaryArray *a=dictionary_define_buffer(defs,pos);
+    assert(a && a->capacity==capacity && a->buffer.stride==bytes);
+    assert(a->buffer.data==b.data && a->buffer.type==b.type &&
+           a->buffer.indicator==b.indicator && a->buffer.length==b.length &&
+           a->buffer.rcode==b.rcode);
+}
+
+static void registration(bool wide) {
+    Peer peer;
+    PackageWire wire=channel(&peer,"PEEXRPR");
+    DictionaryDefines defs={0};
+    int32_t numbers[3]={0};
+    double floats[2]={0};
+    int16_t indicators[3]={0};
+    uint16_t lengths[3]={0},codes[3]={0};
+    char data[16]={0};
+    Buffer line={numbers,indicators,lengths,codes,SQLT_INT,0};
+    Buffer replacement={.data=floats,.type=SQLT_FLT};
+    Buffer text={.data=data,.type=SQLT_CHR};
+    DictionaryDefineId id={0};
+    assert(dictionary_define_by_pos(&defs,1,&id,line,4,3,0)==PACKAGE_INPUT);
+    assert(prepare(&defs,&wire,&source,wide)==PACKAGE_OK);
+    assert(dictionary_define_by_pos(&defs,0,&id,line,4,3,0)==PACKAGE_INPUT);
+    assert(dictionary_define_by_pos(&defs,3,&id,line,4,3,0)==PACKAGE_INPUT);
+    assert(dictionary_define_by_pos(&defs,1,NULL,line,4,3,0)==PACKAGE_INPUT);
+    assert(dictionary_define_by_pos(&defs,1,&id,(Buffer){.type=SQLT_INT},4,3,0)==PACKAGE_INPUT);
+    assert(dictionary_define_by_pos(&defs,1,&id,line,4,0,0)==PACKAGE_INPUT);
+    assert(dictionary_define_by_pos(&defs,1,&id,line,4,3,16)==PACKAGE_INPUT);
+    assert(!id.generation && !id.position && !dictionary_define_buffer(&defs,1));
+    assert(dictionary_define_by_pos(&defs,1,&id,line,4,3,0)==PACKAGE_OK);
+    DictionaryDefineId first=id;
+    assert(first.generation && first.position==1);
+    assert(dictionary_define_by_pos(&defs,2,&id,text,8,2,0)==PACKAGE_OK);
+    DictionaryDefineId second=id;
+    assert(second.position==2 && !same(first,second));
+    check_array(&defs,1,line,4,3);
+    check_array(&defs,2,text,8,2);
+
+    // One output variable alternates between both positions across E.
+    assert(dictionary_define_by_pos(&defs,1,&id,replacement,8,2,0)==PACKAGE_OK);
+    assert(same(first,id) && dictionary_define_execute(&defs,0,0)==PACKAGE_OK);
+    check_array(&defs,1,replacement,8,2);
+    check_array(&defs,2,text,8,2);
+    assert(dictionary_define_by_pos(&defs,2,&id,line,4,3,0)==PACKAGE_INPUT);
+    assert(same(first,id));
+    check_array(&defs,2,text,8,2);
+    text.type=SQLT_STR;
+    text.length=lengths;
+    assert(dictionary_define_by_pos(&defs,2,&id,text,16,1,0)==PACKAGE_OK);
+    assert(same(second,id));
+    check_array(&defs,1,replacement,8,2);
+    check_array(&defs,2,text,16,1);
+    assert(dictionary_define_execute(&defs,0,0)==PACKAGE_OK);
+    check_array(&defs,1,replacement,8,2);
+    check_array(&defs,2,text,16,1);
+    assert(dictionary_define_execute(&defs,0,16)==PACKAGE_OK);
+    check_array(&defs,1,replacement,8,2);
+    check_array(&defs,2,text,16,1);
+    assert(dictionary_define_release(&defs)==PACKAGE_OK);
+    assert(!dictionary_define_buffer(&defs,1) && !dictionary_define_buffer(&defs,2));
+
+    assert(prepare(&defs,&wire,&source,wide)==PACKAGE_OK);
+    assert(!dictionary_define_buffer(&defs,1) && !dictionary_define_buffer(&defs,2));
+    DictionaryDefineId fresh={0};
+    assert(dictionary_define_by_pos(&defs,1,&fresh,line,4,3,0)==PACKAGE_OK);
+    assert(!same(first,fresh));
+    assert(dictionary_define_by_pos(&defs,1,&id,replacement,8,2,0)==PACKAGE_INPUT);
+    assert(same(second,id));
+    assert(dictionary_define_by_pos(&defs,1,&first,replacement,8,2,0)==PACKAGE_INPUT);
+    check_array(&defs,1,line,4,3);
+    assert(dictionary_define_release(&defs)==PACKAGE_OK && !*peer.expected);
+}
+
+static void formats(bool wide) {
+    static const struct {uint16_t type; uint32_t bytes;} valid[]={
+        {SQLT_NUM,21},{SQLT_NUM,22},{SQLT_VNU,22},{SQLT_FLT,4},{SQLT_FLT,8},
+        {SQLT_INT,1},{SQLT_INT,2},{SQLT_INT,4},{SQLT_INT,8},
+        {SQLT_UIN,1},{SQLT_UIN,2},{SQLT_UIN,4},{SQLT_UIN,8}
+    },invalid[]={
+        {SQLT_DAT,7},{0,1},{SQLT_NUM,20},{SQLT_NUM,23},{SQLT_VNU,21},
+        {SQLT_INT,3},{SQLT_INT,65540},{SQLT_UIN,5},{SQLT_FLT,2},
+        {SQLT_STR,1},{SQLT_CHR,0},{SQLT_CHR,65536},{SQLT_CHR,65538},{SQLT_STR,UINT32_MAX}
+    };
+    Peer peer;
+    PackageWire wire=channel(&peer,"PR");
+    DictionaryDefines defs={0};
+    assert(prepare(&defs,&wire,&source,wide)==PACKAGE_OK);
+    DictionaryDefineId id={0};
+    static unsigned char data[UINT16_MAX];
+    Buffer b={.data=data};
+    for (unsigned i=0;i<sizeof(valid)/sizeof(*valid);i++) {
+        b.type=valid[i].type;
+        uint32_t size=valid[i].bytes;
+        assert(dictionary_define_by_pos(&defs,1,&id,b,size,1,0)==PACKAGE_OK);
+        check_array(&defs,1,b,size,1);
+        assert(dictionary_define_by_pos(&defs,2,&id,b,size,1,0)==PACKAGE_INPUT);
+        assert(!dictionary_define_buffer(&defs,2));
+    }
+    for (uint32_t pos=1;pos<=2;pos++) {
+        b.type=SQLT_CHR;
+        assert(dictionary_define_by_pos(&defs,pos,&id,b,wide ? 2 : 1,1,0)==PACKAGE_OK);
+        assert(dictionary_define_by_pos(&defs,pos,&id,b,UINT16_MAX-wide,1,0)==PACKAGE_OK);
+        check_array(&defs,pos,b,UINT16_MAX-wide,1);
+        if (wide) assert(dictionary_define_by_pos(&defs,pos,&id,b,3,1,0)==PACKAGE_INPUT);
+        b.type=SQLT_STR;
+        if (wide) {
+            assert(dictionary_define_by_pos(&defs,pos,&id,b,2,1,0)==PACKAGE_INPUT);
+            assert(dictionary_define_by_pos(&defs,pos,&id,b,5,1,0)==PACKAGE_INPUT);
+        }
+        uint32_t min=wide ? 4 : 2;
+        assert(dictionary_define_by_pos(&defs,pos,&id,b,min,1,0)==PACKAGE_OK);
+        DictionaryDefineId saved=id;
+        for (unsigned i=0;i<sizeof(invalid)/sizeof(*invalid);i++) {
+            Buffer bad={.data=data,.type=invalid[i].type};
+            assert(dictionary_define_by_pos(&defs,pos,&id,bad,invalid[i].bytes,1,0)==PACKAGE_INPUT);
+            assert(same(saved,id));
+            check_array(&defs,pos,b,min,1);
+        }
+    }
+    assert(dictionary_define_release(&defs)==PACKAGE_OK && !*peer.expected);
+}
+
+static void foreign_ids(void) {
+    static const Query message={
+        .sql="begin dbms_output.put_line(:msg); end;",
+        .prepared={3,0,0,0,0,0,0,0, 5,0,0,0,0, 1,0,0,0,
+                   3,'M','S','G', BLOCK_IN,0xff,0x7f,0,0},
+        .length=26
+    };
+    Peer peer,other;
+    PackageWire wire=channel(&peer,"PPP"),second=channel(&other,"PR");
+    DictionaryDefines a={0},b={0},c={0};
+    Query another=source;
+    another.prepared[0]=2;
+    assert(prepare(&a,&wire,&source,false)==PACKAGE_OK);
+    assert(prepare(&b,&wire,&another,false)==PACKAGE_OK);
+    assert(prepare(&c,&second,&source,false)==PACKAGE_OK);
+    assert(a.plan.id==c.plan.id && a.plan.session==c.plan.session);
+    int32_t number=0,replacement=0;
+    Buffer in={.data=&number,.type=SQLT_INT},out={.data=&replacement,.type=SQLT_INT};
+    DictionaryDefineId first={0},other_plan={0},other_channel={0};
+    assert(dictionary_define_by_pos(&a,1,&first,in,4,1,0)==PACKAGE_OK);
+    assert(dictionary_define_by_pos(&b,1,&other_plan,in,4,1,0)==PACKAGE_OK);
+    assert(dictionary_define_by_pos(&c,1,&other_channel,in,4,1,0)==PACKAGE_OK);
+
+    peer.query=&message;
+    BlockBindings bindings={0};
+    BlockDescriptor bind=0;
+    BlockBuffer msg={.data=&number,.type=BLOCK_SQLT_STR,.bytes=4};
+    assert(block_bind_prepare(&bindings,&wire,17,message.sql,strlen(message.sql),false)==PACKAGE_OK);
+    assert(block_bind_by_pos(&bindings,1,&bind,msg)==PACKAGE_OK && bind);
+    DictionaryParam *param=dictionary_param_get(&a,1);
+    assert(param);
+    DictionaryDefineId foreign[]={other_plan,other_channel,{.generation=bind},
+        {.generation=(uintptr_t)param},{first.generation,2},{first.generation,UINT32_MAX}};
+    for (unsigned i=0;i<sizeof(foreign)/sizeof(*foreign);i++) {
+        DictionaryDefineId id=foreign[i];
+        assert(dictionary_define_by_pos(&a,1,&id,out,4,1,0)==PACKAGE_INPUT);
+        assert(same(id,foreign[i]));
+        check_array(&a,1,in,4,1);
+    }
+    dictionary_param_free(&param);
+    assert(dictionary_define_release(&c)==PACKAGE_OK && !*other.expected);
+    assert(!*peer.expected);
+    close_channel(&peer);
+    assert(!dictionary_define_buffer(&a,1) && !dictionary_define_buffer(&b,1));
+    assert(!block_bind_buffer(&bindings,1));
+    assert(dictionary_define_by_pos(&a,1,&first,out,4,1,0)==PACKAGE_INPUT);
+
+    wire=channel(&peer,"PR");
+    assert(prepare(&a,&wire,&source,false)==PACKAGE_OK);
+    assert(!dictionary_define_buffer(&a,1));
+    assert(dictionary_define_by_pos(&a,1,&first,out,4,1,0)==PACKAGE_INPUT);
+    assert(dictionary_define_release(&a)==PACKAGE_OK && !*peer.expected);
+}
+
 int main(void) {
     for (int wide=0;wide<=1;wide++) {
         metadata(&source,wide);
         metadata(&errors,wide);
         metadata(&arguments,wide);
         lifecycle(wide);
+        registration(wide);
+        formats(wide);
     }
     ownership();
+    foreign_ids();
     failures();
-    puts("dictionary define metadata: ok");
+    puts("dictionary define metadata and registration: ok");
     return 0;
 }
