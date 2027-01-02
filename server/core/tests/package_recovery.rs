@@ -1825,3 +1825,81 @@ fn cursor_for_semantic_error_publishes_invalid_after_committing_pending_work() {
         "NO_SAVEPOINT"
     );
 }
+
+#[test]
+fn cursor_for_scalar_syntax_is_lexical_before_ddl() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut owner = db.open_session().unwrap();
+    let peer = db.open_session().unwrap();
+    owner.execute_ddl("create table app.t(id number)").unwrap();
+    let spec = "create package p as procedure q; procedure z; end;";
+    owner.execute_package_ddl(spec).unwrap();
+    let interface = owner.compile_package_specification(spec).unwrap();
+    let body = "create or replace package body p as
+        procedure q as v varchar2(8); n number; begin
+          for r in (select id from app.t) loop continue; end loop;
+          n := 1;
+        end;
+        procedure z as v varchar2(8); begin v := 'a'; end;
+    end;";
+    let old = owner.execute_package_ddl(body).unwrap();
+    assert_eq!(old.body.as_ref().unwrap().status, Valid);
+    let table = owner.table("app.t").unwrap();
+    owner.enable_transactions();
+    owner
+        .execute_insert("insert into app.t values (7)", &[])
+        .unwrap();
+    owner.savepoint("keep").unwrap();
+    let before = dir.read(WAL);
+    for (from, to) in [
+        ("v := 'a';", "v := ('a');"),
+        ("n := 1;", "v := 'a' + 1;"),
+        ("n := 1;", "v := ('a');"),
+        (
+            "n := 1;",
+            "declare x varchar2(8) := ('a'); begin v := x; end;",
+        ),
+        ("z as v varchar2(8);", "z as v varchar2(8) := ('a');"),
+        ("n := 1;", "select id into n from app.t where id = ('a');"),
+        ("continue;", "select id into n from app.t where id = r.id;"),
+        ("n := 1;", "select id into n from app.t where id = r.id;"),
+        ("n := 1;", "n := (r.id + );"),
+        ("n := 1;", "n := r.id + 'a';"),
+        ("n := 1;", "n := f(r.id);"),
+        ("v := 'a';", "v := r.id;"),
+        ("n := 1;", "n := null.id;"),
+        ("n := 1;", "n := r.id.x;"),
+        ("n := 1;", "n := r.;"),
+    ] {
+        let sql = body.replace(from, to);
+        let result = owner.execute_package_ddl(&sql);
+        let visible = peer.row_snapshot(&table).unwrap().scan().count();
+        let rollback = owner.rollback_to("keep");
+        assert_eq!(
+            result.as_ref().err().map(|e| e.code()),
+            Some("SYNTAX"),
+            "{sql}, result={result:?}, peer={visible}, rollback={rollback:?}"
+        );
+        assert_eq!(visible, 0);
+        rollback.unwrap();
+        assert_eq!(owner.row_snapshot(&table).unwrap().scan().count(), 1);
+        assert_eq!(peer.package_info("p").unwrap(), old);
+        assert_eq!(dir.read(WAL), before);
+    }
+    // Форма ссылки корректна, за границей цикла недоступно само имя записи.
+    let escaped = body.replace("n := 1;", "n := 1 + (r.id * 2);");
+    let error = owner
+        .compile_package_body(&escaped, &interface)
+        .unwrap_err();
+    assert_eq!(error.error.code(), "UNKNOWN_NAME");
+    let info = owner.execute_package_ddl(&escaped).unwrap();
+    let invalid = info.body.as_ref().unwrap();
+    assert_eq!(invalid.status, Invalid);
+    assert_eq!(invalid.diagnostic, Some(error));
+    assert_eq!(peer.row_snapshot(&table).unwrap().scan().count(), 1);
+    assert_eq!(
+        owner.rollback_to("keep").unwrap_err().code(),
+        "NO_SAVEPOINT"
+    );
+}

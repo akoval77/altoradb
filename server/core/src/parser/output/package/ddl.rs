@@ -17,6 +17,15 @@ fn operand_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+fn field_suffix(p: &mut Parser<'_>) -> Result<(), Error> {
+    // Не захватывать разделитель нижней и верхней границ числового FOR.
+    if p.at(Symbol(b'.')) && !p.rest.starts_with('.') {
+        p.advance()?;
+        p.ddl_name()?;
+    }
+    Ok(())
+}
+
 impl Session {
     pub(crate) fn parse_package_name(&self, name: &str) -> Result<(String, String), Error> {
         let mut b = BlockParser::new(Context::Session(self), name).map_err(|e| e.error)?;
@@ -58,7 +67,6 @@ impl BlockParser<'_> {
     fn create_syntax(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
         self.p.comparisons = true;
         self.p.allow_binds = false;
-        self.p.unbound_name = Some(operand_name);
         let replace = self.create_prefix()?;
         // BODY.p — имя в схеме BODY. Смотрим следующий токен,
         // чтобы пропустить пробелы и комментарии перед точкой.
@@ -146,10 +154,10 @@ impl BlockParser<'_> {
     }
 
     fn value_syntax(&mut self) -> Result<(), Error> {
-        if self.subprograms || self.cursor_count != 0 {
+        if self.local_expressions() {
             self.local_expression_syntax(0)
         } else {
-            self.scalar_syntax()
+            self.scalar_syntax(self.cursor_syntax == CursorSyntax::AfterLoop)
         }
     }
 
@@ -197,10 +205,8 @@ impl BlockParser<'_> {
     }
 
     fn field_syntax(&mut self) -> Result<(), Error> {
-        // Не захватывать разделитель нижней и верхней границ числового FOR.
-        if self.cursor_count != 0 && self.p.at(Symbol(b'.')) && !self.p.rest.starts_with('.') {
-            self.p.advance()?;
-            self.p.ddl_name()?;
+        if self.cursor_syntax != CursorSyntax::None {
+            field_suffix(&mut self.p)?;
         }
         Ok(())
     }
@@ -212,12 +218,26 @@ impl BlockParser<'_> {
         self.call_arguments(|parser, _, _| parser.local_expression_syntax(depth + 1))
     }
 
-    fn scalar_syntax(&mut self) -> Result<(), Error> {
+    fn scalar_syntax(&mut self, fields: bool) -> Result<(), Error> {
         if matches!(self.p.current, Token::Text(_)) {
-            self.p.advance()
-        } else {
-            self.p.expression(&mut Vec::new(), 0, 0)
+            return self.p.advance();
         }
+        // Вне цикла не расширяем грамматику строк, знаков и чисел.
+        // Проверка составного имени относится только к операнду PL/SQL.
+        self.p.unbound_name = Some(if fields {
+            |p, name| {
+                operand_name(name)?;
+                if !name.eq_ignore_ascii_case("NULL") {
+                    field_suffix(p)?;
+                }
+                Ok(())
+            }
+        } else {
+            |_, name| operand_name(name)
+        });
+        let result = self.p.expression(&mut Vec::new(), 0, 0);
+        self.p.unbound_name = None;
+        result
     }
 
     fn condition_syntax(&mut self) -> Result<(), Error> {
@@ -231,7 +251,7 @@ impl BlockParser<'_> {
         }
         self.p.advance()?;
         // WHERE остаётся в прежней грамматике SQL.
-        self.scalar_syntax()
+        self.scalar_syntax(false)
     }
 
     fn block_syntax(&mut self, depth: usize, in_loop: bool) -> Result<(), Error> {
@@ -289,11 +309,13 @@ impl BlockParser<'_> {
             } else if self.starts_statement("FOR")? {
                 if self.for_header()?.cursor {
                     self.cursor_source()?;
+                    self.for_loop_start()?;
+                    self.cursor_body(|b| b.actions_syntax(depth + 1, true))?;
                 } else {
                     self.for_range(Self::value_syntax)?;
+                    self.for_loop_start()?;
+                    self.actions_syntax(depth + 1, true)?;
                 }
-                self.for_loop_start()?;
-                self.actions_syntax(depth + 1, true)?;
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("LOOP"))?;
             } else if self.p.at(Word("SYS")) || self.p.at(Word("DBMS_OUTPUT")) {
@@ -335,9 +357,7 @@ impl BlockParser<'_> {
         self.p.expect(Word("SELECT"))?;
         let mut fields = Vec::new();
         self.projection_syntax(|offset| fields.push(offset))?;
-        let previous = self.p.unbound_name.replace(operand_name);
         let source = self.select_tail_syntax()?;
-        self.p.unbound_name = previous;
         let end = self.offset();
         self.p.expect(Symbol(b')'))?;
         self.cursor_count += 1;

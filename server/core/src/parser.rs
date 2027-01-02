@@ -108,7 +108,7 @@ fn scan<'a>(start: &mut &'a str, comparisons: bool) -> Result<(Token<'a>, &'a st
     }
 }
 
-type CheckName = fn(&str) -> Result<(), Error>;
+type CheckName = fn(&mut Parser<'_>, &str) -> Result<(), Error>;
 
 struct Parser<'a> {
     current: Token<'a>,
@@ -563,7 +563,7 @@ impl<'a> Parser<'a> {
             if self.at(Token::Symbol(b'(')) {
                 return Err(SYNTAX);
             }
-            return validate(name);
+            return validate(self, name);
         }
         match token {
             Token::Number(text) => {

@@ -202,6 +202,15 @@ fn merge_paths(to: &mut Path, from: Path) {
     }
 }
 
+// После END LOOP оставляем только форму r.поле для диагностики
+// имени вне области видимости. Действует в пределах одной подпрограммы.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CursorSyntax {
+    None,
+    InLoop,
+    AfterLoop,
+}
+
 struct BlockParser<'a> {
     context: Context<'a>,
     sql: &'a str,
@@ -212,6 +221,7 @@ struct BlockParser<'a> {
     subprograms: bool,
     // Разность до и после разбора блока учитывает вложенные циклы и WHEN.
     cursor_count: usize,
+    cursor_syntax: CursorSyntax,
     records: Vec<Record<'a>>,
     slots: Vec<Slot>,
     links: Vec<(usize, usize, usize)>,
@@ -266,6 +276,7 @@ impl<'a> BlockParser<'a> {
             procedure: None,
             subprograms: false,
             cursor_count: 0,
+            cursor_syntax: CursorSyntax::None,
             records: Vec::new(),
             sql,
             p,
@@ -561,13 +572,17 @@ impl BlockParser<'_> {
         }
     }
 
+    fn local_expressions(&self) -> bool {
+        self.subprograms || self.cursor_syntax == CursorSyntax::InLoop
+    }
+
     fn starts_statement(&self, keyword: &'static str) -> Result<bool, Error> {
         if !self.p.at(Word(keyword)) {
             return Ok(false);
         }
         let mut tail = self.p.rest;
         let (next, mut tail) = super::scan(&mut tail, true)?;
-        if self.cursor_count != 0 && next == Symbol(b'.') {
+        if self.cursor_syntax != CursorSyntax::None && next == Symbol(b'.') {
             return Ok(false);
         }
         if !self.subprograms || next != Symbol(b'(') {
@@ -629,6 +644,21 @@ impl BlockParser<'_> {
             merge_paths(&mut self.assigned, before);
         }
         Ok(body)
+    }
+
+    // В проходе DDL связанных записей ещё нет. Общая граница тела
+    // выбирает одну и ту же грамматику выражений в обоих проходах.
+    fn cursor_body<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let outer = std::mem::replace(&mut self.cursor_syntax, CursorSyntax::InLoop);
+        let result = parse(self);
+        self.cursor_syntax = match outer {
+            CursorSyntax::InLoop => CursorSyntax::InLoop,
+            _ => CursorSyntax::AfterLoop,
+        };
+        result
     }
 
     fn for_action(&mut self, depth: usize) -> Result<Action, Error> {
