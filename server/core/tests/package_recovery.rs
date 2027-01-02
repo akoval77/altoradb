@@ -1492,3 +1492,201 @@ fn a_nested_handler_keeps_its_own_table_dependency_after_recovery() {
         assert_eq!(p.body.as_ref().unwrap().invalidation, Some(TableDropped));
     });
 }
+
+#[test]
+fn local_and_legacy_bodies_keep_diagnostics_dependencies_and_generations() {
+    recovery_cases(recover_local_helpers);
+}
+
+fn recover_local_helpers(typed: bool, snapshot: bool) {
+    let (db, reopen) = recovery_database(typed, snapshot);
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl(TABLE).unwrap();
+    s.execute_ddl("create table app.u(n number)").unwrap();
+    s.execute_insert("insert into app.t values (20)", &[])
+        .unwrap();
+    let dependencies = ["T", "U"].map(|name| PackageDependency {
+        schema: "APP".into(),
+        name: name.into(),
+        version: s.table(&format!("app.{name}")).unwrap().version,
+    });
+
+    s.execute_package_ddl(SPEC).unwrap();
+    let legacy = s.execute_package_ddl(BODY).unwrap();
+    let good = legacy.body.as_ref().unwrap();
+    assert_eq!((good.status, good.generation), (Valid, 5));
+    assert_eq!(good.source.as_bytes(), BODY.as_bytes());
+    s.execute_package_ddl(&SPEC.replace("package p as", "package broken as"))
+        .unwrap();
+    let missing = BODY
+        .replace("body p as", "body broken as")
+        .replace("select n", "select missing");
+    let broken = s.execute_package_ddl(&missing).unwrap();
+    let bad = broken.body.as_ref().unwrap();
+    assert_eq!((bad.status, bad.generation), (Invalid, 7));
+    assert_eq!(bad.source.as_bytes(), missing.as_bytes());
+    let d = bad.diagnostic.unwrap();
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (PackagePart::Body, "UNKNOWN_NAME", 3, 17)
+    );
+    let check_legacy = |s: &mut Session| {
+        assert_eq!(s.package_info("p").unwrap(), legacy);
+        assert_eq!(s.package_info("broken").unwrap(), broken);
+        let call = s.prepare_output("begin p.q(:v); end;").unwrap();
+        assert_eq!(
+            s.execute_output(&call, &[OutputBind::Out(8)]).unwrap(),
+            [Number(20)]
+        );
+        let err = s.prepare_output("begin broken.q(:v); end;").unwrap_err();
+        assert_eq!(err.code(), "INVALID_PACKAGE");
+    };
+
+    s.execute_package_ddl(&SPEC.replace("package p as", "package pricing as"))
+        .unwrap();
+    let source = concat!(
+        "create or replace package body pricing as\r\n",
+        " procedure q(v out number) as\r\n",
+        " function discounted(x in number, pct in number default 5) return number is ",
+        "begin return x - x * pct / 100; end;\r\n",
+        " procedure apply_rate(z out number) as r number; begin select n into r from app.t;\r\n",
+        "   /*ёж*/ z := discounted(pct => r, x => 100);\r\n",
+        " end;\r\n",
+        " function unused return number is r number; begin ",
+        "select n into r from app.u; return r; end;\r\n",
+        " begin apply_rate(v); end; end;"
+    );
+    let typo = source.replace("pct =>", "bad =>");
+    let invalid = s.execute_package_ddl(&typo).unwrap();
+    let body = invalid.body.as_ref().unwrap();
+    assert_eq!((body.status, body.generation), (Invalid, 9));
+    assert_eq!(body.source.as_bytes(), typo.as_bytes());
+    assert!(body.dependencies.is_empty());
+    assert_eq!(body.specification_generation, None);
+    let d = body.diagnostic.unwrap();
+    let column = "   /*ёж*/ z := discounted(".chars().count() + 1;
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (PackagePart::Body, "UNKNOWN_NAME", 5, column)
+    );
+    drop(s);
+
+    let db = reopen(db, 9);
+    let mut s = db.open_session().unwrap();
+    check_legacy(&mut s);
+    assert_eq!(s.package_info("pricing").unwrap(), invalid);
+    let call = "begin pricing.q(:v); end;";
+    assert_eq!(
+        s.prepare_output(call).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    let fixed = s.execute_package_ddl(source).unwrap();
+    let body = fixed.body.as_ref().unwrap();
+    assert_eq!((body.status, body.generation), (Valid, 10));
+    assert_eq!(body.source.as_bytes(), source.as_bytes());
+    assert_eq!(body.specification_generation, Some(8));
+    assert_eq!(body.dependencies.as_ref(), dependencies);
+    assert_eq!(body.diagnostic, None);
+    drop(s);
+
+    let db = reopen(db, 10);
+    let mut s = db.open_session().unwrap();
+    check_legacy(&mut s);
+    assert_eq!(s.package_info("pricing").unwrap(), fixed);
+    let plan = s.prepare_output(call).unwrap();
+    let args = [OutputBind::Out(8)];
+    assert_eq!(s.execute_output(&plan, &args).unwrap(), [Number(80)]);
+    let rebuilt = s
+        .execute_package_ddl("alter package pricing compile body")
+        .unwrap();
+    assert_eq!(rebuilt.specification, fixed.specification);
+    let body = rebuilt.body.as_ref().unwrap();
+    assert_eq!((body.status, body.generation), (Valid, 11));
+    assert_eq!(body.source.as_bytes(), source.as_bytes());
+    assert_eq!(body.specification_generation, Some(8));
+    assert_eq!(body.dependencies.as_ref(), dependencies);
+    assert_eq!(
+        s.execute_output(&plan, &args).unwrap_err().code(),
+        "STALE_PACKAGE"
+    );
+    let fresh = s.prepare_output(call).unwrap();
+    assert_eq!(s.execute_output(&fresh, &args).unwrap(), [Number(80)]);
+    drop((plan, fresh, s));
+
+    let db = reopen(db, 11);
+    let mut s = db.open_session().unwrap();
+    check_legacy(&mut s);
+    assert_eq!(s.package_info("pricing").unwrap(), rebuilt);
+    let plan = s.prepare_output(call).unwrap();
+    assert_eq!(s.execute_output(&plan, &args).unwrap(), [Number(80)]);
+}
+
+#[test]
+fn local_code_and_frames_do_not_extend_the_package_image() {
+    for typed in [false, true] {
+        let dir = Dir::new();
+        let storage = if typed {
+            Database::create_typed(&dir.0).unwrap()
+        } else {
+            Database::create_with_packages(&dir.0).unwrap()
+        };
+        let db = Instance::new(storage).unwrap();
+        let mut s = db.open_session().unwrap();
+        s.execute_package_ddl(SPEC).unwrap();
+        // В образе есть одна публичная сигнатура Q(V OUT NUMBER) и исходник тела.
+        let mut expected = 1u64.to_le_bytes().to_vec();
+        expected.extend_from_slice(&[1, b'P']);
+        expected.extend_from_slice(&1u64.to_le_bytes());
+        expected.push(1);
+        expected.extend_from_slice(&(SPEC.len() as u32).to_le_bytes());
+        expected.extend_from_slice(SPEC.as_bytes());
+        expected.extend_from_slice(&11u32.to_le_bytes());
+        expected.extend_from_slice(&[1, 0, 1, b'Q', 1, 1, b'V', 2, 1, 0, 0]);
+        expected.push(1);
+        let prefix = expected;
+        let legacy = "create package body p as procedure q(v out number) as
+                      begin v := 7; end; end;";
+        let invalid = "create or replace package body p as procedure q(v out number) as\r\n\
+                       begin /*ёж*/ absent := 7; end; end;";
+        let local = "create or replace package body p as procedure q(v out number) as
+            function inc(x in number default 6) return number is begin return x + 1; end;
+            begin v := inc(); end; end;";
+        for (generation, source) in [(2u64, legacy), (3, invalid), (4, local)] {
+            let start = dir.read(WAL).len();
+            s.execute_package_ddl(source).unwrap();
+            let before = dir.read(WAL);
+            let mut expected = prefix.clone();
+            expected.extend_from_slice(&generation.to_le_bytes());
+            expected.push(if source == invalid { 2 } else { 1 });
+            expected.extend_from_slice(&(source.len() as u32).to_le_bytes());
+            expected.extend_from_slice(source.as_bytes());
+            if source == invalid {
+                expected.push(12);
+                expected.extend_from_slice(b"UNKNOWN_NAME");
+                expected.extend_from_slice(&2u32.to_le_bytes());
+                let column = "begin /*ёж*/ ".chars().count() as u32 + 1;
+                expected.extend_from_slice(&column.to_le_bytes());
+                expected.extend_from_slice(&0u64.to_le_bytes());
+            } else {
+                expected.extend_from_slice(&1u64.to_le_bytes());
+                let plan = s.prepare_output("begin p.q(:v); end;").unwrap();
+                assert_eq!(
+                    s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+                    [Number(7)]
+                );
+                assert_eq!(dir.read(WAL), before);
+            }
+            expected.extend_from_slice(&0u16.to_le_bytes());
+            assert_eq!(&before[start + 32..before.len() - 76], expected);
+            #[cfg(unix)]
+            {
+                db.checkpoint().unwrap();
+                let ckp = dir.read(CKP);
+                assert_eq!(
+                    &ckp[ckp.len() - 4 - expected.len()..ckp.len() - 4],
+                    expected
+                );
+            }
+        }
+    }
+}

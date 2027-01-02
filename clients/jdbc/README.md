@@ -439,6 +439,91 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 Там же проверяются дубликат, откат, устаревший вызов после замены тела
 и открытие базы без повторного создания пакета.
 
+### Расчёт скидки с локальной функцией и процедурой
+
+Выполните пример на пустой типизированной базе с `--allow-package-ddl`.
+Используйте `url` и `options` из [примера v12](#процедура-пакета-в-v12).
+Через JDBC вызывается только `quote`. Внутри неё `apply_rate` читает
+ставку, а `discounted` вычисляет сумму после скидки.
+
+Если строки нет, обработчик `NO_DATA_FOUND` вызывает функцию без второго
+аргумента. Функция применяет ставку 5 % по умолчанию. Если строка есть и ставка равна `NULL`,
+процедура передаёт `NULL` явно. Результат тоже будет `NULL`.
+
+```java
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    s.execute("create table altora.rates(code number, pct number)");
+    String signature = "procedure quote(p_amount in number, p_code in number, p_net out number)";
+    s.execute("create package altora.pricing as " + signature + "; end pricing;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("""
+        create or replace package body altora.pricing as
+          %s as
+            function discounted(x in number, pct in number default 5) return number is
+            begin
+              return x - x * pct / 100;
+            end discounted;
+            procedure apply_rate(a in number, k in number, z out number) as
+              r number;
+            begin
+              select pct into r from altora.rates where code = k;
+              z := discounted(pct => r, x => a);
+            exception
+              when no_data_found then z := discounted(a);
+            end apply_rate;
+          begin
+            apply_rate(p_amount, p_code, z => p_net);
+          end quote;
+        end pricing;
+        """.formatted(signature));
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.executeUpdate("insert into altora.rates values (1,0)");
+    s.executeUpdate("insert into altora.rates values (2,20)");
+    s.executeUpdate("insert into altora.rates values (3,null)");
+    c.commit();
+
+    try (var p = c.prepareCall("begin altora.pricing.quote(?, ?, ?); end;")) {
+        p.registerOutParameter(3, java.sql.Types.NUMERIC);
+        p.setLong(1, 100);
+        long[] codes = {9, 1, 2, 3};
+        Long[] expected = {95L, 100L, 80L, null};
+        for (int i = 0; i < codes.length; i++) {
+            p.setLong(2, codes[i]);
+            p.execute();
+            long value = p.getLong(3);
+            Long net = p.wasNull() ? null : value;
+            if (!java.util.Objects.equals(net, expected[i])) throw new AssertionError();
+        }
+
+        var before = c.setSavepoint("before_duplicate");
+        s.executeUpdate("insert into altora.rates values (2,10)");
+        p.setLong(2, 2);
+        try {
+            p.execute();
+            throw new AssertionError("Ожидался дубликат ставки");
+        } catch (org.altoradb.jdbc.V6Session.ServerError e) {
+            if (!"TOO_MANY_ROWS".equals(e.code())) throw e;
+        }
+        c.rollback(before);
+        p.execute();
+        long value = p.getLong(3);
+        if (p.wasNull() || value != 80) throw new AssertionError();
+    }
+}
+```
+
+Целочисленное деление в AltoraDB требует точного результата. Для суммы
+99 и кода 9 вычисление скидки даёт ошибку `FRACTIONAL_RESULT`. При ошибке
+прежнее значение OUT становится недоступным. Попытка прочитать его до
+следующего успешного вызова даёт SQLState `HY010`.
+
+[Интеграционный тест](src/test/java/org/altoradb/jdbc/DiscountServerTest.java)
+также проверяет предупреждение `UNKNOWN_NAME` при неверном имени аргумента,
+отказ `STALE_PACKAGE` после замены тела и повторный расчёт после открытия
+сохранённой базы без нового DDL.
+
 ### Выбор версии для одного подключения
 
 По умолчанию или со свойством `protocolVersion=6` драйвер запрашивает v6. Для точных чисел и дат в SELECT из DUAL передайте строку `"7"` через Properties. URL остаётся прежним. Версию нельзя изменить в открытом соединении. Если сервер отказал, драйвер передаёт ошибку приложению без повторного подключения. На обычном сервере клиенты v6 и v7 могут работать одновременно.

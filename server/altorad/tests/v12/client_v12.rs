@@ -245,3 +245,100 @@ fn prepare_keeps_extended_anonymous_blocks_out_of_v1_through_v12() {
         c.close();
     }
 }
+
+const LOCAL_BODY: &str = concat!(
+    "create or replace package body altora.tally as\r\n",
+    "procedure add_n(x in number, total out number) as\r\n",
+    "function bump(n in number, delta in number default 1) return number is ",
+    "begin return n + delta; end;\r\n",
+    "procedure move_n(a in number, b out number) as begin\r\n",
+    "  /*ёж*/ b := bump(n => a); end;\r\n",
+    "begin move_n(x, b => total); end; end;"
+);
+
+#[test]
+fn local_declarations_stay_out_of_prepare_in_v1_through_v12() {
+    let plain = Server::start();
+    let typed = enabled();
+    let forbidden = [
+        "declare function f(x in number) return number is
+         begin return x; end; begin :v := f(1); end;",
+        "declare procedure store_n(v out number) as
+         begin v := 7; end; begin store_n(:v); end;",
+        LOCAL_BODY,
+    ];
+    for version in 1..=2 {
+        let mut c = plain.connect();
+        assert_eq!(c.call(&[b'H', version]), [0, version]);
+        for sql in forbidden {
+            assert_eq!(c.prepare(sql), b"\x01SYNTAX", "v{version} {sql}");
+        }
+        assert_eq!(c.call(format!("G{LOCAL_BODY}").as_bytes()), UNKNOWN);
+        c.close();
+    }
+    for version in 3..=12 {
+        let host = if version < 8 { &plain } else { &typed };
+        let mut c = match version {
+            11 => Multi::negotiate(host, b"H\x0b\0\x06\0\0", 2047),
+            12 => Multi::handshake(host, 12, 4095),
+            _ => Multi::handshake(host, version, (1 << (version - 1)) - 1),
+        };
+        for sql in forbidden {
+            assert_eq!(
+                c.call(b'P', sql.as_bytes()),
+                b"\x01SYNTAX",
+                "v{version} {sql}"
+            );
+        }
+        if version < 12 {
+            assert_eq!(c.call(b'G', LOCAL_BODY.as_bytes()), UNKNOWN, "v{version}");
+        }
+        if version >= 6 {
+            let (put, _) = c.output_plans();
+            let batch = c.block(
+                "declare tray sys.dbms_output.chararr; begin
+                 :n := 1; sys.dbms_output.get_lines(lines => tray, numlines => :n);
+                 if :n >= 1 then :msg := tray(1); end if; end;",
+                &[("N", 2, 0), ("MSG", 2, LINE)],
+            );
+            c.run_block(put, &[In(Text("ёж"))], &[]);
+            let args = [Out(4), Out(4)];
+            c.run_block(batch, &args, &[Number(1), Text("ёж")]);
+            c.run_block(batch, &args, &[Number(0), Null]);
+        }
+        c.close();
+    }
+}
+
+#[test]
+fn v12_publishes_local_helpers_but_only_the_public_call_has_a_frame() {
+    let server = enabled();
+    let mut c = Multi::handshake(&server, 12, 4095);
+    assert_eq!(c.call(b'G', SPEC.as_bytes()), [0, 1, 0]);
+    let bad = LOCAL_BODY.replace("n => a", "absent => a");
+    let mut expected = vec![0, 2, 1];
+    expected.extend_from_slice(&5u32.to_le_bytes());
+    let column = "  /*ёж*/ b := bump(".chars().count() as u32 + 1;
+    expected.extend_from_slice(&column.to_le_bytes());
+    expected.extend_from_slice(b"UNKNOWN_NAME");
+    assert_eq!(c.call(b'G', bad.as_bytes()), expected);
+    assert_eq!(c.call(b'P', CALL.as_bytes()), b"\x01INVALID_PACKAGE");
+    assert_eq!(c.call(b'G', LOCAL_BODY.as_bytes()), [0, 2, 0]);
+    assert_eq!(
+        c.call(b'P', b"begin altora.tally.move_n(:a, :b); end;"),
+        b"\x01UNKNOWN_NAME"
+    );
+    let params = [("P1", 1, 0), ("P2", 2, 0)];
+    let plan = c.block(CALL, &params);
+    let args = [In(Number(6)), Out(8)];
+    c.run_block(plan, &args, &[Number(7)]);
+    c.run_block(plan, &[In(Null), Out(8)], &[Null]);
+    let changed = LOCAL_BODY.replace("default 1", "default 2");
+    assert_eq!(c.call(b'G', changed.as_bytes()), [0, 2, 0]);
+    assert_eq!(c.call(b'E', &packet(plan, &args)), b"\x01STALE_PACKAGE");
+    assert_eq!(c.call(b'R', &plan.to_le_bytes()), [0]);
+    let fresh = c.block(CALL, &params);
+    c.run_block(fresh, &args, &[Number(8)]);
+    assert_eq!(c.call(b'R', &fresh.to_le_bytes()), [0]);
+    c.close();
+}
