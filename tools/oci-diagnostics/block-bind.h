@@ -45,8 +45,11 @@ PackageStatus block_bind_by_name(BlockBindings *bindings,const char *name,
 // NULL for an absent registration or unavailable preparation.
 const BlockBuffer *block_bind_buffer(const BlockBindings *bindings,uint32_t position);
 
-// Read the registered inputs and issue at most one E. This stage checks
-// the reply but does not yet publish OUT data to application buffers.
+// Read registered inputs and issue at most one E. Publish all results on
+// PACKAGE_OK only. PACKAGE_INPUT precedes E, PACKAGE_REJECTED is a server
+// refusal, and PACKAGE_OUTPUT means E succeeded but local conversion failed.
+// Server state may already have changed. Never retry automatically.
+// Results live in the application buffers, not in block_output().
 PackageStatus block_bind_execute(BlockBindings *bindings,const PackageWire *wire,
                                  uint64_t session);
 

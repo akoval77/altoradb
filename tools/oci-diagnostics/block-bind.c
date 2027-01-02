@@ -121,9 +121,9 @@ static bool measure(const BlockBindings *bindings,const BlockDescription *d,size
             !add_range(ranges,&count,b.indicator,2,write) ||
             !add_range(ranges,&count,b.length,2,write) ||
             !add_range(ranges,&count,b.rcode,2,true)) return false;
-        // At most 32 slots with two separate 32767-byte UTF-8 areas each.
+        // Per slot: at most two UTF-8 areas and one application-sized copy.
         if (s->width && s->direction!=BLOCK_OUT) *size+=BLOCK_MAX_TEXT;
-        if (s->width && write) *size+=BLOCK_MAX_TEXT;
+        if (s->width && write) *size+=BLOCK_MAX_TEXT+b.bytes;
     }
     return true;
 }
@@ -173,8 +173,22 @@ static bool read_input(BlockBuffer b,bool wide,char *storage,BlockValue *v) {
     return true;
 }
 
+typedef struct {
+    int16_t indicator;
+    uint16_t length;
+    int32_t number;
+    char *text;
+} Converted;
+
+typedef struct {
+    Converted values[BLOCK_MAX_SLOTS];
+    iconv_t decode,encode;
+    char *scratch;
+} Outputs;
+
 static bool stage(const BlockBindings *bindings,const BlockDescription *d,
-                  BlockBind *slots,char *next) {
+                  BlockBind *slots,Outputs *outputs,char *next) {
+    bool text_output=false;
     unsigned unit=bindings->wide ? 2 : 1;
     for (uint32_t i=0;i<d->count;i++) {
         const BlockSlot *s=&d->slots[i];
@@ -191,9 +205,78 @@ static bool stage(const BlockBindings *bindings,const BlockDescription *d,
             slot->capacity=capacity<BLOCK_MAX_TEXT ? capacity : BLOCK_MAX_TEXT;
             slot->output=next;
             next+=BLOCK_MAX_TEXT;
+            outputs->values[i].text=next;
+            next+=b.bytes;
+            text_output=true;
+        }
+    }
+    if (!text_output) return true;
+    const char *encoding=bindings->wide ? "UTF-16LE" : "CP1251";
+    outputs->scratch=malloc(BLOCK_MAX_TEXT);
+    outputs->decode=iconv_open(encoding,"UTF-8");
+    outputs->encode=iconv_open("UTF-8",encoding);
+    return outputs->scratch && outputs->decode!=(iconv_t)-1 && outputs->encode!=(iconv_t)-1;
+}
+
+// Both encodings are stateless. Check a round trip as well: a converter
+// may silently discard Unicode tag characters even without //IGNORE.
+static bool convert_text(Outputs *outputs,Converted *out,const BlockValue *v,size_t capacity) {
+    char *source=(char *)v->text,*dest=out->text;
+    size_t input=v->length,left=capacity;
+    if (iconv(outputs->decode,&source,&input,&dest,&left) || input) return false;
+    out->length=(uint16_t)(capacity-left);
+
+    source=out->text;
+    input=out->length;
+    dest=outputs->scratch;
+    left=v->length;
+    return !iconv(outputs->encode,&source,&input,&dest,&left) && !input && !left &&
+           !memcmp(outputs->scratch,v->text,v->length);
+}
+
+static bool convert_outputs(const BlockBindings *bindings,const BlockDescription *d,
+                            Outputs *outputs) {
+    unsigned unit=bindings->wide ? 2 : 1;
+    for (uint32_t i=0;i<d->count;i++) {
+        if (d->slots[i].direction==BLOCK_IN) continue;
+        const BlockValue *v=block_output(&bindings->plan,i);
+        if (!v) return false;
+        BlockBuffer b=bindings->buffers[i];
+        Converted *out=&outputs->values[i];
+        if (v->tag==BLOCK_NULL) {
+            out->indicator=-1;
+        } else if (b.type==BLOCK_SQLT_INT) {
+            if (v->tag!=BLOCK_NUMBER || v->number<INT32_MIN || v->number>INT32_MAX)
+                return false;
+            out->number=(int32_t)v->number;
+            out->length=4;
+        } else {
+            size_t capacity=b.bytes-(b.type==BLOCK_SQLT_STR ? unit : 0);
+            if (v->tag!=BLOCK_TEXT || (v->length && !convert_text(outputs,out,v,capacity)))
+                return false;
         }
     }
     return true;
+}
+
+static void publish(const BlockBindings *bindings,const BlockDescription *d,const Outputs *outputs) {
+    for (uint32_t i=0;i<d->count;i++) {
+        BlockBuffer b=bindings->buffers[i];
+        if (d->slots[i].direction!=BLOCK_IN) {
+            const Converted *out=&outputs->values[i];
+            if (!out->indicator) {
+                if (b.type==BLOCK_SQLT_INT) memcpy(b.data,&out->number,4);
+                else {
+                    memcpy(b.data,out->text,out->length);
+                    if (b.type==BLOCK_SQLT_STR)
+                        memset((char *)b.data+out->length,0,bindings->wide ? 2 : 1);
+                }
+            }
+            memcpy(b.indicator,&out->indicator,2);
+            if (b.length) memcpy(b.length,&out->length,2);
+        }
+        if (b.rcode) memset(b.rcode,0,2);
+    }
 }
 
 PackageStatus block_bind_execute(BlockBindings *bindings,const PackageWire *wire,
@@ -205,12 +288,20 @@ PackageStatus block_bind_execute(BlockBindings *bindings,const PackageWire *wire
     size_t bytes;
     if (!d || !measure(bindings,d,&bytes)) return PACKAGE_INPUT;
     BlockBind slots[BLOCK_MAX_SLOTS]={0};
+    Outputs outputs={.decode=(iconv_t)-1,.encode=(iconv_t)-1};
     char *storage=bytes ? malloc(bytes) : NULL;
     if (bytes && !storage) return PACKAGE_INPUT;
     PackageStatus status=PACKAGE_INPUT;
-    if (stage(bindings,d,slots,storage))
+    if (stage(bindings,d,slots,&outputs,storage))
         status=block_execute(plan,wire,session,slots,d->count);
+    if (status==PACKAGE_OK) {
+        if (convert_outputs(bindings,d,&outputs)) publish(bindings,d,&outputs);
+        else status=PACKAGE_OUTPUT;
+    }
     block_clear_outputs(plan);
+    if (outputs.decode!=(iconv_t)-1) iconv_close(outputs.decode);
+    if (outputs.encode!=(iconv_t)-1) iconv_close(outputs.encode);
+    free(outputs.scratch);
     free(storage);
     return status;
 }
