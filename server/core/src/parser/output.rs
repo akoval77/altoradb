@@ -223,8 +223,6 @@ struct BlockParser<'a> {
     p: Parser<'a>,
     action_count: usize,
     procedure: Option<package::Scope>,
-    // До поддержки отката план доступен только во внутренних проверках.
-    allow_insert: bool,
     // Считаем и прямые INSERT, и обращения к уже связанным пишущим процедурам.
     insert_count: usize,
     // Только в текущей реализации с локальными FUNCTION / PROCEDURE.
@@ -287,7 +285,6 @@ impl<'a> BlockParser<'a> {
         Ok(Self {
             context,
             procedure: None,
-            allow_insert: false,
             insert_count: 0,
             subprograms: false,
             cursor_count: 0,
@@ -814,7 +811,7 @@ impl BlockParser<'_> {
                 self.array_assignment()?
             } else if self.p.at(Word("SELECT")) {
                 self.select_into()?
-            } else if self.procedure.is_some() && self.allow_insert && self.starts_insert()? {
+            } else if self.procedure.is_some() && self.starts_insert()? {
                 let insert = self.insert_syntax()?;
                 self.bind_insert(insert)?
             } else if self.subprograms && self.starts_statement("RETURN")? {

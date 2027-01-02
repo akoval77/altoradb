@@ -233,6 +233,7 @@ impl Instance {
             user,
             manual: false,
             package_dictionary: false,
+            package_insert: false,
             #[cfg(any(test, feature = "journal-test"))]
             request: None,
             #[cfg(any(test, feature = "journal-test"))]
@@ -397,6 +398,7 @@ pub struct Session {
     instance: Arc<Instance>,
     pub(super) manual: bool,
     pub(crate) package_dictionary: bool,
+    pub(crate) package_insert: bool,
     #[cfg(any(test, feature = "journal-test"))]
     pub(super) request: Option<(u64, u64)>,
     #[cfg(any(test, feature = "journal-test"))]
@@ -431,6 +433,12 @@ impl Session {
     /// Включает словарь пакетов только для вновь подготовленных запросов.
     pub fn enable_package_dictionary(&mut self) {
         self.package_dictionary = true;
+    }
+
+    /// Разрешает вызов процедур с INSERT. Для их исполнения отдельно требуется
+    /// `enable_transactions()`. Решение о COMMIT или ROLLBACK остаётся у клиента.
+    pub fn enable_package_insert(&mut self) {
+        self.package_insert = true;
     }
 
     /// Состояние SYS.DBMS_OUTPUT сохраняется до DISABLE или закрытия сессии.

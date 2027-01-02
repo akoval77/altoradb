@@ -6,10 +6,7 @@ const TABLE: &str = "create table app.t(id number, zone varchar2(16) not null, n
 
 fn bind(context: Context<'_>, sql: &str) -> Result<PackageBody, PackageError> {
     let spec = context.compile_package_specification_in(SPEC, "OTHER")?;
-    context.package_unit(sql, PackagePart::Body, |b, _| {
-        b.allow_insert = true;
-        b.body("OTHER", &spec)
-    })
+    context.compile_package_body_in(sql, "OTHER", &spec)
 }
 
 #[test]
@@ -127,7 +124,7 @@ fn insert_cannot_target_other_schema_even_with_select_and_insert() {
 }
 
 #[test]
-fn insert_preserves_identifier_uses_and_public_refusals() {
+fn insert_preserves_identifier_uses_and_stays_package_only() {
     let db = Instance::new(Database::new().unwrap()).unwrap();
     let mut s = db.open_session().unwrap();
     s.execute_ddl(TABLE).unwrap();
@@ -146,15 +143,13 @@ fn insert_preserves_identifier_uses_and_public_refusals() {
     assert!(s.prepare_output(stmt).is_err());
     assert!(s.prepare_extended_output(stmt).is_err());
     let sql = format!("create package body app.p as procedure q(n in number) as {stmt} end;");
-    assert_eq!(
-        s.compile_package_body(&sql, &spec).unwrap_err().error,
-        Error("UNKNOWN_NAME")
-    );
-    assert_eq!(s.parse_package_ddl(&sql), Err(SYNTAX));
+    let compiled = s.compile_package_body(&sql, &spec).unwrap();
+    assert!(compiled.code[0].has_insert);
+    let (target, replace) = s.parse_package_ddl(&sql).unwrap();
     let lookup = |name| s.lookup_table(name, Select);
     assert_eq!(
         Context::Recovery(&lookup).parse_package_create(&sql, "APP"),
-        Err(SYNTAX)
+        Ok((target, replace.unwrap()))
     );
 }
 

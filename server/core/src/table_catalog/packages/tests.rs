@@ -428,3 +428,65 @@ fn column_type_only_ddl_commits_before_a_binding_error() {
     assert!(sees_row(&b));
     assert_eq!(a.rollback_to("s"), Err(Error("NO_SAVEPOINT")));
 }
+
+#[test]
+fn lost_transaction_before_publication_does_not_publish_package_changes() {
+    use crate::{Checkpoint, Execution, OutputBind::Out};
+    use std::cell::Cell;
+
+    for failure_at in [Checkpoint::Output, Checkpoint::Publish] {
+        let (peer, mut s, _) = setup();
+        s.execute_package_ddl(
+            "create or replace package p as procedure save; procedure read_n(v out number); end;",
+        )
+        .unwrap();
+        s.execute_package_ddl(
+            "create or replace package body p as n number := 0;
+              procedure save as begin
+                n := n + 1;
+                insert into ada.u values (n);
+                dbms_output.put_line('line');
+              end;
+              procedure read_n(v out number) as begin v := n; end;
+            end;",
+        )
+        .unwrap();
+        s.enable_transactions();
+        s.enable_package_insert();
+        s.dbms_output().enable();
+        let save = s.prepare_output("begin p.save(); end;").unwrap();
+        let read = s.prepare_output("begin p.read_n(:n); end;").unwrap();
+        s.execute_output(&save, &[]).unwrap();
+        s.commit().unwrap();
+        let inserted = Cell::new(false);
+        let stop = Cell::new(false);
+        let observe = |point| {
+            if point == Checkpoint::Apply {
+                inserted.set(true);
+            }
+            if inserted.get() && point == failure_at {
+                stop.set(true);
+            }
+            false
+        };
+        let id = s.id();
+        // Проверка соединения выполняется вне блокировки каталога.
+        let disconnected = || {
+            if stop.replace(false) {
+                assert!(peer.tables().has_transaction(id));
+                peer.writer_lock()
+                    .lock()
+                    .unwrap()
+                    .require_recovery(peer.tables());
+            }
+            false
+        };
+        let error = s
+            .execute_output_with_diagnostics(&save, &[], &Execution::new(&observe, &disconnected))
+            .unwrap_err();
+        assert_eq!(error.error, RECOVERY);
+        assert!(!s.has_pending_writes().unwrap());
+        assert_eq!(s.dbms_output().get_lines(10), ["line"]);
+        assert_eq!(s.execute_output(&read, &[Out(8)]).unwrap(), [Number(1)]);
+    }
+}
