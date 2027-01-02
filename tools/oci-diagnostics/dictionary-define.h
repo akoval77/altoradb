@@ -19,7 +19,7 @@ typedef struct {
     DictionaryPlan plan;
     uint64_t generation;
     uint32_t fetched,total;
-    bool wide,executed;
+    bool wide,executed,pending;
     DictionaryArray arrays[DICTIONARY_MAX_COLUMNS];
 } DictionaryDefines;
 
@@ -32,6 +32,10 @@ PackageStatus dictionary_define_prepare(DictionaryDefines *defs,const PackageWir
                                         const char *sql,uint32_t size,
                                         const DictionaryDescription *projection,bool wide);
 PackageStatus dictionary_define_release(DictionaryDefines *defs);
+
+// Reserve a generation for metadata and Define before a final P.
+PackageStatus dictionary_define_defer(DictionaryDefines *defs,
+                                      const DictionaryDescription *projection,bool wide);
 
 // Zero iterations only. DESCRIBE_ONLY closes an existing cursor without
 // executing the SELECT. Fetch requires a successful DEFAULT execution.

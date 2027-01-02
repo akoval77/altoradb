@@ -101,16 +101,17 @@ PackageStatus block_prepare(BlockPlan *plan,const PackageWire *wire,uint64_t ses
     uint32_t length=0;
     PackageStatus status=wire->exchange(wire->context,'P',(const uint8_t *)sql,size,
                                         reply,sizeof(reply),&length);
-    if (status==PACKAGE_OK) {
-        if (!prepared(plan,reply,length)) return finish(plan,wire,PACKAGE_PROTOCOL);
-        if (!package_plan_available(wire->blocks,plan->id))
-            return finish(plan,wire,PACKAGE_PROTOCOL);
-        plan->owner=*wire;
-        plan->session=session;
-        plan->next=wire->blocks->plans;
-        wire->blocks->plans=plan;
-    }
+    if (status==PACKAGE_OK && !block_accept(plan,wire,reply,length)) status=PACKAGE_PROTOCOL;
     return finish(plan,wire,status);
+}
+
+int block_accept(BlockPlan *plan,const PackageWire *wire,const uint8_t *reply,uint32_t length) {
+    if (!prepared(plan,reply,length) || !package_plan_available(wire->blocks,plan->id)) return 0;
+    plan->owner=*wire;
+    plan->session=*wire->blocks->session;
+    plan->next=wire->blocks->plans;
+    wire->blocks->plans=plan;
+    return 1;
 }
 
 static int registered(const BlockPlan *plan) {
@@ -202,6 +203,11 @@ static int measure(const BlockDescription *d,const BlockBind *binds,CallSize *si
         }
     }
     return size->request<=PAYLOAD_LIMIT && size->reply<=PAYLOAD_LIMIT;
+}
+
+int block_inputs_fit(const BlockDescription *description,const BlockBind *binds) {
+    CallSize size;
+    return measure(description,binds,&size);
 }
 
 static void encode(uint8_t *p,const BlockPlan *plan,const BlockBind *binds) {

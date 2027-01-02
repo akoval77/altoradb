@@ -33,27 +33,72 @@ static int valid_projection(const DictionaryDescription *projection) {
     return 1;
 }
 
-static int prepared(const uint8_t *reply,uint32_t length,const DictionaryDescription *expected) {
-    if (length<PREFIX || length>MAX_PREPARED || !read_le(reply,8) || reply[8]!=1 ||
-        read_le(reply+9,4)!=expected->count) return 0;
+static int dictionary_matches(const DictionaryDescription *a,const DictionaryDescription *b) {
+    if (a->count!=b->count) return 0;
+    for (uint32_t i=0;i<a->count;i++) {
+        const DictionaryColumn *x=&a->columns[i],*y=&b->columns[i];
+        if (strcmp(x->name,y->name) || x->tag!=y->tag || x->nulls!=y->nulls ||
+            x->precision!=y->precision || x->scale!=y->scale || x->width!=y->width) return 0;
+    }
+    return 1;
+}
 
-    // P groups the column names first, then the (empty) parameter list,
-    // then the descriptors. Projection order matters, even for duplicate names.
+// A valid v12 decimal or date can only be a change of projection here.
+// Never use a malformed descriptor, even for a plan we intend to release.
+static int valid_descriptor(const DictionaryColumn *c) {
+    if (c->nulls>DICTIONARY_NULLABLE) return 0;
+    switch (c->tag) {
+    case DICTIONARY_NUMBER: return c->precision==19 && !c->scale && c->width==8;
+    case DICTIONARY_TEXT: return !c->precision && !c->scale && c->width && c->width<=4000;
+    case 3: return c->precision && c->precision<=38 && c->scale<=c->precision && c->width==16;
+    case 4: return !c->precision && !c->scale && c->width==7;
+    default: return 0;
+    }
+}
+
+// Decode independently of the expected projection. A changed description
+// still represents a real server plan, which the deferred path must release.
+int dictionary_accept(DictionaryPlan *plan,const PackageWire *wire,const uint8_t *reply,
+                      uint32_t length,const DictionaryDescription *expected,int *matches) {
+    if (length<PREFIX || length>MAX_PREPARED || !read_le(reply,8) || reply[8]!=1 ||
+        !package_plan_available(wire->blocks,read_le(reply,8))) return 0;
+    uint32_t count=(uint32_t)read_le(reply+9,4);
+    if (!count || count>DICTIONARY_MAX_COLUMNS) return 0;
+    DictionaryDescription d={.count=count};
     uint32_t offset=PREFIX;
-    for (uint32_t i=0;i<expected->count;i++) {
+    for (uint32_t i=0;i<count;i++) {
         if (offset==length) return 0;
         uint8_t n=reply[offset++];
-        const char *name=expected->columns[i].name;
-        if (n!=strlen(name) || n>length-offset || memcmp(reply+offset,name,n)) return 0;
+        if (!n || n>DICTIONARY_MAX_NAME || n>length-offset || memchr(reply+offset,0,n)) return 0;
+        memcpy(d.columns[i].name,reply+offset,n);
         offset+=n;
     }
-    if (length-offset!=4+expected->count*DESCRIPTOR || read_le(reply+offset,4)) return 0;
+    if (length-offset!=4+count*DESCRIPTOR || read_le(reply+offset,4)) return 0;
     offset+=4;
-    for (uint32_t i=0;i<expected->count;i++,offset+=DESCRIPTOR) {
-        const DictionaryColumn *c=&expected->columns[i];
+    for (uint32_t i=0;i<count;i++,offset+=DESCRIPTOR) {
+        DictionaryColumn *c=&d.columns[i];
         const uint8_t *p=reply+offset;
-        if (p[0]!=c->tag || p[1]!=c->nulls || p[2]!=c->precision || p[3]!=c->scale ||
-            read_le(p+4,4)!=c->width) return 0;
+        c->tag=p[0];
+        c->nulls=p[1];
+        c->precision=p[2];
+        c->scale=p[3];
+        c->width=(uint32_t)read_le(p+4,4);
+        if (!valid_descriptor(c)) return 0;
+    }
+    // Only a matching projection may be executed. Other complete replies
+    // are registered for R only, without deriving buffer sizes from them.
+    *matches=expected && dictionary_matches(&d,expected);
+    plan->owner=*wire;
+    plan->session=*wire->blocks->session;
+    plan->id=read_le(reply,8);
+    plan->description=d;
+    plan->next=wire->blocks->dictionary;
+    wire->blocks->dictionary=plan;
+    if (*matches) {
+        for (uint32_t i=0;i<count;i++) {
+            const DictionaryColumn *c=&d.columns[i];
+            plan->row_width+=c->tag==DICTIONARY_NUMBER ? 9 : 5+c->width;
+        }
     }
     return 1;
 }
@@ -119,19 +164,9 @@ PackageStatus dictionary_prepare(DictionaryPlan *plan,const PackageWire *wire,
     PackageStatus status=wire->exchange(wire->context,'P',(const uint8_t *)sql,size,
                                         reply,sizeof(reply),&length);
     if (status==PACKAGE_OK) {
-        if (!prepared(reply,length,projection) ||
-            !package_plan_available(wire->blocks,read_le(reply,8)))
+        int matches;
+        if (!dictionary_accept(plan,wire,reply,length,projection,&matches) || !matches)
             return finish(plan,wire,PACKAGE_PROTOCOL);
-        plan->owner=*wire;
-        plan->session=*wire->blocks->session;
-        plan->id=read_le(reply,8);
-        plan->description=*projection;
-        for (uint32_t i=0;i<projection->count;i++) {
-            const DictionaryColumn *c=&projection->columns[i];
-            plan->row_width+=c->tag==DICTIONARY_NUMBER ? 9 : 5+c->width;
-        }
-        plan->next=wire->blocks->dictionary;
-        wire->blocks->dictionary=plan;
     }
     return finish(plan,wire,status);
 }
@@ -188,7 +223,7 @@ PackageStatus dictionary_release(DictionaryPlan *plan) {
 }
 
 uint32_t dictionary_limit(const DictionaryPlan *plan) {
-    if (!live(plan)) return 0;
+    if (!live(plan) || !plan->row_width) return 0;
     // The frame includes status, request ID and row count.
     uint32_t rows=((1u<<20)-13)/plan->row_width;
     return rows<1024 ? rows : 1024;

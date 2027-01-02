@@ -47,6 +47,10 @@ PackageStatus block_prepare(BlockPlan *plan,const PackageWire *wire,uint64_t ses
 // Borrow until stale, released or disconnected. NULL if unavailable.
 const BlockDescription *block_describe(const BlockPlan *plan);
 
+// Check staged parameters against a verified description, including
+// wire input/output capacities and frame bounds, before choosing a session.
+int block_inputs_fit(const BlockDescription *description,const BlockBind *binds);
+
 // One E. Input text is UTF-8 without NUL. Empty input text becomes NULL.
 // Every attempt invalidates earlier outputs, including on a local error.
 // STALE_PACKAGE permits only R. NO_STATEMENT forgets the plan. On

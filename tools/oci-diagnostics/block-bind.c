@@ -55,9 +55,14 @@ static PackageStatus bind_slot(BlockBindings *bindings,uint32_t index,
     return PACKAGE_OK;
 }
 
+const BlockDescription *block_bind_describe(const BlockBindings *bindings) {
+    if (!bindings) return NULL;
+    return bindings->pending ? &bindings->plan.description : block_describe(&bindings->plan);
+}
+
 PackageStatus block_bind_by_pos(BlockBindings *bindings,uint32_t position,
                                 BlockDescriptor *descriptor,BlockBuffer buffer) {
-    const BlockDescription *d=bindings ? block_describe(&bindings->plan) : NULL;
+    const BlockDescription *d=block_bind_describe(bindings);
     if (!d || !position || position>d->count) return PACKAGE_INPUT;
     return bind_slot(bindings,position-1,descriptor,buffer);
 }
@@ -73,7 +78,7 @@ static int matches(const char *name,const char *slot) {
 
 PackageStatus block_bind_by_name(BlockBindings *bindings,const char *name,
                                  BlockDescriptor *descriptor,BlockBuffer buffer) {
-    const BlockDescription *d=bindings ? block_describe(&bindings->plan) : NULL;
+    const BlockDescription *d=block_bind_describe(bindings);
     if (!d || !name) return PACKAGE_INPUT;
     if (*name==':') ++name;
     for (uint32_t i=0;i<d->count;i++) {
@@ -83,7 +88,7 @@ PackageStatus block_bind_by_name(BlockBindings *bindings,const char *name,
 }
 
 const BlockBuffer *block_bind_buffer(const BlockBindings *bindings,uint32_t position) {
-    const BlockDescription *d=bindings ? block_describe(&bindings->plan) : NULL;
+    const BlockDescription *d=block_bind_describe(bindings);
     if (!d || !position || position>d->count || !bindings->descriptors[position-1]) return NULL;
     return &bindings->buffers[position-1];
 }
@@ -279,12 +284,12 @@ static void publish(const BlockBindings *bindings,const BlockDescription *d,cons
     }
 }
 
-PackageStatus block_bind_execute(BlockBindings *bindings,const PackageWire *wire,
-                                 uint64_t session) {
-    if (!bindings) return PACKAGE_INPUT;
+static PackageStatus run(BlockBindings *bindings,const PackageWire *wire,
+                         uint64_t session,bool preflight) {
+    if (!bindings || preflight!=bindings->pending) return PACKAGE_INPUT;
     BlockPlan *plan=&bindings->plan;
     block_clear_outputs(plan);
-    const BlockDescription *d=block_describe(plan);
+    const BlockDescription *d=block_bind_describe(bindings);
     size_t bytes;
     if (!d || !measure(bindings,d,&bytes)) return PACKAGE_INPUT;
     BlockBind slots[BLOCK_MAX_SLOTS]={0};
@@ -292,9 +297,11 @@ PackageStatus block_bind_execute(BlockBindings *bindings,const PackageWire *wire
     char *storage=bytes ? malloc(bytes) : NULL;
     if (bytes && !storage) return PACKAGE_INPUT;
     PackageStatus status=PACKAGE_INPUT;
-    if (stage(bindings,d,slots,&outputs,storage))
-        status=block_execute(plan,wire,session,slots,d->count);
-    if (status==PACKAGE_OK) {
+    if (stage(bindings,d,slots,&outputs,storage)) {
+        if (preflight) status=block_inputs_fit(d,slots) ? PACKAGE_OK : PACKAGE_INPUT;
+        else status=block_execute(plan,wire,session,slots,d->count);
+    }
+    if (!preflight && status==PACKAGE_OK) {
         if (convert_outputs(bindings,d,&outputs)) publish(bindings,d,&outputs);
         else status=PACKAGE_OUTPUT;
     }
@@ -304,4 +311,13 @@ PackageStatus block_bind_execute(BlockBindings *bindings,const PackageWire *wire
     free(outputs.scratch);
     free(storage);
     return status;
+}
+
+bool block_bind_ready(BlockBindings *bindings) {
+    return run(bindings,NULL,0,true)==PACKAGE_OK;
+}
+
+PackageStatus block_bind_execute(BlockBindings *bindings,const PackageWire *wire,
+                                 uint64_t session) {
+    return run(bindings,wire,session,false);
 }

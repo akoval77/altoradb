@@ -13,6 +13,7 @@ typedef PackageBindId BlockDescriptor;
 // exclusively. Fields are internal. Serialize access with the channel.
 typedef struct {
     BlockPlan plan;
+    bool pending; // checked description without a live plan
     bool wide; // UTF-16LE if true, CP1251 otherwise
     BlockBuffer buffers[BLOCK_MAX_SLOTS];
     BlockDescriptor descriptors[BLOCK_MAX_SLOTS];
@@ -22,6 +23,10 @@ PackageStatus block_bind_prepare(BlockBindings *bindings,const PackageWire *wire
                                  uint64_t session,const char *sql,uint32_t size,bool wide);
 PackageStatus block_bind_release(BlockBindings *bindings,const PackageWire *wire,
                                  uint64_t session);
+
+// The pending description is valid for registration and local preflight.
+const BlockDescription *block_bind_describe(const BlockBindings *bindings);
+bool block_bind_ready(BlockBindings *bindings);
 
 // Local only. Use a zero descriptor or the descriptor previously returned
 // for this slot of this preparation. Failure leaves both descriptor and
