@@ -613,6 +613,51 @@ static void temporary_failures(uint16_t port) {
     package_environment_close(&env);
 }
 
+// A owns fixed plans. B's block was assigned at Execute. The environment
+// still has a deferred query and DDL waiting for their first valid Execute.
+static void tx_plans(PackageSession *a,Commands *b,PackageProfile profile) {
+    Commands direct={.session=a};
+    setup(&direct,profile);
+    PackageCommand *q=direct.query;
+    const PackageAttributes *attr=package_command_param_attributes(q,direct.param);
+    assert(attr && attr->charset_id==profile);
+    assert(package_command_execute(direct.block,a,1,0)==PACKAGE_REJECTED);
+    assert(package_command_execute(b->block,b->session,1,0)==PACKAGE_REJECTED);
+    assert(package_command_execute(q,a,0,0)==PACKAGE_OK);
+    PackageFetch first=package_command_fetch(q,1,PACKAGE_FETCH_NEXT,0,0);
+    assert(first.status==PACKAGE_OK && first.rc==0);
+    assert(direct.columns[4].data[0]==1 && direct.columns[7].indicator[0]==-1);
+    Column before[8];
+    memcpy(before,direct.columns,sizeof(before));
+    tx_ok(package_session_savepoint(a,"keep",4));
+    PackageTxResult absent=package_session_rollback_to(b->session,"keep",4);
+    assert(absent.status==PACKAGE_REJECTED && !absent.uncertain);
+    diagnostic(direct.block,"NO_DATA_FOUND");
+    diagnostic(b->block,"TOO_MANY_ROWS");
+    tx_ok(package_session_rollback_to(a,"KEEP",4));
+    tx_ok(package_session_commit(a));
+    tx_ok(package_session_rollback(a));
+    assert(!strcmp(absent.code,"NO_SAVEPOINT"));
+    diagnostic(direct.block,"NO_DATA_FOUND");
+    diagnostic(b->block,"TOO_MANY_ROWS");
+    assert(b->output==3 && !b->indicator && !b->rcode && b->length==4);
+    assert(package_command_rows_fetched(q)==1 && package_command_row_count(q)==1);
+    assert(package_command_param_attributes(q,direct.param)==attr);
+    assert(!memcmp(before,direct.columns,sizeof(before)));
+    fetch(q,PACKAGE_OK,0,2,3);
+    assert(direct.columns[4].data[0]==2 && direct.columns[4].data[1]==3);
+    assert(direct.columns[7].indicator[0]==-1 && !direct.columns[7].indicator[1]);
+    assert(direct.columns[7].data[1]==16);
+    fetch(q,PACKAGE_OK,PACKAGE_NO_DATA,0,3);
+    assert(package_command_execute(direct.block,b->session,1,0)==PACKAGE_INPUT);
+    call(&direct,2,1);
+    diagnostic(b->block,"TOO_MANY_ROWS");
+    assert(package_command_free(&direct.block)==PACKAGE_OK);
+    assert(package_command_free(&direct.query)==PACKAGE_OK);
+    assert(package_command_free(&direct.ddl)==PACKAGE_OK);
+    package_param_free(&direct.param);
+}
+
 static void deferred(uint16_t port,PackageProfile profile) {
     PackageEnvironment *env=NULL;
     PackageSession *a=NULL,*b=NULL,*other=NULL;
@@ -630,6 +675,8 @@ static void deferred(uint16_t port,PackageProfile profile) {
     register_columns(&c,profile);
     const PackageAttributes *attr=package_command_param_attributes(c.query,c.param);
     assert(attr && attr->charset_id==profile);
+    // An explicit transaction on A must not select the deferred block's owner.
+    tx_ok(package_session_commit(a));
     assert(package_command_execute(c.query,other,0,0)==PACKAGE_INPUT);
     assert(package_command_execute(c.query,b,1,0)==PACKAGE_INPUT);
     assert(package_command_execute(c.query,b,0,1)==PACKAGE_INPUT);
@@ -659,6 +706,7 @@ static void deferred(uint16_t port,PackageProfile profile) {
     assert(package_command_execute(c.ddl,a,1,PACKAGE_DESCRIBE_ONLY)==PACKAGE_INPUT);
     c.session=b;
     call(&c,4,3);
+    tx_plans(a,&c,profile);
     assert(package_command_describe(c.block)==before);
     assert(package_command_execute(c.block,a,1,0)==PACKAGE_INPUT);
     call(&c,2,1);
@@ -693,6 +741,10 @@ static void deferred(uint16_t port,PackageProfile profile) {
         assert(c.columns[4].data[0]==1 && c.columns[4].data[1]==2);
         assert(c.columns[7].indicator[0]==-1);
     }
+    tx_ok(package_session_rollback(a));
+    assert(package_command_param_attributes(c.query,c.param)==attr);
+    fetch(c.query,PACKAGE_OK,PACKAGE_NO_DATA,1,3);
+    assert(c.columns[4].data[0]==3 && c.columns[4].data[1]==2);
     assert(package_command_close_cursor(c.query)==PACKAGE_OK);
     Column *last=&c.columns[7];
     PackageBuffer lastbuf={last->data,last->indicator,last->length,last->rcode,PACKAGE_SQLT_INT,1};
