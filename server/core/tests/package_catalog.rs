@@ -1697,3 +1697,146 @@ fn rowtype_respects_the_wal_v1_and_v2_guard_before_commit() {
 fn rowtype_is_rejected_in_both_anonymous_profiles_before_commit() {
     check_anonymous_rejection("r ada.u%rowtype; begin :v := 7; end;");
 }
+
+#[test]
+fn insert_and_column_type_share_one_dependency_after_target_replacement() {
+    for database in [Database::new(), Database::new_typed()] {
+        check_request_dependency(database.unwrap(), false);
+    }
+}
+
+#[test]
+fn unreachable_insert_alone_tracks_the_table_and_requires_recompilation() {
+    for database in [Database::new(), Database::new_typed()] {
+        check_request_dependency(database.unwrap(), true);
+    }
+}
+
+fn check_request_dependency(database: Database, skipped: bool) {
+    use altora_core::{
+        OutputBind::{In, Out},
+        Value::Text,
+    };
+
+    let db = Instance::new(database).unwrap();
+    let mut owner = db.open_session().unwrap();
+    let mut peer = db.open_session().unwrap();
+    let table = concat!(
+        "create table altora.pick_request(request_id number primary key, ",
+        "stock_id number not null, need number not null, zone varchar2(16) not null)"
+    );
+    let drop_target = "drop table altora.pick_request";
+    let package = "altora.pick_api";
+    let header = "procedure submit(p_request in number, result_n out number)";
+    let spec = format!("create package {package} as {header}; end;");
+    // NEED остаётся в короткой таблице. Ссылка на ZONE дала бы UNKNOWN_NAME до VALUES.
+    // Во втором случае единственная ссылка на таблицу находится в пропущенном INSERT.
+    let (ty, condition) = if skipped {
+        ("number", "0 = 1")
+    } else {
+        ("altora.pick_request.need%type", "1 = 1")
+    };
+    let prefix = "/*ёж*/ insert into altora.pick_request ";
+    let source = format!(
+        "create or replace package body {package} as\r\n\
+         {header} as\r\n\
+         v_need {ty} := 5;\r\n\
+         begin if {condition} then\r\n\
+         {prefix}values (p_request, 1, v_need, 'юг');\r\n\
+         end if; result_n := p_request; end submit; end pick_api;"
+    );
+    let compile = "alter package altora.pick_api compile body";
+    let call = "begin altora.pick_api.submit(:request, :result_n); end;";
+    let args = [In(Number(101)), Out(8)];
+    let run = |s: &mut Session, plan: &altora_core::OutputPlan| {
+        let target = s.table("altora.pick_request").unwrap();
+        assert_eq!(s.row_snapshot(&target).unwrap().scan().len(), 0);
+        assert_eq!(s.execute_output(plan, &args).unwrap(), [Number(101)]);
+        let snapshot = s.row_snapshot(&target).unwrap();
+        assert_eq!(s.has_pending_writes().unwrap(), !skipped);
+        if skipped {
+            assert_eq!(snapshot.scan().len(), 0);
+        } else {
+            let row = [Number(101), Number(1), Number(5), Text("юг".into())];
+            assert!(snapshot.scan().eq([row.as_slice()]));
+        }
+        // Владелец выполняет DROP в другой сессии, без незавершённых записей.
+        s.rollback().unwrap();
+        assert_eq!(s.row_snapshot(&target).unwrap().scan().len(), 0);
+    };
+
+    owner.execute_ddl(table).unwrap();
+    let version = owner.table("altora.pick_request").unwrap().version;
+    let signature = owner.execute_package_ddl(&spec).unwrap();
+    let generation = signature.specification.generation;
+    let installed = owner.execute_package_ddl(&source).unwrap();
+    let deps = &[("ALTORA", "PICK_REQUEST", version)];
+    bound_body(&installed, &source, generation + 1, generation, deps, None);
+    peer.enable_transactions();
+    peer.enable_package_insert();
+    let old = peer.prepare_output(call).unwrap();
+    run(&mut peer, &old);
+
+    owner.execute_ddl(drop_target).unwrap();
+    let dropped = peer.package_info(package).unwrap();
+    bound_body(
+        &dropped,
+        &source,
+        generation + 1,
+        generation,
+        deps,
+        Some(TableDropped),
+    );
+    rejected(peer.execute_output(&old, &args), "STALE_PACKAGE");
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+
+    owner
+        .execute_ddl(&table.replace(", zone varchar2(16) not null", ""))
+        .unwrap();
+    let missing = owner.table("altora.pick_request").unwrap().version;
+    assert_ne!(missing, version);
+    assert_eq!(peer.package_info(package).unwrap(), dropped);
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+    let broken = owner.execute_package_ddl(compile).unwrap();
+    failed_body(
+        &broken,
+        &source,
+        generation + 4,
+        "COLUMN_COUNT",
+        prefix.chars().count() + 1,
+    );
+    assert_eq!(broken.specification, signature.specification);
+    assert_eq!(peer.package_info(package).unwrap(), broken);
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+    rejected(peer.execute_output(&old, &args), "STALE_PACKAGE");
+
+    owner.execute_ddl(drop_target).unwrap();
+    owner.execute_ddl(table).unwrap();
+    let restored = owner.table("altora.pick_request").unwrap().version;
+    assert_ne!(restored, version);
+    assert_ne!(restored, missing);
+    assert_eq!(peer.package_info(package).unwrap(), broken);
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+    let fixed = owner.execute_package_ddl(compile).unwrap();
+    assert_eq!(fixed.specification, signature.specification);
+    bound_body(
+        &fixed,
+        &source,
+        generation + 7,
+        generation,
+        &[("ALTORA", "PICK_REQUEST", restored)],
+        None,
+    );
+    assert_eq!(peer.package_info(package).unwrap(), fixed);
+    rejected(peer.execute_output(&old, &args), "STALE_PACKAGE");
+    let fresh = peer.prepare_output(call).unwrap();
+    run(&mut peer, &fresh);
+}
+
+#[test]
+fn package_insert_respects_the_wal_v1_and_v2_guard_before_commit() {
+    check_wal_v1_and_v2_guard(
+        "create package body app.p as procedure read_n(v out number) as
+         begin insert into app.t values (7); v := 7; end; end;",
+    );
+}
