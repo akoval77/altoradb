@@ -465,7 +465,16 @@ static bool accept_reply(PackageCommand *command,const uint8_t *reply,uint32_t l
 
 static PackageStatus choose_owner(PackageCommand *command,PackageSession *session,
                                   uint32_t iterations,uint32_t mode) {
-    if (!live(session) || session->environment!=command->environment) return PACKAGE_INPUT;
+    if (!command->environment || !live(session) || session->environment!=command->environment)
+        return PACKAGE_INPUT;
+    if (command->kind==PACKAGE_DDL) {
+        // DDL has no P. Keep the selected owner even on a warning or a
+        // server refusal, and the local statement for explicit re-execution.
+        if (iterations!=1 || mode!=PACKAGE_DEFAULT) return PACKAGE_INPUT;
+        command->owner=session;
+        return PACKAGE_OK;
+    }
+    if (!command->pending_sql) return PACKAGE_INPUT;
     if (command->kind==PACKAGE_BLOCK) {
         if (iterations!=1 || mode!=PACKAGE_DEFAULT || !block_bind_ready(&command->plan.block))
             return PACKAGE_INPUT;
@@ -493,7 +502,7 @@ static PackageStatus choose_owner(PackageCommand *command,PackageSession *sessio
 PackageStatus package_command_execute(PackageCommand *command,PackageSession *session,
                                      uint32_t iterations,uint32_t mode) {
     if (!command || !session) return finish(command,PACKAGE_INPUT);
-    if (command->pending_sql) {
+    if (!command->owner) {
         PackageStatus status=choose_owner(command,session,iterations,mode);
         if (status!=PACKAGE_OK) return finish(command,status);
     }

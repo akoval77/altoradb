@@ -159,9 +159,11 @@ PackageStatus package_command_define_by_pos(PackageCommand *command,uint32_t pos
                                            PackageDefineId *id,PackageBuffer buffer,
                                            uint32_t capacity,uint32_t mode);
 
-// For a deferred block or SELECT, supply a live session in this environment.
+// For a deferred command, supply a live session in this environment.
 // Invalid arguments or Bind values do not choose an owner. The first valid
-// Execute prepares again there and verifies the description before E. A
+// Execute chooses the owner even on a server refusal or warning. DDL sends
+// one G per explicit Execute on that owner, without P. For a block or SELECT
+// a final P on the owner verifies the description before the first E. A
 // rejected final P or a changed description requires a fresh Prepare. A
 // mismatch returns PACKAGE_INPUT unless R fails. While R is outstanding,
 // only Free or a new Prepare may retry cleanup. No automatic fallback.

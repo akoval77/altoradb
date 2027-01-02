@@ -289,14 +289,23 @@ def deferred(profile):
         bind.Client.block(b, 2, sql, slots)
         call(b, 4, 3)
         call(b, 2, 1)
+        b.request(b"G", DDL)
+        b.reply(struct.pack("<BBII", 2, 1, 9, 14) + b"UNKNOWN_NAME")
+        call(b, 2, b"STALE_PACKAGE")
+        b.request(b"G", DDL)
+        b.reply(b"DDL_DISABLED", 1)
+        b.request(b"G", DDL)
+        b.reply(bytes([2, 0]))
         query(a)
         for cursor in (3, 4):
             execute(a, cursor)
             fetch(a, cursor, bind.ARGS[:2])
+        a.request(b"X", struct.pack("<Q", 4))
+        a.reply()
         a.release(1)
         b.release(2)
-        a.done(6)
-        b.done(4)
+        a.done(7)
+        b.done(8)
         other.done(0)
 
 
@@ -341,6 +350,72 @@ def changed():
         b.done(0)
 
 
+def deferred_output():
+    sql = b"begin dbms_output.get_line(:s,:n); end;"
+    slots = (("S", 2, 32767), ("N", 2, 0))
+    with server("defer-output", session_ids=(101, 101), with_listener=True) as ((a, b), listener):
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 101)
+            bind.Client.block(p, 1, sql, slots)
+            p.release(1)
+            p.done(2)
+        bind.Client.block(a, 2, sql, slots)
+        a.request(b"E", struct.pack("<QI", 2, 2) + bind.out(2) + bind.out(4))
+        a.reply(b"OUT_CAPACITY", 1)
+        a.request(b"E", struct.pack("<QI", 2, 2) + bind.out(7) + bind.out(4))
+        a.reply(bind.result("\U0001f600", 0))  # Server success, not representable in CP1251.
+        a.release(2)
+        a.done(4)
+        b.done(0)
+
+
+def temporary_query(listener):
+    with listener.accept()[0] as conn:
+        p = Peer(conn, 101)
+        p.release(query(p))
+        p.done(2)
+
+
+def owner_loss():
+    for op, requests in (("G", 1), ("P", 1), ("E", 2), ("F", 3)):
+        with server("owner-" + op, session_ids=(101, 101), with_listener=True) as ((a, b), listener):
+            temporary_query(listener)
+            query(b)
+            execute(b, 3)
+            fetch(b, 3, bind.ARGS[:2])
+            b.request(b"G", DDL)
+            b.reply(struct.pack("<BBII", 2, 1, 9, 14) + b"UNKNOWN_NAME")
+            temporary_query(listener)
+            if op == "G":
+                a.request(b"G", DDL.rjust(256))
+            elif op == "F":
+                temporary_query(listener)
+                query(a)
+                execute(a, 3)
+                a.request(b"F", struct.pack("<QI", 3, 2))
+                a.reply(struct.pack("<I", 1))  # Count without cells.
+            else:
+                with listener.accept()[0] as conn:
+                    p = Peer(conn, 101)
+                    block(p, 1)
+                    p.release(1)
+                    p.done(2)
+                if op == "P":
+                    a.request(b"P", BLOCK)
+                else:
+                    block(a, 2)
+                    call(a, 0, None)
+            if op != "F":
+                # Only after the complete request, drop the reply.
+                a.conn.shutdown(socket.SHUT_WR)
+            a.done(requests)
+            fetch(b, 3, bind.ARGS[2:])
+            b.request(b"X", struct.pack("<Q", 3))
+            b.reply()
+            b.release(1)
+            b.done(7)
+
+
 if __name__ == "__main__":
     signal.alarm(15)
     for encoding in ("cp1251", "utf16le"):
@@ -348,6 +423,8 @@ if __name__ == "__main__":
         temporary(encoding)
         deferred(encoding)
     changed()
+    deferred_output()
+    owner_loss()
     temporary_failures()
     with server("mismatch") as (peer,):
         peer.request(b"P", b"select * from user_errors")
