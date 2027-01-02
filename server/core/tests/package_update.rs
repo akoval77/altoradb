@@ -195,6 +195,26 @@ fn lines(s: &mut Session, expected: &[&str]) {
     assert_eq!(s.dbms_output().get_line(), (None, 1));
 }
 
+// В отличие от submit_once, place уже изменил остаток к моменту
+// конфликта. Ошибка INSERT должна выйти из вызова и отменить UPDATE.
+fn duplicate_after_update(s: &mut Session, plan: &OutputPlan) {
+    let applied = Cell::new(0);
+    let observe = |point| {
+        if point == Checkpoint::Apply {
+            applied.set(applied.get() + 1);
+        }
+        false
+    };
+    let duplicate = args([201, 1, 1].map(Number));
+    let error = s
+        .execute_output_with_diagnostics(plan, &duplicate, &Execution::new(&observe, &|| false))
+        .unwrap_err();
+    assert_eq!(error.error.code(), "DUPLICATE_KEY");
+    assert_eq!(applied.get(), 1);
+    balance(s, 1, 3);
+    holds(s, &[[201, 1, 3]]);
+}
+
 #[test]
 fn reservation_is_visible_as_a_pair_and_client_rollback_keeps_published_state() {
     each_case(|db, local| {
@@ -206,13 +226,7 @@ fn reservation_is_visible_as_a_pair_and_client_rollback_keeps_published_state() 
         b.dbms_output().enable();
         place(&mut a, &p, [201, 1, 3], Some(4), "резерв");
         a.savepoint("keep").unwrap();
-        let duplicate = args([201, 1, 1].map(Number));
-        assert_eq!(
-            a.execute_output(&p, &duplicate).unwrap_err().code(),
-            "DUPLICATE_KEY"
-        );
-        balance(&a, 1, 3);
-        holds(&a, &[[201, 1, 3]]);
+        duplicate_after_update(&mut a, &p);
         balance(&b, 1, 0);
         holds(&b, &[]);
         calls(&mut a, 1);
@@ -228,6 +242,10 @@ fn reservation_is_visible_as_a_pair_and_client_rollback_keeps_published_state() 
         balance(&b, 1, 3);
         holds(&b, &[[201, 1, 3]]);
         let plan_b = b.prepare_output(CALL).unwrap();
+        duplicate_after_update(&mut b, &plan_b);
+        assert!(!b.has_pending_writes().unwrap());
+        calls(&mut b, 0);
+        lines(&mut b, &[]);
         place(&mut b, &plan_b, [202, 1, 5], None, "мало");
         place(&mut b, &plan_b, [202, 1, 4], Some(0), "резерв");
         balance(&b, 1, 7);
