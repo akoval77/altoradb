@@ -1191,3 +1191,101 @@ fn nested_handler_alone_requires_select_even_when_continue_skips_it() {
     failed_body(&denied, NESTED_HANDLER, spec + 1, "NO_TABLE", 33);
     check_skipped_select(NESTED_HANDLER);
 }
+
+const UNUSED_HELPER: &str = concat!(
+    "CREATE OR REPLACE PACKAGE BODY p AS\r\n",
+    "  PROCEDURE read_n(v OUT NUMBER) AS\r\n",
+    "    FUNCTION hidden RETURN NUMBER IS\r\n",
+    "      x NUMBER; BEGIN\r\n",
+    "    /*ёж*/ SELECT n INTO x FROM app.t;\r\n",
+    "      RETURN x; END hidden;\r\n",
+    "  BEGIN v := 7; END read_n; END p;"
+);
+
+#[test]
+fn select_in_an_uncalled_local_function_requires_and_tracks_select() {
+    let mut f = setup();
+    let spec = f
+        .ada
+        .execute_package_ddl(SPEC)
+        .unwrap()
+        .specification
+        .generation;
+    let denied = f.ada.execute_package_ddl(UNUSED_HELPER).unwrap();
+    failed_body(&denied, UNUSED_HELPER, spec + 1, "NO_TABLE", 33);
+    check_skipped_select(UNUSED_HELPER);
+}
+
+#[test]
+fn local_declarations_do_not_bypass_the_wal_v1_or_v2_guard() {
+    for version in [1, 2] {
+        let path = Dir::path();
+        let storage = if version == 1 {
+            wal_v1::create(&path)
+        } else {
+            Database::create(&path).unwrap()
+        };
+        let dir = Dir(path);
+        let db = Instance::new(storage).unwrap();
+        let mut s = db.open_session().unwrap();
+        let peer = db.open_session().unwrap();
+        s.execute_ddl(TABLE).unwrap();
+        pending(&mut s, "app.t");
+        let before = dir.files();
+        #[cfg(feature = "journal-test")]
+        let position = peer.journal_position().unwrap();
+        rejected(
+            s.execute_package_ddl(UNUSED_HELPER),
+            "UNSUPPORTED_JOURNAL_METADATA",
+        );
+        #[cfg(feature = "journal-test")]
+        assert_eq!(peer.journal_position().unwrap(), position);
+        assert_eq!(dir.files(), before);
+        still_pending(&mut s, &peer, "app.t");
+    }
+}
+
+#[test]
+fn both_anonymous_profiles_reject_helpers_and_keep_chararr_and_return_names() {
+    use altora_core::Value::{Null, Text};
+
+    let mut s = setup().ada;
+    for sql in [
+        "declare function f(x in number) return number is
+         begin return x; end; begin :v := f(1); end;",
+        "declare procedure store_n(v out number) as
+         begin v := 7; end; begin store_n(:v); end;",
+        "begin declare function f return number as
+         begin return 7; end; begin :v := f(); end; end;",
+    ] {
+        assert!(s.prepare_output(sql).is_err(), "{sql}");
+        assert!(s.prepare_extended_output(sql).is_err(), "{sql}");
+    }
+
+    let scalar = "declare return number := :x; begin
+                  return /* имя */ := return + 1; :v := return; end;";
+    for plan in [
+        s.prepare_output(scalar).unwrap(),
+        s.prepare_extended_output(scalar).unwrap(),
+    ] {
+        let args = [OutputBind::In(Number(6)), OutputBind::Out(8)];
+        assert_eq!(s.execute_output(&plan, &args).unwrap(), [Number(7)]);
+    }
+
+    let batch = "declare tray sys.dbms_output.chararr; begin
+                 :n := 1; sys.dbms_output.get_lines(lines => tray, numlines => :n);
+                 if :n >= 1 then :msg := tray(1); end if; end;";
+    for plan in [
+        s.prepare_output(batch).unwrap(),
+        s.prepare_extended_output(batch).unwrap(),
+    ] {
+        let args = [OutputBind::Out(4), OutputBind::Out(4)];
+        s.dbms_output().enable();
+        s.dbms_output().put_line("ёж").unwrap();
+        assert_eq!(
+            s.execute_output(&plan, &args).unwrap(),
+            [Number(1), Text("ёж".into())]
+        );
+        assert_eq!(s.execute_output(&plan, &args).unwrap(), [Number(0), Null]);
+    }
+}
