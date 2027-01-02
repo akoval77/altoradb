@@ -77,6 +77,179 @@ static void routing(PackageSession *session,PackageProfile profile) {
     assert(package_command_free(&ddl)==PACKAGE_OK && !ddl);
 }
 
+typedef struct {
+    uint8_t data[2*64];
+    int16_t indicator[2];
+    uint16_t length[2],rcode[2];
+} Column;
+
+typedef struct {
+    PackageSession *session;
+    PackageCommand *ddl,*block,*query;
+    PackageParam *param;
+    PackageBindId bind;
+    PackageDefineId define;
+    Column columns[8];
+    int32_t input,output;
+    int16_t indicator;
+    uint16_t length,rcode;
+} Commands;
+
+static void setup(Commands *c,PackageProfile profile) {
+    PackageSession *s=c->session;
+    assert(package_command_create(s,&c->ddl)==PACKAGE_OK);
+    assert(package_command_create(s,&c->block)==PACKAGE_OK);
+    assert(package_command_create(s,&c->query)==PACKAGE_OK);
+    prepare(c->ddl,profile,"alter package p compile body",PACKAGE_DDL,PACKAGE_BODY);
+    prepare(c->query,profile,"select * from user_arguments order by position",PACKAGE_SELECT,0);
+    prepare(c->block,profile,"begin p.f(:a,:b); end;",PACKAGE_BLOCK,0);
+    const PackageBlockDescription *d=package_command_describe(c->block);
+    assert(d && d->count==2 && !strcmp(d->slots[0].name,"A") && !strcmp(d->slots[1].name,"B"));
+    assert(d->slots[0].direction==PACKAGE_IN && d->slots[1].direction==PACKAGE_OUT);
+    assert(!d->slots[0].width && !d->slots[1].width);
+    assert(!package_command_describe(c->query) && !package_command_describe(c->ddl));
+
+    PackageBindId out=0;
+    PackageBuffer input={&c->input,NULL,NULL,NULL,PACKAGE_SQLT_INT,4};
+    PackageBuffer output={&c->output,&c->indicator,&c->length,&c->rcode,PACKAGE_SQLT_INT,4};
+    assert(package_command_bind_by_pos(c->ddl,1,&out,input)==PACKAGE_INPUT);
+    assert(package_command_bind_by_name(c->query,":a",&out,input)==PACKAGE_INPUT && !out);
+    assert(package_command_bind_by_name(c->block,":a",&c->bind,input)==PACKAGE_OK && c->bind);
+    assert(package_command_bind_by_pos(c->block,2,&out,output)==PACKAGE_OK && out);
+    assert(package_command_bind_by_pos(c->block,2,&c->bind,output)==PACKAGE_INPUT);
+
+    assert(package_command_execute(c->query,s,0,PACKAGE_DESCRIBE_ONLY)==PACKAGE_OK);
+    assert(!package_command_param_count(c->block) && !package_command_param_count(c->ddl));
+    assert(package_command_param_count(c->query)==8);
+    assert(!package_command_param_get(c->query,0) && !package_command_param_get(c->query,9));
+    assert(package_command_define_by_pos(c->block,1,&c->define,input,1,0)==PACKAGE_INPUT);
+    assert(package_command_define_by_pos(c->ddl,1,&c->define,input,1,0)==PACKAGE_INPUT);
+    assert(!c->define.generation && !c->define.position);
+    unsigned unit=profile==PACKAGE_UTF16LE ? 2 : 1;
+    for (unsigned i=0;i<8;i++) {
+        PackageParam *param=package_command_param_get(c->query,i+1);
+        const PackageAttributes *a=package_command_param_attributes(c->query,param);
+        assert(a && a->is_null==(i==7));
+        int number=i==4 || i==7;
+        if (number) {
+            assert(a->data_type==PACKAGE_SQLT_NUM && a->data_size==22 && a->precision==19);
+        } else {
+            assert(a->data_type==PACKAGE_SQLT_CHR && a->charset_id==profile);
+            assert(a->data_size==a->char_size*unit);
+        }
+        if (!i) {
+            assert(a->name_bytes==11*unit && a->name[0]=='S' && a->name[unit]=='C');
+            assert(a->name[1]==(unit==2 ? 0 : 'C') && !a->name[a->name_bytes]);
+            c->param=param;
+        } else {
+            package_param_free(&param);
+            assert(!param);
+        }
+        Column *col=&c->columns[i];
+        PackageBuffer b={col->data,col->indicator,col->length,col->rcode,
+                         number ? PACKAGE_SQLT_INT : PACKAGE_SQLT_STR,number ? 1u : 64u};
+        assert(package_command_define_by_pos(c->query,i+1,&c->define,b,2,0)==PACKAGE_OK);
+        assert(c->define.generation && c->define.position==i+1);
+    }
+}
+
+static void check_ownership(Commands *c,Commands *other) {
+    PackageCommand *plans[]={c->ddl,c->block,c->query};
+    for (unsigned i=0;i<3;i++) {
+        unsigned n=plans[i]!=c->query;
+        assert(package_command_execute(plans[i],other->session,n,0)==PACKAGE_INPUT);
+        assert(package_command_execute(plans[i],c->session,!n,0)==PACKAGE_INPUT);
+        assert(package_command_execute(plans[i],c->session,n,1)==PACKAGE_INPUT);
+        if (n) assert(package_command_execute(plans[i],c->session,1,PACKAGE_DESCRIBE_ONLY)==PACKAGE_INPUT);
+        assert(package_command_close_cursor(plans[i])==PACKAGE_INPUT);
+        PackageFetch f=package_command_fetch(plans[i],2,PACKAGE_FETCH_NEXT,0,0);
+        assert(f.rc==PACKAGE_FETCH_ERROR && f.status==PACKAGE_INPUT);
+    }
+    PackageBuffer b={&other->input,NULL,NULL,NULL,PACKAGE_SQLT_INT,4};
+    PackageBindId bind=other->bind;
+    PackageDefineId define=other->define;
+    assert(package_command_bind_by_pos(c->block,1,&bind,b)==PACKAGE_INPUT && bind==other->bind);
+    assert(package_command_define_by_pos(c->query,8,&define,b,1,0)==PACKAGE_INPUT);
+    assert(define.generation==other->define.generation && define.position==8);
+    assert(!package_command_param_attributes(c->query,other->param));
+}
+
+static void fetch(PackageCommand *query,PackageStatus status,int rc,uint32_t rows,uint32_t total) {
+    PackageFetch f=package_command_fetch(query,2,PACKAGE_FETCH_NEXT,0,0);
+    assert(f.status==status && f.rc==rc);
+    assert(package_command_rows_fetched(query)==rows && package_command_row_count(query)==total);
+}
+
+static void call(Commands *c,int32_t value,int32_t expected) {
+    c->input=value;
+    c->indicator=-1;
+    c->length=c->rcode=99;
+    assert(package_command_execute(c->block,c->session,1,PACKAGE_DEFAULT)==PACKAGE_OK);
+    assert(!c->indicator && !c->rcode && c->length==4 && c->output==expected);
+}
+
+static void invalid_execute(Commands *c,uint32_t iterations,uint32_t mode) {
+    PackageCommand *q=c->query;
+    assert(package_command_execute(q,c->session,0,PACKAGE_DEFAULT)==PACKAGE_OK);
+    fetch(q,PACKAGE_OK,0,2,2);
+    assert(package_command_execute(q,c->session,iterations,mode)==PACKAGE_INPUT);
+    assert(!package_command_rows_fetched(q) && !package_command_row_count(q));
+    fetch(q,PACKAGE_INPUT,PACKAGE_FETCH_ERROR,0,0);
+}
+
+static void execute(Commands *c,PackageSession *other) {
+    PackageCommand *q=c->query;
+    PackageSession *s=c->session;
+    invalid_execute(c,1,PACKAGE_DEFAULT);
+    invalid_execute(c,0,1);
+    assert(package_command_execute(q,s,0,PACKAGE_DEFAULT)==PACKAGE_OK);
+    fetch(q,PACKAGE_OK,0,2,2);
+    assert(package_command_execute(q,other,0,PACKAGE_DEFAULT)==PACKAGE_INPUT);
+    assert(package_command_rows_fetched(q)==2 && package_command_row_count(q)==2);
+    assert(c->columns[4].data[0]==1 && c->columns[4].data[1]==2);
+    assert(c->columns[7].indicator[0]==-1 && c->columns[7].indicator[1]==-1);
+    Column before[8];
+    memcpy(before,c->columns,sizeof(before));
+    call(c,4,3);
+    assert(package_command_execute(c->ddl,s,1,0)==PACKAGE_OK);
+    call(c,2,1);
+    assert(!memcmp(before,c->columns,sizeof(before)));
+    fetch(q,PACKAGE_OK,PACKAGE_NO_DATA,1,3);
+    assert(c->columns[4].data[0]==3 && c->columns[4].data[1]==2);
+    assert(!c->columns[7].indicator[0] && c->columns[7].data[0]==16);
+    fetch(q,PACKAGE_OK,PACKAGE_NO_DATA,0,3);
+    assert(package_command_close_cursor(q)==PACKAGE_OK);
+    fetch(q,PACKAGE_INPUT,PACKAGE_FETCH_ERROR,0,0);
+
+    assert(package_command_execute(q,s,0,0)==PACKAGE_OK);
+    // Only the very last DATA_LENGTH overflows its one-byte signed target.
+    memset(c->columns,0x55,sizeof(c->columns));
+    memcpy(before,c->columns,sizeof(before));
+    fetch(q,PACKAGE_OUTPUT,PACKAGE_FETCH_ERROR,0,0);
+    assert(!memcmp(before,c->columns,sizeof(before)) && c->output==1);
+    fetch(q,PACKAGE_INPUT,PACKAGE_FETCH_ERROR,0,0);
+    assert(package_command_execute(q,s,0,0)==PACKAGE_OK);
+    assert(package_command_execute(q,s,0,PACKAGE_DESCRIBE_ONLY)==PACKAGE_OK);
+    fetch(q,PACKAGE_INPUT,PACKAGE_FETCH_ERROR,0,0);
+    assert(package_command_param_attributes(q,c->param));
+    assert(package_command_free(&c->block)==PACKAGE_OK);
+    assert(package_command_free(&c->query)==PACKAGE_OK);
+    assert(package_command_free(&c->ddl)==PACKAGE_OK);
+    package_param_free(&c->param);
+}
+
+static void interleaved(PackageSession *session,uint16_t port) {
+    Commands a={.session=session},b={0};
+    assert(package_session_open(&b.session,port,5000,PACKAGE_UTF16LE)==PACKAGE_OK);
+    setup(&a,PACKAGE_CP1251);
+    setup(&b,PACKAGE_UTF16LE);
+    check_ownership(&a,&b);
+    check_ownership(&b,&a);
+    execute(&a,b.session);
+    execute(&b,a.session);
+    package_session_close(&b.session);
+}
+
 static void mismatch(PackageSession *session) {
     PackageCommand *query=NULL;
     assert(package_command_create(session,&query)==PACKAGE_OK);
@@ -101,6 +274,7 @@ int main(int argc,char **argv) {
     assert(package_command_create(session,&third)==PACKAGE_OK);
     assert(package_command_free(&second)==PACKAGE_OK && !second);
     if (!strcmp(argv[2],"mismatch")) mismatch(session);
+    else if (!strcmp(argv[2],"interleaved")) interleaved(session,port);
     else routing(session,profile);
     package_session_close(&session);
     assert(!session);
