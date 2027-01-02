@@ -11,6 +11,8 @@ typedef struct {
     const char *sql;
     const uint8_t *description;
     uint32_t description_bytes;
+    const uint8_t *execution;
+    uint32_t execution_bytes;
     uint32_t response_bytes;
     PackageStatus response;
 } Peer;
@@ -34,6 +36,8 @@ static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
         return peer->response;
     }
     if (op=='E') {
+        if (peer->execution)
+            assert(size==peer->execution_bytes && !memcmp(request,peer->execution,size));
         peer->blocks.error="STALE_PACKAGE";
         return PACKAGE_REJECTED;
     }
@@ -182,6 +186,10 @@ static void editor(void) {
     p.response=PACKAGE_REJECTED;
     assert(package_command_prepare_ex(c,alter,sizeof(alter)-1,2,1)==PACKAGE_REJECTED);
     metadata(c,8,4);
+    PackageBindInfo saved;
+    assert(package_command_bind_info(c,1,&saved)==PACKAGE_OK);
+    assert(saved.direction==PACKAGE_OUT && saved.name_bytes==1 && saved.name[0]=='A');
+    assert(package_command_bind_info(c,5,&saved)==PACKAGE_INPUT && saved.name[0]=='A');
     assert(!strcmp(package_command_result(c).code,"PLAN_BUSY") && p.exchanges==2);
     p.response=PACKAGE_OK;
     assert(package_command_prepare_ex(c,block,sizeof(block)-1,1,1)==PACKAGE_INPUT);
@@ -220,6 +228,129 @@ static void editor(void) {
     package_session_close(&s);
     metadata(c,0,0);
     assert(package_command_free(&c)==PACKAGE_OK);
+}
+
+static unsigned encode(uint8_t *out,const char *ascii,unsigned unit) {
+    unsigned n=0;
+    do {
+        out[n++]=(uint8_t)*ascii;
+        if (unit==2) out[n++]=0;
+    } while (*ascii++);
+    return n;
+}
+
+static void no_info(PackageCommand *c,uint32_t position) {
+    PackageBindInfo info;
+    uint8_t before[sizeof(info)];
+    memset(&info,0xa5,sizeof(info));
+    memcpy(before,&info,sizeof(info));
+    assert(package_command_bind_info(c,position,&info)==PACKAGE_INPUT);
+    assert(!memcmp(before,&info,sizeof(info)));
+}
+
+static void bind_names(PackageProfile profile) {
+    const unsigned unit=profile==PACKAGE_UTF16LE ? 2u : 1u;
+    static const char block[]="begin p.f(:Identifier_123456789_123456789,:tx); end;";
+    static const char label[]=":iDenTifier_123456789_123456789";
+    static const uint8_t description[]={
+        1,0,0,0,0,0,0,0, 5, 0,0,0,0, 2,0,0,0,
+        30,'I','D','E','N','T','I','F','I','E','R',
+        '_','1','2','3','4','5','6','7','8','9','_','1','2','3','4','5','6','7','8','9',
+        2,'T','X', PACKAGE_IN,0,0,0,0, PACKAGE_OUT,0xff,0x7f,0,0
+    };
+    static const uint8_t execution[]={
+        1,0,0,0,0,0,0,0, 2,0,0,0,
+        PACKAGE_IN,1,7,0,0,0,0,0,0,0, PACKAGE_OUT,16,0,0,0
+    };
+    Peer p;
+    PackageSession *session=open_peer(&p,profile);
+    PackageCommand *cmd=NULL;
+    assert(package_command_create(session,&cmd)==PACKAGE_OK);
+    no_info(NULL,1);
+    no_info(cmd,1);
+    p.sql=block;
+    p.description=description;
+    p.description_bytes=sizeof(description);
+    p.execution=execution;
+    p.execution_bytes=sizeof(execution);
+    uint8_t sql[2*sizeof(block)];
+    unsigned bytes=encode(sql,block,unit)-unit;
+    assert(package_command_prepare(cmd,sql,bytes)==PACKAGE_OK);
+    no_info(cmd,0);
+    no_info(cmd,3);
+    no_info(cmd,UINT32_MAX);
+    assert(package_command_bind_info(cmd,1,NULL)==PACKAGE_INPUT);
+    PackageBindInfo first,second;
+    uint8_t expected[2*(PACKAGE_MAX_NAME+1)];
+    unsigned size=encode(expected,"IDENTIFIER_123456789_123456789",unit);
+    assert(package_command_bind_info(cmd,1,&first)==PACKAGE_OK);
+    assert(first.direction==PACKAGE_IN && !first.width && first.name_bytes==30*unit);
+    assert(!memcmp(first.name,expected,size));
+    assert(package_command_bind_info(cmd,2,&second)==PACKAGE_OK);
+    assert(second.direction==PACKAGE_OUT && second.width==32767 && second.name_bytes==2*unit);
+    uint8_t text[34]={0},short_name[6];
+    unsigned short_size=encode(short_name,"TX",unit);
+    assert(!memcmp(second.name,short_name,short_size));
+    int16_t indicator=-1;
+    PackageBuffer output={text,&indicator,NULL,NULL,PACKAGE_SQLT_STR,17*unit};
+    int32_t other=1,value=3;
+    PackageBuffer old={&other,NULL,NULL,NULL,PACKAGE_SQLT_INT,4};
+    PackageBuffer current={&value,NULL,NULL,NULL,PACKAGE_SQLT_INT,4};
+    PackageBindId id=0,out=0;
+    assert(package_command_bind_by_text(cmd,second.name,-1,&out,output)==PACKAGE_OK && out);
+    assert(package_command_bind_by_pos(cmd,1,&id,old)==PACKAGE_OK && id && id!=out);
+    PackageBindId original=id,original_out=out;
+    assert(package_command_bind_by_name(cmd,label+1,&id,old)==PACKAGE_OK && id==original);
+
+    // Unaligned, last accessible byte of the exact span belongs to the name.
+    _Alignas(uint16_t) uint8_t exact[1+2*PACKAGE_MAX_NAME];
+    uint8_t *bare=exact+sizeof(exact)-first.name_bytes;
+    memcpy(bare,expected,first.name_bytes);
+    assert(package_command_bind_by_text(cmd,bare,first.name_bytes,&id,old)==PACKAGE_OK && id==original);
+    _Alignas(uint16_t) uint8_t storage[1+2*(PACKAGE_MAX_NAME+3)];
+    uint8_t *name=storage+1;
+    int32_t n=(int32_t)encode(name,label,unit);
+    assert(n==(int32_t)(32*unit));
+    assert(package_command_bind_by_text(cmd,name,n,&id,old)==PACKAGE_OK && id==original);
+    assert(package_command_bind_by_text(cmd,name,n-(int32_t)unit,&id,old)==PACKAGE_OK && id==original);
+    assert(package_command_bind_by_text(cmd,name,-1,&id,current)==PACKAGE_OK && id==original);
+    assert(package_command_bind_by_text(cmd,name,n,&out,old)==PACKAGE_INPUT && out==original_out);
+    assert(package_command_bind_by_text(cmd,name,n,NULL,old)==PACKAGE_INPUT);
+    assert(package_command_bind_by_text(cmd,NULL,-1,&id,old)==PACKAGE_INPUT);
+    assert(package_command_bind_by_text(cmd,name,-2,&id,old)==PACKAGE_INPUT);
+    assert(package_command_bind_by_text(cmd,name,0,&id,old)==PACKAGE_INPUT);
+    assert(package_command_bind_by_text(cmd,name,INT32_MAX,&id,old)==PACKAGE_INPUT);
+    if (unit==2) assert(package_command_bind_by_text(cmd,name,n-1,&id,old)==PACKAGE_INPUT);
+    const char *wrong[]={"",":","unknown","::TX","IDENTIFIER_123456789_1234567890",
+                         ":IDENTIFIER_123456789_1234567890"};
+    for (unsigned i=0;i<sizeof(wrong)/sizeof(*wrong);i++) {
+        n=(int32_t)encode(name,wrong[i],unit);
+        assert(package_command_bind_by_text(cmd,name,n,&id,old)==PACKAGE_INPUT);
+        assert(package_command_bind_by_text(cmd,name,-1,&id,old)==PACKAGE_INPUT);
+    }
+    // Explicit spans cannot silently truncate at an embedded terminator.
+    n=(int32_t)encode(name,label+1,unit);
+    name[n]='X';
+    assert(package_command_bind_by_text(cmd,name,n+(int32_t)unit,&id,old)==PACKAGE_INPUT);
+    name[n]=0;
+    assert(package_command_bind_by_text(cmd,name,n+(int32_t)unit,&id,old)==PACKAGE_INPUT);
+    n=(int32_t)encode(name,"TX",3-unit);
+    assert(package_command_bind_by_text(cmd,name,n,&out,output)==PACKAGE_INPUT);
+    n=(int32_t)encode(name,"::TX",unit);
+    assert(package_command_bind_by_text(cmd,name,n,&out,output)==PACKAGE_INPUT);
+    n=(int32_t)encode(name,"TX",unit);
+    name[unit-1]=0x80;
+    assert(package_command_bind_by_text(cmd,name,n,&out,output)==PACKAGE_INPUT);
+    assert(id==original && out==original_out && value==3 && other==1 && indicator==-1);
+    assert(p.exchanges==1);
+    value=7;
+    assert(package_command_execute(cmd,session,1,0)==PACKAGE_REJECTED);
+    no_info(cmd,1);
+    assert(!strcmp(package_command_result(cmd).code,"STALE_PACKAGE") && p.exchanges==2);
+    assert(value==7 && other==1 && indicator==-1);
+    assert(package_command_free(&cmd)==PACKAGE_OK);
+    package_session_close(&session);
+    assert(first.name_bytes==30*unit && !memcmp(first.name,expected,size));
 }
 
 static PackageSession *login(PackageEnvironment *environment,Peer *peer) {
@@ -359,6 +490,8 @@ static void transactions(void) {
 }
 
 int main(void) {
+    bind_names(PACKAGE_CP1251);
+    bind_names(PACKAGE_UTF16LE);
     editor();
     transactions();
     environments();
