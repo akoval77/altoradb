@@ -144,10 +144,22 @@ fn cursor_for_does_not_change_numeric_ranges_or_anonymous_blocks() {
     assert!(s.prepare_output(anonymous).is_err());
     assert!(s.prepare_extended_output(anonymous).is_err());
     let (key, replace) = s.parse_package_ddl(TOTALS).unwrap();
-    assert_eq!(replace, Some(true));
+    assert_eq!(
+        replace,
+        Some(CreatePackage {
+            replace: true,
+            has_functions: false
+        })
+    );
     assert_eq!(
         Context::Session(&s).parse_package_create(TOTALS, "ALTORA"),
-        Ok((key, true))
+        Ok((
+            key,
+            CreatePackage {
+                replace: true,
+                has_functions: false
+            }
+        ))
     );
 }
 
@@ -184,7 +196,7 @@ const PICK: &str = "create or replace package body p as
     end;
 end;";
 
-fn column_shape(sql: &str) -> Result<(AlterPackage, bool), Error> {
+fn column_shape(sql: &str) -> Result<(AlterPackage, CreatePackage), Error> {
     let context = Context::Recovery(&|_| panic!("каталог до фиксации DDL"));
     context.parse_package_create(sql, "ALTORA")
 }

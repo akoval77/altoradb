@@ -34,11 +34,11 @@ impl Session {
         Ok(key)
     }
 
-    /// None означает ALTER, Some(replace) — CREATE.
+    /// None означает ALTER. Для CREATE известна форма всей части до связывания.
     pub(crate) fn parse_package_ddl(
         &self,
         sql: &str,
-    ) -> Result<(AlterPackage, Option<bool>), Error> {
+    ) -> Result<(AlterPackage, Option<CreatePackage>), Error> {
         let mut b = BlockParser::new(Context::Session(self), sql).map_err(|e| e.error)?;
         if b.p.at(Word("ALTER")) {
             return self
@@ -47,7 +47,7 @@ impl Session {
                 .map_err(|e| e.error);
         }
         b.create_syntax(self.current_schema())
-            .map(|(key, replace)| (key, Some(replace)))
+            .map(|(key, create)| (key, Some(create)))
     }
 }
 
@@ -56,7 +56,7 @@ impl Context<'_> {
         self,
         sql: &str,
         schema: &str,
-    ) -> Result<(AlterPackage, bool), Error> {
+    ) -> Result<(AlterPackage, CreatePackage), Error> {
         BlockParser::new(self, sql)
             .map_err(|e| e.error)?
             .create_syntax(schema)
@@ -64,7 +64,10 @@ impl Context<'_> {
 }
 
 impl BlockParser<'_> {
-    fn create_syntax(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
+    fn create_syntax(
+        &mut self,
+        default_schema: &str,
+    ) -> Result<(AlterPackage, CreatePackage), Error> {
         self.p.comparisons = true;
         self.p.allow_binds = false;
         let replace = self.create_prefix()?;
@@ -79,23 +82,31 @@ impl BlockParser<'_> {
         let (schema, name) = self.package_name(default_schema)?;
         self.p.expect(Word("AS"))?;
         let part = if body {
-            while !self.p.at(Word("PROCEDURE")) && !self.p.at(Word("END")) {
+            while !self.starts_subprogram() && !self.p.at(Word("END")) {
                 self.declaration_syntax(true)?;
-            }
-            while self.p.at(Word("PROCEDURE")) {
-                self.procedure_syntax(true)?;
             }
             PackagePart::Body
         } else {
-            self.procedure_syntax(false)?;
-            while self.p.at(Word("PROCEDURE")) {
-                self.procedure_syntax(false)?;
+            if !self.starts_subprogram() {
+                return Err(SYNTAX);
             }
             PackagePart::Specification
         };
+        let mut has_functions = false;
+        while self.starts_subprogram() {
+            let function = self.public_kind()?;
+            has_functions |= function;
+            self.member_syntax(body, function)?;
+        }
         self.end_named(&name)?;
         self.p.expect(Token::End)?;
-        Ok((AlterPackage { schema, name, part }, replace))
+        Ok((
+            AlterPackage { schema, name, part },
+            CreatePackage {
+                replace,
+                has_functions,
+            },
+        ))
     }
 
     fn declaration_syntax(&mut self, private: bool) -> Result<(), Error> {
@@ -115,8 +126,7 @@ impl BlockParser<'_> {
         self.p.expect(Symbol(b';'))
     }
 
-    fn procedure_syntax(&mut self, body: bool) -> Result<(), Error> {
-        self.p.expect(Word("PROCEDURE"))?;
+    fn member_syntax(&mut self, body: bool, function: bool) -> Result<(), Error> {
         let name = self.member_name()?;
         if self.p.consume(Symbol(b'('))? && !self.p.consume(Symbol(b')'))? {
             loop {
@@ -131,6 +141,13 @@ impl BlockParser<'_> {
             }
             self.p.expect(Symbol(b')'))?;
         }
+        // Число аргументов и тип результата проверяем при связывании.
+        let returns = if function {
+            self.p.expect(Word("RETURN"))?;
+            Some(self.scalar_type()?)
+        } else {
+            None
+        };
         if !body {
             return self.p.expect(Symbol(b';'));
         }
@@ -139,6 +156,9 @@ impl BlockParser<'_> {
             self.declaration_syntax(false)?;
         }
         if self.starts_subprogram() {
+            if function {
+                return Err(SYNTAX);
+            }
             self.subprograms = true;
             while self.starts_subprogram() {
                 let signature = self.local_signature()?;
@@ -150,7 +170,9 @@ impl BlockParser<'_> {
                 self.returns = None;
             }
         }
+        self.returns = returns;
         self.routine_syntax(&name)?;
+        self.returns = None;
         self.subprograms = false;
         Ok(())
     }
@@ -340,7 +362,9 @@ impl BlockParser<'_> {
                 self.insert_count += 1;
             } else if self.starts_change()? {
                 self.change_syntax()?;
-            } else if self.subprograms && self.starts_statement("RETURN")? {
+            } else if (self.subprograms || self.returns.is_some())
+                && self.starts_statement("RETURN")?
+            {
                 self.p.advance()?;
                 if !self.p.at(Symbol(b';')) {
                     self.value_syntax()?;
