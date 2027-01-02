@@ -6,7 +6,12 @@ import java.nio.file.Path;
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
@@ -15,10 +20,11 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.altoradb.jdbc.StockSearchServerTest.*;
 import static org.altoradb.jdbc.V7PeerTest.connect;
 
-/** Separate C sessions publish and call the package. JDBC provides the reference. */
+/** Separate C sessions publish, read and call the package. JDBC provides the reference. */
 public final class PortablePackageTest {
     private static final String COMPILE = "alter package altora.stock_search compile body";
     private static final String INVALID = "BODY INVALID UNKNOWN_NAME 9 14";
+    private static final String BAD = BODY.replace("select qty", "select missing_qty");
     private static final String CHANGED = BODY.replace("v_qty > 0", "v_qty >= 0")
             .replace("  procedure", "  n number := 0;\n  procedure")
             .replace("    p_id := null;", "    n := n + 1;\n    p_id := null;")
@@ -99,6 +105,154 @@ public final class PortablePackageTest {
         if (value == null) return " 1 0";
         byte[] bytes = value.getBytes(UTF_8);
         return " 0 " + bytes.length + (bytes.length == 0 ? "" : " " + HexFormat.of().formatHex(bytes));
+    }
+
+    private static List<String> row(String... cells) {
+        return Arrays.asList(cells); // DATA_LENGTH can be SQL NULL.
+    }
+
+    // Compare only inside the private pipe. Never include the response in a failure.
+    private static void compareRows(Client dictionary, String command, int fields,
+                                    List<List<String>> rows) throws Exception {
+        var expected = new StringBuilder("OK ").append(rows.size()).append(' ').append(fields);
+        for (var row : rows) {
+            check(row.size() == fields);
+            for (String value : row) expected.append(text(value));
+        }
+        dictionary.command(command, expected.toString());
+    }
+
+    private static void legacy(int port, Client dictionary) throws Exception {
+        stage = "P4 LEGACY DICTIONARY";
+        try (var observer = connect(port, 12)) {
+            observer.setAutoCommit(false);
+            rejected(observer, "select status from user_objects", "UNKNOWN_NAME");
+            dictionary.command("USER_OBJECTS", "REJECTED UNKNOWN_NAME");
+            rejected(observer, "select * from sys.all_source", "NO_TABLE");
+            dictionary.command("SYS.ALL_SOURCE", "REJECTED NO_TABLE");
+            try (var s = observer.createStatement();
+                 var rows = s.executeQuery("select object_type from user_objects")) {
+                check(rows.getMetaData().getPrecision(1) == 5 && !rows.next());
+            }
+            compareRows(dictionary, "USER_OBJECT_TYPE", 1, List.of());
+        }
+        System.out.println("P4 LEGACY DICTIONARY OK");
+    }
+
+    private static void rejected(Connection observer, String sql, String code) throws SQLException {
+        try {
+            observer.prepareStatement(sql).close();
+            throw new AssertionError();
+        } catch (V6Session.ServerError error) {
+            check(code.equals(error.code()));
+        }
+    }
+
+    private record Fragment(int line, int piece, String text) {}
+
+    private static void source(Connection observer, String group, String part, String expected,
+                               List<List<String>> result) throws SQLException {
+        var pieces = new ArrayList<Fragment>();
+        String sql = "select * from " + group + "_SOURCE where type='" + part + "'";
+        try (var s = observer.createStatement(); var rows = s.executeQuery(sql)) {
+            check(rows.getMetaData().getColumnCount() == 6);
+            while (rows.next()) {
+                check("ALTORA".equals(rows.getString(1)) && "STOCK_SEARCH".equals(rows.getString(2)));
+                check(part.equals(rows.getString(3)));
+                pieces.add(new Fragment(rows.getInt(4), rows.getInt(5), rows.getString(6)));
+            }
+        }
+        if (expected == null) {
+            check(pieces.isEmpty());
+            return;
+        }
+        pieces.sort(Comparator.comparingInt(Fragment::line).thenComparingInt(Fragment::piece));
+        var joined = new StringBuilder();
+        int line = 0;
+        int piece = 0;
+        for (var fragment : pieces) {
+            if (fragment.line() == line + 1) {
+                line++;
+                piece = 0;
+            }
+            check(line > 0 && fragment.line() == line && fragment.piece() == ++piece);
+            check(fragment.text() != null && !fragment.text().isEmpty());
+            joined.append(fragment.text());
+        }
+        String actual = joined.toString();
+        check(Arrays.equals(actual.getBytes(UTF_8), expected.getBytes(UTF_8)));
+        result.add(row("ALTORA", "STOCK_SEARCH", part, actual));
+    }
+
+    private static void view(Connection observer, Client dictionary, String group, String view,
+                             String order, int fields, List<List<String>> expected) throws Exception {
+        String command = group + "_" + view;
+        var actual = new ArrayList<List<String>>();
+        try (var s = observer.createStatement();
+             var rows = s.executeQuery("select * from " + command + order)) {
+            var meta = rows.getMetaData();
+            check(meta.getColumnCount() == fields);
+            check(meta.getColumnName(1).equals(group.equals("USER") ? "SCHEMA_NAME" : "OWNER"));
+            if (view.equals("OBJECTS")) check(meta.getPrecision(3) == 12 && meta.getPrecision(4) == 7);
+            for (var wanted : expected) {
+                check(rows.next());
+                var values = new ArrayList<String>();
+                for (int i = 1; i <= fields; i++) {
+                    String value;
+                    if (view.equals("ARGUMENTS") && i == 8) {
+                        long length = rows.getLong(i);
+                        boolean missing = rows.wasNull();
+                        value = missing ? null : Long.toString(length);
+                    } else {
+                        value = rows.getString(i);
+                        check(rows.wasNull() == (value == null));
+                    }
+                    check(Objects.equals(value, wanted.get(i - 1)));
+                    values.add(value);
+                }
+                actual.add(values);
+            }
+            check(!rows.next());
+        }
+        compareRows(dictionary, command, fields, actual);
+    }
+
+    // Each command opens its own snapshot. No publication occurs between
+    // the JDBC and C reads, or between the USER and SYS.ALL groups.
+    private static void catalog(Connection observer, Client dictionary, String step,
+                                boolean stock, String spec, String body) throws Exception {
+        stage = "P4 DICTIONARY " + step;
+        var objects = new ArrayList<List<String>>();
+        var errors = new ArrayList<List<String>>();
+        var procedures = new ArrayList<List<String>>();
+        var arguments = new ArrayList<List<String>>();
+        if (spec != null) {
+            objects.add(row("ALTORA", "STOCK_SEARCH", "PACKAGE", "VALID"));
+            procedures.add(row("ALTORA", "STOCK_SEARCH", "FIRST_AVAILABLE"));
+            arguments.add(row("ALTORA", "STOCK_SEARCH", "FIRST_AVAILABLE", "P_LAST",
+                    "1", "IN", "NUMBER", null));
+            arguments.add(row("ALTORA", "STOCK_SEARCH", "FIRST_AVAILABLE", "P_ID",
+                    "2", "OUT", "NUMBER", null));
+            arguments.add(row("ALTORA", "STOCK_SEARCH", "FIRST_AVAILABLE", "P_STATUS",
+                    "3", "OUT", "VARCHAR2", "16"));
+        }
+        if (body != null) {
+            boolean invalid = BAD.equals(body);
+            objects.add(row("ALTORA", "STOCK_SEARCH", "PACKAGE BODY", invalid ? "INVALID" : "VALID"));
+            if (invalid) errors.add(row("ALTORA", "STOCK_SEARCH", "PACKAGE BODY", "9", "14", "UNKNOWN_NAME"));
+        }
+        if (stock) objects.add(row("ALTORA", "STOCK", "TABLE", "VALID"));
+        for (String group : List.of("USER", "SYS.ALL")) {
+            view(observer, dictionary, group, "OBJECTS", " order by object_type", 4, objects);
+            var parts = new ArrayList<List<String>>();
+            source(observer, group, "PACKAGE", spec, parts);
+            source(observer, group, "PACKAGE BODY", body, parts);
+            compareRows(dictionary, group + "_SOURCE", 4, parts);
+            view(observer, dictionary, group, "ERRORS", "", 6, errors);
+            view(observer, dictionary, group, "PROCEDURES", "", 3, procedures);
+            view(observer, dictionary, group, "ARGUMENTS", " order by position", 8, arguments);
+        }
+        System.out.println(stage + " OK");
     }
 
     private static void valid(Connection observer) throws SQLException {
@@ -255,13 +409,20 @@ public final class PortablePackageTest {
         System.out.println("C STATEMENT_LIMIT OK");
     }
 
-    private static void publish(int port, String caller, Client writer, Client reader) throws Exception {
+    private static void publish(int port, String caller, Client writer, Client reader,
+                                Client dictionary) throws Exception {
         stage = "JDBC OBSERVER";
         try (var observer = connect(port, 12)) {
             observer.setAutoCommit(false);
+            catalog(observer, dictionary, "EMPTY", false, null, null);
+            seed(port);
+            catalog(observer, dictionary, "SEEDED", true, null, null);
             writer.send("SPECIFICATION", SPEC, "SPECIFICATION VALID");
-            writer.send("BAD BODY", BODY.replace("select qty", "select missing_qty"), INVALID);
+            catalog(observer, dictionary, "SPECIFICATION", true, SPEC, null);
+            writer.send("BAD BODY", BAD, INVALID);
+            catalog(observer, dictionary, "INVALID", true, SPEC, BAD);
             writer.send("COMPILE INVALID", COMPILE, INVALID);
+            catalog(observer, dictionary, "COMPILE INVALID", true, SPEC, BAD);
             writer.send("DUPLICATE", SPEC, "REJECTED PACKAGE_EXISTS");
 
             stage = "C INVALID";
@@ -277,7 +438,9 @@ public final class PortablePackageTest {
             System.out.println("JDBC INVALID_PACKAGE");
 
             writer.send("REPAIR", BODY, "BODY VALID");
+            catalog(observer, dictionary, "REPAIR", true, SPEC, BODY);
             writer.send("COMPILE VALID", COMPILE, "BODY VALID");
+            catalog(observer, dictionary, "COMPILE VALID", true, SPEC, BODY);
             signature(observer);
             stage = "C PREPARE";
             reader.prepare();
@@ -327,17 +490,22 @@ public final class PortablePackageTest {
         }
     }
 
-    private static void run(String server, String publisher, String caller, String db)
-            throws Exception {
+    private static void run(String server, String publisher, String caller, String dictionary,
+                            String db) throws Exception {
         stage = "DISABLED";
         ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--typed-memory"),
                 port -> client(publisher, port, false, null));
+        stage = "LEGACY";
+        ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--typed-memory",
+                "--allow-package-ddl"), port ->
+                client(dictionary, port, true, catalog -> legacy(port, catalog)));
         stage = "CREATE";
         ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--create-typed", db,
                 "--allow-package-ddl", "--package-dictionary"), port -> {
-            seed(port);
-            client(publisher, port, true, writer ->
-                    client(caller, port, true, reader -> publish(port, caller, writer, reader)));
+            client(dictionary, port, true, catalog ->
+                    client(publisher, port, true, writer ->
+                            client(caller, port, true, reader ->
+                                    publish(port, caller, writer, reader, catalog))));
             client(caller, port, true, PortablePackageTest::limit);
             client(caller, port, true, PortablePackageTest::emptyLine);
             client(caller, port, true, reader -> fresh(port, reader, "P4 RECONNECT"));
@@ -351,8 +519,8 @@ public final class PortablePackageTest {
 
     public static void main(String[] args) {
         try {
-            check(args.length == 4);
-            run(args[0], args[1], args[2], Path.of(args[3]).toAbsolutePath().toString());
+            check(args.length == 5);
+            run(args[0], args[1], args[2], args[3], Path.of(args[4]).toAbsolutePath().toString());
             System.out.println("PASS P4");
         } catch (Exception | AssertionError failure) {
             // Keep SQL, result cells, paths and session details out of reports.
