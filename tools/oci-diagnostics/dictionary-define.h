@@ -4,15 +4,9 @@
 #include "dictionary-wire.h"
 #include "sql-output.h"
 
-enum { DICTIONARY_DEFAULT=0, DICTIONARY_DESCRIBE_ONLY=16 };
+enum { DICTIONARY_DEFAULT=PACKAGE_DEFAULT, DICTIONARY_DESCRIBE_ONLY=PACKAGE_DESCRIBE_ONLY };
 enum { DICTIONARY_SQLT_CHR=SQLT_CHR, DICTIONARY_SQLT_NUM=SQLT_NUM };
-
-// Keep both parts together. A scalar Bind ID or a parameter pointer
-// cannot identify a Define, even if its value matches the generation.
-typedef struct {
-    uint64_t generation;
-    uint32_t position;
-} DictionaryDefineId;
+typedef PackageDefineId DictionaryDefineId;
 
 typedef struct {
     Buffer buffer;
@@ -29,13 +23,8 @@ typedef struct {
     DictionaryArray arrays[DICTIONARY_MAX_COLUMNS];
 } DictionaryDefines;
 
-typedef struct DictionaryParam DictionaryParam;
-typedef struct {
-    uint8_t name[2*(DICTIONARY_MAX_NAME+1)];
-    uint32_t name_bytes; // Excludes the one- or two-byte terminator.
-    uint16_t data_type,data_size,precision,char_size,charset_id;
-    uint8_t scale,is_null,charset_form;
-} DictionaryAttributes;
+typedef PackageParam DictionaryParam;
+typedef PackageAttributes DictionaryAttributes;
 
 // Fixed dictionary projections have ASCII identifiers. SQL is UTF-8.
 // Application profile: CP1251 or, when wide is true, UTF-16LE.
@@ -59,11 +48,9 @@ PackageStatus dictionary_define_by_pos(DictionaryDefines *defs,uint32_t position
 // Borrow by one-based position until replacement, R or disconnect.
 const DictionaryArray *dictionary_define_buffer(const DictionaryDefines *defs,uint32_t position);
 
-enum { DICTIONARY_FETCH_NEXT=2, DICTIONARY_NO_DATA=100, DICTIONARY_FETCH_ERROR=-1 };
-typedef struct {
-    int rc; // 0 for a full batch, 100 for a short or empty batch, -1 on error.
-    PackageStatus status; // PACKAGE_OK for both 0 and 100.
-} DictionaryFetch;
+enum { DICTIONARY_FETCH_NEXT=PACKAGE_FETCH_NEXT, DICTIONARY_NO_DATA=PACKAGE_NO_DATA,
+       DICTIONARY_FETCH_ERROR=PACKAGE_FETCH_ERROR };
+typedef PackageFetch DictionaryFetch;
 
 // One forward batch, zero offset and mode. Read fetched (ROWS_FETCHED)
 // even on NO_DATA. total (ROW_COUNT) counts only published rows since E.

@@ -4,19 +4,10 @@
 #include "block-wire.h"
 #include <stdbool.h>
 
-// Scalar subset of sql-output.h. Keep the supplied byte count wide until
-// validation so a value above UINT16_MAX cannot wrap to a valid stride.
-enum { BLOCK_SQLT_CHR=1, BLOCK_SQLT_INT=3, BLOCK_SQLT_STR=5 };
-
-typedef struct {
-    void *data;
-    int16_t *indicator;
-    uint16_t *length,*rcode;
-    uint16_t type;
-    uint32_t bytes;
-} BlockBuffer;
-
-typedef uint64_t BlockDescriptor;
+enum { BLOCK_SQLT_CHR=PACKAGE_SQLT_CHR, BLOCK_SQLT_INT=PACKAGE_SQLT_INT,
+       BLOCK_SQLT_STR=PACKAGE_SQLT_STR };
+typedef PackageBuffer BlockBuffer;
+typedef PackageBindId BlockDescriptor;
 
 // Initialize with {0}. Keep at a stable address and use these P/R wrappers
 // exclusively. Fields are internal. Serialize access with the channel.

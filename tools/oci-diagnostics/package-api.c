@@ -20,6 +20,7 @@ struct PackageCommand {
     PackageSession *owner;
     PackageCommand *next;
     PackageKind kind;
+    PackageResult publication;
     union {
         PackageStatement *ddl;
         BlockBindings block;
@@ -187,4 +188,87 @@ PackageStatus package_command_prepare(PackageCommand *command,const void *text,s
     PackageStatus status=release_plan(command);
     if (status!=PACKAGE_OK) return status;
     return package_command_sql(command,text,bytes,prepare_utf8);
+}
+
+const PackageBlockDescription *package_command_describe(const PackageCommand *command) {
+    if (package_command_kind(command)!=PACKAGE_BLOCK) return NULL;
+    return block_describe(&command->plan.block.plan);
+}
+
+uint32_t package_command_param_count(const PackageCommand *command) {
+    if (package_command_kind(command)!=PACKAGE_SELECT) return 0;
+    return dictionary_param_count(&command->plan.select);
+}
+
+PackageParam *package_command_param_get(const PackageCommand *command,uint32_t position) {
+    if (package_command_kind(command)!=PACKAGE_SELECT) return NULL;
+    return dictionary_param_get(&command->plan.select,position);
+}
+
+const PackageAttributes *package_command_param_attributes(const PackageCommand *command,
+                                                          const PackageParam *param) {
+    if (package_command_kind(command)!=PACKAGE_SELECT) return NULL;
+    return dictionary_param_attributes(&command->plan.select,param);
+}
+
+void package_param_free(PackageParam **param) {
+    dictionary_param_free(param);
+}
+
+PackageStatus package_command_bind_by_pos(PackageCommand *command,uint32_t position,
+                                         PackageBindId *id,PackageBuffer buffer) {
+    if (package_command_kind(command)!=PACKAGE_BLOCK) return PACKAGE_INPUT;
+    return block_bind_by_pos(&command->plan.block,position,id,buffer);
+}
+
+PackageStatus package_command_bind_by_name(PackageCommand *command,const char *name,
+                                          PackageBindId *id,PackageBuffer buffer) {
+    if (package_command_kind(command)!=PACKAGE_BLOCK) return PACKAGE_INPUT;
+    return block_bind_by_name(&command->plan.block,name,id,buffer);
+}
+
+PackageStatus package_command_define_by_pos(PackageCommand *command,uint32_t position,
+                                           PackageDefineId *id,PackageBuffer buffer,
+                                           uint32_t capacity,uint32_t mode) {
+    if (package_command_kind(command)!=PACKAGE_SELECT) return PACKAGE_INPUT;
+    Buffer b={buffer.data,buffer.indicator,buffer.length,buffer.rcode,buffer.type,0};
+    return dictionary_define_by_pos(&command->plan.select,position,id,b,buffer.bytes,capacity,mode);
+}
+
+PackageStatus package_command_execute(PackageCommand *command,PackageSession *session,
+                                     uint32_t iterations,uint32_t mode) {
+    if (!command || !session || command->owner!=session) return PACKAGE_INPUT;
+    PackageKind kind=package_command_kind(command);
+    if (kind==PACKAGE_SELECT) {
+        if (iterations || (mode!=PACKAGE_DEFAULT && mode!=PACKAGE_DESCRIBE_ONLY))
+            return PACKAGE_INPUT;
+        return dictionary_define_execute(&command->plan.select,iterations,mode);
+    }
+    if (iterations!=1 || mode!=PACKAGE_DEFAULT) return PACKAGE_INPUT;
+    if (kind==PACKAGE_BLOCK)
+        return block_bind_execute(&command->plan.block,&session->wire,session->id);
+    if (kind==PACKAGE_DDL)
+        return package_execute(command->plan.ddl,&session->wire,session->id,&command->publication);
+    return PACKAGE_INPUT;
+}
+
+PackageFetch package_command_fetch(PackageCommand *command,uint32_t limit,
+                                   uint16_t orientation,int32_t offset,uint32_t mode) {
+    if (package_command_kind(command)!=PACKAGE_SELECT)
+        return (PackageFetch){PACKAGE_FETCH_ERROR,PACKAGE_INPUT};
+    return dictionary_define_fetch(&command->plan.select,limit,orientation,offset,mode);
+}
+
+uint32_t package_command_rows_fetched(const PackageCommand *command) {
+    return package_command_kind(command)==PACKAGE_SELECT ? command->plan.select.fetched : 0;
+}
+
+uint32_t package_command_row_count(const PackageCommand *command) {
+    return package_command_kind(command)==PACKAGE_SELECT ? command->plan.select.total : 0;
+}
+
+PackageStatus package_command_close_cursor(PackageCommand *command) {
+    if (package_command_kind(command)!=PACKAGE_SELECT || !command->plan.select.plan.cursor)
+        return PACKAGE_INPUT;
+    return dictionary_define_execute(&command->plan.select,0,DICTIONARY_DESCRIBE_ONLY);
 }

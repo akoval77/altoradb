@@ -3,19 +3,11 @@
 
 #include "package-wire.h"
 
-enum { BLOCK_MAX_SLOTS=32, BLOCK_MAX_NAME=30, BLOCK_MAX_TEXT=32767 };
-enum { BLOCK_IN=1, BLOCK_OUT=2, BLOCK_IN_OUT=3 };
-
-typedef struct {
-    char name[BLOCK_MAX_NAME+1];
-    uint8_t direction;
-    uint32_t width; // 0 for NUMBER, BLOCK_MAX_TEXT for VARCHAR2
-} BlockSlot;
-
-typedef struct {
-    uint32_t count;
-    BlockSlot slots[BLOCK_MAX_SLOTS];
-} BlockDescription;
+enum { BLOCK_MAX_SLOTS=PACKAGE_MAX_SLOTS, BLOCK_MAX_NAME=PACKAGE_MAX_NAME,
+       BLOCK_MAX_TEXT=PACKAGE_MAX_TEXT };
+enum { BLOCK_IN=PACKAGE_IN, BLOCK_OUT=PACKAGE_OUT, BLOCK_IN_OUT=PACKAGE_IN_OUT };
+typedef PackageSlot BlockSlot;
+typedef PackageBlockDescription BlockDescription;
 
 enum { BLOCK_NULL=0, BLOCK_NUMBER=1, BLOCK_TEXT=2 };
 
