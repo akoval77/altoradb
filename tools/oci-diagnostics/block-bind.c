@@ -34,10 +34,7 @@ static BlockDescriptor new_descriptor(void) {
 
 static int valid_buffer(const BlockSlot *slot,bool wide,BlockBuffer b) {
     if (!b.data || (slot->direction!=BLOCK_IN && !b.indicator)) return 0;
-    if (!slot->width) {
-        return b.type==BLOCK_SQLT_INT &&
-               (b.bytes==4 || (slot->direction==BLOCK_IN && b.bytes==8));
-    }
+    if (!slot->width) return b.type==BLOCK_SQLT_INT && (b.bytes==4 || b.bytes==8);
     if (!b.bytes || b.bytes>UINT16_MAX || (wide && b.bytes%2)) return 0;
     return b.type==BLOCK_SQLT_STR || (b.type==BLOCK_SQLT_CHR && b.length);
 }
@@ -191,7 +188,7 @@ static bool read_input(BlockBuffer b,bool wide,char *storage,BlockValue *v) {
 typedef struct {
     int16_t indicator;
     uint16_t length;
-    int32_t number;
+    uint8_t number[sizeof(int64_t)]; // native representation at the registered width
     char *text;
 } Converted;
 
@@ -214,8 +211,9 @@ static bool stage(const BlockBindings *bindings,const BlockDescription *d,
             if (s->width) next+=BLOCK_MAX_TEXT;
         }
         if (s->direction==BLOCK_IN) continue;
-        slot->capacity=4;
-        if (s->width) {
+        if (!s->width) {
+            slot->capacity=b.bytes;
+        } else {
             unsigned capacity=b.bytes/unit-(b.type==BLOCK_SQLT_STR);
             slot->capacity=capacity<BLOCK_MAX_TEXT ? capacity : BLOCK_MAX_TEXT;
             slot->output=next;
@@ -261,10 +259,15 @@ static bool convert_outputs(const BlockBindings *bindings,const BlockDescription
         if (v->tag==BLOCK_NULL) {
             out->indicator=-1;
         } else if (b.type==BLOCK_SQLT_INT) {
-            if (v->tag!=BLOCK_NUMBER || v->number<INT32_MIN || v->number>INT32_MAX)
-                return false;
-            out->number=(int32_t)v->number;
-            out->length=4;
+            if (v->tag!=BLOCK_NUMBER) return false;
+            if (b.bytes==sizeof(int32_t)) {
+                if (v->number<INT32_MIN || v->number>INT32_MAX) return false;
+                int32_t number=(int32_t)v->number;
+                memcpy(out->number,&number,sizeof(number));
+            } else if (b.bytes==sizeof(int64_t)) {
+                memcpy(out->number,&v->number,sizeof(v->number));
+            } else return false;
+            out->length=(uint16_t)b.bytes;
         } else {
             size_t capacity=b.bytes-(b.type==BLOCK_SQLT_STR ? unit : 0);
             if (v->tag!=BLOCK_TEXT || (v->length && !convert_text(outputs,out,v,capacity)))
@@ -280,7 +283,7 @@ static void publish(const BlockBindings *bindings,const BlockDescription *d,cons
         if (d->slots[i].direction!=BLOCK_IN) {
             const Converted *out=&outputs->values[i];
             if (!out->indicator) {
-                if (b.type==BLOCK_SQLT_INT) memcpy(b.data,&out->number,4);
+                if (b.type==BLOCK_SQLT_INT) memcpy(b.data,out->number,out->length);
                 else {
                     memcpy(b.data,out->text,out->length);
                     if (b.type==BLOCK_SQLT_STR)
