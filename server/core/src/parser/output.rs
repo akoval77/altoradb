@@ -21,6 +21,7 @@ mod insert;
 mod into;
 pub(crate) mod package;
 mod run;
+mod update;
 use expression::{Expr, Slot};
 use into::{CursorFor, CursorSource, Record, SelectInto};
 
@@ -225,6 +226,7 @@ struct BlockParser<'a> {
     procedure: Option<package::Scope>,
     // Считаем и прямые INSERT, и обращения к уже связанным пишущим процедурам.
     insert_count: usize,
+    update_count: usize,
     // Только в текущей реализации с локальными FUNCTION / PROCEDURE.
     subprograms: bool,
     // Разность до и после разбора блока учитывает вложенные циклы и WHEN.
@@ -286,6 +288,7 @@ impl<'a> BlockParser<'a> {
             context,
             procedure: None,
             insert_count: 0,
+            update_count: 0,
             subprograms: false,
             cursor_count: 0,
             cursor_syntax: CursorSyntax::None,
@@ -734,6 +737,20 @@ impl BlockParser<'_> {
         Ok(())
     }
 
+    fn write_target(&mut self) -> Result<(usize, super::ddl::TableName), Error> {
+        let target_offset = self.offset();
+        let target = self.p.table_name()?;
+        if !target.has_schema() {
+            self.error_offset = Some(target_offset);
+            return Err(Error("TABLE_SCHEMA_REQUIRED"));
+        }
+        if target.is_builtin_source() {
+            self.error_offset = Some(target_offset);
+            return Err(SYNTAX);
+        }
+        Ok((target_offset, target))
+    }
+
     fn actions(&mut self, depth: usize, in_loop: bool) -> Result<Vec<Step>, Error> {
         if self.supports_blocks() && (self.at_action_end() || self.starts_statement("ELSIF")?) {
             return Err(SYNTAX);
@@ -814,6 +831,11 @@ impl BlockParser<'_> {
             } else if self.procedure.is_some() && self.starts_insert()? {
                 let insert = self.insert_syntax()?;
                 self.bind_insert(insert)?
+            } else if self.procedure.is_some() && self.starts_statement("UPDATE")? {
+                self.update_syntax()?;
+                // Прямую компиляцию откроем вместе с исполнением UPDATE.
+                self.error_offset = Some(offset);
+                return Err(SYNTAX);
             } else if self.subprograms && self.starts_statement("RETURN")? {
                 self.p.advance()?;
                 let returns = self.procedure.as_ref().unwrap().returns;

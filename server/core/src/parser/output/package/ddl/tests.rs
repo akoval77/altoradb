@@ -519,3 +519,126 @@ fn insert_syntax_checks_qualified_target_and_one_full_row_without_lookup() {
     );
     assert_eq!(shape("insert := 1"), Ok(false));
 }
+
+const UPDATE_PAIR: &str =
+    "update app.t set held = v_new where id = p_id and held = v_old; n := sql%rowcount;";
+
+fn update_shape(actions: &str) -> Result<usize, Error> {
+    let sql = format!(
+        "create package body app.p as procedure q as
+         r app.t%rowtype; n app.t.held%type;
+         begin if 0=1 then {actions} end if; end; end;"
+    );
+    let mut parser =
+        BlockParser::new(Context::Recovery(&|_| panic!("каталог до DDL")), &sql).unwrap();
+    parser.create_syntax("APP")?;
+    assert!(!parser.p.percent_suffix);
+    Ok(parser.update_count)
+}
+
+#[test]
+fn update_and_rowcount_form_one_pair_in_one_branch_without_lookup() {
+    assert_eq!(update_shape(UPDATE_PAIR), Ok(1));
+    let reserve = "UpDaTe /* ; */ app.t SET held=v_new
+        WHERE id=p_id AND qty=v_qty AND held=v_old AND zone=v_zone;
+        -- пропускаем комментарии и переводы строк\r\n
+        v_count := SqL /* ёж */ % RowCount;";
+    assert_eq!(
+        update_shape(&format!("begin {reserve} end; else {UPDATE_PAIR}")),
+        Ok(2)
+    );
+    let predicates = (1..=32)
+        .map(|i| format!("c{i} = v{i}"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let full = UPDATE_PAIR.replace("id = p_id and held = v_old", &predicates);
+    assert_eq!(update_shape(&full), Ok(1));
+    assert_eq!(
+        update_shape(&full.replace("; n", " and c33 = v33; n")),
+        Err(Error("COLUMN_LIMIT"))
+    );
+    assert_eq!(
+        update_shape(&UPDATE_PAIR.replace("app.t", "t")),
+        Err(Error("TABLE_SCHEMA_REQUIRED"))
+    );
+    for bind in ["v_new", "p_id", "n :="] {
+        assert_eq!(
+            update_shape(&UPDATE_PAIR.replace(bind, &format!(":{bind}"))),
+            Err(Error("BIND_IN_PACKAGE"))
+        );
+    }
+}
+
+#[test]
+fn update_syntax_rejects_other_dml_forms_and_a_detached_result() {
+    for (from, to) in [
+        ("app.t", "sys.dual"),
+        ("app.t", "app.t a"),
+        ("set held", "set r.held"),
+        ("v_new", "v_new, qty = v_qty"),
+        ("v_new", "v_new + 1"),
+        ("v_new", "null"),
+        ("v_new", "r.held"),
+        ("v_new", "f()"),
+        ("where id = p_id and held = v_old", ""),
+        ("and held = v_old", ""),
+        ("and held", "or held"),
+        ("id =", "id <="),
+        ("p_id", "1"),
+        ("p_id", "(p_id)"),
+        ("p_id", "r.id"),
+        ("held = v_old", "r.held = v_old"),
+        ("v_old", "v_old returning held into n"),
+        ("n := sql%rowcount;", ""),
+        ("n :=", "else n :="),
+        ("n :=", "n := 0; n :="),
+        ("n :=", "r.held :="),
+        ("sql%rowcount", "n"),
+        ("sql%rowcount", "sql%found"),
+        ("sql%rowcount", "sql%rowcount + 1"),
+        ("sql%rowcount", "sql%rowcount; n := sql%rowcount"),
+    ] {
+        let sql = UPDATE_PAIR.replace(from, to);
+        assert_eq!(update_shape(&sql), Err(SYNTAX), "{sql}");
+    }
+    assert_eq!(update_shape("n := sql%rowcount;"), Err(SYNTAX));
+}
+
+#[test]
+fn update_keeps_variable_and_subprogram_names_and_stays_package_only() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table app.t(id number primary key, held number)")
+        .unwrap();
+    let spec = s
+        .compile_package_specification("create package app.p as procedure q; end;")
+        .unwrap();
+    for body in [
+        "update app.t.id%type; sql number; begin update := 1; sql := update;",
+        "update app.t%rowtype; begin update.id := 7;",
+        "procedure update(sql in varchar2(16)) is begin dbms_output.put_line(sql); end;
+         begin update /* SET */ ('ok');",
+    ] {
+        let sql = format!("create package body app.p as procedure q as {body} end; end;");
+        s.parse_package_ddl(&sql).unwrap();
+        s.compile_package_body(&sql, &spec).unwrap();
+    }
+    let block = format!("begin {UPDATE_PAIR} end;");
+    assert!(s.prepare_output(&block).is_err());
+    assert!(s.prepare_extended_output(&block).is_err());
+
+    // До подключения исполнения корректная пара тоже не публикуется.
+    let sql = format!(
+        "create package body app.p as procedure q as
+         v_old number; v_new number; p_id number; n number; {block} end;"
+    );
+    assert_eq!(
+        s.compile_package_body(&sql, &spec).unwrap_err().error,
+        SYNTAX
+    );
+    assert_eq!(s.parse_package_ddl(&sql), Err(SYNTAX));
+    assert_eq!(
+        Context::Recovery(&|_| panic!("каталог до DDL")).parse_package_create(&sql, "APP"),
+        Err(SYNTAX)
+    );
+}
