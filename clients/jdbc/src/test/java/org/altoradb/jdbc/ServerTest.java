@@ -185,5 +185,6 @@ public final class ServerTest {
         DiscountServerTest.run(args[0]);
         StockCursorServerTest.run(args[0]);
         StockPickServerTest.run(args[0]);
+        StockQuoteServerTest.run(args[0]);
     }
 }
