@@ -52,6 +52,14 @@ typedef struct {
     PackageSlot slots[PACKAGE_MAX_SLOTS];
 } PackageBlockDescription;
 
+// A copy of one prepared block slot, independent of the command lifetime.
+typedef struct {
+    uint8_t name[2*(PACKAGE_MAX_NAME+1)]; // Uppercase, no colon, terminated.
+    uint32_t name_bytes; // Bytes in the command profile before the terminator.
+    uint8_t direction;
+    uint32_t width; // Same as PackageSlot.width.
+} PackageBindInfo;
+
 typedef struct DictionaryParam PackageParam;
 typedef struct {
     uint8_t name[2*(PACKAGE_MAX_NAME+1)];
@@ -167,6 +175,10 @@ uint8_t package_command_part(const PackageCommand *command);
 // handle once, even after invalidation. Its attributes can be borrowed
 // only on the originating SELECT preparation and until parameter free.
 const PackageBlockDescription *package_command_describe(const PackageCommand *command);
+// Copy the one-based slot in the application profile. On error out is
+// unchanged. Like other getters, this preserves the command diagnostic.
+PackageStatus package_command_bind_info(const PackageCommand *command,uint32_t position,
+                                        PackageBindInfo *out);
 uint32_t package_command_param_count(const PackageCommand *command);
 PackageParam *package_command_param_get(const PackageCommand *command,uint32_t position);
 const PackageAttributes *package_command_param_attributes(const PackageCommand *command,
@@ -185,6 +197,14 @@ void package_param_free(PackageParam **param);
 PackageStatus package_command_bind_by_pos(PackageCommand *command,uint32_t position,
                                          PackageBindId *id,PackageBuffer buffer);
 PackageStatus package_command_bind_by_name(PackageCommand *command,const char *name,
+                                          PackageBindId *id,PackageBuffer buffer);
+
+// Name in the command profile. Supply an exact byte span (optionally
+// including a single final NUL), or -1 for a readable terminated string.
+// At most 30 ASCII identifier characters, plus optional ':' and terminator.
+// UTF-16LE lengths must be even. No alignment required. Shares IDs with
+// both bind calls above. The name need only live until this call returns.
+PackageStatus package_command_bind_by_text(PackageCommand *command,const void *name,int32_t bytes,
                                           PackageBindId *id,PackageBuffer buffer);
 
 // SELECT only. Pass {0} or any live Define ID from this preparation.

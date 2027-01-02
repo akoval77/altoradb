@@ -445,6 +445,22 @@ uint32_t package_command_bind_count(const PackageCommand *command) {
     return description ? description->count : 0;
 }
 
+PackageStatus package_command_bind_info(const PackageCommand *command,uint32_t position,
+                                        PackageBindInfo *out) {
+    const PackageBlockDescription *description=package_command_describe(command);
+    if (!out || !description || !position || position>description->count) return PACKAGE_INPUT;
+    const PackageSlot *slot=&description->slots[position-1];
+    unsigned unit=command->plan.block.wide ? 2u : 1u;
+    PackageBindInfo copy={.direction=slot->direction,.width=slot->width};
+    // Wire names are validated ASCII. Both profiles share those low bytes.
+    for (unsigned i=0;slot->name[i];i++) {
+        copy.name[copy.name_bytes]=(uint8_t)slot->name[i];
+        copy.name_bytes+=unit;
+    }
+    *out=copy;
+    return PACKAGE_OK;
+}
+
 uint32_t package_command_param_count(const PackageCommand *command) {
     if (package_command_kind(command)!=PACKAGE_SELECT) return 0;
     return dictionary_param_count(&command->plan.select);
@@ -475,6 +491,36 @@ PackageStatus package_command_bind_by_name(PackageCommand *command,const char *n
                                           PackageBindId *id,PackageBuffer buffer) {
     if (package_command_kind(command)!=PACKAGE_BLOCK) return finish(command,PACKAGE_INPUT);
     return finish(command,block_bind_by_name(&command->plan.block,name,id,buffer));
+}
+
+PackageStatus package_command_bind_by_text(PackageCommand *command,const void *name,int32_t bytes,
+                                          PackageBindId *id,PackageBuffer buffer) {
+    if (!package_command_describe(command) || !name || bytes < -1)
+        return finish(command,PACKAGE_INPUT);
+    unsigned unit=command->plan.block.wide ? 2u : 1u;
+    char ascii[PACKAGE_MAX_NAME+2]; // optional colon, name and NUL
+    const uint8_t *p=name;
+    unsigned limit=sizeof(ascii);
+    if (bytes!=-1) {
+        if ((uint32_t)bytes%unit || (uint32_t)bytes>sizeof(ascii)*unit)
+            return finish(command,PACKAGE_INPUT);
+        limit=(uint32_t)bytes/unit;
+    }
+    unsigned i=0;
+    for (;i<limit;i++,p+=unit) {
+        if (*p>127 || (unit==2 && p[1])) return finish(command,PACKAGE_INPUT);
+        if (!*p) {
+            if (bytes!=-1 && i+1!=limit) return finish(command,PACKAGE_INPUT);
+            break;
+        }
+        ascii[i]=(char)*p;
+    }
+    // A full span without a NUL cannot fit even with the optional colon.
+    if (i==sizeof(ascii)) return finish(command,PACKAGE_INPUT);
+    ascii[i]=0;
+    // Match only names from the validated P. This enforces the exact wire
+    // grammar and reuses the ASCII case folding and one-colon rule.
+    return package_command_bind_by_name(command,ascii,id,buffer);
 }
 
 PackageStatus package_command_define_by_pos(PackageCommand *command,uint32_t position,
