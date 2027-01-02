@@ -445,9 +445,28 @@ impl Session {
     ) -> Result<(Arc<PackageInfo>, PackageDdlStatus), Error> {
         let (target, create) = self.parse_package_ddl(sql)?;
         let mut writer = self.writer(Access::Write)?;
-        writer.require_package_support(create.is_some_and(|c| c.has_functions))?;
-        writer.commit(Boundary::BeforeDdl)?;
+        let functions = create.is_some_and(|c| c.has_functions);
+        writer.require_package_support(functions)?;
         let actor = self.principal_id();
+        if !self.package_functions {
+            // ALTER не содержит исходника. Замена одной части также может
+            // затронуть ранее опубликованные функции из другой части.
+            // Не раскрываем чужие определения и не меняем порядок отказов
+            // обычного DDL. Писатель исключает замену вплоть до публикации.
+            let catalog = self.tables().0.read().map_err(|_| UNAVAILABLE)?;
+            if functions
+                || (catalog.require_owner(&target.schema, actor).is_ok()
+                    && catalog
+                        .identities
+                        .schema(&target.schema)
+                        .ok()
+                        .and_then(|schema| catalog.packages.get(&(schema, target.name.clone())))
+                        .is_some_and(|d| d.functions.specification || d.functions.body))
+            {
+                return Err(Error("PACKAGE_FUNCTION_DISABLED"));
+            }
+        }
+        writer.commit(Boundary::BeforeDdl)?;
         let input = writer.catalog()?.compilation(actor, target, create, sql)?;
         // SELECT и %TYPE внутри тела сами берут каталог на чтение.
         let definition = Arc::new(input.compile(Context::Session(self))?);

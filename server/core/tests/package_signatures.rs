@@ -457,3 +457,111 @@ fn argument_filters_and_repeated_projection_preserve_the_existing_sql_rules() {
         assert_eq!(s.prepare(sql).unwrap_err().code(), code);
     }
 }
+
+#[test]
+fn function_result_has_position_zero_and_dictionary_cursors_keep_their_old_signature() {
+    for db in [Database::new(), Database::new_typed()] {
+        let db = Instance::new(db.unwrap()).unwrap();
+        db.create_principal("ada").unwrap();
+        let mut s = db.open_session().unwrap();
+        let mut writer = db.open_session().unwrap();
+        let mut ada = db.open_session_as("ada").unwrap();
+        s.enable_package_dictionary();
+        s.enable_package_functions();
+        writer.enable_package_functions();
+        ada.enable_package_functions();
+        ada.enable_package_dictionary();
+        ada.set_current_schema("altora").unwrap();
+        let spec = "create or replace package altora.warehouse as
+            function free_qty(p_id in number) return number;
+            procedure read_qty(p_id in number, p_qty out number);
+            end warehouse;";
+        assert_eq!(
+            writer.execute_package_ddl_status(spec).unwrap().status,
+            Valid
+        );
+        for prefix in ["user", "sys.user", "all", "sys.all"] {
+            for (view, count) in [("procedures", 2), ("arguments", 4)] {
+                let sql = format!("select * from {prefix}_{view}");
+                let nodes = s.explain(&sql).unwrap();
+                assert!(!nodes.is_empty());
+                assert!(nodes.iter().all(|n| n.estimated_rows == count));
+                assert!(query(&mut ada, &sql).is_empty());
+                assert!(ada
+                    .explain(&sql)
+                    .unwrap()
+                    .iter()
+                    .all(|n| n.estimated_rows == 0));
+            }
+            let procs = query(
+                &mut s,
+                &format!("select * from {prefix}_procedures order by procedure_name"),
+            );
+            assert_eq!(
+                procs,
+                ["FREE_QTY", "READ_QTY"].map(|name| [
+                    text("ALTORA"),
+                    text("WAREHOUSE"),
+                    text(name)
+                ])
+            );
+            let mut args = query(&mut s, &format!("select * from {prefix}_arguments"));
+            args.sort_by(|a, b| (&a[2], &a[4]).cmp(&(&b[2], &b[4])));
+            let expected = [
+                ("FREE_QTY", "RETURN", 0, "OUT"),
+                ("FREE_QTY", "P_ID", 1, "IN"),
+                ("READ_QTY", "P_ID", 1, "IN"),
+                ("READ_QTY", "P_QTY", 2, "OUT"),
+            ];
+            assert_eq!(
+                args,
+                expected.map(|(name, arg, position, mode)| [
+                    text("ALTORA"),
+                    text("WAREHOUSE"),
+                    text(name),
+                    text(arg),
+                    Number(position),
+                    text(mode),
+                    text("NUMBER"),
+                    Null,
+                ])
+            );
+        }
+        let plan = s
+            .prepare_additional(
+                "select argument_name, position from all_arguments
+               where object_name='FREE_QTY' order by position",
+            )
+            .unwrap();
+        let cursor = s.execute(plan, &[]).unwrap();
+        assert_eq!(s.fetch(cursor, 1).unwrap(), [[text("RETURN"), Number(0)]]);
+        let replace = "create or replace package altora.warehouse as
+                       procedure free_qty(k in number); end warehouse;";
+        assert_eq!(
+            writer.execute_package_ddl_status(replace).unwrap().status,
+            Valid
+        );
+        assert_eq!(s.fetch(cursor, 8).unwrap(), [[text("P_ID"), Number(1)]]);
+        assert!(s.close_cursor(cursor));
+        assert_eq!(rows(&mut s, plan), [[text("K"), Number(1)]]);
+        let duplicate = spec.replace("procedure read_qty", "procedure free_qty");
+        assert_eq!(
+            writer
+                .execute_package_ddl_status(&duplicate)
+                .unwrap()
+                .status,
+            Invalid
+        );
+        assert!(rows(&mut s, plan).is_empty());
+        for view in VIEWS {
+            let sql = format!("select * from {view}");
+            assert!(query(&mut s, &sql).is_empty());
+            assert!(s
+                .explain(&sql)
+                .unwrap()
+                .iter()
+                .all(|n| n.estimated_rows == 0));
+        }
+        assert!(s.release_stmt(plan));
+    }
+}
