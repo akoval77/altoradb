@@ -415,12 +415,22 @@ impl Session {
         after_binding: impl FnOnce(),
     ) -> Result<(Arc<PackageInfo>, PackageDdlStatus), Error> {
         let (target, create) = self.parse_package_ddl(sql)?;
+        self.publish_parsed_package(sql, target, create, after_binding)
+    }
+
+    fn publish_parsed_package(
+        &self,
+        sql: &str,
+        target: AlterPackage,
+        create: Option<bool>,
+        after_binding: impl FnOnce(),
+    ) -> Result<(Arc<PackageInfo>, PackageDdlStatus), Error> {
         let mut writer = self.writer(Access::Write)?;
         writer.require_package_support()?;
         writer.commit(Boundary::BeforeDdl)?;
         let actor = self.principal_id();
         let input = writer.catalog()?.compilation(actor, target, create, sql)?;
-        // SELECT внутри тела сам берёт каталог на чтение.
+        // SELECT и %TYPE внутри тела сами берут каталог на чтение.
         let definition = Arc::new(input.compile(Context::Session(self))?);
         after_binding();
         let mut catalog = writer.catalog()?;

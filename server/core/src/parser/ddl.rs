@@ -24,6 +24,12 @@ impl TableName {
         self.schema.is_some()
     }
 
+    // Имена источников в хранимом объявлении не зависят от профиля
+    // словаря в сессии, создавшей пакет.
+    pub(super) fn is_builtin_source(&self) -> bool {
+        matches!(self.table.as_str(), "DUAL" | "V$VERSION") || self.dictionary(true).is_some()
+    }
+
     pub(super) fn dictionary(&self, packages: bool) -> Option<crate::select::View> {
         match self.schema.as_deref() {
             None | Some("SYS") => crate::select::View::lookup(&self.table, packages),

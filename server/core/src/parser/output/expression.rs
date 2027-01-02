@@ -140,12 +140,48 @@ impl<'a> BlockParser<'a> {
         let column = self.p.ddl_name()?;
         self.p.expect(Symbol(b'%'))?;
         self.p.expect(Word("TYPE"))?;
+        if table.is_builtin_source() {
+            self.error_offset = Some(table_offset);
+            return Err(SYNTAX);
+        }
         Ok(DeclarationType::Column {
             table,
             table_offset,
             column,
             column_offset,
         })
+    }
+
+    fn local_type(&mut self) -> Result<ColumnType, Error> {
+        if self.procedure.is_none() {
+            return self.scalar_type();
+        }
+        match self.declaration_type()? {
+            DeclarationType::Scalar(ty) => Ok(ty),
+            DeclarationType::Column {
+                table,
+                table_offset,
+                column,
+                column_offset,
+            } => {
+                self.error_offset = Some(table_offset);
+                let table = self.context.lookup_select_table(table)?;
+                let field = table
+                    .columns
+                    .iter()
+                    .find(|c| c.name == column)
+                    .ok_or_else(|| {
+                        self.error_offset = Some(column_offset);
+                        Error("UNKNOWN_NAME")
+                    })?;
+                if table.has_exact_columns() {
+                    return Err(Error("UNSUPPORTED_COLUMN_TYPE"));
+                }
+                self.procedure.as_mut().unwrap().depend_on(&table)?;
+                self.error_offset = None;
+                Ok(field.column_type)
+            }
+        }
     }
 
     pub(super) fn check_local_limit(&self) -> Result<(), Error> {
@@ -214,18 +250,7 @@ impl<'a> BlockParser<'a> {
                 self.error_offset = Some(offset);
                 return Err(SYNTAX);
             }
-            let ty = if self.procedure.is_some() {
-                match self.declaration_type()? {
-                    DeclarationType::Scalar(ty) => ty,
-                    DeclarationType::Column { table_offset, .. } => {
-                        // До разрешения ссылки не подставляем фиктивный тип.
-                        self.error_offset = Some(table_offset);
-                        return Err(SYNTAX);
-                    }
-                }
-            } else {
-                self.scalar_type()?
-            };
+            let ty = self.local_type()?;
             if self.p.consume(Token::Assign)? {
                 let expr = self.input(ty)?;
                 let target = PARAM_LIMIT + self.locals.len();

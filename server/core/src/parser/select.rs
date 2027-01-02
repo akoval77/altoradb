@@ -2,9 +2,10 @@
 #[cfg(test)]
 mod binds;
 mod join;
-use super::{parser, Parser, Token, POSITION, SYNTAX};
+use super::{ddl::TableName, parser, Parser, Token, POSITION, SYNTAX};
 use crate::select::{Aggregate, Condition, Filter, Operand, Plan, Projection, TablePlan};
 use crate::{ColumnType, Error, Session, TableColumn, Value, TYPE_MISMATCH};
+use std::sync::Arc;
 use Token::{Symbol, Word};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,10 +42,19 @@ pub(crate) fn prepare(session: &Session, sql: &str) -> Result<Plan, Error> {
 #[derive(Clone, Copy)]
 pub(crate) enum Context<'a> {
     Session(&'a Session),
-    Recovery(&'a dyn Fn(super::ddl::TableName) -> Result<std::sync::Arc<crate::Table>, Error>),
+    Recovery(&'a dyn Fn(TableName) -> Result<Arc<crate::Table>, Error>),
 }
 
 impl<'a> Context<'a> {
+    // Вызывается только для пользовательских таблиц. При восстановлении
+    // поиск уже привязан к владельцу пакета, а не к текущей сессии.
+    pub(super) fn lookup_select_table(self, name: TableName) -> Result<Arc<crate::Table>, Error> {
+        match self {
+            Self::Session(session) => session.lookup_table(name, crate::Privilege::Select),
+            Self::Recovery(lookup) => lookup(name),
+        }
+    }
+
     fn session(self) -> Result<&'a Session, Error> {
         match self {
             Self::Session(session) => Ok(session),
@@ -302,11 +312,9 @@ impl<'a> Parser<'a> {
                 .select_columns(view, &view.columns(), columns, typed)
                 .map(Plan::Dictionary);
         }
-        let table = match context {
-            Context::Session(session) => session.lookup_table(name, crate::Privilege::Select),
-            Context::Recovery(lookup) => lookup(name),
-        }
-        .inspect_err(|_| self.start = source)?;
+        let table = context
+            .lookup_select_table(name)
+            .inspect_err(|_| self.start = source)?;
         self.select_columns(table.clone(), &table.columns, columns, typed)
             .map(Plan::Table)
     }

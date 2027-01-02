@@ -230,7 +230,10 @@ fn column_type_is_local_and_stays_unpublished() {
         .compile_package_specification("create package p as procedure q(v out number); end;")
         .unwrap();
     let error = s.compile_package_body(PICK, &spec).unwrap_err();
-    assert_eq!((error.error, error.line, error.column), (SYNTAX, 3, 12));
+    assert_eq!(
+        (error.error, error.line, error.column),
+        (Error("NO_TABLE"), 3, 12)
+    );
     let sql = "create package body p as procedure q(v out number) as
         type number; a varchar2(20) := 'a.b.c%TYPE :x'; begin type := 1; v := type; end; end;";
     assert_eq!(column_shape(sql), Ok(false));
@@ -284,6 +287,10 @@ fn column_type_rejects_broken_references_and_tails_before_binding() {
         "a.b.c%TYPE.d",
         "a.b.c%%TYPE",
         "a.b.from%TYPE",
+        "app.dual.dummy%TYPE",
+        "sys.v$version.banner%TYPE",
+        "sys.user_tables.table_name%TYPE",
+        "sys.user_source.text%TYPE",
         "number % 2",
     ] {
         assert_eq!(
