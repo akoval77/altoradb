@@ -5,7 +5,7 @@ use crate::{result::INVALID_PLAN, Binary, Expression, Op, OVERFLOW};
 
 mod subprogram;
 
-const LOCAL_LIMIT: usize = 64;
+pub(super) const LOCAL_LIMIT: usize = 64;
 // Число переменных кадра процедуры включает также закрытые и формальные.
 const NULL_SLOT: usize = usize::MAX;
 

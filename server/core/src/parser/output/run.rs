@@ -1,4 +1,5 @@
 use super::*;
+mod local;
 
 impl Session {
     /// Принимает все слоты params(), возвращает только OUT и IN OUT в том же порядке.
@@ -402,7 +403,13 @@ impl call::Call {
                 frame.values[first + i] = value;
             }
         }
-        if let Err(error) = frame.run(code) {
+        let routines = &body.routines[self.procedure];
+        let outcome = if routines.is_empty() {
+            frame.run(code)
+        } else {
+            local::run(&mut frame, code, routines, private.len() + self.args.len())
+        };
+        if let Err(error) = outcome {
             // При гонке с DROP/REVOKE запрос мог первым заметить изменение.
             if matches!(error, Error("STALE_TABLE" | "ACCESS_DENIED")) {
                 session.package_code(&self.package).map_err(at_call)?;

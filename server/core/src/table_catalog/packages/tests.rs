@@ -279,14 +279,6 @@ const LOCAL_BODY: &str = concat!(
     "  begin g(1, b => v); end read_n; end p;"
 );
 
-// До подключения исполнения проверяем новый синтаксис на заведомо
-// ошибочной сигнатуре или неверном вызове. Дальше идёт обычный путь фиксации и публикации.
-fn subprogram_ddl(s: &Session, sql: &str) -> Result<Arc<PackageInfo>, Error> {
-    let parsed = s.package_ddl_syntax(sql, true)?;
-    s.publish_parsed_package(sql, parsed, || {})
-        .map(|(info, _)| info)
-}
-
 fn pending_row(s: &mut Session) {
     s.enable_transactions();
     s.execute_insert("insert into u values (17)", &[]).unwrap();
@@ -307,8 +299,6 @@ fn subprogram_syntax_errors_precede_commit_and_signature_checks() {
     let saved = definition(&peer);
     pending_row(&mut owner);
     let before = peer.journal_position().unwrap();
-    // Даже корректную новую программу публичный API пока не устанавливает.
-    assert_eq!(owner.execute_package_ddl(LOCAL_BODY), Err(Error("SYNTAX")));
     let mismatch = LOCAL_BODY.replace("v out number", "v in number");
     for (from, to, code) in [
         ("default 1", "default", "SYNTAX"),
@@ -333,7 +323,7 @@ fn subprogram_syntax_errors_precede_commit_and_signature_checks() {
         ("end p;", "end p; rollback;", "SYNTAX"),
     ] {
         let sql = mismatch.replace(from, to);
-        assert_eq!(subprogram_ddl(&owner, &sql), Err(Error(code)), "{sql}");
+        assert_eq!(owner.execute_package_ddl(&sql), Err(Error(code)), "{sql}");
         assert_eq!(peer.journal_position().unwrap(), before);
         assert!(Arc::ptr_eq(&definition(&peer), &saved));
         assert!(sees_row(&owner));
@@ -371,7 +361,7 @@ fn subprogram_semantic_errors_commit_only_on_ddl_and_keep_character_positions() 
         owner.rollback_to("s").unwrap();
         assert!(sees_row(&owner));
 
-        let info = subprogram_ddl(&owner, &sql).unwrap();
+        let info = owner.execute_package_ddl(&sql).unwrap();
         let body = info.body.as_ref().unwrap();
         assert_eq!(body.status, PackageStatus::Invalid);
         assert_eq!(body.diagnostic, Some(direct));
@@ -391,7 +381,7 @@ fn subprogram_unknown_named_argument_has_a_body_diagnostic_after_commit() {
     let sql = LOCAL_BODY.replace("b => v", "/*ёж*/ absent => v");
     let prefix = sql.lines().nth(6).unwrap().split_once("absent").unwrap().0;
     pending_row(&mut owner);
-    let info = subprogram_ddl(&owner, &sql).unwrap();
+    let info = owner.execute_package_ddl(&sql).unwrap();
     let body = info.body.as_ref().unwrap();
     assert_eq!(body.status, PackageStatus::Invalid);
     let d = body.diagnostic.unwrap();

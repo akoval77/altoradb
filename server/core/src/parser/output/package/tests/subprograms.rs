@@ -317,16 +317,15 @@ fn literal_width_is_checked_even_in_unused_text_helpers() {
 }
 
 #[test]
-fn public_api_exposes_only_specification_and_rejects_installation_before_execution_is_available() {
+fn public_api_exposes_only_specification_after_installing_local_functions() {
     let mut s = session();
     let spec = s.compile_package_specification(SPEC).unwrap();
     let sql = source(FUNCTION, "v:=discounted(100);");
     let body = s.compile_package_body(&sql, &spec).unwrap();
     assert_eq!(body.procedures(), spec.procedures());
     s.execute_package_ddl(SPEC).unwrap();
-    let old = s.execute_package_ddl(&source("", "v:=1;")).unwrap();
-    assert_eq!(s.execute_package_ddl(&sql), Err(SYNTAX));
-    assert_eq!(s.package_info("p").unwrap(), old);
+    let info = s.execute_package_ddl_status(&sql).unwrap();
+    assert_eq!(info.status, crate::PackageStatus::Valid);
     s.enable_package_dictionary();
     let q = s
         .prepare("select object_name, argument_name from user_arguments where package_name='P'")
@@ -409,7 +408,7 @@ fn contextual_procedure_calls_do_not_consume_control_statements() {
     for name in ["continue", "return", "exit", "for", "while", "elsif"] {
         let decl = format!("procedure {name} is begin return; end;");
         let sql = source(&decl, &format!("v := 0; {name} /* ) */ ();"));
-        s.package_ddl_syntax(&sql, true)
+        s.parse_package_ddl(&sql)
             .unwrap_or_else(|e| panic!("{name} {e:?}"));
         let body = s.compile_package_body(&sql, &spec).unwrap();
         assert!(matches!(
@@ -429,7 +428,7 @@ fn contextual_procedure_calls_do_not_consume_control_statements() {
             end if;
          end loop; return;",
     );
-    s.package_ddl_syntax(&sql, true).unwrap();
+    s.parse_package_ddl(&sql).unwrap();
     let body = s.compile_package_body(&sql, &spec).unwrap();
     let actions = &body.code[0].actions;
     assert!(actions[..3]

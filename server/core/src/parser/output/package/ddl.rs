@@ -27,15 +27,6 @@ impl Session {
         &self,
         sql: &str,
     ) -> Result<(AlterPackage, Option<bool>), Error> {
-        // Не устанавливаем тело с помощниками, пока нет исполнения вызовов.
-        self.package_ddl_syntax(sql, false)
-    }
-
-    pub(crate) fn package_ddl_syntax(
-        &self,
-        sql: &str,
-        allow_subprograms: bool,
-    ) -> Result<(AlterPackage, Option<bool>), Error> {
         let mut b = BlockParser::new(Context::Session(self), sql).map_err(|e| e.error)?;
         if b.p.at(Word("ALTER")) {
             return self
@@ -43,7 +34,7 @@ impl Session {
                 .map(|key| (key, None))
                 .map_err(|e| e.error);
         }
-        b.create_syntax(self.current_schema(), allow_subprograms)
+        b.create_syntax(self.current_schema())
             .map(|(key, replace)| (key, Some(replace)))
     }
 }
@@ -56,16 +47,12 @@ impl Context<'_> {
     ) -> Result<(AlterPackage, bool), Error> {
         BlockParser::new(self, sql)
             .map_err(|e| e.error)?
-            .create_syntax(schema, false)
+            .create_syntax(schema)
     }
 }
 
 impl BlockParser<'_> {
-    fn create_syntax(
-        &mut self,
-        default_schema: &str,
-        allow_subprograms: bool,
-    ) -> Result<(AlterPackage, bool), Error> {
+    fn create_syntax(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
         self.p.comparisons = true;
         self.p.allow_binds = false;
         self.p.unbound_name = Some(operand_name);
@@ -85,13 +72,13 @@ impl BlockParser<'_> {
                 self.declaration_syntax(true)?;
             }
             while self.p.at(Word("PROCEDURE")) {
-                self.procedure_syntax(true, allow_subprograms)?;
+                self.procedure_syntax(true)?;
             }
             PackagePart::Body
         } else {
-            self.procedure_syntax(false, false)?;
+            self.procedure_syntax(false)?;
             while self.p.at(Word("PROCEDURE")) {
-                self.procedure_syntax(false, false)?;
+                self.procedure_syntax(false)?;
             }
             PackagePart::Specification
         };
@@ -113,7 +100,7 @@ impl BlockParser<'_> {
         self.p.expect(Symbol(b';'))
     }
 
-    fn procedure_syntax(&mut self, body: bool, allow_subprograms: bool) -> Result<(), Error> {
+    fn procedure_syntax(&mut self, body: bool) -> Result<(), Error> {
         self.p.expect(Word("PROCEDURE"))?;
         let name = self.member_name()?;
         if self.p.consume(Symbol(b'('))? && !self.p.consume(Symbol(b')'))? {
@@ -137,9 +124,6 @@ impl BlockParser<'_> {
             self.declaration_syntax(false)?;
         }
         if self.starts_subprogram() {
-            if !allow_subprograms {
-                return Err(SYNTAX);
-            }
             self.subprograms = true;
             while self.starts_subprogram() {
                 let signature = self.local_signature()?;

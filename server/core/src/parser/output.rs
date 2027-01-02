@@ -141,18 +141,10 @@ enum Action {
         target: usize,
         expr: Expr,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "ALT-300 подключит исполнение локальных команд")
-    )]
     Call {
         inputs: Vec<expression::Instruction>,
         call: expression::LocalCall,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "ALT-300 подключит исполнение локальных команд")
-    )]
     Return(Option<Expr>),
     Select(Box<SelectInto>),
     PutLine(Expr),
