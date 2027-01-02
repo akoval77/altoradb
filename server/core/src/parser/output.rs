@@ -561,9 +561,44 @@ impl BlockParser<'_> {
     }
 
     fn starts_statement(&self, keyword: &'static str) -> Result<bool, Error> {
-        // Контекстное слово остаётся допустимым именем цели присваивания.
+        if !self.p.at(Word(keyword)) {
+            return Ok(false);
+        }
         let mut tail = self.p.rest;
-        Ok(self.p.at(Word(keyword)) && super::scan(&mut tail, true)?.0 != Token::Assign)
+        let (next, mut tail) = super::scan(&mut tail, true)?;
+        if !self.subprograms || next != Symbol(b'(') {
+            return Ok(next != Token::Assign);
+        }
+        // WHILE (условие) LOOP и ELSIF (условие) THEN продолжаются
+        // после закрывающей скобки. Вызов с таким именем заканчивается ;.
+        // Просматриваем токены, чтобы пропускать комментарии и литералы.
+        let mut depth = 1;
+        let mut single = true;
+        let mut empty = true;
+        while depth != 0 {
+            let (token, rest) = super::scan(&mut tail, true)?;
+            tail = rest;
+            match token {
+                Token::End | Symbol(b';') => return Err(SYNTAX),
+                Symbol(b'(') => depth += 1,
+                Symbol(b')') => depth -= 1,
+                Token::Named | Symbol(b',') if depth == 1 => single = false,
+                _ => {}
+            }
+            if depth != 0 {
+                empty = false;
+            }
+        }
+        if super::scan(&mut tail, true)?.0 != Symbol(b';') {
+            return Ok(true);
+        }
+        // Только RETURN (выражение); допускает оба прочтения. В функции
+        // приоритет имеет возврат значения. В процедуре — видимый помощник.
+        Ok(keyword == "RETURN"
+            && single
+            && !empty
+            && (self.procedure.as_ref().is_some_and(|s| s.returns.is_some())
+                || self.local_routine(keyword).is_none()))
     }
 
     fn continue_statement(&mut self, in_loop: bool) -> Result<(), Error> {

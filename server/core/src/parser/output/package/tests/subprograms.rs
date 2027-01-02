@@ -401,3 +401,40 @@ fn procedure_binding_retains_exact_text_target_width_and_checks_output_type() {
         Error("STRING_LENGTH")
     );
 }
+
+#[test]
+fn contextual_procedure_calls_do_not_consume_control_statements() {
+    let s = session();
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    for name in ["continue", "return", "exit", "for", "while", "elsif"] {
+        let decl = format!("procedure {name} is begin return; end;");
+        let sql = source(&decl, &format!("v := 0; {name} /* ) */ ();"));
+        s.package_ddl_syntax(&sql, true)
+            .unwrap_or_else(|e| panic!("{name} {e:?}"));
+        let body = s.compile_package_body(&sql, &spec).unwrap();
+        assert!(matches!(
+            &body.code[0].actions[1].action,
+            Action::Call { .. }
+        ));
+    }
+    let sql = source(
+        "procedure return(a in number) is begin return; end;
+         function f(x in number) return number is begin return (x + 1); end;
+         procedure elsif(a in number) is begin return; end;
+         procedure while(a in number) is begin return; end;",
+        "return(f(2)); while(1); elsif(a=>2);
+         while (v = 0) loop
+            if v = 1 then v := 2;
+            elsif (v = 0) then continue;
+            end if;
+         end loop; return;",
+    );
+    s.package_ddl_syntax(&sql, true).unwrap();
+    let body = s.compile_package_body(&sql, &spec).unwrap();
+    let actions = &body.code[0].actions;
+    assert!(actions[..3]
+        .iter()
+        .all(|step| matches!(step.action, Action::Call { .. })));
+    assert!(matches!(actions[3].action, Action::While { .. }));
+    assert!(matches!(actions[4].action, Action::Return(None)));
+}
