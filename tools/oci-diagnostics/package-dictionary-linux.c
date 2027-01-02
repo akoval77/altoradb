@@ -1,48 +1,13 @@
 // Fixed diagnostic SELECTs on one v12 connection. stdout is a private pipe
 // to the test parent, never a log. Publish only complete, checked results.
 #include "package-loopback.h"
+#include "package-dictionary-queries.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-enum { OBJECTS, SOURCE, ERRORS, PROCEDURES, ARGUMENTS, OBJECT_TYPE };
-enum { SOURCE_BYTES=65536, MAX_FIELDS=8 };
-
-typedef struct {
-    const char *name,*user,*all;
-    DictionaryDescription projection;
-} Query;
-
-#define TEXT(name,width) {name,DICTIONARY_TEXT,DICTIONARY_REQUIRED,0,0,width}
-#define NUMBER(name) {name,DICTIONARY_NUMBER,DICTIONARY_REQUIRED,19,0,8}
-static const Query queries[]={
-    [OBJECTS]={"OBJECTS",
-        "select schema_name,object_name,object_type,status from user_objects order by object_type",
-        "select owner,object_name,object_type,status from sys.all_objects order by object_type",
-        {4,{TEXT("SCHEMA_NAME",30),TEXT("OBJECT_NAME",30),TEXT("OBJECT_TYPE",12),TEXT("STATUS",7)}}},
-    [SOURCE]={"SOURCE",
-        "select * from user_source where name='STOCK_SEARCH'",
-        "select * from sys.all_source where name='STOCK_SEARCH'",
-        {6,{TEXT("SCHEMA_NAME",30),TEXT("NAME",30),TEXT("TYPE",12),
-            NUMBER("LINE"),NUMBER("PIECE"),TEXT("TEXT",4000)}}},
-    [ERRORS]={"ERRORS","select * from user_errors","select * from sys.all_errors",
-        {6,{TEXT("SCHEMA_NAME",30),TEXT("NAME",30),TEXT("TYPE",12),
-            NUMBER("LINE"),NUMBER("POSITION"),TEXT("TEXT",64)}}},
-    [PROCEDURES]={"PROCEDURES","select * from user_procedures order by procedure_name",
-        "select * from sys.all_procedures order by procedure_name",
-        {3,{TEXT("SCHEMA_NAME",30),TEXT("OBJECT_NAME",30),TEXT("PROCEDURE_NAME",30)}}},
-    [ARGUMENTS]={"ARGUMENTS","select * from user_arguments","select * from sys.all_arguments",
-        {8,{TEXT("SCHEMA_NAME",30),TEXT("PACKAGE_NAME",30),TEXT("OBJECT_NAME",30),
-            TEXT("ARGUMENT_NAME",30),NUMBER("POSITION"),TEXT("IN_OUT",6),TEXT("DATA_TYPE",8),
-            {"DATA_LENGTH",DICTIONARY_NUMBER,DICTIONARY_NULLABLE,19,0,8}}}},
-    [OBJECT_TYPE]={"OBJECT_TYPE","select object_type from user_objects",NULL,
-        {1,{TEXT("OBJECT_TYPE",5)}}}
-};
-#undef TEXT
-#undef NUMBER
 
 typedef struct {
     DictionaryCell cell[MAX_FIELDS];
@@ -263,14 +228,14 @@ typedef struct {
 } Source;
 
 static PackageStatus source_command(PackageLoopback *channel,Source *source,const char *line) {
-    static const char sql[]="select * from user_source where type='PACKAGE BODY' order by line";
     DictionaryPlan *plan=&source->plan;
     Table *pieces=&source->pieces;
     PackageStatus status=PACKAGE_OK;
     if (!strcmp(line,"OPEN_SOURCE")) {
         if (plan->cursor) return PACKAGE_INPUT;
         if (!plan->id)
-            status=dictionary_prepare(plan,&channel->wire,sql,sizeof(sql)-1,&queries[SOURCE].projection);
+            status=dictionary_prepare(plan,&channel->wire,body_sql,sizeof(body_sql)-1,
+                                      &queries[SOURCE].projection);
         if (status==PACKAGE_OK) status=dictionary_execute(plan);
         if (status==PACKAGE_OK) {
             source->delivered=0;
