@@ -143,14 +143,14 @@ impl Session {
         package: &PackageRef,
         values: Vec<Value>,
         output: DbmsOutput,
-        inserted: bool,
+        wrote_rows: bool,
         execution: &Execution<'_>,
     ) -> Result<(), Error> {
         let actor = self.principal_id();
         let id = self.id();
         // Авария WAL другой сессии может удалить даже нашу транзакцию.
         // Сверяем её под той же блокировкой, что и поколение пакета.
-        let expected = if inserted {
+        let expected = if wrote_rows {
             Some(self.call_mark()?.ok_or(crate::journal::file::RECOVERY)?)
         } else {
             None

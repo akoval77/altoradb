@@ -99,7 +99,7 @@ struct Frame<'a> {
     output: DbmsOutput,
     lines: Vec<String>,
     remaining: usize,
-    inserted: bool,
+    wrote_rows: bool,
     offset: usize,
 }
 
@@ -133,7 +133,7 @@ impl<'a> Frame<'a> {
             values,
             lines: Vec::new(),
             remaining: SESSION_BYTES,
-            inserted: false,
+            wrote_rows: false,
             steps: StepBudget(MAX_STEPS),
             offset: 0,
         })
@@ -174,19 +174,24 @@ impl<'a> Frame<'a> {
             .collect()
     }
 
+    fn write_value(&mut self, value: Value) -> Result<Value, Error> {
+        if let Value::Text(text) = &value {
+            self.charge(text.len())?;
+            if text.is_empty() {
+                return Ok(Value::Null);
+            }
+        }
+        Ok(value)
+    }
+
     fn insert(&mut self, table: &crate::Table, values: &[Expr]) -> Result<(), Error> {
-        // Оба исполнителя уже списали шаг. При ожидании ключа write_rows
-        // повторяет подготовку изменений, но не вычисление и учёт значений.
+        // В смешанной процедуре отказ здесь отменяет и предшествующий UPDATE.
+        if !self.session.package_insert {
+            return Err(Error("PACKAGE_INSERT_DISABLED"));
+        }
         let mut row = Vec::with_capacity(values.len());
         for expr in values {
-            let mut value = expr.eval(&self.values)?;
-            if let Value::Text(text) = &value {
-                self.charge(text.len())?;
-                if text.is_empty() {
-                    value = Value::Null;
-                }
-            }
-            row.push(value);
+            row.push(self.write_value(expr.eval(&self.values)?)?);
         }
         self.session.write_rows(
             crate::table_catalog::Target::Plan(table),
@@ -194,7 +199,41 @@ impl<'a> Frame<'a> {
             self.execution,
             |table, rows, _, next| rows.insert(table, &row, next),
         )?;
-        self.inserted = true;
+        self.wrote_rows = true;
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        table: &crate::Table,
+        assignment: (usize, usize),
+        predicates: &[(usize, usize)],
+        count_slot: usize,
+        count_offset: usize,
+    ) -> Result<(), Error> {
+        // Значения и расход байтов фиксируем один раз. После каждого ожидания
+        // write_rows заново передаёт видимые строки для проверки всех равенств.
+        let change = (assignment.0, self.values[assignment.1].clone());
+        let mut tests = Vec::with_capacity(predicates.len());
+        for &(column, slot) in predicates {
+            tests.push((column, self.write_value(self.values[slot].clone())?));
+        }
+        let count = self.session.write_rows(
+            crate::table_catalog::Target::Plan(table),
+            crate::Privilege::Update,
+            self.execution,
+            |table, rows, view, next| {
+                rows.change(table, view, next, Some(&change), self.execution, |row| {
+                    tests
+                        .iter()
+                        .all(|(column, value)| Comparison::Eq.matches(&row[*column], value))
+                })
+            },
+        )?;
+        self.wrote_rows |= count != 0;
+        // Счётчик существует только до следующего присваивания в этой паре.
+        self.begin_step(count_offset)?;
+        self.values[count_slot] = Value::Number(i64::try_from(count).map_err(|_| crate::OVERFLOW)?);
         Ok(())
     }
 
@@ -279,7 +318,13 @@ impl<'a> Frame<'a> {
                     return Err(Error("INVALID_PLAN"))
                 }
                 Action::Select(query) => self.select(query, 0)?,
-                Action::Update { .. } => return Err(Error("INVALID_PLAN")),
+                Action::Update {
+                    table,
+                    assignment,
+                    predicates,
+                    count_slot,
+                    count_offset,
+                } => self.update(table, *assignment, predicates, *count_slot, *count_offset)?,
                 Action::Insert { table, values } => self.insert(table, values)?,
                 Action::Enable(None) => self.output.enable(),
                 Action::Enable(Some(size)) => {
@@ -420,14 +465,20 @@ impl call::Call {
         let at_call = |error| BlockError::at(&plan.sql, self.offset, error);
         let body = session.package_code(&self.package).map_err(at_call)?;
         let run = |s: &mut Session| self.execute_body(s, &body, plan, binds, execution);
-        if body.code[self.procedure].has_insert {
+        let code = &body.code[self.procedure];
+        if code.has_update {
+            if !session.package_update {
+                return Err(at_call(Error("PACKAGE_UPDATE_DISABLED")));
+            }
+        } else if code.has_insert {
+            // Для прежних процедур с INSERT проверка остаётся до входа в тело.
             if !session.package_insert {
                 return Err(at_call(Error("PACKAGE_INSERT_DISABLED")));
             }
-            session.with_call_rollback(at_call, run)
         } else {
-            run(session)
+            return run(session);
         }
+        session.with_call_rollback(at_call, run)
     }
 
     fn execute_body(
@@ -475,7 +526,7 @@ impl call::Call {
         let Frame {
             mut values,
             output,
-            inserted,
+            wrote_rows,
             ..
         } = frame;
         let mut results = Vec::new();
@@ -491,7 +542,7 @@ impl call::Call {
         }
         values[PARAM_LIMIT..first].swap_with_slice(&mut private);
         session
-            .publish_call(&self.package, private, output, inserted, execution)
+            .publish_call(&self.package, private, output, wrote_rows, execution)
             .map_err(at_call)?;
         Ok(results)
     }

@@ -1755,11 +1755,34 @@ fn update_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() 
             "BIND_IN_PACKAGE",
         ),
         (format!("{mismatch} rollback;"), "SYNTAX"),
-        // До подключения исполнения не допускаем и публикацию INVALID.
-        (mismatch.clone(), "SYNTAX"),
-        (body, "SYNTAX"),
+        (
+            mismatch.replace("v_old", "v_old returning held into v"),
+            "SYNTAX",
+        ),
+        (body.replace("sql%rowcount", "sql%rowcount + 1"), "SYNTAX"),
     ];
     check_ddl_rejections(&mismatch, &cases);
+
+    // Полная пара проходит синтаксическую проверку. Ошибки сигнатуры
+    // и привязки к таблице без ключа теперь публикуются как INVALID.
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut owner = db.open_session().unwrap();
+    owner.set_current_schema("app").unwrap();
+    owner.execute_ddl(TABLE).unwrap();
+    owner.execute_package_ddl(SPEC).unwrap();
+    owner.enable_transactions();
+    for (sql, expected) in [(mismatch, "DIRECTION_MISMATCH"), (body, "NO_PRIMARY_KEY")] {
+        owner
+            .execute_insert("insert into app.t values (7)", &[])
+            .unwrap();
+        let wal = dir.read(WAL);
+        let result = owner.execute_package_ddl_status(&sql).unwrap();
+        assert_eq!(result.status, Invalid);
+        assert_eq!(result.diagnostic.unwrap().error.code(), expected);
+        assert!(!owner.has_pending_writes().unwrap());
+        assert!(dir.read(WAL).len() > wal.len());
+    }
 }
 
 #[test]

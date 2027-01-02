@@ -234,6 +234,7 @@ impl Instance {
             manual: false,
             package_dictionary: false,
             package_insert: false,
+            package_update: false,
             #[cfg(any(test, feature = "journal-test"))]
             request: None,
             #[cfg(any(test, feature = "journal-test"))]
@@ -399,6 +400,7 @@ pub struct Session {
     pub(super) manual: bool,
     pub(crate) package_dictionary: bool,
     pub(crate) package_insert: bool,
+    pub(crate) package_update: bool,
     #[cfg(any(test, feature = "journal-test"))]
     pub(super) request: Option<(u64, u64)>,
     #[cfg(any(test, feature = "journal-test"))]
@@ -439,6 +441,12 @@ impl Session {
     /// `enable_transactions()`. Решение о COMMIT или ROLLBACK остаётся у клиента.
     pub fn enable_package_insert(&mut self) {
         self.package_insert = true;
+    }
+
+    /// Разрешает условный UPDATE из процедуры при ручной фиксации.
+    /// Для INSERT в той же процедуре требуется отдельное разрешение.
+    pub fn enable_package_update(&mut self) {
+        self.package_update = true;
     }
 
     /// Состояние SYS.DBMS_OUTPUT сохраняется до DISABLE или закрытия сессии.

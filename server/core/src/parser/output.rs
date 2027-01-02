@@ -156,8 +156,6 @@ enum Action {
         table: std::sync::Arc<crate::Table>,
         values: Vec<Expr>,
     },
-    // Временное ограничение до подключения обеих машин исполнения.
-    #[cfg_attr(not(test), expect(dead_code))]
     Update {
         table: std::sync::Arc<crate::Table>,
         // Пары индексов столбца и скалярной переменной.
