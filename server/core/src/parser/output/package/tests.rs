@@ -348,6 +348,7 @@ fn subprogram_signature_keeps_offsets_and_distinguishes_null_from_missing_defaul
 
 mod column_type;
 mod cursor;
+mod delete;
 mod insert;
 mod rowtype;
 mod subprograms;

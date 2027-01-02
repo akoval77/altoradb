@@ -46,7 +46,7 @@ impl Session {
                 .map(|key| (key, None))
                 .map_err(|e| e.error);
         }
-        b.create_syntax(self.current_schema())
+        b.supported_create(self.current_schema())
             .map(|(key, replace)| (key, Some(replace)))
     }
 }
@@ -59,11 +59,21 @@ impl Context<'_> {
     ) -> Result<(AlterPackage, bool), Error> {
         BlockParser::new(self, sql)
             .map_err(|e| e.error)?
-            .create_syntax(schema)
+            .supported_create(schema)
     }
 }
 
 impl BlockParser<'_> {
+    // Пока нет исполнения DELETE, не публикуем и INVALID с такой командой.
+    // Весь оператор, включая возможные ошибки в хвосте, проверяем до отказа.
+    fn supported_create(&mut self, schema: &str) -> Result<(AlterPackage, bool), Error> {
+        let create = self.create_syntax(schema)?;
+        if self.delete_count != 0 {
+            return Err(SYNTAX);
+        }
+        Ok(create)
+    }
+
     fn create_syntax(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
         self.p.comparisons = true;
         self.p.allow_binds = false;
@@ -338,9 +348,8 @@ impl BlockParser<'_> {
             } else if self.starts_insert()? {
                 self.insert_syntax()?;
                 self.insert_count += 1;
-            } else if self.starts_statement("UPDATE")? {
-                self.update_syntax()?;
-                self.update_count += 1;
+            } else if self.starts_change()? {
+                self.change_syntax()?;
             } else if self.subprograms && self.starts_statement("RETURN")? {
                 self.p.advance()?;
                 if !self.p.at(Symbol(b';')) {

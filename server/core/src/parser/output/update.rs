@@ -1,4 +1,4 @@
-//! Общая грамматика UPDATE и присваивания результата до фиксации DDL
+//! Общая грамматика UPDATE, DELETE и присваивания результата до фиксации DDL
 //! и при компиляции процедуры. Обе команды принадлежат одной ветви.
 use super::*;
 use crate::parser::{ddl::TableName, select::resolve};
@@ -10,17 +10,17 @@ struct Equality {
     value: String,
 }
 
-pub(super) struct UpdateSource {
+pub(super) struct ChangeSource {
     target_offset: usize,
     target: TableName,
-    assignment: Equality,
+    assignment: Option<Equality>,
     predicates: Vec<Equality>,
     count_offset: usize,
     count: String,
 }
 
 impl BlockParser<'_> {
-    fn update_equality(&mut self) -> Result<Equality, Error> {
+    fn equality_source(&mut self) -> Result<Equality, Error> {
         let column_offset = self.offset();
         let column = self.p.ddl_name()?;
         self.p.expect(Token::Comparison(Comparison::Eq))?;
@@ -32,19 +32,29 @@ impl BlockParser<'_> {
         })
     }
 
-    pub(super) fn update_syntax(&mut self) -> Result<UpdateSource, Error> {
-        self.p.expect(Word("UPDATE"))?;
+    pub(super) fn starts_change(&self) -> Result<bool, Error> {
+        Ok(self.starts_statement("UPDATE")? || self.starts_statement("DELETE")?)
+    }
+
+    pub(super) fn change_syntax(&mut self) -> Result<ChangeSource, Error> {
+        let delete = self.p.consume(Word("DELETE"))?;
+        self.p
+            .expect(Word(if delete { "FROM" } else { "UPDATE" }))?;
         let (target_offset, target) = self.write_target()?;
-        self.p.expect(Word("SET"))?;
-        let assignment = self.update_equality()?;
+        let assignment = if delete {
+            None
+        } else {
+            self.p.expect(Word("SET"))?;
+            Some(self.equality_source()?)
+        };
         self.p.expect(Word("WHERE"))?;
-        let mut predicates = vec![self.update_equality()?];
+        let mut predicates = vec![self.equality_source()?];
         self.p.expect(Word("AND"))?;
         loop {
             if predicates.len() == 32 {
                 return Err(Error("COLUMN_LIMIT"));
             }
-            predicates.push(self.update_equality()?);
+            predicates.push(self.equality_source()?);
             if !self.p.consume(Word("AND"))? {
                 break;
             }
@@ -60,7 +70,12 @@ impl BlockParser<'_> {
         sql?;
         self.p.expect(Symbol(b'%'))?;
         self.p.expect(Word("ROWCOUNT"))?;
-        Ok(UpdateSource {
+        if delete {
+            self.delete_count += 1;
+        } else {
+            self.update_count += 1;
+        }
+        Ok(ChangeSource {
             target_offset,
             target,
             assignment,
@@ -70,34 +85,41 @@ impl BlockParser<'_> {
         })
     }
 
-    fn update_input(&mut self, source: &Equality, ty: ColumnType) -> Result<usize, Error> {
+    fn change_input(&mut self, source: &Equality, ty: ColumnType) -> Result<usize, Error> {
         self.error_offset = Some(source.value_offset);
         let slot = self.local(&source.value)?;
         self.read(slot, ty)?;
         Ok(slot)
     }
 
-    pub(super) fn bind_update(&mut self, source: UpdateSource) -> Result<Action, Error> {
+    pub(super) fn bind_change(&mut self, source: ChangeSource) -> Result<Action, Error> {
         let table = self.bind_write_target(
             source.target_offset,
             source.target,
-            crate::Privilege::Update,
+            if source.assignment.is_some() {
+                crate::Privilege::Update
+            } else {
+                crate::Privilege::Delete
+            },
         )?;
         let columns = &table.columns;
         let key = columns
             .iter()
             .position(|c| c.primary_key)
             .ok_or(Error("NO_PRIMARY_KEY"))?;
-        let set = &source.assignment;
-        self.error_offset = Some(set.column_offset);
-        let changed = resolve(columns, &set.column)?;
-        if changed == key {
-            return Err(SYNTAX);
-        }
-        if columns[changed].column_type != Number {
-            return Err(TYPE_MISMATCH);
-        }
-        let assignment = (changed, self.update_input(set, Number)?);
+        let assignment = if let Some(set) = &source.assignment {
+            self.error_offset = Some(set.column_offset);
+            let changed = resolve(columns, &set.column)?;
+            if changed == key {
+                return Err(SYNTAX);
+            }
+            if columns[changed].column_type != Number {
+                return Err(TYPE_MISMATCH);
+            }
+            Some((changed, self.change_input(set, Number)?))
+        } else {
+            None
+        };
         let mut predicates = Vec::with_capacity(source.predicates.len());
         for test in &source.predicates {
             self.error_offset = Some(test.column_offset);
@@ -112,12 +134,14 @@ impl BlockParser<'_> {
             if predicates.iter().any(|&(c, _)| c == column) {
                 return Err(Error("DUPLICATE_COLUMN"));
             }
-            predicates.push((column, self.update_input(test, ty)?));
+            predicates.push((column, self.change_input(test, ty)?));
         }
         // При повторном чтении обязательно сравниваем прежнее значение SET.
-        if !predicates.iter().any(|&(c, _)| c == changed) {
-            self.error_offset = Some(set.column_offset);
-            return Err(SYNTAX);
+        if let (Some(set), Some((changed, _))) = (&source.assignment, assignment) {
+            if !predicates.iter().any(|&(c, _)| c == changed) {
+                self.error_offset = Some(set.column_offset);
+                return Err(SYNTAX);
+            }
         }
         self.error_offset = Some(source.count_offset);
         self.count_action()?;
@@ -126,9 +150,8 @@ impl BlockParser<'_> {
             return Err(error);
         }
         self.write(count_slot, Number)?;
-        self.update_count += 1;
         self.error_offset = None;
-        Ok(Action::Update {
+        Ok(Action::Change {
             table,
             assignment,
             predicates,

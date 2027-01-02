@@ -101,6 +101,7 @@ struct BlockCode {
     has_cursor: bool,
     has_insert: bool,
     has_update: bool,
+    has_delete: bool,
     local_types: Vec<ColumnType>,
     initializers: Vec<Step>,
     actions: Vec<Step>,
@@ -157,10 +158,10 @@ enum Action {
         table: std::sync::Arc<crate::Table>,
         values: Vec<Expr>,
     },
-    Update {
+    Change {
         table: std::sync::Arc<crate::Table>,
         // Пары индексов столбца и скалярной переменной.
-        assignment: (usize, usize),
+        assignment: Option<(usize, usize)>, // None для DELETE.
         predicates: Vec<(usize, usize)>,
         count_slot: usize,
         count_offset: usize,
@@ -240,6 +241,7 @@ struct BlockParser<'a> {
     // Считаем команды и вызовы уже связанных пишущих процедур по виду записи.
     insert_count: usize,
     update_count: usize,
+    delete_count: usize,
     // Только в текущей реализации с локальными FUNCTION / PROCEDURE.
     subprograms: bool,
     // Разность до и после разбора блока учитывает вложенные циклы и WHEN.
@@ -303,6 +305,7 @@ impl<'a> BlockParser<'a> {
             returns: None,
             insert_count: 0,
             update_count: 0,
+            delete_count: 0,
             subprograms: false,
             cursor_count: 0,
             cursor_syntax: CursorSyntax::None,
@@ -386,6 +389,7 @@ impl BlockParser<'_> {
         let cursors = self.cursor_count;
         let inserts = self.insert_count;
         let updates = self.update_count;
+        let deletes = self.delete_count;
         // Переходы из SELECT INTO и RAISE относятся к обработчикам этого блока.
         let outer = std::mem::take(&mut self.on_error);
         let actions = self.actions(depth, in_loop)?;
@@ -410,6 +414,7 @@ impl BlockParser<'_> {
             has_cursor: self.cursor_count != cursors,
             has_insert: self.insert_count != inserts,
             has_update: self.update_count != updates,
+            has_delete: self.delete_count != deletes,
             local_types: self.locals[first..].iter().map(|l| l.ty).collect(),
             initializers,
             actions,
@@ -881,9 +886,9 @@ impl BlockParser<'_> {
             } else if self.procedure.is_some() && self.starts_insert()? {
                 let insert = self.insert_syntax()?;
                 self.bind_insert(insert)?
-            } else if self.procedure.is_some() && self.starts_statement("UPDATE")? {
-                let update = self.update_syntax()?;
-                self.bind_update(update)?
+            } else if self.procedure.is_some() && self.starts_change()? {
+                let change = self.change_syntax()?;
+                self.bind_change(change)?
             } else if self.subprograms && self.starts_statement("RETURN")? {
                 self.p.advance()?;
                 let returns = self.returns;

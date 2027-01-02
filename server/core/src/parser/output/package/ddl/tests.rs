@@ -524,6 +524,12 @@ const UPDATE_PAIR: &str =
     "update app.t set held = v_new where id = p_id and held = v_old; n := sql%rowcount;";
 
 fn update_shape(actions: &str) -> Result<usize, Error> {
+    let (updates, deletes) = change_shape(actions)?;
+    assert_eq!(deletes, 0);
+    Ok(updates)
+}
+
+fn change_shape(actions: &str) -> Result<(usize, usize), Error> {
     let sql = format!(
         "create package body app.p as procedure q as
          r app.t%rowtype; n app.t.held%type;
@@ -533,7 +539,7 @@ fn update_shape(actions: &str) -> Result<usize, Error> {
         BlockParser::new(Context::Recovery(&|_| panic!("каталог до DDL")), &sql).unwrap();
     parser.create_syntax("APP")?;
     assert!(!parser.p.percent_suffix);
-    Ok(parser.update_count)
+    Ok((parser.update_count, parser.delete_count))
 }
 
 #[test]
@@ -638,4 +644,87 @@ fn update_keeps_variable_and_subprogram_names_and_stays_package_only() {
         Context::Recovery(&|_| panic!("каталог до DDL")).parse_package_create(&sql, "APP"),
         Ok((target, replace.unwrap()))
     );
+}
+
+const DELETE_PAIR: &str = "delete from app.t where id = p_id and held = v_old; n := sql%rowcount;";
+
+#[test]
+fn delete_requires_a_qualified_target_and_two_to_thirty_two_equalities_then_rowcount() {
+    let release = "DeLeTe /* ; */ FROM app.t WHERE id=p_id AND held=v_old AND zone=v_zone;
+        -- результат той же ветви\r\n
+        v_count := SqL /* ёж */ % RowCount;";
+    assert_eq!(
+        change_shape(&format!("begin {release} end; else {UPDATE_PAIR}")),
+        Ok((1, 1))
+    );
+    let predicates = (1..=32)
+        .map(|i| format!("c{i}=v{i}"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let full = DELETE_PAIR.replace("id = p_id and held = v_old", &predicates);
+    assert_eq!(change_shape(&full), Ok((0, 1)));
+    for (from, to, error) in [
+        ("app.t", "t", Error("TABLE_SCHEMA_REQUIRED")),
+        ("p_id", ":p_id", Error("BIND_IN_PACKAGE")),
+        ("n :=", ":n :=", Error("BIND_IN_PACKAGE")),
+        ("from", "", SYNTAX),
+        ("app.t", "sys.dual", SYNTAX),
+        ("app.t", "app.t a", SYNTAX),
+        ("where id = p_id and held = v_old", "", SYNTAX),
+        ("and held = v_old", "", SYNTAX),
+        ("and held", "or held", SYNTAX),
+        ("id =", "id <=", SYNTAX),
+        ("p_id", "1", SYNTAX),
+        ("p_id", "r.id", SYNTAX),
+        ("v_old", "v_old + 1", SYNTAX),
+        ("v_old", "v_old returning held into n", SYNTAX),
+        ("n := sql%rowcount;", "", SYNTAX),
+        ("n :=", "else n :=", SYNTAX),
+        ("n :=", "n := 0; n :=", SYNTAX),
+        ("n :=", "r.held :=", SYNTAX),
+        ("sql%rowcount", "sql%found", SYNTAX),
+        ("sql%rowcount", "sql%rowcount + 1", SYNTAX),
+    ] {
+        let sql = DELETE_PAIR.replace(from, to);
+        assert_eq!(change_shape(&sql), Err(error), "{sql}");
+    }
+    assert_eq!(
+        change_shape(&full.replace("; n", " and c33=v33; n")),
+        Err(Error("COLUMN_LIMIT"))
+    );
+}
+
+#[test]
+fn delete_is_not_published_before_execution_is_available() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table app.t(id number primary key, held number)")
+        .unwrap();
+    let spec = s
+        .compile_package_specification("create package app.p as procedure q; end;")
+        .unwrap();
+    let block = format!("begin {DELETE_PAIR} end;");
+    assert!(s.prepare_output(&block).is_err());
+    assert!(s.prepare_extended_output(&block).is_err());
+    for (prefix, suffix) in [
+        ("", ""),
+        (
+            "procedure unused is ",
+            "begin dbms_output.put_line('ok'); end;",
+        ),
+    ] {
+        let sql = format!(
+            "create package body app.p as procedure q as {prefix}
+            v_old number; p_id number; n number; {block} {suffix} end;"
+        );
+        assert_eq!(
+            s.compile_package_body(&sql, &spec).unwrap_err().error,
+            SYNTAX
+        );
+        assert_eq!(s.parse_package_ddl(&sql), Err(SYNTAX));
+        assert_eq!(
+            Context::Recovery(&|_| panic!("каталог до DDL")).parse_package_create(&sql, "APP"),
+            Err(SYNTAX)
+        );
+    }
 }
