@@ -524,6 +524,70 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 отказ `STALE_PACKAGE` после замены тела и повторный расчёт после открытия
 сохранённой базы без нового DDL.
 
+### Складские остатки через курсорный FOR
+
+Цикл проходит по существующим строкам. Количество итераций не зависит от
+расстояния между номерами товаров. Каждое вхождение повторяющегося номера
+считается отдельно. Строки с NULL входят в количество, но не в сумму.
+Для пустой выборки процедура возвращает два нуля и NULL в третьем выходе.
+
+Запустите пример с `url` и `options` из [примера v12](#процедура-пакета-в-v12)
+на типизированной базе с `--allow-package-ddl`. Таблица называется
+`cursor_stock`, чтобы пример можно было запускать после предыдущих.
+
+```java
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    s.execute("create table altora.cursor_stock(id number, qty number)");
+    String signature = "procedure totals(p_last in number, p_rows out number, "
+                     + "p_total out number, p_first out number)";
+    s.execute("create package altora.stock_cursor as " + signature + "; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("""
+        create package body altora.stock_cursor as
+          %s as
+          begin
+            p_rows := 0;
+            p_total := 0;
+            p_first := null;
+            if p_last is not null then
+              for r in (select id, qty from altora.cursor_stock
+                        where id <= p_last order by id asc) loop
+                if p_rows = 0 then p_first := r.id; end if;
+                p_rows := p_rows + 1;
+                if r.qty is null then continue; end if;
+                p_total := p_total + r.qty;
+              end loop;
+            end if;
+          end totals;
+        end stock_cursor;
+        """.formatted(signature));
+    if (s.getWarnings() != null) throw s.getWarnings();
+    for (String row : new String[]{"4,7", "9,null", "1,3", "12,0", "1000000,-1"}) {
+        s.executeUpdate("insert into altora.cursor_stock values (" + row + ")");
+    }
+    c.commit();
+    try (var p = c.prepareCall("begin altora.stock_cursor.totals(?, ?, ?, ?); end;")) {
+        for (int i = 2; i <= 4; i++) p.registerOutParameter(i, java.sql.Types.NUMERIC);
+        for (long last : new long[]{1000000, 0}) {
+            p.setLong(1, last);
+            p.execute();
+            Long[] expected = last == 0 ? new Long[]{0L, 0L, null} : new Long[]{5L, 9L, 1L};
+            for (int i = 2; i <= 4; i++) {
+                long value = p.getLong(i);
+                Long actual = p.wasNull() ? null : value;
+                if (!java.util.Objects.equals(actual, expected[i - 2])) throw new AssertionError();
+            }
+        }
+    }
+}
+```
+
+[Приёмочный тест](src/test/java/org/altoradb/jdbc/StockCursorServerTest.java)
+проверяет повтор ключа, откат, замену направления сортировки и открытие
+сохранённой базы. После замены тела используйте новый CallableStatement.
+
 ### Выбор версии для одного подключения
 
 По умолчанию или со свойством `protocolVersion=6` драйвер запрашивает v6. Для точных чисел и дат в SELECT из DUAL передайте строку `"7"` через Properties. URL остаётся прежним. Версию нельзя изменить в открытом соединении. Если сервер отказал, драйвер передаёт ошибку приложению без повторного подключения. На обычном сервере клиенты v6 и v7 могут работать одновременно.

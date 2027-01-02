@@ -1289,3 +1289,120 @@ fn both_anonymous_profiles_reject_helpers_and_keep_chararr_and_return_names() {
         assert_eq!(s.execute_output(&plan, &args).unwrap(), [Number(0), Null]);
     }
 }
+
+const SKIPPED_CURSOR: &str = concat!(
+    "CREATE OR REPLACE PACKAGE BODY p AS\r\n",
+    "  PROCEDURE read_n(v OUT NUMBER) AS\r\n",
+    "    FUNCTION pick(k IN NUMBER) RETURN NUMBER IS\r\n",
+    "    BEGIN IF k = 1 THEN\r\n",
+    "      /*ёж*/ FOR r IN (SELECT n FROM app.t ORDER BY 1) LOOP\r\n",
+    "        RETURN r.n;\r\n",
+    "      END LOOP; END IF; RETURN 7; END pick;\r\n",
+    "  BEGIN v := pick(0); END read_n; END p;"
+);
+
+#[test]
+fn skipped_cursor_in_a_local_function_requires_select_and_tracks_revocation() {
+    let mut f = setup();
+    let spec = f.ada.execute_package_ddl(SPEC).unwrap();
+    let denied = f.ada.execute_package_ddl(SKIPPED_CURSOR).unwrap();
+    let column = "      /*ёж*/ FOR r IN (SELECT n FROM ".chars().count() + 1;
+    failed_body(
+        &denied,
+        SKIPPED_CURSOR,
+        spec.specification.generation + 1,
+        "NO_TABLE",
+        column,
+    );
+    assert_eq!(f.peer.package_info("p").unwrap(), denied);
+
+    // У BEN есть SELECT, но пакет ADA ему недоступен. Для ADA проверяем
+    // отзыв, возврат права и явную перекомпиляцию при пропущенном FOR.
+    check_skipped_select(SKIPPED_CURSOR);
+}
+
+#[test]
+fn replacing_the_only_table_of_a_skipped_cursor_requires_explicit_recompilation() {
+    let mut f = installed();
+    let t = f.admin.table("app.t").unwrap();
+    let info = f.ada.execute_package_ddl(SKIPPED_CURSOR).unwrap();
+    let generation = info.body.as_ref().unwrap().generation;
+    let spec = info.specification.generation;
+    let call = "begin ada.p.read_n(:v); end;";
+    let old = f.peer.prepare_output(call).unwrap();
+    let args = [OutputBind::Out(8)];
+    assert_eq!(f.peer.execute_output(&old, &args).unwrap(), [Number(7)]);
+
+    f.admin.execute_ddl(DROP).unwrap();
+    let dropped = f.peer.package_info("p").unwrap();
+    bound_body(
+        &dropped,
+        SKIPPED_CURSOR,
+        generation,
+        spec,
+        &[("APP", "T", t.version)],
+        Some(TableDropped),
+    );
+    rejected(f.peer.execute_output(&old, &args), "STALE_PACKAGE");
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+
+    f.admin.execute_ddl(TABLE).unwrap();
+    let new = f.admin.table("app.t").unwrap();
+    assert_ne!(new.version, t.version);
+    f.admin.grant(&new, "ADA", &[Select]).unwrap();
+    assert_eq!(f.peer.package_info("p").unwrap(), dropped);
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    let fixed = f.ada.execute_package_ddl(COMPILE).unwrap();
+    bound_body(
+        &fixed,
+        SKIPPED_CURSOR,
+        generation + 4,
+        spec,
+        &[("APP", "T", new.version)],
+        None,
+    );
+    rejected(f.peer.execute_output(&old, &args), "STALE_PACKAGE");
+    let fresh = f.peer.prepare_output(call).unwrap();
+    assert_eq!(f.peer.execute_output(&fresh, &args).unwrap(), [Number(7)]);
+}
+
+#[test]
+fn cursor_for_respects_the_wal_v1_and_v2_guard_before_commit() {
+    for version in [1, 2] {
+        let path = Dir::path();
+        let storage = if version == 1 {
+            wal_v1::create(&path)
+        } else {
+            Database::create(&path).unwrap()
+        };
+        let dir = Dir(path);
+        let db = Instance::new(storage).unwrap();
+        let mut s = db.open_session().unwrap();
+        let peer = db.open_session().unwrap();
+        s.execute_ddl(TABLE).unwrap();
+        pending(&mut s, "app.t");
+        let before = dir.files();
+        #[cfg(feature = "journal-test")]
+        let position = peer.journal_position().unwrap();
+        rejected(
+            s.execute_package_ddl(SKIPPED_CURSOR),
+            "UNSUPPORTED_JOURNAL_METADATA",
+        );
+        #[cfg(feature = "journal-test")]
+        assert_eq!(peer.journal_position().unwrap(), position);
+        assert_eq!(dir.files(), before);
+        still_pending(&mut s, &peer, "app.t");
+    }
+}
+
+#[test]
+fn both_anonymous_profiles_reject_cursor_for_even_without_field_references() {
+    let mut s = setup().ada;
+    s.execute_insert("insert into ada.u values (7)", &[])
+        .unwrap();
+    for body in [":v := 1;", ":v := r.n;"] {
+        let sql = format!("begin for r in (/*ёж*/ select n from ada.u) loop {body} end loop; end;");
+        assert!(s.prepare_output(&sql).is_err(), "{sql}");
+        assert!(s.prepare_extended_output(&sql).is_err(), "{sql}");
+    }
+}

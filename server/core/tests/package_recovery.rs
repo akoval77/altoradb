@@ -1903,3 +1903,215 @@ fn cursor_for_scalar_syntax_is_lexical_before_ddl() {
         "NO_SAVEPOINT"
     );
 }
+
+#[test]
+fn stock_cursor_preserves_field_diagnostics_dependencies_and_results_after_recovery() {
+    recovery_cases(recover_stock_cursor);
+}
+
+fn recover_stock_cursor(typed: bool, snapshot: bool) {
+    use altora_core::{
+        OutputBind::{In, Out},
+        Value::Null,
+    };
+
+    let (db, reopen) = recovery_database(typed, snapshot);
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table altora.stock(id number, qty number)")
+        .unwrap();
+    let version = s.table("altora.stock").unwrap().version;
+    for row in ["4,7", "9,null", "1,3", "12,0", "1000000,-1"] {
+        s.execute_insert(&format!("insert into altora.stock values ({row})"), &[])
+            .unwrap();
+    }
+    let header =
+        "procedure totals(p_last in number, p_rows out number, p_total out number, p_first out number)";
+    let spec = format!("create package altora.stock_cursor as {header}; end stock_cursor;");
+    let source = format!(
+        "create or replace package body altora.stock_cursor as
+         {header} as
+         begin
+           p_rows := 0; p_total := 0; p_first := null;
+           if p_last is not null then
+             for r in (select id, qty from altora.stock where id <= p_last order by id asc) loop
+               if p_rows = 0 then
+                 /*ёж*/ p_first := r.id;
+               end if;
+               p_rows := p_rows + 1;
+               if r.qty is null then continue; end if;
+               p_total := p_total + r.qty;
+             end loop;
+           end if;
+         end totals; end stock_cursor;"
+    )
+    .replace('\n', "\r\n");
+    let call = "begin altora.stock_cursor.totals(:last, :rows, :total, :first); end;";
+    let signature = s.execute_package_ddl(&spec).unwrap();
+    assert_eq!(signature.specification.generation, 7);
+    assert_eq!(signature.specification.source.as_bytes(), spec.as_bytes());
+    assert_eq!(signature.specification.status, Valid);
+
+    let typo = source.replace("r.id;", "r.absent;");
+    let invalid = s.execute_package_ddl(&typo).unwrap();
+    assert_eq!(invalid.specification, signature.specification);
+    let body = invalid.body.as_ref().unwrap();
+    assert_eq!((body.status, body.generation), (Invalid, 8));
+    assert_eq!(body.source.as_bytes(), typo.as_bytes());
+    assert_eq!(body.specification_generation, None);
+    assert!(body.dependencies.is_empty());
+    assert_eq!(body.invalidation, None);
+    let d = body.diagnostic.unwrap();
+    let column = "                 /*ёж*/ p_first := r.".chars().count() + 1;
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (PackagePart::Body, "UNKNOWN_NAME", 8, column)
+    );
+    drop(s);
+
+    let db = reopen(db, 8);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info("altora.stock_cursor").unwrap(), invalid);
+    assert_eq!(
+        s.prepare_output(call).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    let fixed = s.execute_package_ddl(&source).unwrap();
+    assert_eq!(fixed.specification, signature.specification);
+    let body = fixed.body.as_ref().unwrap();
+    assert_eq!((body.status, body.generation), (Valid, 9));
+    assert_eq!(body.source.as_bytes(), source.as_bytes());
+    assert_eq!(body.specification_generation, Some(7));
+    assert_eq!(body.invalidation, None);
+    assert_eq!(body.diagnostic, None);
+    assert_eq!(
+        body.dependencies.as_ref(),
+        [PackageDependency {
+            schema: "ALTORA".into(),
+            name: "STOCK".into(),
+            version
+        }]
+    );
+    let args = |last| [In(last), Out(8), Out(8), Out(8)];
+    let plan = s.prepare_output(call).unwrap();
+    assert_eq!(
+        s.execute_output(&plan, &args(Number(4))).unwrap(),
+        [Number(2), Number(10), Number(1)]
+    );
+    drop(s);
+
+    let db = reopen(db, 9);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info("altora.stock_cursor").unwrap(), fixed);
+    let plan = s.prepare_output(call).unwrap();
+    for (last, rows, total, first) in [
+        (Null, 0, 0, Null),
+        (Number(0), 0, 0, Null),
+        (Number(1), 1, 3, Number(1)),
+        (Number(4), 2, 10, Number(1)),
+        (Number(9), 3, 10, Number(1)),
+        (Number(12), 4, 10, Number(1)),
+        (Number(1_000_000), 5, 9, Number(1)),
+    ] {
+        assert_eq!(
+            s.execute_output(&plan, &args(last)).unwrap(),
+            [Number(rows), Number(total), first]
+        );
+    }
+    let desc = source.replace("id asc", "id desc");
+    let replaced = s.execute_package_ddl(&desc).unwrap();
+    assert_eq!(replaced.specification, signature.specification);
+    let changed = replaced.body.as_ref().unwrap();
+    assert_eq!((changed.status, changed.generation), (Valid, 10));
+    assert_eq!(changed.source.as_bytes(), desc.as_bytes());
+    assert_eq!(changed.specification_generation, Some(7));
+    assert_eq!(changed.dependencies, body.dependencies);
+    let four = args(Number(4));
+    assert_eq!(
+        s.execute_output(&plan, &four).unwrap_err().code(),
+        "STALE_PACKAGE"
+    );
+    let fresh = s.prepare_output(call).unwrap();
+    assert_eq!(
+        s.execute_output(&fresh, &four).unwrap(),
+        [Number(2), Number(10), Number(4)]
+    );
+    s.execute_insert("insert into altora.stock values (4,2)", &[])
+        .unwrap();
+    assert_eq!(
+        s.execute_output(&fresh, &four).unwrap(),
+        [Number(3), Number(12), Number(4)]
+    );
+    drop(s);
+
+    let db = reopen(db, 11);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info("altora.stock_cursor").unwrap(), replaced);
+    let plan = s.prepare_output(call).unwrap();
+    assert_eq!(
+        s.execute_output(&plan, &four).unwrap(),
+        [Number(3), Number(12), Number(4)]
+    );
+}
+
+#[test]
+fn cursor_plan_and_current_row_do_not_extend_the_package_image() {
+    for typed in [false, true] {
+        let dir = Dir::new();
+        let storage = if typed {
+            Database::create_typed(&dir.0).unwrap()
+        } else {
+            Database::create_with_packages(&dir.0).unwrap()
+        };
+        let db = Instance::new(storage).unwrap();
+        let mut s = db.open_session().unwrap();
+        let spec_start = dir.read(WAL).len();
+        s.execute_package_ddl(SPEC).unwrap();
+        let wal = dir.read(WAL);
+        // Сохраняем образ спецификации из первой группы, меняем признак тела.
+        let mut expected = wal[spec_start + 32..wal.len() - 76].to_vec();
+        assert_eq!(expected.pop(), Some(0));
+        expected.push(1);
+
+        s.execute_ddl(TABLE).unwrap();
+        let version = s.table("app.t").unwrap().version;
+        s.execute_insert("insert into app.t values (7)", &[])
+            .unwrap();
+        let source = BODY.replace(
+            "select n into v from app.t;",
+            "for r in (select n from app.t order by 1) loop v := r.n; end loop;",
+        );
+        let start = dir.read(WAL).len();
+        let installed = s.execute_package_ddl(&source).unwrap();
+        assert_eq!(installed.body.as_ref().unwrap().status, Valid);
+        let before = dir.read(WAL);
+        // Поколение, статус, текст, поколение спецификации и одна зависимость APP.T.
+        expected.extend_from_slice(&4u64.to_le_bytes());
+        expected.push(1);
+        expected.extend_from_slice(&(source.len() as u32).to_le_bytes());
+        expected.extend_from_slice(source.as_bytes());
+        expected.extend_from_slice(&1u64.to_le_bytes());
+        expected.extend_from_slice(&1u16.to_le_bytes());
+        expected.extend_from_slice(b"\x03APP\x01T");
+        expected.extend_from_slice(&version.to_le_bytes());
+        assert_eq!(&before[start + 32..before.len() - 76], expected);
+
+        let plan = s.prepare_output("begin p.q(:v); end;").unwrap();
+        assert_eq!(
+            s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+            [Number(7)]
+        );
+        assert_eq!(dir.read(WAL), before);
+        #[cfg(unix)]
+        {
+            db.checkpoint().unwrap();
+            let ckp = dir.read(CKP);
+            let end = ckp.len() - 4;
+            let start = end - expected.len();
+            assert_eq!(
+                &ckp[start - 4..start],
+                &(expected.len() as u32).to_le_bytes()
+            );
+            assert_eq!(&ckp[start..end], expected);
+        }
+    }
+}
