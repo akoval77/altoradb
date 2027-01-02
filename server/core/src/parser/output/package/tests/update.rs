@@ -2,10 +2,11 @@ use super::*;
 use crate::Privilege::{Select, Update};
 
 const SPEC: &str = "create package app.p as procedure q(k in number, n out number); end;";
-const TABLE: &str = "create table app.t(held number, id number primary key, zone varchar2(16))";
+pub(super) const TABLE: &str =
+    "create table app.t(held number, id number primary key, zone varchar2(16))";
 const PAIR: &str = "update app.t set held = v where id = k and held = prev; n := sql%rowcount;";
 
-fn bind(context: Context<'_>, sql: &str) -> Result<PackageBody, PackageError> {
+pub(super) fn bind(context: Context<'_>, sql: &str) -> Result<PackageBody, PackageError> {
     let spec = context.compile_package_specification_in(SPEC, "OTHER")?;
     context.compile_package_body_in(sql, "OTHER", &spec)
 }
@@ -47,7 +48,7 @@ fn update_binds_nearest_slots_and_column_positions_even_in_unreachable_blocks() 
             };
             assert!(block.has_update);
             let step = &block.actions[0];
-            let Action::Update {
+            let Action::Change {
                 table: target,
                 assignment,
                 predicates,
@@ -58,7 +59,7 @@ fn update_binds_nearest_slots_and_column_positions_even_in_unreachable_blocks() 
                 panic!()
             };
             assert!(std::sync::Arc::ptr_eq(target, &table));
-            assert_eq!(*assignment, (0, PARAM_LIMIT + 5));
+            assert_eq!(*assignment, Some((0, PARAM_LIMIT + 5)));
             assert_eq!(
                 predicates,
                 &[(1, PARAM_LIMIT), (2, PARAM_LIMIT + 4), (0, PARAM_LIMIT + 3)]
@@ -71,7 +72,7 @@ fn update_binds_nearest_slots_and_column_positions_even_in_unreachable_blocks() 
 }
 
 #[track_caller]
-fn diagnostic(s: &Session, stmt: &str, code: &'static str) {
+pub(super) fn diagnostic(s: &Session, stmt: &str, code: &'static str) {
     let marked = format!(
         "create package body app.p as\r\nprocedure q(k in number, n out number) as
          v number; prev number; z varchar2(8); begin\r\n  \

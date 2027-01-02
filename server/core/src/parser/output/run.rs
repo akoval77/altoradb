@@ -206,13 +206,14 @@ impl<'a> Frame<'a> {
     fn update(
         &mut self,
         table: &crate::Table,
-        assignment: (usize, usize),
+        assignment: Option<(usize, usize)>,
         predicates: &[(usize, usize)],
         count_slot: usize,
         count_offset: usize,
     ) -> Result<(), Error> {
         // Значения и расход байтов фиксируем один раз. После каждого ожидания
         // write_rows заново передаёт видимые строки для проверки всех равенств.
+        let assignment = assignment.ok_or(Error("INVALID_PLAN"))?;
         let change = (assignment.0, self.values[assignment.1].clone());
         let mut tests = Vec::with_capacity(predicates.len());
         for &(column, slot) in predicates {
@@ -319,7 +320,7 @@ impl<'a> Frame<'a> {
                 }
                 Action::RaiseNoDataFound => return Err(NO_DATA_FOUND),
                 Action::Select(query) => self.select(query, 0)?,
-                Action::Update {
+                Action::Change {
                     table,
                     assignment,
                     predicates,

@@ -354,7 +354,7 @@ impl<'c> Machine<'_, '_, 'c> {
             }
             Action::RaiseNoDataFound => return Err(NO_DATA_FOUND),
             Action::Select(query) => self.frame.select(query, self.held())?,
-            Action::Update {
+            Action::Change {
                 table,
                 assignment,
                 predicates,

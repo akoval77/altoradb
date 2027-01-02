@@ -1733,6 +1733,36 @@ fn check_ddl_rejections(mismatch: &str, cases: &[(String, &str)]) {
 }
 
 #[test]
+fn delete_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
+    let body = BODY.replace(
+        "select n into v from app.t;",
+        "delete from app.t where id = p_id and held = v_old; v := sql%rowcount;",
+    );
+    let mismatch = body.replace("v out number", "v in number");
+    check_ddl_rejections(
+        &mismatch,
+        &[
+            (mismatch.replace("app.t", "t"), "TABLE_SCHEMA_REQUIRED"),
+            (mismatch.replace("v_old", ":v_old"), "BIND_IN_PACKAGE"),
+            (mismatch.replace("and held", "or held"), "SYNTAX"),
+            (mismatch.replace("v := sql%rowcount;", ""), "SYNTAX"),
+            (
+                mismatch.replace("end; end;", "end; end wrong;"),
+                "END_NAME_MISMATCH",
+            ),
+            (
+                mismatch.replace("end; end;", "v := :bad; end; end;"),
+                "BIND_IN_PACKAGE",
+            ),
+            (format!("{mismatch} rollback;"), "SYNTAX"),
+            (body.replace("sql%rowcount", "sql%rowcount + 1"), "SYNTAX"),
+            // До подключения исполнения даже полная пара не пересекает границу DDL.
+            (body, "SYNTAX"),
+        ],
+    );
+}
+
+#[test]
 fn update_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
     let body = BODY.replace(
         "select n into v from app.t;",
@@ -3500,6 +3530,15 @@ fn update_sql_and_raise_identifiers_keep_their_old_meaning_after_recovery() {
             (
                 "procedure update(sql out number) is begin sql := 8; end update;
                  begin update /* set */ (v);",
+                8,
+            ),
+            (
+                "delete number; begin delete /* from */ := 6; v := delete + 1;",
+                7,
+            ),
+            (
+                "procedure delete(x out number) is begin x := 8; end delete;
+                 begin delete /* from */ (v);",
                 8,
             ),
             (
