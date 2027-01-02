@@ -1183,6 +1183,9 @@ public final class PortablePackageTest {
             state(observer, false);
             c.command("PLACE 202 1 5", "PLACE OK 0 4 0" + c.result(null, "мало"));
             state(observer, false);
+            // Longest command line, plus 14 UTF-8 bytes in the returned status.
+            c.command("PLACE 2147483647 2147483647 2147483647", "PLACE OK 0 4 0" + c.result(null, "пропуск"));
+            state(observer, false);
             step(c, "DROP_B");
             step(c, "USE A");
             c.line(null); // A's previously bound GET must remain usable.
