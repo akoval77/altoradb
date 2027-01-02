@@ -80,6 +80,26 @@ int package_code_valid(const uint8_t *code,uint32_t length) {
     return 1;
 }
 
+PackageStatus package_transaction(const PackageWire *wire,PackageTxOperation operation) {
+    if (!wire || !wire->exchange || !wire->close || !wire->blocks ||
+        wire->context!=wire->blocks->context || !wire->blocks->error ||
+        !wire->blocks->session || !*wire->blocks->session) return PACKAGE_INPUT;
+    const char *sql;
+    switch (operation) {
+    case PACKAGE_TX_COMMIT: sql="commit"; break;
+    case PACKAGE_TX_ROLLBACK: sql="rollback"; break;
+    default: return PACKAGE_INPUT;
+    }
+
+    uint8_t reply;
+    uint32_t length=0;
+    PackageStatus status=wire->exchange(wire->context,'T',(const uint8_t *)sql,
+                                        (uint32_t)strlen(sql),&reply,0,&length);
+    if (status==PACKAGE_OK && length) status=PACKAGE_PROTOCOL;
+    if (status==PACKAGE_PROTOCOL || status==PACKAGE_TRANSPORT) wire->close(wire->context);
+    return status;
+}
+
 static PackageStatus publication(const uint8_t *reply,uint32_t length,
                                  uint8_t expected,PackageResult *result) {
     if (length<2 || reply[0]!=expected) return PACKAGE_PROTOCOL;

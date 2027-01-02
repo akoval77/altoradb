@@ -155,6 +155,35 @@ static void end_login(PackageSession *session) {
     if (session->environment) invalidate(session->environment,session);
 }
 
+static PackageTxResult transaction(PackageSession *session,PackageTxOperation operation) {
+    if (!live(session)) return (PackageTxResult){.status=PACKAGE_INPUT};
+
+    // Do not route T through a command. Its diagnostics belong to this
+    // operation and must outlive the channel's shared error buffer.
+    PackageTxResult result={.status=package_transaction(&session->wire,operation)};
+    if (result.status==PACKAGE_REJECTED) {
+        const char *code=session->wire.blocks->error;
+        size_t bytes=strlen(code);
+        if (bytes<=PACKAGE_CODE_MAX) memcpy(result.code,code,bytes);
+        // A journal failure may be reported after writing the commit record.
+        result.uncertain=operation==PACKAGE_TX_COMMIT &&
+            (!strcmp(code,"JOURNAL_WRITE_FAILED") || !strcmp(code,"JOURNAL_SYNC_FAILED") ||
+             !strcmp(code,"RECOVERY_REQUIRED"));
+    } else if (result.status==PACKAGE_TRANSPORT || result.status==PACKAGE_PROTOCOL) {
+        result.uncertain=1;
+        end_login(session);
+    }
+    return result;
+}
+
+PackageTxResult package_session_commit(PackageSession *session) {
+    return transaction(session,PACKAGE_TX_COMMIT);
+}
+
+PackageTxResult package_session_rollback(PackageSession *session) {
+    return transaction(session,PACKAGE_TX_ROLLBACK);
+}
+
 PackageResult package_command_result(const PackageCommand *command) {
     return command ? command->result : (PackageResult){0};
 }
