@@ -35,6 +35,15 @@ PackageStatus dictionary_define_prepare(DictionaryDefines *defs,const PackageWir
     return status;
 }
 
+PackageStatus dictionary_define_defer(DictionaryDefines *defs,
+                                      const DictionaryDescription *projection,bool wide) {
+    uint64_t generation=new_generation();
+    if (!generation) return PACKAGE_INPUT;
+    *defs=(DictionaryDefines){.plan.description=*projection,.generation=generation,
+                              .wide=wide,.pending=true};
+    return PACKAGE_OK;
+}
+
 PackageStatus dictionary_define_release(DictionaryDefines *defs) {
     if (!defs) return PACKAGE_INPUT;
     PackageStatus status=dictionary_release(&defs->plan);
@@ -43,7 +52,9 @@ PackageStatus dictionary_define_release(DictionaryDefines *defs) {
 }
 
 uint32_t dictionary_param_count(const DictionaryDefines *defs) {
-    const DictionaryDescription *d=defs ? dictionary_describe(&defs->plan) : NULL;
+    if (!defs) return 0;
+    const DictionaryDescription *d=defs->pending ? &defs->plan.description :
+                                                  dictionary_describe(&defs->plan);
     return d && defs->generation ? d->count : 0;
 }
 
@@ -93,7 +104,7 @@ void dictionary_param_free(DictionaryParam **param) {
 }
 
 PackageStatus dictionary_define_execute(DictionaryDefines *defs,uint32_t iters,uint32_t mode) {
-    if (!dictionary_param_count(defs)) return PACKAGE_INPUT;
+    if (!dictionary_param_count(defs) || defs->pending) return PACKAGE_INPUT;
     defs->total=defs->fetched=0;
     defs->executed=false;
     if (iters || (mode!=DICTIONARY_DEFAULT && mode!=DICTIONARY_DESCRIBE_ONLY))

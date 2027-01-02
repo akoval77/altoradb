@@ -125,8 +125,8 @@ PackageResult package_command_result(const PackageCommand *command);
 // plan preserves it and stops preparation. DDL is local, SELECT and blocks
 // send one P. With multiple active sessions and no explicit owner, use
 // a separate v12 connection for P and R, then disconnect. Only the checked
-// description and UTF-8 text survive a successful R. The block description
-// and column count are available locally. No command is executed by Prepare.
+// description and UTF-8 text survive a successful R. Metadata, Bind and
+// Define are available before Execute. No command is executed by Prepare.
 PackageStatus package_command_prepare(PackageCommand *command,const void *text,size_t bytes);
 PackageKind package_command_kind(const PackageCommand *command);
 // PACKAGE_SPECIFICATION or PACKAGE_BODY for DDL, zero otherwise.
@@ -159,7 +159,13 @@ PackageStatus package_command_define_by_pos(PackageCommand *command,uint32_t pos
                                            PackageDefineId *id,PackageBuffer buffer,
                                            uint32_t capacity,uint32_t mode);
 
-// Supply the owning session. DDL and block require one iteration, DEFAULT.
+// For a deferred block or SELECT, supply a live session in this environment.
+// Invalid arguments or Bind values do not choose an owner. The first valid
+// Execute prepares again there and verifies the description before E. A
+// rejected final P or a changed description requires a fresh Prepare. A
+// mismatch returns PACKAGE_INPUT unless R fails. While R is outstanding,
+// only Free or a new Prepare may retry cleanup. No automatic fallback.
+// Otherwise supply the owner. DDL and block require one iteration, DEFAULT.
 // SELECT requires zero iterations. DESCRIBE_ONLY closes any existing
 // cursor without executing. Invalid SELECT iterations or mode on the
 // owning session reset both counters and disable Fetch until a new Execute.

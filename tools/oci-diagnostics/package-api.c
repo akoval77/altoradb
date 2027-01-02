@@ -2,6 +2,7 @@
 #include "block-bind.h"
 #include "dictionary-define.h"
 #include "package-statement.h"
+#include "package-plans.h"
 #include "sql-shape.h"
 #include <iconv.h>
 #include <stdbool.h>
@@ -25,6 +26,7 @@ struct PackageCommand {
     PackageSession *owner;
     PackageCommand *next;
     PackageKind kind;
+    bool release_only; // final description changed and R was refused
     PackageResult result;
     char *pending_sql; // exact UTF-8 retained only until owner selection or reset
     uint32_t pending_bytes;
@@ -88,7 +90,7 @@ PackageStatus package_environment_command(PackageEnvironment *environment,Packag
 }
 
 PackageKind package_command_kind(const PackageCommand *command) {
-    if (!command) return PACKAGE_NONE;
+    if (!command || command->release_only) return PACKAGE_NONE;
     if (!command->owner) return command->environment ? command->kind : PACKAGE_NONE;
     if (!live(command->owner)) return PACKAGE_NONE;
     if (command->kind==PACKAGE_BLOCK && !command->plan.block.plan.id) return PACKAGE_NONE;
@@ -106,16 +108,18 @@ static void clear_sql(char *sql,uint32_t bytes) {
     free(sql);
 }
 
+static void forget_pending(PackageCommand *command) {
+    clear_sql(command->pending_sql,command->pending_bytes);
+    command->pending_sql=NULL;
+    command->pending_bytes=0;
+}
+
 // Local preparations need no R. Discard a live plan only after release,
-// transport teardown or loss of the server plan. Local DDL
-// owns its SQL independently of the wire's block and dictionary lists.
+// transport teardown or loss of the server plan.
 static void discard(PackageCommand *command) {
     if (command->kind==PACKAGE_DDL) package_release(command->plan.ddl);
-    if (command->pending_sql) {
-        clear_sql(command->pending_sql,command->pending_bytes);
-        command->pending_sql=NULL;
-        command->pending_bytes=0;
-    }
+    forget_pending(command);
+    command->release_only=false;
     command->kind=PACKAGE_NONE;
 }
 
@@ -291,17 +295,21 @@ static PackageStatus prepare_unbound(PackageCommand *command,const char *sql,uin
         free(copy);
         return status;
     }
+    bool wide=command->environment->profile==PACKAGE_UTF16LE;
+    if (projection) {
+        status=dictionary_define_defer(&command->plan.select,&description.select,wide);
+        if (status!=PACKAGE_OK) {
+            free(copy);
+            return status;
+        }
+        command->kind=PACKAGE_SELECT;
+    } else {
+        command->plan.block=(BlockBindings){.plan.description=description.block,.wide=wide,.pending=true};
+        command->kind=PACKAGE_BLOCK;
+    }
     memcpy(copy,sql,bytes);
     command->pending_sql=copy;
     command->pending_bytes=bytes;
-    bool wide=command->environment->profile==PACKAGE_UTF16LE;
-    if (projection) {
-        command->plan.select=(DictionaryDefines){.plan.description=description.select,.wide=wide};
-        command->kind=PACKAGE_SELECT;
-    } else {
-        command->plan.block=(BlockBindings){.plan.description=description.block,.wide=wide};
-        command->kind=PACKAGE_BLOCK;
-    }
     return PACKAGE_OK;
 }
 
@@ -370,13 +378,11 @@ PackageStatus package_command_prepare(PackageCommand *command,const void *text,s
 
 const PackageBlockDescription *package_command_describe(const PackageCommand *command) {
     if (package_command_kind(command)!=PACKAGE_BLOCK) return NULL;
-    if (command->pending_sql) return &command->plan.block.plan.description;
-    return block_describe(&command->plan.block.plan);
+    return block_bind_describe(&command->plan.block);
 }
 
 uint32_t package_command_param_count(const PackageCommand *command) {
     if (package_command_kind(command)!=PACKAGE_SELECT) return 0;
-    if (command->pending_sql) return command->plan.select.plan.description.count;
     return dictionary_param_count(&command->plan.select);
 }
 
@@ -415,9 +421,83 @@ PackageStatus package_command_define_by_pos(PackageCommand *command,uint32_t pos
     return finish(command,dictionary_define_by_pos(&command->plan.select,position,id,b,buffer.bytes,capacity,mode));
 }
 
+static bool same_slots(const BlockDescription *a,const BlockDescription *b) {
+    if (a->count!=b->count) return false;
+    for (uint32_t i=0;i<a->count;i++) {
+        const BlockSlot *x=&a->slots[i],*y=&b->slots[i];
+        if (x->direction!=y->direction || x->width!=y->width || strcmp(x->name,y->name))
+            return false;
+    }
+    return true;
+}
+
+// Register in the command itself, never in a temporary copy. Even a
+// different (but valid) kind has a real plan ID which must survive a busy R.
+static bool accept_reply(PackageCommand *command,const uint8_t *reply,uint32_t length) {
+    if (length<9 || length>PACKAGE_PREPARED_MAX) return false;
+    const PackageWire *wire=&command->owner->wire;
+    command->release_only=true;
+    if (reply[8]==5) {
+        BlockBindings *b=&command->plan.block;
+        bool expected=command->kind==PACKAGE_BLOCK;
+        if (!expected) *b=(BlockBindings){0};
+        BlockDescription before=b->plan.description;
+        b->plan=(BlockPlan){0};
+        b->pending=false;
+        command->kind=PACKAGE_BLOCK;
+        if (!block_accept(&b->plan,wire,reply,length)) return false;
+        command->release_only=!expected || !same_slots(&before,&b->plan.description);
+    } else if (reply[8]==1) {
+        DictionaryDefines *d=&command->plan.select;
+        bool expected=command->kind==PACKAGE_SELECT;
+        if (!expected) *d=(DictionaryDefines){0};
+        DictionaryDescription before=d->plan.description;
+        d->plan=(DictionaryPlan){0};
+        d->pending=false;
+        command->kind=PACKAGE_SELECT;
+        int matches;
+        if (!dictionary_accept(&d->plan,wire,reply,length,expected ? &before : NULL,&matches))
+            return false;
+        command->release_only=!matches;
+    } else return false;
+    return true;
+}
+
+static PackageStatus choose_owner(PackageCommand *command,PackageSession *session,
+                                  uint32_t iterations,uint32_t mode) {
+    if (!live(session) || session->environment!=command->environment) return PACKAGE_INPUT;
+    if (command->kind==PACKAGE_BLOCK) {
+        if (iterations!=1 || mode!=PACKAGE_DEFAULT || !block_bind_ready(&command->plan.block))
+            return PACKAGE_INPUT;
+    } else if (iterations || (mode!=PACKAGE_DEFAULT && mode!=PACKAGE_DESCRIBE_ONLY))
+        return PACKAGE_INPUT;
+
+    command->owner=session;
+    const PackageWire *wire=&session->wire;
+    uint8_t reply[PACKAGE_PREPARED_MAX];
+    uint32_t length=0;
+    PackageStatus status=wire->exchange(wire->context,'P',(const uint8_t *)command->pending_sql,
+                                        command->pending_bytes,reply,sizeof(reply),&length);
+    forget_pending(command);
+    if (status==PACKAGE_OK && !accept_reply(command,reply,length)) status=PACKAGE_PROTOCOL;
+    if (status!=PACKAGE_OK) {
+        if (status==PACKAGE_TRANSPORT || status==PACKAGE_PROTOCOL) wire->close(wire->context);
+        discard(command);
+        return status;
+    }
+    if (!command->release_only) return PACKAGE_OK;
+    status=release_plan(command);
+    return status==PACKAGE_OK ? PACKAGE_INPUT : status;
+}
+
 PackageStatus package_command_execute(PackageCommand *command,PackageSession *session,
                                      uint32_t iterations,uint32_t mode) {
-    if (!command || !session || command->owner!=session) return finish(command,PACKAGE_INPUT);
+    if (!command || !session) return finish(command,PACKAGE_INPUT);
+    if (command->pending_sql) {
+        PackageStatus status=choose_owner(command,session,iterations,mode);
+        if (status!=PACKAGE_OK) return finish(command,status);
+    }
+    if (command->owner!=session) return finish(command,PACKAGE_INPUT);
     PackageKind kind=package_command_kind(command);
     if (kind==PACKAGE_SELECT)
         return finish(command,dictionary_define_execute(&command->plan.select,iterations,mode));

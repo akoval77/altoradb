@@ -272,11 +272,82 @@ def temporary_failures():
             p.done(2)
 
 
+def deferred(profile):
+    with server("defer-" + profile, session_ids=(101, 101, 101),
+                with_listener=True) as ((a, b, other), listener):
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 101)
+            p.release(query(p))
+            p.done(2)
+        sql = "/* ё */\r\n".encode() + BLOCK
+        slots = [("A", 1, 0), ("B", 2, 0)]
+        with listener.accept()[0] as conn:
+            p = Peer(conn, 101)
+            bind.Client.block(p, 9, sql, slots)
+            p.release(9)
+            p.done(2)
+        bind.Client.block(b, 2, sql, slots)
+        call(b, 4, 3)
+        call(b, 2, 1)
+        query(a)
+        for cursor in (3, 4):
+            execute(a, cursor)
+            fetch(a, cursor, bind.ARGS[:2])
+        a.release(1)
+        b.release(2)
+        a.done(6)
+        b.done(4)
+        other.done(0)
+
+
+def changed():
+    with server("changed", session_ids=(101, 102), with_listener=True) as ((a, b), listener):
+        variants = (None, [("A", 1, 0), ("B", 2, 32767)], [("B", 1, 0), ("A", 2, 0)],
+                    "select", [("A", 3, 0), ("B", 2, 0)])
+        for i, slots in enumerate(variants):
+            with listener.accept()[0] as conn:
+                p = Peer(conn, 103)
+                block(p, 9)
+                p.release(9)
+                p.done(2)
+            if slots is None:
+                a.request(b"P", BLOCK)
+                a.reply(b"INVALID_PACKAGE", 1)
+            elif slots == "select":
+                a.request(b"P", BLOCK)
+                plan, _, _ = Reader.description(a, "USER", "ERRORS")
+                a.release(plan)
+            else:
+                bind.Client.block(a, 2, BLOCK, slots)
+                if i == 4:
+                    refuse(a, b"R", 2, b"PLAN_BUSY")
+                    refuse(a, b"R", 2, b"PLAN_BUSY")
+                a.release(2)
+        for busy in (False, True):
+            with listener.accept()[0] as conn:
+                p = Peer(conn, 103)
+                p.release(query(p))
+                p.done(2)
+            # Change only nullability of the final column.
+            a.request(b"P", QUERY)
+            fields = b"".join(struct.pack("<BBBBI", 2, 1, 0, 0, size) if size else
+                              struct.pack("<BBBBI", 1, 1, 19, 0, 8)
+                              for _, size in bind.COLUMNS)
+            a.reply(struct.pack("<QBI", 7, 1, 8) + bind.names(bind.COLUMNS) + bytes(4) + fields)
+            if busy:
+                refuse(a, b"R", 7, b"PLAN_BUSY")
+            a.release(7)
+        a.done(16)
+        b.done(0)
+
+
 if __name__ == "__main__":
     signal.alarm(15)
     for encoding in ("cp1251", "utf16le"):
         routing(encoding)
         temporary(encoding)
+        deferred(encoding)
+    changed()
     temporary_failures()
     with server("mismatch") as (peer,):
         peer.request(b"P", b"select * from user_errors")
