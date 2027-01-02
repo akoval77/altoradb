@@ -392,6 +392,10 @@ static PackageStatus tx_result(PackageTxResult result) {
     return PACKAGE_OK;
 }
 
+#ifdef PACKAGE_LOSS_TEST
+int package_test_lose_commit(PackageSession *session);
+#endif
+
 static PackageStatus session_command(Client *clients,Client **current,const char *line) {
     Client *a=clients,*b=clients+1,*c=*current;
     PackageStatus status=PACKAGE_OK;
@@ -399,6 +403,13 @@ static PackageStatus session_command(Client *clients,Client **current,const char
         *current=line[4]=='A' ? a : b;
         if (!(*current)->session) return PACKAGE_INPUT;
     } else if (!c->session) return PACKAGE_INPUT;
+#ifdef PACKAGE_LOSS_TEST
+    else if (c==a && !strcmp(line,"COMMIT_LOST")) {
+        if (!package_test_lose_commit(c->session)) return PACKAGE_PROTOCOL;
+        puts("TX UNKNOWN");
+        return PACKAGE_OK;
+    }
+#endif
     else if (!strcmp(line,"COMMIT")) return tx_result(package_session_commit(c->session));
     else if (!strcmp(line,"ROLLBACK")) return tx_result(package_session_rollback(c->session));
     else if (!strncmp(line,"SAVEPOINT ",10))

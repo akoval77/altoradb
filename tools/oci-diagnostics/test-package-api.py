@@ -1,7 +1,10 @@
 """Match complete v12 requests and their count without logging client SQL."""
+import select
 import signal
 import socket
 import struct
+import subprocess
+import sys
 from importlib import import_module
 
 from package_peer import DDL, Peer, frame, read_exact, server
@@ -436,8 +439,24 @@ def temporary_query(listener):
         p.done(2)
 
 
+def commit_refusals(profile):
+    # The first rejection occurs during validation, before any journal write.
+    with server("commit-refusals-" + profile, with_listener=True) as ((p,), listener):
+        tx(p, b"commit", b"JOURNAL_OVERFLOW")
+        tx(p, b"rollback")
+        p.done(2)
+        for code in (b"JOURNAL_WRITE_FAILED", b"JOURNAL_SYNC_FAILED", b"RECOVERY_REQUIRED"):
+            with listener.accept()[0] as conn:
+                peer = Peer(conn, 101)
+                tx(peer, b"commit", code)
+                peer.done(1)
+
+
 def owner_loss():
-    for op, requests in (("G", 1), ("P", 1), ("E", 2), ("F", 3)):
+    cases = [("G", 1), ("P", 1), ("E", 2), ("F", 3)]
+    cases.extend((f"T-{fault}-{profile}", 3) for profile in ("cp1251", "utf16le")
+                 for fault in ("eof", "id", "extra"))
+    for op, requests in cases:
         with server("owner-" + op, session_ids=(101, 101), with_listener=True) as ((a, b), listener):
             temporary_query(listener)
             query(b)
@@ -462,10 +481,18 @@ def owner_loss():
                     p.done(2)
                 if op == "P":
                     a.request(b"P", BLOCK)
-                else:
+                elif op == "E":
                     block(a, 2)
                     call(a, 0, None)
-            if op != "F":
+                else:
+                    block(a, 2)
+                    call(a, 0, 3)
+                    a.request(b"T", b"commit")
+                    if op.startswith("T-id-"):
+                        a.reply(offset=1)
+                    elif op.startswith("T-extra-"):
+                        a.reply(b"x")
+            if op in ("G", "P", "E") or op.startswith("T-eof-"):
                 # Only after the complete request, drop the reply.
                 a.conn.shutdown(socket.SHUT_WR)
             a.done(requests)
@@ -476,11 +503,60 @@ def owner_loss():
             b.done(7)
 
 
+def lost_confirmation(executable, profile, fault):
+    # Test the observer itself. A truncated, rejected or mismatched response
+    # must never be mistaken for the deliberately hidden success.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        command = [executable, str(listener.getsockname()[1]), profile, "sessions"]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
+            try:
+                with listener.accept()[0] as left:
+                    a = Peer(left, 101)
+                    with listener.accept()[0] as right:
+                        b = Peer(right, 102)
+                        assert client.stdout.readline() == b"H OK\n"
+                        client.stdin.write(b"SAVEPOINT test\nCOMMIT_LOST\n")
+                        client.stdin.flush()
+                        tx(a, b"savepoint test")
+                        assert client.stdout.readline() == b"TX OK\n"
+                        a.request(b"T", b"commit")
+                        if fault == "eof":
+                            a.conn.shutdown(socket.SHUT_WR)
+                        elif fault == "rejected":
+                            a.reply(b"JOURNAL_SYNC_FAILED", 1)
+                        elif fault == "extra":
+                            a.reply(b"x")
+                        elif fault == "id":
+                            a.reply(offset=1)
+                        else:
+                            a.reply()
+                            assert client.stdout.readline() == b"TX UNKNOWN\n"
+                            client.stdin.write(b"USE B\nROLLBACK\nCLOSE\n")
+                            client.stdin.close()
+                            tx(b, b"rollback")
+                            assert client.stdout.read() == b"USE B OK\nTX OK\nCLOSE OK\n"
+                        assert client.wait(timeout=5) == (1 if fault else 0)
+                        assert not client.stdout.read()
+                        a.done(2)
+                        b.done(0 if fault else 1)
+                        assert not select.select([listener], [], [], 0)[0]
+            finally:
+                if client.poll() is None:
+                    client.kill()
+
+
 if __name__ == "__main__":
     signal.alarm(15)
     for encoding in ("cp1251", "utf16le"):
         routing(encoding)
         transactions(encoding)
+        commit_refusals(encoding)
+        if len(sys.argv) == 3:
+            for fault in (None, "eof", "rejected", "extra", "id"):
+                lost_confirmation(sys.argv[2], encoding, fault)
         temporary(encoding)
         deferred(encoding)
     changed()
@@ -503,6 +579,9 @@ if __name__ == "__main__":
     limits()
     loss()
     print("PASS API COMMIT ROLLBACK, two sessions and 16 plans")
+    print("PASS API T refusal, journal uncertainty and owner loss")
+    if len(sys.argv) == 3:
+        print("PASS API single COMMIT loss observer and invalid confirmations")
     print("PASS API SAVEPOINT, cursor continuity, Bind and Define across T")
     print("PASS API diagnostics, reprepare, plan limit and channel loss")
     print("PASS API public client, v12 handshake, Prepare, Bind, Define, Execute and Fetch")

@@ -416,6 +416,21 @@ static void transactions(uint16_t port,PackageProfile profile) {
     assert(!strcmp(refused.code,"TX_DISABLED"));
 }
 
+static void commit_refusals(uint16_t port,PackageProfile profile) {
+    // A fresh connection for each outcome. Never retry a rejected commit.
+    const char *codes[]={"JOURNAL_OVERFLOW","JOURNAL_WRITE_FAILED",
+                         "JOURNAL_SYNC_FAILED","RECOVERY_REQUIRED"};
+    for (size_t i=0;i<sizeof(codes)/sizeof(codes[0]);i++) {
+        PackageSession *s=NULL;
+        assert(package_session_open(&s,port,5000,profile)==PACKAGE_OK);
+        PackageTxResult result=package_session_commit(s);
+        assert(result.status==PACKAGE_REJECTED && result.uncertain==(i!=0));
+        if (!i) tx_ok(package_session_rollback(s)); // explicit cleanup before publication
+        package_session_close(&s);
+        assert(!strcmp(result.code,codes[i]));
+    }
+}
+
 static void limits(PackageSession **session,int excess) {
     PackageSession *s=*session;
     PackageCommand *plans[17]={0},*ddl=NULL;
@@ -839,26 +854,28 @@ static void deferred_output(uint16_t port) {
     package_environment_close(&env);
 }
 
-static void owner_loss(uint16_t port,const char *mode) {
+static void owner_loss(uint16_t port,const char *mode,PackageProfile profile) {
     PackageEnvironment *env=NULL;
     PackageSession *a=NULL,*b=NULL;
     PackageCommand *prior=NULL,*pending=NULL;
     Commands good={0},lost={0};
-    assert(package_environment_create(&env,port,5000,PACKAGE_CP1251)==PACKAGE_OK);
+    assert(package_environment_create(&env,port,5000,profile)==PACKAGE_OK);
     assert(package_environment_open(env,&a)==PACKAGE_OK);
     assert(package_environment_open(env,&b)==PACKAGE_OK);
     assert(package_command_create(a,&prior)==PACKAGE_OK);
-    prepare(prior,PACKAGE_CP1251,"alter package p compile body",PACKAGE_DDL,PACKAGE_BODY);
+    prepare(prior,profile,"alter package p compile body",PACKAGE_DDL,PACKAGE_BODY);
     assert(package_environment_command(env,&good.query)==PACKAGE_OK);
     assert(package_environment_command(env,&good.ddl)==PACKAGE_OK);
-    prepare(good.query,PACKAGE_CP1251,query_sql,PACKAGE_SELECT,0);
-    register_columns(&good,PACKAGE_CP1251);
+    prepare(good.query,profile,query_sql,PACKAGE_SELECT,0);
+    register_columns(&good,profile);
     assert(package_command_execute(good.query,b,0,0)==PACKAGE_OK);
     fetch(good.query,PACKAGE_OK,0,2,2);
-    prepare(good.ddl,PACKAGE_CP1251,"alter package p compile body",PACKAGE_DDL,PACKAGE_BODY);
+    Column saved[8];
+    memcpy(saved,good.columns,sizeof(saved));
+    prepare(good.ddl,profile,"alter package p compile body",PACKAGE_DDL,PACKAGE_BODY);
     assert(package_command_execute(good.ddl,b,1,0)==PACKAGE_OK);
     assert(package_environment_command(env,&pending)==PACKAGE_OK);
-    prepare(pending,PACKAGE_CP1251,query_sql,PACKAGE_SELECT,0);
+    prepare(pending,profile,query_sql,PACKAGE_SELECT,0);
     PackageParam *param=package_command_param_get(pending,1);
     assert(param && package_command_param_attributes(pending,param));
     PackageCommand *fault=NULL;
@@ -868,13 +885,13 @@ static void owner_loss(uint16_t port,const char *mode) {
         char text[257];
         memset(text,' ',228);
         strcpy(text+228,"alter package p compile body");
-        prepare(fault,PACKAGE_CP1251,text,PACKAGE_DDL,PACKAGE_BODY);
+        prepare(fault,profile,text,PACKAGE_DDL,PACKAGE_BODY);
         assert(package_command_execute(fault,a,1,0)==PACKAGE_TRANSPORT);
     } else if (!strcmp(mode,"owner-F")) {
         iterations=0;
         lost.query=fault;
-        prepare(fault,PACKAGE_CP1251,query_sql,PACKAGE_SELECT,0);
-        register_columns(&lost,PACKAGE_CP1251);
+        prepare(fault,profile,query_sql,PACKAGE_SELECT,0);
+        register_columns(&lost,profile);
         assert(package_command_execute(fault,a,0,0)==PACKAGE_OK);
         Column before[8];
         memset(lost.columns,0x55,sizeof(lost.columns));
@@ -884,15 +901,25 @@ static void owner_loss(uint16_t port,const char *mode) {
         assert(!package_command_param_attributes(fault,lost.param));
         package_param_free(&lost.param);
     } else {
-        prepare(fault,PACKAGE_CP1251,block_sql,PACKAGE_BLOCK,0);
+        prepare(fault,profile,block_sql,PACKAGE_BLOCK,0);
         lost.output=17;
         PackageBuffer in={&lost.input,NULL,NULL,NULL,PACKAGE_SQLT_INT,4};
         PackageBuffer out={&lost.output,&lost.indicator,NULL,NULL,PACKAGE_SQLT_INT,4};
         PackageBindId id=0;
         assert(package_command_bind_by_pos(fault,1,&lost.bind,in)==PACKAGE_OK);
         assert(package_command_bind_by_pos(fault,2,&id,out)==PACKAGE_OK);
-        assert(package_command_execute(fault,a,1,0)==PACKAGE_TRANSPORT);
-        assert(lost.output==17 && !lost.indicator);
+        if (!strncmp(mode,"owner-T-",8)) {
+            assert(package_command_execute(fault,a,1,0)==PACKAGE_OK);
+            assert(lost.output==3 && !lost.indicator);
+            PackageTxResult result=package_session_commit(a);
+            PackageStatus expected=!strncmp(mode,"owner-T-eof-",12) ? PACKAGE_TRANSPORT : PACKAGE_PROTOCOL;
+            assert(result.status==expected && result.uncertain && !result.code[0]);
+            assert(package_command_execute(fault,a,1,0)==PACKAGE_INPUT && lost.output==3);
+            assert(package_session_savepoint(a,"keep",4).status==PACKAGE_INPUT);
+        } else {
+            assert(package_command_execute(fault,a,1,0)==PACKAGE_TRANSPORT);
+            assert(lost.output==17 && !lost.indicator);
+        }
     }
     assert(package_command_kind(fault)==PACKAGE_NONE && package_command_kind(prior)==PACKAGE_NONE);
     assert(package_command_execute(fault,b,iterations,0)==PACKAGE_INPUT);
@@ -903,7 +930,8 @@ static void owner_loss(uint16_t port,const char *mode) {
 
     // B's original descriptor, cursor, next row, arrays and warning all survive.
     assert(package_command_param_attributes(good.query,good.param));
-    assert(package_command_row_count(good.query)==2);
+    assert(package_command_row_count(good.query)==2 && package_command_rows_fetched(good.query)==2);
+    assert(!memcmp(saved,good.columns,sizeof(saved)));
     fetch(good.query,PACKAGE_OK,PACKAGE_NO_DATA,1,3);
     assert(good.columns[4].data[0]==3 && good.columns[7].data[0]==16);
     assert(package_command_close_cursor(good.query)==PACKAGE_OK);
@@ -936,8 +964,12 @@ int main(int argc,char **argv) {
         deferred_output(port);
         return 0;
     }
+    if (!strncmp(argv[2],"commit-refusals-",16)) {
+        commit_refusals(port,strstr(argv[2],"utf16le") ? PACKAGE_UTF16LE : PACKAGE_CP1251);
+        return 0;
+    }
     if (!strncmp(argv[2],"owner-",6)) {
-        owner_loss(port,argv[2]);
+        owner_loss(port,argv[2],strstr(argv[2],"utf16le") ? PACKAGE_UTF16LE : PACKAGE_CP1251);
         return 0;
     }
     if (!strcmp(argv[2],"changed")) {
