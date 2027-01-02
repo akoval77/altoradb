@@ -26,16 +26,7 @@ impl BlockParser<'_> {
     pub(super) fn insert_syntax(&mut self) -> Result<InsertSource, Error> {
         self.p.expect(Word("INSERT"))?;
         self.p.expect(Word("INTO"))?;
-        let target_offset = self.offset();
-        let target = self.p.table_name()?;
-        if !target.has_schema() {
-            self.error_offset = Some(target_offset);
-            return Err(Error("TABLE_SCHEMA_REQUIRED"));
-        }
-        if target.is_builtin_source() {
-            self.error_offset = Some(target_offset);
-            return Err(SYNTAX);
-        }
+        let (target_offset, target) = self.write_target()?;
         let values_offset = self.offset();
         self.p.expect(Word("VALUES"))?;
         self.p.expect(Symbol(b'('))?;

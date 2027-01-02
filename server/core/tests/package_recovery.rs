@@ -1733,6 +1733,36 @@ fn check_ddl_rejections(mismatch: &str, cases: &[(String, &str)]) {
 }
 
 #[test]
+fn update_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
+    let body = BODY.replace(
+        "select n into v from app.t;",
+        "update app.t set held = v_new where id = p_id and held = v_old; v := sql%rowcount;",
+    );
+    let mismatch = body.replace("v out number", "v in number");
+    let cases = [
+        (mismatch.replace("app.t", "t"), "TABLE_SCHEMA_REQUIRED"),
+        (mismatch.replace("v_old", ":v_old"), "BIND_IN_PACKAGE"),
+        (mismatch.replace("and held", "or held"), "SYNTAX"),
+        (mismatch.replace("v := sql%rowcount;", ""), "SYNTAX"),
+        (mismatch.replace("v :=", "v := 0; v :="), "SYNTAX"),
+        (mismatch.replace("sql%rowcount", "sql%found"), "SYNTAX"),
+        (
+            mismatch.replace("end; end;", "end; end wrong;"),
+            "END_NAME_MISMATCH",
+        ),
+        (
+            mismatch.replace("end; end;", "v := :bad; end; end;"),
+            "BIND_IN_PACKAGE",
+        ),
+        (format!("{mismatch} rollback;"), "SYNTAX"),
+        // До подключения исполнения не допускаем и публикацию INVALID.
+        (mismatch.clone(), "SYNTAX"),
+        (body, "SYNTAX"),
+    ];
+    check_ddl_rejections(&mismatch, &cases);
+}
+
+#[test]
 fn insert_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
     let body = BODY.replace(
         "select n into v from app.t;",
