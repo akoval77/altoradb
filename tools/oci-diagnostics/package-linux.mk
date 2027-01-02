@@ -2,7 +2,7 @@
 CC = gcc
 CFLAGS = -O2
 COMMON = -std=c11 -pedantic -Wall -Wextra -Werror
-WIRE = package-loopback.c package-wire.c block-wire.c
+WIRE = package-loopback.c package-wire.c block-wire.c dictionary-wire.c
 SOURCES = package-linux.c $(WIRE) package-statement.c sql-shape.c
 
 .PHONY: package-linux package-call-linux check
@@ -31,4 +31,8 @@ check:
 	$(CC) $(COMMON) $(CFLAGS) $(WIRE) block-loopback-test.c -o "$$out/test"; \
 	python3 -B test-block-loopback.py "$$out/test"; \
 	$(CC) $(COMMON) $(CFLAGS) $(WIRE) block-loopback-test.c package-short-io-test.c -Wl,--wrap=send,--wrap=recv -o "$$out/test"; \
-	python3 -B test-block-loopback.py "$$out/test" --short-io
+	python3 -B test-block-loopback.py "$$out/test" --short-io; \
+	$(CC) $(COMMON) $(CFLAGS) $(WIRE) dictionary-loopback-test.c -o "$$out/test"; \
+	python3 -B test-dictionary-loopback.py "$$out/test"; \
+	$(CC) $(COMMON) $(CFLAGS) $(WIRE) dictionary-loopback-test.c package-short-io-test.c -Wl,--wrap=send,--wrap=recv -o "$$out/test"; \
+	python3 -B test-dictionary-loopback.py "$$out/test" --short-io

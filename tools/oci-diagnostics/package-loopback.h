@@ -2,10 +2,11 @@
 #define ALTORA_PACKAGE_LOOPBACK_H
 
 #include "block-wire.h"
+#include "dictionary-wire.h"
 
 // Keep at a stable address, serialize operations and release statements before
 // disconnecting. No automatic reconnect. The timeout covers connect plus H,
-// then each entire G, P, E, R or T exchange separately.
+// then each entire G, P, E, F, X, R or T exchange separately.
 typedef struct {
     PackageWire wire;
     BlockSession blocks;

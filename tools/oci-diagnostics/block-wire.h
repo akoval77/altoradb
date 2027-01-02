@@ -34,15 +34,6 @@ typedef struct {
     char *output;
 } BlockBind;
 
-// One per channel. All fields and live plans must remain at stable
-// addresses until R or channel close. Serialize operations per channel.
-typedef struct BlockSession {
-    void *context;
-    const uint64_t *session;
-    const char *error;
-    struct BlockPlan *plans;
-} BlockSession;
-
 // Called by the transport on every close, including a failed G or T.
 void block_disconnect(BlockSession *blocks);
 
