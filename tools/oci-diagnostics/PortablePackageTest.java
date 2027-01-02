@@ -2,6 +2,8 @@ package org.altoradb.jdbc;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.Charset;
 import java.nio.file.Path;
 import java.sql.CallableStatement;
@@ -58,19 +60,27 @@ public final class PortablePackageTest {
     }
 
     private record Client(Process client, BufferedReader replies) {
-        void expect(String expected) throws Exception {
+        String reply() throws Exception {
             var line = new FutureTask<String>(replies::readLine);
             var thread = new Thread(line);
             thread.setDaemon(true);
             thread.start();
-            check(expected.equals(line.get(10, TimeUnit.SECONDS)));
+            return line.get(10, TimeUnit.SECONDS);
         }
 
-        void command(String command, String expected) throws Exception {
+        void expect(String expected) throws Exception {
+            check(expected.equals(reply()));
+        }
+
+        String request(String command) throws Exception {
             var input = client.getOutputStream();
             input.write((command + "\n").getBytes(US_ASCII));
             input.flush();
-            expect(expected);
+            return reply();
+        }
+
+        void command(String command, String expected) throws Exception {
+            check(expected.equals(request(command)));
         }
 
         void prepare() throws Exception {
@@ -168,6 +178,10 @@ public final class PortablePackageTest {
             check(pieces.isEmpty());
             return;
         }
+        result.add(row("ALTORA", "STOCK_SEARCH", part, assemble(pieces, expected)));
+    }
+
+    private static String assemble(List<Fragment> pieces, String expected) {
         pieces.sort(Comparator.comparingInt(Fragment::line).thenComparingInt(Fragment::piece));
         var joined = new StringBuilder();
         int line = 0;
@@ -183,7 +197,7 @@ public final class PortablePackageTest {
         }
         String actual = joined.toString();
         check(Arrays.equals(actual.getBytes(UTF_8), expected.getBytes(UTF_8)));
-        result.add(row("ALTORA", "STOCK_SEARCH", part, actual));
+        return actual;
     }
 
     private static void view(Connection observer, Client dictionary, String group, String view,
@@ -395,6 +409,129 @@ public final class PortablePackageTest {
         }
     }
 
+    // Capture the JDBC snapshot before the first F. Read C values solely
+    // from the private pipe, including the bytes of numeric Define arrays.
+    private static final class DefineCursor {
+        private final BindClient client;
+        private final List<List<String>> reference = new ArrayList<>();
+        private final List<List<String>> received = new ArrayList<>();
+        private final boolean[] numeric;
+        private final String part;
+
+        DefineCursor(Connection observer, BindClient client, String command) throws Exception {
+            this.client = client;
+            part = command.equals("SPEC") ? "PACKAGE" : "PACKAGE BODY";
+            stage = "P4 DEFINE " + command + " " + client.encoding().name();
+            String sql = switch (command) {
+                case "ERRORS" -> "select * from user_errors";
+                case "ARGUMENTS" -> "select * from user_arguments order by position";
+                case "SPEC" -> "select * from user_source where type='PACKAGE' order by line";
+                case "BODY", "EXECUTE" -> "select * from user_source where type='PACKAGE BODY' order by line";
+                default -> throw new AssertionError();
+            };
+            try (var s = observer.createStatement(); var rows = s.executeQuery(sql)) {
+                var meta = rows.getMetaData();
+                numeric = new boolean[meta.getColumnCount()];
+                var description = new StringBuilder("META ").append(numeric.length);
+                for (int i = 0; i < numeric.length; i++) {
+                    numeric[i] = meta.getColumnType(i + 1) == java.sql.Types.NUMERIC;
+                    byte[] name = meta.getColumnName(i + 1).getBytes(client.encoding());
+                    description.append(' ').append(name.length).append(' ').append(HexFormat.of().formatHex(name));
+                }
+                while (rows.next()) {
+                    var values = new ArrayList<String>();
+                    for (int i = 1; i <= numeric.length; i++) {
+                        String value = rows.getString(i);
+                        check(rows.wasNull() == (value == null));
+                        values.add(value);
+                    }
+                    reference.add(values);
+                }
+                client.io().command(command, command.equals("EXECUTE") ? "EXECUTE OK" : description.toString());
+            }
+        }
+
+        boolean fetch(int limit) throws Exception {
+            String[] tokens = client.io().request("FETCH " + limit).split(" ");
+            int count = Math.min(limit, reference.size() - received.size());
+            int end = received.size() + count;
+            check("FETCH".equals(tokens[0]) && Integer.parseInt(tokens[1]) == (count < limit ? 100 : 0));
+            check(Integer.parseInt(tokens[2]) == count && Integer.parseInt(tokens[3]) == end);
+            int at = 4;
+            while (received.size() < end) {
+                var expected = reference.get(received.size());
+                var actual = new ArrayList<String>();
+                for (int i = 0; i < numeric.length; i++) {
+                    int indicator = Integer.parseInt(tokens[at++]);
+                    int length = Integer.parseInt(tokens[at++]);
+                    if (expected.get(i) == null) {
+                        check(indicator == -1 && length == 0);
+                        actual.add(null);
+                    } else {
+                        check(indicator == 0);
+                        byte[] bytes = length == 0 ? new byte[0] : HexFormat.of().parseHex(tokens[at++]);
+                        check(length == bytes.length);
+                        if (numeric[i]) {
+                            check(length == Long.BYTES);
+                            actual.add(Long.toString(ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getLong()));
+                        } else {
+                            check(Arrays.equals(bytes, expected.get(i).getBytes(client.encoding())));
+                            actual.add(new String(bytes, client.encoding()));
+                        }
+                    }
+                }
+                check(actual.equals(expected));
+                received.add(actual);
+            }
+            check(at == tokens.length);
+            return count == limit;
+        }
+
+        List<List<String>> read(boolean release) throws Exception {
+            while (fetch(2)) {
+                // An exact multiple ends with one additional empty F.
+            }
+            if (release) client.io().command("RELEASE_SELECT", "RELEASE_SELECT OK");
+            return received;
+        }
+
+        String source(String expected, boolean release) throws Exception {
+            var pieces = new ArrayList<Fragment>();
+            for (var cells : read(release)) {
+                check(cells.get(0).equals("ALTORA") && cells.get(1).equals("STOCK_SEARCH"));
+                check(cells.get(2).equals(part));
+                pieces.add(new Fragment(Integer.parseInt(cells.get(3)), Integer.parseInt(cells.get(4)),
+                        cells.get(5)));
+            }
+            return assemble(pieces, expected);
+        }
+    }
+
+    private static void defineInvalid(Connection observer, BindClient client) throws Exception {
+        var errors = new DefineCursor(observer, client, "ERRORS").read(true);
+        check(errors.equals(List.of(row("ALTORA", "STOCK_SEARCH", "PACKAGE BODY", "9", "14", "UNKNOWN_NAME"))));
+        var error = errors.get(0);
+        int line = Integer.parseInt(error.get(3));
+        int position = Integer.parseInt(error.get(4));
+        String body = new DefineCursor(observer, client, "BODY").source(BAD, true);
+        String target = body.lines().skip(line - 1).findFirst().orElseThrow();
+        check(target.startsWith("missing_qty ", target.offsetByCodePoints(0, position - 1)));
+    }
+
+    private static void defineCall(Connection observer, BindClient client, long expected) throws Exception {
+        check(new DefineCursor(observer, client, "ERRORS").read(true).isEmpty());
+        var arguments = new DefineCursor(observer, client, "ARGUMENTS").read(true);
+        check(arguments.equals(List.of(
+                row("ALTORA", "STOCK_SEARCH", "FIRST_AVAILABLE", "P_LAST", "1", "IN", "NUMBER", null),
+                row("ALTORA", "STOCK_SEARCH", "FIRST_AVAILABLE", "P_ID", "2", "OUT", "NUMBER", null),
+                row("ALTORA", "STOCK_SEARCH", "FIRST_AVAILABLE", "P_STATUS", "3", "OUT", "VARCHAR2", "16"))));
+        client.io().command("PREPARE", "PREPARE OK");
+        try (var call = observer.prepareCall(CALL)) {
+            register(call);
+            client.compare(call, 4L, expected, "найден", 0);
+        }
+    }
+
     private static void bindSessions(Connection observer, BindClient a, BindClient b)
             throws Exception {
         try (var call = observer.prepareCall(CALL)) {
@@ -582,7 +719,8 @@ public final class PortablePackageTest {
     }
 
     private static void repair(int port, String caller, Client writer, Client reader,
-                               Client dictionary, BindClient a, BindClient b) throws Exception {
+                               Client dictionary, BindClient a, BindClient b,
+                               List<BindClient> defines) throws Exception {
         try (var observer = connect(port, 12)) {
             observer.setAutoCommit(false);
             catalog(observer, dictionary, "REOPEN INVALID", true, SPEC, BAD);
@@ -591,6 +729,8 @@ public final class PortablePackageTest {
                 c.command("PREPARE", "REJECTED INVALID_PACKAGE");
             }
             System.out.println("P4 BIND INVALID_PACKAGE OK");
+            for (var client : defines) defineInvalid(observer, client);
+            System.out.println("P4 DEFINE UNKNOWN_NAME 9 14 OK");
             writer.send("REPAIR", BODY, "BODY VALID");
             catalog(observer, dictionary, "REPAIR", true, SPEC, BODY);
             writer.send("COMPILE VALID", COMPILE, "BODY VALID");
@@ -610,7 +750,24 @@ public final class PortablePackageTest {
                     c.compare(call, 4L, 3L, "найден", 0);
                 }
                 System.out.println("P4 BIND REUSE OK");
+                var snapshots = new ArrayList<DefineCursor>();
+                for (var client : defines) {
+                    defineCall(observer, client, 3L);
+                    var snapshot = new DefineCursor(observer, client, "BODY");
+                    check(snapshot.fetch(1));
+                    snapshots.add(snapshot);
+                }
                 replace(dictionary, writer);
+                for (var snapshot : snapshots) {
+                    var client = snapshot.client;
+                    stage = "P4 DEFINE OLD CURSOR";
+                    snapshot.source(BODY, false);
+                    new DefineCursor(observer, client, "EXECUTE").source(CHANGED, true);
+                    client.command("SEARCH 4", "REJECTED STALE_PACKAGE");
+                    client.command("RELEASE", "RELEASE OK");
+                    defineCall(observer, client, 1L);
+                }
+                System.out.println("P4 DEFINE CURSOR REUSE OK");
                 stage = "C STALE";
                 reader.command("SEARCH 4", "REJECTED STALE_PACKAGE");
                 reader.release();
@@ -625,7 +782,7 @@ public final class PortablePackageTest {
         }
     }
 
-    private static void boundary(int port, Client writer, Client dictionary) throws Exception {
+    private static void boundary(int port, Client writer, Client dictionary, String definer) throws Exception {
         // Split before a multibyte letter, then inside CRLF, then in a long comment.
         int at = SPEC.indexOf(" as ") + 4;
         String head = SPEC.substring(0, at) + "\r\n\r\n/*" + "x".repeat(3997)
@@ -637,6 +794,10 @@ public final class PortablePackageTest {
         try (var observer = connect(port, 12)) {
             observer.setAutoCommit(false);
             catalog(observer, dictionary, "BOUNDARY", false, ddl, null);
+            bindings(definer, port, (a, b) -> {
+                for (var client : List.of(a, b)) new DefineCursor(observer, client, "SPEC").source(ddl, true);
+            });
+            System.out.println("P4 DEFINE BOUNDARY 65536 OK");
         }
     }
 
@@ -692,7 +853,7 @@ public final class PortablePackageTest {
     }
 
     private static void run(String server, String publisher, String caller, String dictionary,
-                            String binder, String db) throws Exception {
+                            String binder, String definer, String db) throws Exception {
         stage = "DISABLED";
         ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--typed-memory"),
                 port -> client(publisher, port, false, null));
@@ -716,7 +877,8 @@ public final class PortablePackageTest {
                     client(publisher, port, true, writer ->
                             client(caller, port, true, reader ->
                                     bindings(binder, port, (a, b) ->
-                                            repair(port, caller, writer, reader, catalog, a, b)))));
+                                            bindings(definer, port, (n, w) -> repair(port, caller,
+                                                    writer, reader, catalog, a, b, List.of(n, w)))))));
             client(caller, port, true, PortablePackageTest::limit);
             client(caller, port, true, PortablePackageTest::emptyLine);
             client(caller, port, true, reader -> fresh(port, reader, "P4 RECONNECT"));
@@ -725,7 +887,7 @@ public final class PortablePackageTest {
         ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--create-typed", db + "-boundary",
                 "--allow-package-ddl", "--package-dictionary"), port ->
                 client(dictionary, port, true, catalog ->
-                        client(publisher, port, true, writer -> boundary(port, writer, catalog))));
+                        client(publisher, port, true, writer -> boundary(port, writer, catalog, definer))));
         stage = "OPEN REPLACED";
         ServerTest.serve(open, port -> {
             client(dictionary, port, true, reader -> {
@@ -736,14 +898,24 @@ public final class PortablePackageTest {
             });
             client(caller, port, true, reader -> fresh(port, reader, "JDBC REOPEN"));
             bindings(binder, port, (a, b) -> reopenedBindings(port, a, b));
+            bindings(definer, port, (a, b) -> {
+                try (var observer = connect(port, 12)) {
+                    observer.setAutoCommit(false);
+                    for (var client : List.of(a, b)) {
+                        new DefineCursor(observer, client, "BODY").source(CHANGED, true);
+                        defineCall(observer, client, 1L);
+                    }
+                }
+            });
+            System.out.println("P4 DEFINE REOPEN OK");
         });
     }
 
     public static void main(String[] args) {
         try {
-            check(args.length == 6);
-            run(args[0], args[1], args[2], args[3], args[4],
-                    Path.of(args[5]).toAbsolutePath().toString());
+            check(args.length == 7);
+            run(args[0], args[1], args[2], args[3], args[4], args[5],
+                    Path.of(args[6]).toAbsolutePath().toString());
             System.out.println("PASS P4");
         } catch (Exception | AssertionError failure) {
             // Keep SQL, result cells, paths and session details out of reports.

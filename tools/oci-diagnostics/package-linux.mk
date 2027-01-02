@@ -5,7 +5,7 @@ COMMON = -std=c11 -pedantic -Wall -Wextra -Werror
 WIRE = package-loopback.c package-wire.c block-wire.c dictionary-wire.c
 SOURCES = package-linux.c $(WIRE) package-statement.c sql-shape.c
 
-.PHONY: package-linux package-call-linux package-dictionary-linux package-bind-linux check
+.PHONY: package-linux package-call-linux package-dictionary-linux package-bind-linux package-define-linux check
 package-linux:
 	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-linux'; exit 1; }
 	$(CC) $(COMMON) $(CFLAGS) $(SOURCES) -o "$(OUT)"
@@ -21,6 +21,10 @@ package-dictionary-linux:
 package-bind-linux:
 	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-bind-linux'; exit 1; }
 	$(CC) $(COMMON) $(CFLAGS) package-bind-linux.c block-bind.c $(WIRE) -o "$(OUT)"
+
+package-define-linux:
+	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-define-linux'; exit 1; }
+	$(CC) $(COMMON) $(CFLAGS) package-define-linux.c dictionary-define.c block-bind.c $(WIRE) -o "$(OUT)"
 
 check:
 	@set -eu; out=$$(mktemp -d); trap 'rm -f "$$out/test"; rmdir "$$out"' EXIT; \
@@ -51,4 +55,5 @@ check:
 	$(MAKE) -f package-linux.mk package-dictionary-linux OUT="$$out/test"; \
 	python3 -B test-package-dictionary.py "$$out/test"; \
 	$(MAKE) -f package-linux.mk package-bind-linux OUT="$$out/test"; \
-	python3 -B test-package-bind.py "$$out/test"
+	python3 -B test-package-bind.py "$$out/test"; \
+	$(MAKE) -f package-linux.mk package-define-linux OUT="$$out/test"
