@@ -2,6 +2,7 @@ package org.altoradb.jdbc;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.nio.charset.Charset;
 import java.nio.file.Path;
 import java.sql.CallableStatement;
 import java.sql.Connection;
@@ -17,6 +18,7 @@ import java.util.concurrent.TimeUnit;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.nio.charset.StandardCharsets.UTF_16LE;
 import static org.altoradb.jdbc.StockSearchServerTest.*;
 import static org.altoradb.jdbc.V7PeerTest.connect;
 
@@ -333,6 +335,128 @@ public final class PortablePackageTest {
         System.out.println("C SESSIONS OK");
     }
 
+    // The bind client returns application lengths and signed indicators.
+    // Keep the legacy UTF-8 and i64 comparison path independent.
+    private record BindClient(Client io, Charset encoding) {
+        void command(String request, String expected) throws Exception {
+            int end = request.indexOf(' ');
+            String operation = end < 0 ? request : request.substring(0, end);
+            stage = "C BIND " + encoding.name() + " " + operation;
+            io.command(request, expected);
+        }
+
+        void prepare() throws Exception {
+            command("SIGNATURE", "SIGNATURE OK 3");
+            command("PREPARE", "PREPARE OK 32767");
+        }
+
+        // SQLT_STR sizes include the terminator. Omit the size to reuse the buffer.
+        String size(int units) {
+            return units == 0 ? "" : " " + units * (encoding.equals(UTF_16LE) ? 2 : 1);
+        }
+
+        String result(Long number, String value) {
+            String fields = number == null ? " -1 0 0" : " 0 4 " + number;
+            if (value == null) return fields + " -1 0";
+            byte[] bytes = value.getBytes(encoding);
+            return fields + " 0 " + bytes.length +
+                    (bytes.length == 0 ? "" : " " + HexFormat.of().formatHex(bytes));
+        }
+
+        void compare(CallableStatement call, Long last, Long expected, String status, int units)
+                throws Exception {
+            stage = "JDBC BIND REFERENCE";
+            search(call, last, expected, status);
+            long id = call.getLong(2);
+            boolean missing = call.wasNull();
+            String text = call.getString(3);
+            check(!call.wasNull());
+            command("SEARCH " + (last == null ? "NULL" : last) + size(units),
+                    "SEARCH OK" + result(missing ? null : id, text));
+        }
+
+        void line(String expected, int units) throws Exception {
+            command("GET_LINE" + size(units), "GET_LINE OK" +
+                    result(expected == null ? 1L : 0L, expected));
+        }
+
+        void line(String expected) throws Exception {
+            line(expected, 0);
+        }
+
+        void output() throws Exception {
+            command("PUT_LINE", "PUT_LINE OK");
+            line("");
+            line(null);
+            String hex = HexFormat.of().formatHex("ёж".getBytes(encoding));
+            command("PUT_LINE " + hex, "PUT_LINE OK");
+            line("ёж");
+            line(null);
+        }
+    }
+
+    private static void bindSessions(Connection observer, BindClient a, BindClient b)
+            throws Exception {
+        try (var call = observer.prepareCall(CALL)) {
+            register(call);
+            for (var c : List.of(a, b)) {
+                c.command("SEARCH 4", "REJECTED STALE_PACKAGE");
+                c.command("SEARCH 4", "INPUT");
+                c.command("RELEASE", "RELEASE OK");
+                c.prepare();
+                c.command("ENABLE", "ENABLE OK");
+                c.line(null);
+                c.command("SEARCH 4" + c.size(12), "REJECTED OUT_CAPACITY");
+                c.line(null);
+            }
+
+            System.out.println("P4 BIND STALE_PACKAGE OK");
+            // Keep A's first pair unread until after rollback and a second call.
+            // A successful partial read would let the next PUT_LINE drop the tail.
+            a.compare(call, 4L, 1L, "найден", 13);
+            a.command("GET_LINE" + a.size(12), "REJECTED OUT_CAPACITY");
+            b.compare(call, 4L, 1L, "найден", 13);
+            b.command("GET_LINE" + b.size(12), "REJECTED OUT_CAPACITY");
+            b.line("первый", 13);
+            b.line("найден");
+            b.line(null);
+
+            a.command("ROLLBACK", "ROLLBACK OK");
+            a.compare(call, 4L, 1L, "найден", 0);
+            a.line("первый", 13);
+            a.line("найден");
+            a.line("повтор");
+            a.line("найден");
+            a.line(null);
+            b.line(null);
+            System.out.println("P4 BIND OUT_CAPACITY OK");
+            a.output();
+            b.output();
+        }
+        System.out.println("P4 BIND SESSIONS OK");
+    }
+
+    private static void reopenedBindings(int port, BindClient a, BindClient b) throws Exception {
+        try (var observer = connect(port, 12)) {
+            observer.setAutoCommit(false);
+            valid(observer);
+            signature(observer);
+            try (var call = observer.prepareCall(CALL)) {
+                register(call);
+                for (var c : List.of(a, b)) {
+                    c.prepare();
+                    c.command("ENABLE", "ENABLE OK");
+                    c.line(null);
+                    c.compare(call, 4L, 1L, "найден", 0);
+                    c.line("первый");
+                    c.line("найден");
+                    c.line(null);
+                }
+            }
+        }
+        System.out.println("P4 BIND REOPEN OK");
+    }
+
     private static void signature(Connection observer) throws SQLException {
         stage = "JDBC ARGUMENTS";
         try (var s = observer.createStatement();
@@ -458,10 +582,15 @@ public final class PortablePackageTest {
     }
 
     private static void repair(int port, String caller, Client writer, Client reader,
-                               Client dictionary) throws Exception {
+                               Client dictionary, BindClient a, BindClient b) throws Exception {
         try (var observer = connect(port, 12)) {
             observer.setAutoCommit(false);
             catalog(observer, dictionary, "REOPEN INVALID", true, SPEC, BAD);
+            for (var c : List.of(a, b)) {
+                c.command("SIGNATURE", "SIGNATURE OK 3");
+                c.command("PREPARE", "REJECTED INVALID_PACKAGE");
+            }
+            System.out.println("P4 BIND INVALID_PACKAGE OK");
             writer.send("REPAIR", BODY, "BODY VALID");
             catalog(observer, dictionary, "REPAIR", true, SPEC, BODY);
             writer.send("COMPILE VALID", COMPILE, "BODY VALID");
@@ -473,6 +602,14 @@ public final class PortablePackageTest {
             try (var call = observer.prepareCall(CALL)) {
                 register(call);
                 repeated(reader, observer, call);
+                for (var c : List.of(a, b)) {
+                    c.prepare();
+                    c.compare(call, 4L, 3L, "найден", 0);
+                    c.compare(call, 2L, null, "нет", 0);
+                    c.compare(call, null, null, "нет", 0);
+                    c.compare(call, 4L, 3L, "найден", 0);
+                }
+                System.out.println("P4 BIND REUSE OK");
                 replace(dictionary, writer);
                 stage = "C STALE";
                 reader.command("SEARCH 4", "REJECTED STALE_PACKAGE");
@@ -483,6 +620,7 @@ public final class PortablePackageTest {
                 System.out.println("JDBC STALE_PACKAGE");
             }
             catalog(observer, dictionary, "REPLACED", true, SPEC, CHANGED);
+            bindSessions(observer, a, b);
             client(caller, port, true, other -> sessions(observer, reader, other));
         }
     }
@@ -507,11 +645,29 @@ public final class PortablePackageTest {
         void run(Client client) throws Exception;
     }
 
+    @FunctionalInterface
+    private interface BindScenario {
+        void run(BindClient a, BindClient b) throws Exception;
+    }
+
+    private static void bindings(String executable, int port, BindScenario scenario) throws Exception {
+        client(executable, port, true, "cp1251", a ->
+                client(executable, port, true, "utf16le", b ->
+                        scenario.run(new BindClient(a, Charset.forName("windows-1251")),
+                                     new BindClient(b, UTF_16LE))));
+    }
+
     private static void client(String executable, int port, boolean enabled, Scenario scenario)
             throws Exception {
+        client(executable, port, enabled, null, scenario);
+    }
+
+    private static void client(String executable, int port, boolean enabled, String profile,
+                               Scenario scenario) throws Exception {
         stage = enabled ? "H ENABLED" : "H DISABLED";
-        Process process = new ProcessBuilder(executable, Integer.toString(port))
-                .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        var command = new ProcessBuilder(executable, Integer.toString(port));
+        if (profile != null) command.command().add(profile);
+        Process process = command.redirectError(ProcessBuilder.Redirect.DISCARD).start();
         try {
             var replies = new BufferedReader(new InputStreamReader(process.getInputStream(), US_ASCII));
             var client = new Client(process, replies);
@@ -520,6 +676,10 @@ public final class PortablePackageTest {
             System.out.println(hello);
             if (enabled) {
                 scenario.run(client);
+                if (profile != null) {
+                    stage = "C BIND CLOSE " + profile;
+                    client.command("CLOSE", "CLOSE OK");
+                }
                 stage = "EOF";
                 process.getOutputStream().close();
             }
@@ -532,7 +692,7 @@ public final class PortablePackageTest {
     }
 
     private static void run(String server, String publisher, String caller, String dictionary,
-                            String db) throws Exception {
+                            String binder, String db) throws Exception {
         stage = "DISABLED";
         ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--typed-memory"),
                 port -> client(publisher, port, false, null));
@@ -555,7 +715,8 @@ public final class PortablePackageTest {
             client(dictionary, port, true, catalog ->
                     client(publisher, port, true, writer ->
                             client(caller, port, true, reader ->
-                                    repair(port, caller, writer, reader, catalog))));
+                                    bindings(binder, port, (a, b) ->
+                                            repair(port, caller, writer, reader, catalog, a, b)))));
             client(caller, port, true, PortablePackageTest::limit);
             client(caller, port, true, PortablePackageTest::emptyLine);
             client(caller, port, true, reader -> fresh(port, reader, "P4 RECONNECT"));
@@ -574,13 +735,15 @@ public final class PortablePackageTest {
                 }
             });
             client(caller, port, true, reader -> fresh(port, reader, "JDBC REOPEN"));
+            bindings(binder, port, (a, b) -> reopenedBindings(port, a, b));
         });
     }
 
     public static void main(String[] args) {
         try {
-            check(args.length == 5);
-            run(args[0], args[1], args[2], args[3], Path.of(args[4]).toAbsolutePath().toString());
+            check(args.length == 6);
+            run(args[0], args[1], args[2], args[3], args[4],
+                    Path.of(args[5]).toAbsolutePath().toString());
             System.out.println("PASS P4");
         } catch (Exception | AssertionError failure) {
             // Keep SQL, result cells, paths and session details out of reports.
