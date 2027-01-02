@@ -73,8 +73,7 @@ fn request_error(id: u64, code: &'static str) -> Vec<u8> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PackageMode {
     Disabled,
-    Ddl,
-    Dictionary,
+    Ddl { dictionary: bool, insert: bool },
 }
 
 pub fn serve(
@@ -325,8 +324,13 @@ impl<'a> Connection<'a> {
                     reply.extend_from_slice(&port.to_le_bytes());
                     reply.extend_from_slice(&self.secret);
                 }
-                if version == V12 && self.packages == PackageMode::Dictionary {
-                    self.session.enable_package_dictionary();
+                if let (V12, PackageMode::Ddl { dictionary, insert }) = (version, self.packages) {
+                    if dictionary {
+                        self.session.enable_package_dictionary();
+                    }
+                    if insert {
+                        self.session.enable_package_insert();
+                    }
                 }
                 self.version = version;
                 self.extensions = extensions;

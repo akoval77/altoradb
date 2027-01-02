@@ -59,14 +59,21 @@ fn options() -> Option<(u16, Storage, PackageMode)> {
     );
     let packages = match args.next() {
         None => PackageMode::Disabled,
-        Some(flag) if typed && flag == "--allow-package-ddl" => match args.next() {
-            None => PackageMode::Ddl,
-            Some(flag) if flag == "--package-dictionary" => PackageMode::Dictionary,
-            _ => return None,
-        },
+        Some(flag) if typed && flag == "--allow-package-ddl" => {
+            let mut dictionary = false;
+            let mut insert = false;
+            for flag in args {
+                match flag.to_str()? {
+                    "--package-dictionary" if !dictionary => dictionary = true,
+                    "--allow-package-insert" if !insert => insert = true,
+                    _ => return None,
+                }
+            }
+            PackageMode::Ddl { dictionary, insert }
+        }
         _ => return None,
     };
-    args.next().is_none().then_some((port, storage, packages))
+    Some((port, storage, packages))
 }
 
 fn run(port: u16, storage: Storage, packages: PackageMode) -> io::Result<()> {
@@ -150,7 +157,7 @@ fn main() -> ExitCode {
     let Some((port, storage, packages)) = options() else {
         eprintln!(
             "usage: altorad --port <0..65535> [--create DIR | --open DIR | \
-             (--typed-memory | --create-typed DIR | --open-typed DIR) [--allow-package-ddl [--package-dictionary]]]"
+             (--typed-memory | --create-typed DIR | --open-typed DIR) [--allow-package-ddl [--package-dictionary] [--allow-package-insert]]]"
         );
         return ExitCode::from(2);
     };
