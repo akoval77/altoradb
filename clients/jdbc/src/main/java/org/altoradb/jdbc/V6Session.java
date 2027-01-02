@@ -108,7 +108,7 @@ public final class V6Session implements AutoCloseable {
         List<Slot> slots() { return slots; }
 
         private boolean acceptsCall(int count) {
-            if (kind != Kind.OUTPUT || count < 2 || count > 4 || slots.size() != count) return false;
+            if (kind != Kind.OUTPUT || count < 2 || count > 6 || slots.size() != count) return false;
             int outputs = 0;
             for (int i = 0; i < count; i++) {
                 Slot slot = slots.get(i);
