@@ -397,3 +397,255 @@ fn failed_call_wakes_only_waiters_for_its_own_new_locks() {
     first.finish(Ok(Outcome::Affected(1))).commit().unwrap();
     counts(&auto, 0, 0);
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestDecision {
+    CommitA,
+    RollbackA,
+    CancelB,
+}
+
+// Wait возможен и у занятого писателя. Проверяем ребро, ключ и обе транзакции.
+#[track_caller]
+fn request_edge(
+    observer: &Session,
+    waiter: crate::SessionId,
+    active: Option<u64>,
+    key: i64,
+    owner: super::Owner,
+) {
+    let target = super::Resource::Key(observer.table("t").unwrap().id, Number(key));
+    let catalog = observer.tables().0.read().unwrap();
+    let locks = &catalog.locks;
+    let edge = locks
+        .waiters
+        .get(&waiter)
+        .expect("нет ребра ожидания ключа");
+    assert_eq!(edge.active, active);
+    assert_eq!(edge.resource, target);
+    assert_eq!(edge.owner, owner);
+    assert_eq!(locks.owners.get(&target), Some(&owner));
+}
+
+#[test]
+fn package_insert_rechecks_the_winning_key_after_commit() {
+    request_conflict(RequestDecision::CommitA);
+}
+
+#[test]
+fn package_insert_retries_with_a_fresh_row_after_rollback() {
+    request_conflict(RequestDecision::RollbackA);
+}
+
+#[test]
+fn cancelling_package_insert_removes_the_edge_before_the_holder_finishes() {
+    request_conflict(RequestDecision::CancelB);
+}
+
+fn request_conflict(decision: RequestDecision) {
+    for database in [Database::new(), Database::new_typed()] {
+        check_request_conflict(database.unwrap(), decision);
+    }
+}
+
+fn check_request_conflict(database: Database, decision: RequestDecision) {
+    use crate::{
+        OutputBind::{In, Out},
+        PackageStatus::Valid,
+        Value::Null,
+    };
+    use RequestDecision::*;
+
+    let db = Instance::new(database).unwrap();
+    let [mut a, mut b, mut c, mut observer] = std::array::from_fn(|_| db.open_session().unwrap());
+    observer.execute_ddl(CREATE).unwrap();
+    let signature = "procedure submit(first_id in number, shared_id in number,
+                      amount in number, answer out number)";
+    for ddl in [
+        format!("create package altora.pick_api as {signature}; end;"),
+        format!(
+            "create package body altora.pick_api as {signature} as
+             begin
+               if first_id is not null then
+                 insert into altora.t values (first_id, amount);
+               end if;
+               insert into altora.t values (shared_id, amount);
+               answer := amount;
+             end submit; end pick_api;"
+        ),
+    ] {
+        let status = observer.execute_package_ddl_status(&ddl).unwrap();
+        assert_eq!(status.status, Valid, "{:?}", status.diagnostic);
+    }
+    for s in [&mut a, &mut b] {
+        s.enable_transactions();
+        s.enable_package_insert();
+    }
+    c.enable_transactions();
+    let call = "begin altora.pick_api.submit(:first_id,:shared_id,:amount,:answer); end;";
+    let plan = a.prepare_output(call).unwrap();
+    let args = [In(Null), In(Number(101)), In(Number(11)), Out(8)];
+    assert_eq!(a.execute_output(&plan, &args).unwrap(), [Number(11)]);
+    // Точка разделяет две записи, сделанные до вызова. Обе должны пережить отказ.
+    write(&mut b, "insert into t values (90,900)");
+    b.savepoint("keep").unwrap();
+    write(&mut b, "insert into t values (91,910)");
+    let table = observer.table("t").unwrap();
+    let owner_of = |observer: &Session, id| {
+        let key = super::Resource::Key(table.id, Number(id));
+        let catalog = observer.tables().0.read().unwrap();
+        catalog.locks.owners.get(&key).copied()
+    };
+    let owner_a = owner_of(&observer, 101).unwrap();
+    let owner_b = owner_of(&observer, 90).unwrap();
+    assert_eq!(owner_a.0, a.id());
+    assert_eq!(owner_b.0, b.id());
+    assert_eq!(owner_of(&observer, 91), Some(owner_b));
+    counts(&observer, 3, 0);
+
+    let (plan, _) = b.prepare_with_output(call).unwrap();
+    let (registered, event) = mpsc::channel();
+    let (send, result) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let worker = thread::spawn(move || {
+        let args = [In(Number(102)), In(Number(101)), In(Number(22)), Out(8)];
+        let seen = Cell::new(false);
+        let expired = Cell::new(false);
+        let deadline = Instant::now() + LIMIT;
+        let stop = |point| {
+            if point == Checkpoint::Wait {
+                if !seen.replace(true) {
+                    registered.send(()).unwrap();
+                }
+                if Instant::now() >= deadline {
+                    expired.set(true);
+                    return true;
+                }
+            }
+            flag.load(Ordering::Acquire)
+        };
+        let out = b.execute_output_prepared_with(plan, &args, &Execution::new(&stop, &|| false));
+        send.send((b, out, expired.get())).unwrap();
+    });
+    event.recv_timeout(LIMIT).unwrap();
+    counts(&observer, 4, 1);
+    request_edge(&observer, owner_b.0, Some(owner_b.1), 101, owner_a);
+    assert_eq!(owner_of(&observer, 102), Some(owner_b));
+    assert_eq!(value(&observer, 101), None);
+    assert_eq!(value(&observer, 102), None);
+
+    // C должна проснуться при снятии первого захвата B, даже если B оставляет
+    // свою прежнюю транзакцию открытой. До решения A наблюдаем цепочку C → B → A.
+    let c_id = c.id();
+    let pending_c = Pending::start(c, "insert into t values (102,33)");
+    counts(&observer, 4, 2);
+    request_edge(&observer, c_id, None, 102, owner_b);
+    request_edge(&observer, owner_b.0, Some(owner_b.1), 101, owner_a);
+
+    // Занимаем следующий номер строки в той же таблице до повторной попытки B.
+    // run внутри write отменяет ошибочное ожидание писателя или чужого ключа.
+    write(&mut observer, "insert into t values (103,44)");
+    let other = observer.row_by_key(&table, &Number(103)).unwrap().unwrap();
+    match decision {
+        CommitA => a.commit().unwrap(),
+        RollbackA => a.rollback().unwrap(),
+        CancelB => {
+            cancel.store(true, Ordering::Release);
+            worker.thread().unpark();
+        }
+    }
+    let (mut b, out, expired) = result.recv_timeout(LIMIT).unwrap();
+    worker.join().unwrap();
+    assert!(!expired, "тайм-аут не должен подменять явную отмену");
+    assert_eq!(b.id(), owner_b.0);
+    assert_eq!(owner_of(&observer, 90), Some(owner_b));
+    assert_eq!(owner_of(&observer, 91), Some(owner_b));
+    assert_eq!(value(&b, 90), Some(900));
+    assert_eq!(value(&b, 91), Some(910));
+    assert_eq!(value(&observer, 90), None);
+    assert_eq!(value(&observer, 91), None);
+    {
+        let catalog = observer.tables().0.read().unwrap();
+        assert!(!catalog.locks.waiters.contains_key(&b.id()));
+    }
+
+    if decision == RollbackA {
+        assert_eq!(out, Ok(vec![Number(22)]));
+        assert_eq!(owner_of(&observer, 101), Some(owner_b));
+        assert_eq!(owner_of(&observer, 102), Some(owner_b));
+        counts(&observer, 4, 1);
+        request_edge(&observer, c_id, None, 102, owner_b);
+        assert_eq!(value(&b, 101), Some(22));
+        assert_eq!(value(&b, 102), Some(22));
+        assert_eq!(value(&observer, 101), None);
+        assert_eq!(value(&observer, 102), None);
+        let retried = b.row_by_key(&table, &Number(101)).unwrap().unwrap();
+        assert_ne!(retried.0, other.0);
+        b.commit().unwrap();
+        let c = pending_c.finish(Err(Error("DUPLICATE_KEY")));
+        assert!(!c.has_pending_writes().unwrap());
+        assert_eq!(value(&observer, 101), Some(22));
+        assert_eq!(value(&observer, 102), Some(22));
+        assert_eq!(value(&observer, 91), Some(910));
+    } else {
+        let cancelled = decision == CancelB;
+        let expected = if cancelled {
+            "CANCELLED"
+        } else {
+            "DUPLICATE_KEY"
+        };
+        assert_eq!(out, Err(Error(expected)));
+        // Никаких клиентских откатов в B до проверки освобождения 102.
+        let mut c = pending_c.finish(Ok(Outcome::Affected(1)));
+        counts(&observer, if cancelled { 4 } else { 3 }, 0);
+        assert_eq!(owner_of(&observer, 102).unwrap().0, c_id);
+        assert_eq!(value(&c, 102), Some(33));
+        assert_eq!(value(&b, 102), None);
+        assert_eq!(value(&observer, 102), None);
+        assert_eq!(value(&b, 101), (!cancelled).then_some(11));
+        assert_eq!(
+            run(&mut c, "insert into t values (90,99)"),
+            Err(Error("CANCELLED"))
+        );
+        assert_eq!(owner_of(&observer, 90), Some(owner_b));
+        if cancelled {
+            // A не принимала решения и всё ещё удерживает 101.
+            assert_eq!(owner_of(&observer, 101), Some(owner_a));
+            assert_eq!(value(&a, 101), Some(11));
+            assert_eq!(value(&observer, 101), None);
+            counts(&observer, 4, 0);
+            a.rollback().unwrap();
+        }
+        b.rollback_to("keep").unwrap();
+        assert_eq!(value(&b, 90), Some(900));
+        assert_eq!(value(&b, 91), None);
+        assert_eq!(owner_of(&observer, 90), Some(owner_b));
+        assert_eq!(owner_of(&observer, 91), None);
+        // План B пригоден и после отмены ожидания, и после конфликта ключа.
+        let retry = [In(Null), In(Number(104)), In(Number(24)), Out(8)];
+        assert_eq!(
+            b.execute_output_prepared_with(
+                plan,
+                &retry,
+                &Execution::new(&|p| p == Checkpoint::Wait, &|| false)
+            ),
+            Ok(vec![Number(24)])
+        );
+        assert_eq!(value(&b, 104), Some(24));
+        assert_eq!(value(&observer, 104), None);
+        b.commit().unwrap();
+        c.commit().unwrap();
+        assert_eq!(value(&observer, 104), Some(24));
+        assert_eq!(value(&observer, 91), None);
+        assert_eq!(value(&observer, 101), (!cancelled).then_some(11));
+        assert_eq!(value(&observer, 102), Some(33));
+    }
+    counts(&observer, 0, 0);
+    assert_eq!(value(&observer, 90), Some(900));
+    assert_eq!(
+        observer.row_by_key(&table, &Number(103)).unwrap(),
+        Some(other)
+    );
+    assert_eq!(value(&observer, 103), Some(44));
+}

@@ -3005,3 +3005,200 @@ fn rowtype_only_dependency_uses_the_package_owners_select_during_recovery() {
         assert_eq!(ada.execute_output(&fresh, &args).unwrap(), [Number(7)]);
     });
 }
+
+#[test]
+fn package_insert_recovers_diagnostics_versions_and_only_committed_requests() {
+    recovery_cases(recover_request);
+}
+
+fn recover_request(typed: bool, snapshot: bool) {
+    use altora_core::{
+        OutputBind::{In, Out},
+        Value::Text,
+    };
+
+    let (db, reopen) = recovery_database(typed, snapshot);
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl(QUOTE_TABLE).unwrap();
+    s.execute_ddl(concat!(
+        "create table altora.pick_request(request_id number primary key, ",
+        "stock_id number not null, need number not null, zone varchar2(16) not null)"
+    ))
+    .unwrap();
+    s.execute_insert("insert into altora.stock values (1,7,2,'юг')", &[])
+        .unwrap();
+    let stock_version = s.table("altora.stock").unwrap().version;
+    let request_version = s.table("altora.pick_request").unwrap().version;
+    let rows = |s: &Session, expected: &[i64]| {
+        let stock = s.table("altora.stock").unwrap();
+        let target = s.table("altora.pick_request").unwrap();
+        assert_eq!(stock.version, stock_version);
+        assert_eq!(target.version, request_version);
+        let original = [Number(1), Number(7), Number(2), Text("юг".into())];
+        let snapshot = s.row_snapshot(&stock).unwrap();
+        assert!(snapshot.scan().eq([original.as_slice()]));
+        assert_eq!(
+            s.row_snapshot(&target).unwrap().scan().len(),
+            expected.len()
+        );
+        for &id in expected {
+            let (_, row) = s.row_by_key(&target, &Number(id)).unwrap().unwrap();
+            assert_eq!(row, [Number(id), Number(1), Number(5), Text("юг".into())]);
+        }
+    };
+
+    let package = "altora.pick_api";
+    let header = concat!(
+        "procedure submit(p_request in number, p_id in number, ",
+        "p_need in number, p_status out varchar2(16))"
+    );
+    let call = "begin altora.pick_api.submit(:request, :id, :need, :status); end;";
+    let spec = format!("create package {package} as {header}; end;");
+    let source = format!(
+        "create or replace package body {package} as\r\n\
+         {header} as\r\n\
+         v_bin altora.stock%rowtype;\r\n\
+         v_zone altora.pick_request.zone%type;\r\n\
+         begin\r\n\
+         select * into v_bin from altora.stock where id = p_id;\r\n\
+         v_zone := v_bin.zone;\r\n\
+         insert into altora.pick_request values (p_request, p_id, p_need, /*ёж*/ v_zone);\r\n\
+         p_status := 'очередь'; end submit; end pick_api;"
+    );
+    let typo = source.replace("v_zone);", "v_zon);");
+    let signature = s.execute_package_ddl(&spec).unwrap();
+    assert_eq!(signature.specification.generation, 4);
+    assert_eq!(signature.specification.status, Valid);
+    assert_eq!(signature.specification.source.as_bytes(), spec.as_bytes());
+    let invalid = s.execute_package_ddl(&typo).unwrap();
+    assert_eq!(invalid.specification, signature.specification);
+    let bad = invalid.body.as_ref().unwrap();
+    assert_eq!((bad.status, bad.generation), (Invalid, 5));
+    assert_eq!(bad.source.as_bytes(), typo.as_bytes());
+    assert_eq!(bad.specification_generation, None);
+    assert!(bad.dependencies.is_empty());
+    assert_eq!(bad.invalidation, None);
+    let d = bad.diagnostic.unwrap();
+    let (prefix, _) = typo.split_once("v_zon);").unwrap();
+    let column = prefix.lines().last().unwrap().chars().count() + 1;
+    assert_eq!(
+        (d.part, d.error.code(), d.line, d.column),
+        (PackagePart::Body, "UNKNOWN_NAME", 8, column)
+    );
+    rows(&s, &[]);
+    drop(s);
+
+    let db = reopen(db, 5);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), invalid);
+    assert_eq!(
+        s.prepare_output(call).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    rows(&s, &[]);
+    let fixed = s.execute_package_ddl(&source).unwrap();
+    assert_eq!(fixed.specification, signature.specification);
+    let body = fixed.body.as_ref().unwrap();
+    assert_eq!((body.status, body.generation), (Valid, 6));
+    assert_eq!(body.source.as_bytes(), source.as_bytes());
+    assert_eq!(body.specification_generation, Some(4));
+    assert_eq!(body.diagnostic, None);
+    assert_eq!(body.invalidation, None);
+    assert_eq!(body.dependencies.len(), 2);
+    for (name, version) in [("STOCK", stock_version), ("PICK_REQUEST", request_version)] {
+        assert!(body.dependencies.contains(&PackageDependency {
+            schema: "ALTORA".into(),
+            name: name.into(),
+            version,
+        }));
+    }
+    rows(&s, &[]);
+    let submit = |s: &mut Session, plan: &altora_core::OutputPlan, id| {
+        let args = [In(Number(id)), In(Number(1)), In(Number(5)), Out(16)];
+        assert_eq!(
+            s.execute_output(plan, &args).unwrap(),
+            [Text("очередь".into())]
+        );
+    };
+    s.enable_transactions();
+    s.enable_package_insert();
+    let plan = s.prepare_output(call).unwrap();
+    submit(&mut s, &plan, 101);
+    rows(&s, &[101]);
+    s.commit().unwrap();
+    submit(&mut s, &plan, 108);
+    rows(&s, &[101, 108]);
+    s.rollback().unwrap();
+    submit(&mut s, &plan, 109);
+    rows(&s, &[101, 109]);
+    drop(plan);
+    drop(s); // Незавершённая 109 не образует группы WAL.
+
+    let db = reopen(db, 7);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), fixed);
+    // Сверяем состояние до включения записи и до первого вызова после открытия.
+    rows(&s, &[101]);
+    assert!(!s.has_pending_writes().unwrap());
+    s.enable_transactions();
+    let plan = s.prepare_output(call).unwrap();
+    let args = [In(Number(110)), In(Number(1)), In(Number(5)), Out(16)];
+    assert_eq!(
+        s.execute_output(&plan, &args).unwrap_err().code(),
+        "PACKAGE_INSERT_DISABLED"
+    );
+    rows(&s, &[101]);
+    assert!(!s.has_pending_writes().unwrap());
+    s.enable_package_insert();
+    submit(&mut s, &plan, 110);
+    rows(&s, &[101, 110]);
+    s.commit().unwrap();
+    drop(plan);
+    drop(s);
+
+    let db = reopen(db, 8);
+    let s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), fixed);
+    rows(&s, &[101, 110]);
+}
+
+#[test]
+fn insert_as_a_variable_and_local_procedure_survives_wal_and_checkpoint_recovery() {
+    recovery_cases(|typed, snapshot| {
+        for (code, expected) in [
+            (
+                "insert number; begin insert /* into */ := 7; v := insert;",
+                7,
+            ),
+            (
+                "procedure insert(x out number) is begin x := 8; end insert;
+                 begin insert(v);",
+                8,
+            ),
+        ] {
+            let (db, reopen) = recovery_database(typed, snapshot);
+            let mut s = db.open_session().unwrap();
+            s.execute_package_ddl(SPEC).unwrap();
+            let source = format!(
+                "create package body p as procedure q(v out number) as {code} end q; end p;"
+            );
+            let old = s.execute_package_ddl(&source).unwrap();
+            let body = old.body.as_ref().unwrap();
+            assert_eq!((body.status, body.generation), (Valid, 2));
+            assert_eq!(body.source.as_bytes(), source.as_bytes());
+            assert!(body.dependencies.is_empty());
+            drop(s);
+
+            let db = reopen(db, 2);
+            let mut s = db.open_session().unwrap();
+            assert_eq!(s.package_info("p").unwrap(), old);
+            // Ранее допустимые имена не требуют разрешения на запись или ручного режима.
+            let plan = s.prepare_output("begin p.q(:v); end;").unwrap();
+            assert_eq!(
+                s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+                [Number(expected)]
+            );
+            assert!(!s.has_pending_writes().unwrap());
+        }
+    });
+}
