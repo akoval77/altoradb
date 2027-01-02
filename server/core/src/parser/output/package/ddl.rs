@@ -362,9 +362,7 @@ impl BlockParser<'_> {
                 self.insert_count += 1;
             } else if self.starts_change()? {
                 self.change_syntax()?;
-            } else if (self.subprograms || self.returns.is_some())
-                && self.starts_statement("RETURN")?
-            {
+            } else if self.starts_return()? {
                 self.p.advance()?;
                 if !self.p.at(Symbol(b';')) {
                     self.value_syntax()?;

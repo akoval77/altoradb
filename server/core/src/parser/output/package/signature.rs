@@ -269,22 +269,10 @@ impl<'a> BlockParser<'a> {
         function: bool,
         expected: Option<&[OutputParam]>,
     ) -> Result<(Vec<OutputParam>, Option<ColumnType>), Error> {
-        let start = self.offset();
-        let params = self.parameters(expected)?;
+        let params = self.parameters(function, expected)?;
         if !function {
             return Ok((params, None));
         }
-        self.error_offset = Some(start);
-        let [input] = params.as_slice() else {
-            return Err(Error("PARAM_COUNT"));
-        };
-        if input.direction != BindDirection::In {
-            return Err(Error("DIRECTION_MISMATCH"));
-        }
-        if input.column_type != ColumnType::Number {
-            return Err(TYPE_MISMATCH);
-        }
-        self.error_offset = None;
         self.p.expect(Word("RETURN"))?;
         let offset = self.offset();
         let returns = self.scalar_type()?;
@@ -295,11 +283,18 @@ impl<'a> BlockParser<'a> {
         Ok((params, Some(returns)))
     }
 
-    fn parameters(&mut self, expected: Option<&[OutputParam]>) -> Result<Vec<OutputParam>, Error> {
+    fn parameters(
+        &mut self,
+        function: bool,
+        expected: Option<&[OutputParam]>,
+    ) -> Result<Vec<OutputParam>, Error> {
         let mut params = Vec::new();
         let parens = self.p.consume(Symbol(b'('))?;
         if parens && !self.p.at(Symbol(b')')) {
             loop {
+                if function && !params.is_empty() {
+                    return Err(Error("PARAM_COUNT"));
+                }
                 if params.len() == PARAM_LIMIT {
                     return Err(Error("PARAM_LIMIT"));
                 }
@@ -320,13 +315,17 @@ impl<'a> BlockParser<'a> {
                 } else {
                     return Err(SYNTAX);
                 };
-                if want.is_some_and(|p| p.direction != direction) {
+                if (function && direction != BindDirection::In)
+                    || want.is_some_and(|p| p.direction != direction)
+                {
                     return Err(Error("DIRECTION_MISMATCH"));
                 }
                 self.p.advance()?;
                 let offset = self.offset();
                 let column_type = self.scalar_type()?;
-                if want.is_some_and(|p| p.column_type != column_type) {
+                if (function && column_type != ColumnType::Number)
+                    || want.is_some_and(|p| p.column_type != column_type)
+                {
                     self.error_offset = Some(offset);
                     return Err(TYPE_MISMATCH);
                 }
@@ -345,7 +344,9 @@ impl<'a> BlockParser<'a> {
                 }
             }
         }
-        if expected.is_some_and(|list| list.len() != params.len()) {
+        if (function && params.len() != 1)
+            || expected.is_some_and(|list| list.len() != params.len())
+        {
             return Err(Error("PARAM_COUNT"));
         }
         if parens {

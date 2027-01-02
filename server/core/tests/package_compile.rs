@@ -944,3 +944,174 @@ fn public_functions_accept_only_one_explicit_numeric_input_and_a_numeric_result(
         );
     }
 }
+
+#[test]
+fn public_function_diagnostics_locate_bad_types_formals_and_implementations() {
+    let s = session();
+    let header = "function f(x in number) return number";
+    let spec = s
+        .compile_package_specification(&format!("create package p as {header}; end p;"))
+        .unwrap();
+    for (signature, bad, expected) in [
+        (
+            "function f(other in number) return number",
+            "other",
+            "PARAM_NAME_MISMATCH",
+        ),
+        (
+            "function f(x out number) return number",
+            "out",
+            "DIRECTION_MISMATCH",
+        ),
+        (
+            "function f(x in varchar2(5)) return number",
+            "varchar2",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "function f(x in number) return varchar2(5)",
+            "varchar2",
+            "TYPE_MISMATCH",
+        ),
+        (
+            "function f(x in number, y in number) return number",
+            "y in",
+            "PARAM_COUNT",
+        ),
+    ] {
+        let line = format!("  /* ёж */ {signature}");
+        let column = line.split_once(bad).unwrap().0.chars().count() + 1;
+        if expected != "PARAM_NAME_MISMATCH" {
+            let sql = format!("create package p as\r\n{line}; end p;");
+            check(
+                s.compile_package_specification(&sql).unwrap_err(),
+                Specification,
+                expected,
+                2,
+                column,
+            );
+        }
+        let sql = format!("create package body p as\r\n{line} as begin return x; end f; end p;");
+        check(
+            s.compile_package_body(&sql, &spec).unwrap_err(),
+            Body,
+            expected,
+            2,
+            column,
+        );
+    }
+    let start = format!("create package body p as\n{header} as begin ");
+    for (suffix, token, error) in [
+        ("return 'oops'; end f; end p;", "'oops'", "TYPE_MISMATCH"),
+        ("return; end f; end p;", "return;", "TYPE_MISMATCH"),
+        ("return x; end other; end p;", "other", "END_NAME_MISMATCH"),
+        ("return x; end f; function f(x in number) return number as begin return x; end f; end p;", "f(x", "DUPLICATE_PROCEDURE"),
+    ] {
+        let suffix = format!("/* ёж */ {suffix}");
+        let source = format!("{start}\r\n{suffix}");
+        let column = suffix.split_once(token).unwrap().0.chars().count()+1;
+        check(s.compile_package_body(&source, &spec).unwrap_err(), Body, error, 3, column);
+    }
+}
+
+#[test]
+fn public_functions_check_unreachable_writes_and_cannot_call_or_declare_helpers() {
+    let mut s = session();
+    s.execute_ddl("create table app.stock(id number primary key, qty number)")
+        .unwrap();
+    let f = "function f(x in number) return number";
+    let spec = s
+        .compile_package_specification(&format!("create package p as {f}; end;"))
+        .unwrap();
+    for (statement, code) in [
+        ("x := 7;", "WRITE_TO_IN"),
+        (
+            "select qty into x from app.stock where id = x;",
+            "WRITE_TO_IN",
+        ),
+        ("insert into app.stock values (x,1);", "SYNTAX"),
+        (
+            "update app.stock set qty=x where id=x; v := sql%rowcount;",
+            "SYNTAX",
+        ),
+        (
+            "delete from app.stock where id=x; v := sql%rowcount;",
+            "SYNTAX",
+        ),
+    ] {
+        let sql = format!(
+            "create package body p as {f} as v number; begin
+            if 1 = 0 then {statement} end if; return x; end; end;"
+        );
+        assert_eq!(
+            s.compile_package_body(&sql, &spec)
+                .unwrap_err()
+                .error
+                .code(),
+            code,
+            "{statement}"
+        );
+    }
+    for source in [
+        "function g return number is begin return 1; end; begin return x;",
+        "procedure g is begin return; end; begin return x;",
+        "begin return f(x);",
+        "begin return p.f(x);",
+    ] {
+        let sql = format!("create package body p as {f} as {source} end; end;");
+        assert!(s.compile_package_body(&sql, &spec).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn public_return_does_not_change_the_next_procedures_identifier_or_diagnostic() {
+    let s = session();
+    let f = "function f(x in number) return number";
+    let member = format!("{f} as begin return (x + 1); end f;");
+    for (decl, implementation) in [("".to_owned(), "".to_owned()), (format!("{f};"), member)] {
+        let spec = s
+            .compile_package_specification(&format!("create package p as {decl} procedure q; end;"))
+            .unwrap();
+        let prefix = format!("create package body p as {implementation} procedure q as ");
+        let valid = format!("{prefix}return number; begin return := 9; end; end;");
+        s.compile_package_body(&valid, &spec).unwrap();
+        let invalid = format!("{prefix}begin\n  return; end; end;");
+        check(
+            s.compile_package_body(&invalid, &spec).unwrap_err(),
+            Body,
+            "UNKNOWN_NAME",
+            2,
+            3,
+        );
+    }
+}
+
+#[test]
+fn compiling_public_select_into_binds_metadata_without_reading_rows() {
+    let mut s = session();
+    let f = "function f(x in number) return number";
+    let signature = s
+        .compile_package_specification(&format!("create package p as {f}; end;"))
+        .unwrap();
+    let sql = format!(
+        "create package body p as {f} as v number; begin
+        select id into v from app.t; return v; end f; end;"
+    );
+    let table = s.table("app.t").unwrap();
+    let dependency = PackageDependency {
+        schema: "APP".into(),
+        name: "T".into(),
+        version: table.version,
+    };
+    s.enable_transactions();
+    for n in 0..=2 {
+        let body = s.compile_package_body(&sql, &signature).unwrap();
+        assert_eq!(body.dependencies(), std::slice::from_ref(&dependency));
+        assert_eq!(s.row_snapshot(&table).unwrap().scan().len(), n);
+        if n < 2 {
+            s.execute_insert("insert into app.t values (1,'x')", &[])
+                .unwrap();
+        }
+    }
+    s.rollback().unwrap();
+}
