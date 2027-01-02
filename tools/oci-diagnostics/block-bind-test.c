@@ -98,9 +98,14 @@ static void registration(bool wide) {
     invalid=in;
     invalid.data=NULL;
     assert(block_bind_by_pos(&b,1,&p1,invalid)==PACKAGE_INPUT);
-    invalid=out;
-    invalid.bytes=8;
-    assert(block_bind_by_pos(&b,1,&p1,invalid)==PACKAGE_INPUT);
+    const uint32_t sizes[]={3,5,7,9};
+    BlockDescriptor original=p1;
+    for (unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);i++) {
+        invalid=in;
+        invalid.bytes=sizes[i];
+        assert(block_bind_by_pos(&b,1,&p1,invalid)==PACKAGE_INPUT);
+        assert(p1==original && block_bind_buffer(&b,1)->bytes==4);
+    }
     assert(block_bind_by_pos(&b,1,&p1,status)==PACKAGE_INPUT);
     assert(block_bind_by_pos(&b,3,&p3,out)==PACKAGE_INPUT);
     const uint16_t unsupported[]={2,6,68}; // SQLT_NUM, SQLT_VNU, SQLT_UIN
@@ -122,6 +127,15 @@ static void registration(bool wide) {
     if (wide) assert(block_bind_by_pos(&b,3,&p3,invalid)==PACKAGE_INPUT);
     assert(p3==saved && block_bind_buffer(&b,3)->length==&length);
     assert(block_bind_buffer(&b,1)->data==&last && block_bind_buffer(&b,2)->indicator==&id_ind);
+    int64_t big=INT64_MAX;
+    BlockBuffer number={.data=&big,.type=BLOCK_SQLT_INT,.bytes=sizeof(big)};
+    assert(block_bind_by_name(&b,":p1",&p1,number)==PACKAGE_OK && p1==original);
+    assert(block_bind_buffer(&b,1)->data==&big && block_bind_buffer(&b,1)->bytes==8);
+    for (unsigned i=0;i<sizeof(unsupported)/sizeof(*unsupported);i++) {
+        number.type=unsupported[i];
+        assert(block_bind_by_pos(&b,1,&p1,number)==PACKAGE_INPUT && p1==original);
+        assert(block_bind_buffer(&b,1)->type==BLOCK_SQLT_INT);
+    }
     BlockBuffer replacement=invalid;
     replacement.bytes=wide ? 2 : 1;
     assert(block_bind_by_pos(&b,3,&p3,replacement)==PACKAGE_OK && p3==saved);

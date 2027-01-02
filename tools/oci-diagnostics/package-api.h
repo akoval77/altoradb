@@ -164,8 +164,11 @@ const PackageAttributes *package_command_param_attributes(const PackageCommand *
                                                           const PackageParam *param);
 void package_param_free(PackageParam **param);
 
-// Bind scalar INT (4 bytes), STR or CHR (with length). OUT requires an
-// indicator. Pass zero or the live ID of this slot. Names are ASCII, with
+// Bind scalar INT, STR or CHR (with length). For NUMBER use native signed
+// int32_t (4 bytes) or, for IN only, int64_t (8 bytes). An optional INT
+// input length must equal bytes on each Execute. Indicator -1 means NULL
+// and skips both data and length reads. OUT and IN OUT require an indicator.
+// Pass zero or the live ID of this slot. Names are ASCII, with
 // optional leading ':'. Keep buffers live through use. A failed Bind or
 // Define changes neither the registration nor its ID.
 PackageStatus package_command_bind_by_pos(PackageCommand *command,uint32_t position,
