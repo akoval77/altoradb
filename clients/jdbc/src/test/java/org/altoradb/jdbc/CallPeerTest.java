@@ -22,6 +22,8 @@ final class CallPeerTest {
     private static final String LOCAL = " begin\n tally . ADD_N ( ? ,? ) ; end ; ";
     private static final String THREE = "begin inventory.status( ?,?, ? ); end;";
     private static final String FOUR = "BEGIN altora.inventory.lookup(?, ?, ?, ?); END;";
+    private static final String FIVE = "begin inventory.find_zone(?, ?, ?, ?, ?); end;";
+    private static final String SIX = "begin altora.reserve_api.place(?, ?, ?, ?, ?, ?); end;";
     private static final long WIDE = 1L << 40;
 
     private static void check(boolean ok) {
@@ -39,7 +41,7 @@ final class CallPeerTest {
 
     private static void prepare(Socket socket, int request, String sql) throws Exception {
         var body = read(socket, 'P', request);
-        for (int i = 1; i <= 4; i++) sql = sql.replaceFirst("[?]", ":P" + i);
+        for (int i = 1; i <= 6; i++) sql = sql.replaceFirst("[?]", ":P" + i);
         check(US_ASCII.decode(body).toString().equals(sql));
     }
 
@@ -266,17 +268,122 @@ final class CallPeerTest {
         });
     }
 
-    private static void forms() throws Exception {
-        test(11, socket -> {
-            send(socket, hello(11, 1023));
-            read(socket, 'C', 1);
-            send(socket, ok(1));
+    private static ByteBuffer fivePlan() {
+        return ok(1).putLong(1).put((byte) 5).putInt(0).putInt(5)
+                .put(new byte[]{2, 'P', '1', 2, 'P', '2', 2, 'P', '3', 2, 'P', '4', 2, 'P', '5'})
+                .put((byte) 2).putInt(32767).put((byte) 1).putInt(0).put((byte) 1).putInt(32767)
+                .put((byte) 2).putInt(0).put((byte) 1).putInt(0);
+    }
+
+    private static void five() throws Exception {
+        test(12, socket -> {
+            send(socket, hello(12, 4095));
+            prepare(socket, 1, FIVE);
+            send(socket, fivePlan());
+            var e = read(socket, 'E', 2);
+            check(e.getLong() == 1 && e.getInt() == 5);
+            check(e.get() == 2 && e.getInt() == 32767);
+            check(e.get() == 1 && e.get() == 1 && e.getLong() == WIDE);
+            var zone = "юг".getBytes(UTF_8);
+            check(e.get() == 1 && e.get() == 2 && e.getInt() == zone.length);
+            for (byte b : zone) check(e.get() == b);
+            check(e.get() == 2 && e.getInt() == 8);
+            check(e.get() == 1 && e.get() == 1 && e.getLong() == -WIDE && !e.hasRemaining());
+            var text = UTF_8.encode("склад");
+            send(socket, ok(2).put((byte) 3).putInt(2)
+                    .put((byte) 2).putInt(text.remaining()).put(text).put((byte) 0));
+            finish(socket, 3);
         }, port -> {
-            try (var c = connect(port, 11)) {
-                unsupported(() -> c.prepareCall(CALL));
-                unsupported(() -> c.prepareCall(FOUR));
+            try (var c = connect(port, 12); var s = c.prepareCall(FIVE)) {
+                // Порядок вызова сеттеров и регистрации не определяет порядок позиций в E.
+                s.registerOutParameter(4, Types.NUMERIC);
+                s.setString(3, "юг");
+                s.setLong(2, WIDE);
+                s.registerOutParameter(1, Types.VARCHAR);
+                failed(s::execute, "07001");
+                failed(() -> s.registerOutParameter(5, Types.NUMERIC), "07009");
+                s.setLong(5, -WIDE);
+                check(!s.execute());
+                check(s.getLong(4) == 0 && s.wasNull());
+                check("склад".equals(s.getString(1)) && !s.wasNull());
             }
         });
+    }
+
+    private static ByteBuffer sixPlan() {
+        return ok(1).putLong(1).put((byte) 5).putInt(0).putInt(6)
+                .put(new byte[]{2, 'P', '1', 2, 'P', '2', 2, 'P', '3', 2, 'P', '4', 2, 'P', '5', 2, 'P', '6'})
+                .put((byte) 1).putInt(0).put((byte) 1).putInt(0).put((byte) 1).putInt(0)
+                .put((byte) 2).putInt(0).put((byte) 2).putInt(0).put((byte) 2).putInt(32767);
+    }
+
+    private static void reserve(Socket socket, int request, long need) throws Exception {
+        var e = read(socket, 'E', request);
+        check(e.getLong() == 1 && e.getInt() == 6);
+        for (long n : new long[]{201, 1, need}) check(e.get() == 1 && e.get() == 1 && e.getLong() == n);
+        check(e.get() == 2 && e.getInt() == 8);
+        check(e.get() == 2 && e.getInt() == 8);
+        check(e.get() == 2 && e.getInt() == 32767 && !e.hasRemaining());
+    }
+
+    private static void six() throws Exception {
+        test(12, socket -> {
+            send(socket, hello(12, 4095));
+            prepare(socket, 1, SIX);
+            send(socket, sixPlan());
+            reserve(socket, 2, 3);
+            var status = UTF_8.encode("резерв");
+            send(socket, ok(2).put((byte) 3).putInt(3).put((byte) 1).putLong(1).put((byte) 1).putLong(4)
+                    .put((byte) 2).putInt(status.remaining()).put(status));
+            reserve(socket, 3, 1);
+            send(socket, error(3, "DUPLICATE_KEY"));
+            finish(socket, 4);
+        }, port -> {
+            try (var c = connect(port, 12); var s = c.prepareCall(SIX)) {
+                c.setAutoCommit(false);
+                s.setLong(1, 201);
+                s.setLong(2, 1);
+                s.setLong(3, 3);
+                s.registerOutParameter(4, Types.NUMERIC);
+                s.registerOutParameter(5, Types.NUMERIC);
+                failed(s::execute, "07001");
+                failed(() -> s.setLong(6, 0), "07009");
+                failed(() -> s.registerOutParameter(7, Types.VARCHAR), "07009");
+                unsupported(() -> s.registerOutParameter(6, Types.NUMERIC));
+                s.registerOutParameter(6, Types.VARCHAR);
+                check(!s.execute() && s.getUpdateCount() == -1);
+                check("резерв".equals(s.getString(6)) && !s.wasNull());
+                check(s.getLong(5) == 4 && !s.wasNull());
+                check(s.getLong(4) == 1 && !s.wasNull());
+                s.setLong(3, 1);
+                try {
+                    s.execute();
+                    throw new AssertionError("Повторный резерв 201 не отклонён");
+                } catch (V6Session.ServerError expected) {
+                    check(expected.code().equals("DUPLICATE_KEY") && !c.isClosed());
+                }
+                failed(() -> s.getLong(4), "HY010");
+                failed(() -> s.getLong(5), "HY010");
+                failed(() -> s.getString(6), "HY010");
+                failed(s::wasNull, "HY010");
+            }
+        });
+    }
+
+    private static void forms() throws Exception {
+        for (int version : new int[]{6, 7, 8, 9, 10, 11}) {
+            test(version, socket -> {
+                send(socket, hello(version, (1 << (version - 1)) - 1));
+                read(socket, 'C', 1);
+                send(socket, ok(1));
+            }, port -> {
+                try (var c = connect(port, version)) {
+                    for (String sql : List.of(CALL, THREE, FOUR, FIVE, SIX)) {
+                        unsupported(() -> c.prepareCall(sql));
+                    }
+                }
+            });
+        }
         test(12, socket -> {
             send(socket, hello(12, 4095));
             prepare(socket, 1, CALL);
@@ -295,7 +402,8 @@ final class CallPeerTest {
             try (var c = connect(port, 12)) {
                 for (String sql : List.of("{call tally.add_n(?,?)}", "begin add_n(?,?); end;",
                         "begin a.b.c.d(?,?); end;", "begin a.b(?); end;", "begin a.b(:p1,:p2); end;",
-                        "begin a.b(?,?,?,?,?); end;", "begin a.b(?, ?, 1, ?); end;",
+                        "begin a.b(?,?,?,?,?,?,?); end;", "begin a.b(?, ?, 1, ?); end;",
+                        "begin a.b(?,?,?,?,1); end;", "begin a.b(?,?,?,?,?,:p6); end;",
                         "begin dbms_output.get_line(?,?); end;", "begin sys.DBMS_OUTPUT.get_line(?,?,?); end;",
                         "begin a.b(?, 'x'); end;", "begin a.b(?, ?); a.b(?, ?); end;",
                         "begin a.b(?,?) end;", "begin a.b(?+1, ?); end;", "begin 1a.b(?,?); end;",
@@ -360,6 +468,8 @@ final class CallPeerTest {
         values();
         three();
         four();
+        five();
+        six();
         forms();
         // Корректные планы с другой сигнатурой освобождаются через R.
         for (var wrong : List.of(ok(1).putLong(1).put((byte) 2).putInt(0).putInt(0),
@@ -375,6 +485,14 @@ final class CallPeerTest {
             mismatch(THREE, wrong);
         }
         mismatch(FOUR, threePlan());
+        mismatch(FIVE, sixPlan());
+        mismatch(SIX, fivePlan());
+        // Повреждаем имя последнего параметра либо меняем его направление на IN OUT.
+        mismatch(FIVE, fivePlan().put(40, (byte) '6'));
+        mismatch(SIX, sixPlan().put(69, (byte) 3));
+        // Даже для шести позиций обязательны хотя бы один IN и один OUT.
+        mismatch(SIX, sixPlan().put(44, (byte) 2).put(49, (byte) 2).put(54, (byte) 2));
+        mismatch(SIX, sixPlan().put(59, (byte) 1).put(64, (byte) 1).put(69, (byte) 1));
         for (var bad : List.of(plan(1).putInt(18, 1), plan(1).put(32, (byte) 0),
                 plan(1).putInt(38, 8), plan(1).put(31, (byte) '1'), plan(1).position(41))) {
             broken(bad, null);
