@@ -25,6 +25,7 @@ check:
 	run_test package-wire.c package-wire-test.c; \
 	run_test package-wire.c block-wire.c block-wire-test.c; \
 	run_test package-wire.c block-wire.c block-bind.c block-bind-test.c; \
+	run_test package-wire.c block-wire.c block-bind.c block-bind-input-test.c; \
 	run_test package-wire.c block-wire.c block-execute-test.c; \
 	run_test package-wire.c dictionary-wire.c dictionary-wire-test.c; \
 	run_test sql-shape.c sql-shape-test.c; \

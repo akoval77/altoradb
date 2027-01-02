@@ -45,4 +45,9 @@ PackageStatus block_bind_by_name(BlockBindings *bindings,const char *name,
 // NULL for an absent registration or unavailable preparation.
 const BlockBuffer *block_bind_buffer(const BlockBindings *bindings,uint32_t position);
 
+// Read the registered inputs and issue at most one E. This stage checks
+// the reply but does not yet publish OUT data to application buffers.
+PackageStatus block_bind_execute(BlockBindings *bindings,const PackageWire *wire,
+                                 uint64_t session);
+
 #endif
