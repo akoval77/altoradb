@@ -251,10 +251,42 @@ impl<'a> BlockParser<'a> {
         Ok(index)
     }
 
+    // Оставляем парсер на последнем имени ссылки, как для обычной переменной.
+    fn reference(&mut self, name: &str) -> Result<usize, Error> {
+        // Совпадение с записью возможно только у скаляра вложенного блока.
+        if let Ok(slot) = self.local(name) {
+            return Ok(slot);
+        }
+        let record = self
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.name.eq_ignore_ascii_case(name))
+            .ok_or(Error("UNKNOWN_NAME"))?;
+        let offset = self.offset();
+        self.p.advance()?;
+        if !self.p.at(Symbol(b'.')) || self.p.rest.starts_with('.') {
+            self.error_offset = Some(offset);
+            return Err(Error("UNKNOWN_NAME"));
+        }
+        self.p.advance()?;
+        let Word(field) = self.p.current else {
+            return Err(SYNTAX);
+        };
+        record
+            .fields
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case(field))
+            .map(|i| record.first + i)
+            .ok_or(Error("UNKNOWN_NAME"))
+    }
+
     pub(super) fn target(&mut self) -> Result<usize, Error> {
         if let Word(name) = self.p.current {
-            let index = self.local(name)?;
+            let offset = self.offset();
+            let index = self.reference(name)?;
             if let Some(error) = self.locals[index - PARAM_LIMIT].write_error {
+                self.error_offset = Some(offset);
                 return Err(error);
             }
             self.p.advance()?;
@@ -445,7 +477,7 @@ impl<'a> BlockParser<'a> {
     }
 
     fn expr(&mut self) -> Result<(Expr, Option<ColumnType>), Error> {
-        if self.subprograms {
+        if self.subprograms || !self.records.is_empty() {
             let mut code = Vec::new();
             let ty = self.local_expression(&mut code, 0, 0)?;
             return Ok((Expr::Local(code), ty));

@@ -385,6 +385,7 @@ impl<'c> Machine<'_, '_, 'c> {
                 self.control.push(Task::Lower(header, upper));
                 self.control.push(Task::Expr(lower));
             }
+            Action::CursorFor(_) => return Err(INVALID_PLAN),
             // Эти команды возможны только в анонимных блоках.
             Action::Enable(_)
             | Action::Disable

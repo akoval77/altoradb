@@ -3,6 +3,33 @@
 use super::*;
 use crate::select::Plan;
 
+pub(super) struct CursorSource {
+    pub start: usize,
+    pub end: usize,
+    pub source: usize,
+    pub fields: Vec<usize>,
+}
+
+pub(super) struct BoundQuery {
+    pub plan: Plan,
+    pub inputs: Vec<usize>,
+}
+
+// Только во время связывания тела цикла. Имена полей берём из описания плана.
+pub(super) struct Record<'a> {
+    pub name: &'a str,
+    pub first: usize,
+    pub fields: Vec<String>,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "исполнение CUR пока закрыто"))]
+pub(super) struct CursorFor {
+    pub query: BoundQuery,
+    pub first: usize,
+    pub types: Vec<ColumnType>,
+    pub body: Vec<Step>,
+}
+
 pub(super) struct SelectInto {
     pub plan: Plan,
     pub inputs: Vec<usize>,
@@ -73,8 +100,40 @@ impl<'a> BlockParser<'a> {
         let mut sql = self.sql[start..into].to_owned();
         sql.extend(std::iter::repeat_n(' ', from - into));
         sql.push_str(&self.sql[from..self.offset()]);
-        let mut query = parser(&sql)?;
-        query.locals = self.locals.iter().map(|l| l.name).collect();
+        let BoundQuery { plan, inputs } =
+            self.prepare_query(&sql, start, source, Some((into, targets.len())))?;
+        let desc = plan.describe()?;
+        // Переход в обработчик возможен до записи любой цели этого SELECT.
+        for path in &mut self.on_error {
+            merge_paths(path, self.assigned);
+        }
+        for (&(target, offset), &ty) in targets.iter().zip(desc.column_types) {
+            self.error_offset = Some(offset);
+            self.write(target, ty)?;
+        }
+        self.error_offset = None;
+        Ok(Action::Select(Box::new(SelectInto {
+            plan,
+            inputs,
+            targets,
+        })))
+    }
+
+    fn prepare_query(
+        &mut self,
+        sql: &str,
+        start: usize,
+        source: usize,
+        into: Option<(usize, usize)>,
+    ) -> Result<BoundQuery, Error> {
+        let mut query = parser(sql)?;
+        // У слотов записи нет самостоятельных имён в SQL.
+        query.locals = self
+            .locals
+            .iter()
+            .map(|l| l.name)
+            .filter(|name| !name.is_empty())
+            .collect();
         // Регистрируем только ссылки, распознанные грамматикой SELECT.
         // Например, DESC в ORDER BY id DESC не является именем.
         query.local_refs = self.procedure.as_ref().map(|_| Vec::new());
@@ -109,9 +168,11 @@ impl<'a> BlockParser<'a> {
             return Err(SYNTAX);
         }
         let desc = plan.describe()?;
-        if desc.column_types.len() != targets.len() {
-            self.error_offset = Some(into);
-            return Err(Error("COLUMN_COUNT"));
+        if let Some((offset, count)) = into {
+            if desc.column_types.len() != count {
+                self.error_offset = Some(offset);
+                return Err(Error("COLUMN_COUNT"));
+            }
         }
         let mut inputs = Vec::new();
         for name in desc.params {
@@ -128,19 +189,58 @@ impl<'a> BlockParser<'a> {
             self.error_offset = None;
             inputs.push(index);
         }
-        // Переход в обработчик возможен до записи любой цели этого SELECT.
-        for path in &mut self.on_error {
-            merge_paths(path, self.assigned);
-        }
-        for (&(target, offset), &ty) in targets.iter().zip(desc.column_types) {
-            self.error_offset = Some(offset);
-            self.write(target, ty)?;
+        Ok(BoundQuery { plan, inputs })
+    }
+
+    pub(super) fn cursor_for(
+        &mut self,
+        header: ForHeader<'a>,
+        depth: usize,
+    ) -> Result<Action, Error> {
+        let source = self.cursor_source()?;
+        self.for_loop_start()?;
+        self.check_index_name(&header)?;
+        let query = self.prepare_query(
+            &self.sql[source.start..source.end],
+            source.start,
+            source.source,
+            None,
+        )?;
+        let desc = query.plan.describe()?;
+        let base = self.locals.len();
+        let first = PARAM_LIMIT + base;
+        for (i, name) in desc.columns.iter().enumerate() {
+            self.error_offset = Some(source.fields[i]);
+            if desc.columns[..i]
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+            {
+                return Err(Error("DUPLICATE_NAME"));
+            }
+            self.check_local_limit()?;
+            self.locals.push(Local {
+                name: "",
+                ty: desc.column_types[i],
+                write_error: Some(Error("WRITE_TO_INDEX")),
+            });
         }
         self.error_offset = None;
-        Ok(Action::Select(Box::new(SelectInto {
-            plan,
-            inputs,
-            targets,
+        let types = desc.column_types.to_vec();
+        self.records.push(Record {
+            name: header.name,
+            first,
+            fields: desc.columns.to_vec(),
+        });
+        let body = self.loop_body(depth, None)?;
+        self.records.pop();
+        self.locals.truncate(base);
+        self.p.expect(Word("END"))?;
+        self.p.expect(Word("LOOP"))?;
+        Ok(Action::CursorFor(Box::new(CursorFor {
+            query,
+            first,
+            types,
+            body,
         })))
     }
 }
