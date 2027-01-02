@@ -177,6 +177,8 @@ impl<'a> Frame<'a> {
         let row = self
             .session
             .select_into(&query.plan, &params, held, self.execution)?;
+        // Оба исполнителя сначала проверяют всю строку, включая ширину
+        // последнего поля %ROWTYPE. Только затем меняются значения целей.
         for (&(target, offset), value) in query.targets.iter().zip(&row) {
             self.offset = offset;
             self.check(target, value)?;
@@ -492,5 +494,74 @@ mod tests {
         }
         assert_eq!(budget.take(), Err(Error("STEP_LIMIT")));
         assert_eq!(budget.take(), Err(Error("STEP_LIMIT")));
+    }
+
+    #[test]
+    fn rowtype_select_checks_the_last_width_before_replacing_any_field() {
+        use crate::{Database, Instance};
+
+        for helper in ["", "function unused return number is begin return 1; end;"] {
+            let db = Instance::new(Database::new_typed().unwrap()).unwrap();
+            let mut s = db.open_session().unwrap();
+            s.execute_ddl(
+                "create table app.target(id number, label varchar2(8), zone varchar2(8))",
+            )
+            .unwrap();
+            s.execute_ddl(
+                "create table app.stock(id number, label varchar2(8), zone varchar2(16))",
+            )
+            .unwrap();
+            s.execute_package_ddl("create package app.p as procedure pick; end;")
+                .unwrap();
+            let sql = format!(
+                "create package body app.p as
+                   procedure pick as r app.target%rowtype; {helper}
+                   begin
+                     r.id := 11; r.label := 'old'; r.zone := 'юг';
+                     select * into r from app.stock;
+                   end;
+                 end;"
+            );
+            s.execute_package_ddl(&sql).unwrap();
+            let plan = s.prepare_output("begin app.p.pick(); end;").unwrap();
+            let Program::Call(call) = &plan.program else {
+                panic!("Ожидался вызов пакета");
+            };
+            let body = s.package_code(&call.package).unwrap();
+            let code = &body.code[call.procedure];
+            let routines = &body.routines[call.procedure];
+            assert_eq!(routines.is_empty(), helper.is_empty());
+            let execution = Execution::default();
+            s.enable_transactions();
+
+            // Проверяем слоты до уничтожения кадра. У процедуры нет закрытых
+            // переменных и параметров, все три локальных слота принадлежат r.
+            let row = |id, label: &str, zone: &str| {
+                [
+                    Value::Number(id),
+                    Value::Text(label.into()),
+                    Value::Text(zone.into()),
+                ]
+            };
+            for (zone, result, expected) in [
+                ("входx", Err(Error("STRING_LENGTH")), row(11, "old", "юг")),
+                ("вход", Ok(()), row(22, "new", "вход")),
+            ] {
+                s.execute_insert(
+                    "insert into app.stock values (22,'new',:zone)",
+                    &[Value::Text(zone.into())],
+                )
+                .unwrap();
+                let mut frame = Frame::new(&mut s, &plan, code, &[], &execution).unwrap();
+                let outcome = if routines.is_empty() {
+                    frame.run(code)
+                } else {
+                    local::run(&mut frame, code, routines, 0)
+                };
+                assert_eq!(outcome, result);
+                assert_eq!(frame.values[PARAM_LIMIT..], expected);
+                s.rollback().unwrap();
+            }
+        }
     }
 }

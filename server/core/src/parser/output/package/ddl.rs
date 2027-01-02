@@ -46,7 +46,7 @@ impl Session {
                 .map(|key| (key, None))
                 .map_err(|e| e.error);
         }
-        b.supported_create(self.current_schema())
+        b.create_syntax(self.current_schema())
             .map(|(key, replace)| (key, Some(replace)))
     }
 }
@@ -59,21 +59,11 @@ impl Context<'_> {
     ) -> Result<(AlterPackage, bool), Error> {
         BlockParser::new(self, sql)
             .map_err(|e| e.error)?
-            .supported_create(schema)
+            .create_syntax(schema)
     }
 }
 
 impl BlockParser<'_> {
-    fn supported_create(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
-        let create = self.create_syntax(default_schema)?;
-        // До поддержки связывания и SELECT INTO разбираем весь хвост,
-        // но не допускаем такое тело ни до BeforeDdl, ни до восстановления.
-        if self.rowtype_syntax {
-            return Err(SYNTAX);
-        }
-        Ok(create)
-    }
-
     fn create_syntax(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
         self.p.comparisons = true;
         self.p.allow_binds = false;

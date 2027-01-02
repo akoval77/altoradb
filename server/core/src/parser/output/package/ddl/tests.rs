@@ -277,7 +277,7 @@ fn column_type_rejects_broken_references_and_tails_before_binding() {
         "a.b.c%",
         "a.b.c TYPE",
         "a.b.c%ROWTYPE",
-        "a.b%ROWTYPE",
+        "a.b%ROWTYPE := 1",
         "a.b.c.d%TYPE",
         "a.b.c%TYPE(3)",
         "(a.b.c%TYPE)",
@@ -371,34 +371,21 @@ fn rowtype_keeps_table_offset_and_checks_all_local_declaration_sites_without_loo
 
 #[test]
 fn rowtype_fields_use_the_same_grammar_in_the_binding_pass_without_enabling_calls() {
-    // До связывания с каталогом даём разбору команд готовые слоты записи.
-    let parse = |sql: &str| -> Result<(), Error> {
-        let mut b = BlockParser::new(Context::Recovery(&|_| unreachable!()), sql).unwrap();
-        b.p.comparisons = true;
-        b.procedure = Some(Scope::default());
-        b.declaration_syntax(false)?;
-        b.records.push(Record {
-            name: "for",
-            first: PARAM_LIMIT,
-            fields: vec!["QTY".into(), "HELD".into()],
-        });
-        for _ in 0..2 {
-            b.locals.push(Local {
-                name: "",
-                ty: Number,
-                write_error: None,
-            });
-        }
-        b.routine_body("q", |b| b.actions(0, false))?;
-        b.p.expect(Token::End)
-    };
-    let body = "for app.stock%rowtype; begin
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let mut s = db.open_session().unwrap();
+    s.execute_ddl("create table app.stock(qty number, held number)")
+        .unwrap();
+    let spec = s
+        .compile_package_specification("create package p as procedure q; end;")
+        .unwrap();
+    let body = "create package body p as procedure q as for app.stock%rowtype; begin
         if for.qty > for.held then for.qty := for.qty - for.held; end if;
-        for i in for.held..for.qty loop for.held := i; end loop; end;";
-    parse(body).unwrap();
+        for i in for.held..for.qty loop for.held := i; end loop; end; end;";
+    s.compile_package_body(body, &spec).unwrap();
+    let bad = body.replace("for.held := i", "for.held := f(i)");
     assert_eq!(
-        parse(&body.replace("for.held := i", "for.held := f(i)")),
-        Err(SYNTAX)
+        s.compile_package_body(&bad, &spec).unwrap_err().error,
+        SYNTAX
     );
 }
 
@@ -453,7 +440,7 @@ fn rowtype_rejects_malformed_declarations_fields_sql_and_calls() {
 }
 
 #[test]
-fn rowtype_stays_internal_and_is_still_an_ordinary_identifier() {
+fn rowtype_is_package_local_and_is_still_an_ordinary_identifier() {
     let db = Instance::new(Database::new().unwrap()).unwrap();
     let s = db.open_session().unwrap();
     let anonymous = "declare r a.b%rowtype; begin r.x := 1; end;";
@@ -462,11 +449,11 @@ fn rowtype_stays_internal_and_is_still_an_ordinary_identifier() {
     let spec = s
         .compile_package_specification("create package p as procedure q(v out number); end;")
         .unwrap();
-    assert_eq!(s.parse_package_ddl(ROW_BODY), Err(SYNTAX));
-    assert_eq!(column_shape(ROW_BODY), Err(SYNTAX));
+    let (target, replace) = column_shape(ROW_BODY).unwrap();
+    assert_eq!(s.parse_package_ddl(ROW_BODY), Ok((target, Some(replace))));
     assert_eq!(
         s.compile_package_body(ROW_BODY, &spec).unwrap_err().error,
-        SYNTAX
+        Error("NO_TABLE")
     );
     let old = "create package body p as procedure q(v out number) as
         rowtype number := 1; begin v := ROWTYPE; end; end;";

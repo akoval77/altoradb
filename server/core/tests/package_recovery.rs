@@ -1812,9 +1812,10 @@ fn rowtype_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch()
             "END_NAME_MISMATCH",
         ),
         (format!("{mismatch} rollback;"), "SYNTAX"),
-        // Пока SELECT INTO и связывание записи не готовы, даже корректное
-        // тело не должно попасть в каталог как Invalid.
-        (body, "SYNTAX"),
+        (
+            body.replace("r.n := 7", "select * into r. from app.t"),
+            "SYNTAX",
+        ),
     ];
     check_ddl_rejections(&mismatch, &cases);
 }

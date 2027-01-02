@@ -19,16 +19,12 @@ fn source(declarations: &str, actions: &str) -> String {
     )
 }
 
-// Проверяем связывание без публикации тела и без разрешения SELECT INTO записи.
 fn bind(
     context: Context<'_>,
     spec: &PackageSpecification,
     sql: &str,
 ) -> Result<PackageBody, PackageError> {
-    context.package_unit(sql, PackagePart::Body, |b, _| {
-        b.bind_rowtype = true;
-        b.body(spec.schema(), spec)
-    })
+    context.compile_package_body_in(sql, spec.schema(), spec)
 }
 
 fn compile(s: &Session, declarations: &str, actions: &str) -> Result<PackageBody, PackageError> {
@@ -97,11 +93,8 @@ fn rowtype_binds_in_definition_order_and_passes_fields_as_scalar_arguments() {
         assert_eq!(query.targets[0].0, PARAM_LIMIT + 2);
         assert_eq!(query.inputs, [PARAM_LIMIT + 3]);
     }
-    assert_eq!(
-        s.compile_package_body(&sql, &spec).unwrap_err().error,
-        SYNTAX
-    );
-    assert_eq!(s.parse_package_ddl(&sql), Err(SYNTAX));
+    s.compile_package_body(&sql, &spec).unwrap();
+    s.parse_package_ddl(&sql).unwrap();
 }
 
 #[test]
@@ -288,4 +281,37 @@ fn rowtype_counts_each_field_but_no_slot_for_the_record_name() {
         actions,
         "LOCAL_LIMIT",
     );
+}
+
+#[test]
+fn whole_record_targets_check_projection_and_forbid_mixed_lists() {
+    let s = session();
+    let declarations = "r app.stock%rowtype; n number;";
+    for (stmt, code) in [
+        ("select id, zone @into r from app.stock;", "COLUMN_COUNT"),
+        (
+            "select id, qty, zone into @r from app.stock;",
+            "TYPE_MISMATCH",
+        ),
+        ("select * into @r, n from app.stock;", "TYPE_MISMATCH"),
+        ("select * into n, @r from app.stock;", "TYPE_MISMATCH"),
+        ("select * into @r, r.id from app.stock;", "TYPE_MISMATCH"),
+        (
+            "for c in (select id from app.stock) loop select id into @c from app.stock; end loop;",
+            "UNKNOWN_NAME",
+        ),
+    ] {
+        diagnostic(&s, declarations, stmt, code);
+    }
+    let spec = s.compile_package_specification(SPEC).unwrap();
+    let sql = source(declarations, "select * into r from app.stock where id = n;");
+    let lookup = |name| s.lookup_table(name, Select);
+    for context in [Context::Session(&s), Context::Recovery(&lookup)] {
+        let body = bind(context, &spec, &sql).unwrap();
+        let Action::Select(query) = &body.code[0].actions[0].action else {
+            panic!()
+        };
+        let offset = sql.find("r from").unwrap();
+        assert_eq!(query.targets, [0, 1, 2].map(|i| (PARAM_LIMIT + i, offset)));
+    }
 }
