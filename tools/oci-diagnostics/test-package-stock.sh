@@ -19,6 +19,7 @@ make -s -C "$tools" -f package-linux.mk package-call-linux OUT="$work/package-ca
 make -s -C "$tools" -f package-linux.mk package-dictionary-linux OUT="$work/package-dictionary-linux"
 make -s -C "$tools" -f package-linux.mk package-bind-linux OUT="$work/package-bind-linux"
 make -s -C "$tools" -f package-linux.mk package-define-linux OUT="$work/package-define-linux"
+make -s -C "$tools" -f package-linux.mk package-define-loss-linux OUT="$work/package-define-loss-linux"
 mkdir "$work/classes"
 "$JAVAC" --release 17 -encoding UTF-8 -Xlint:all -Werror -d "$work/classes" \
     "$jdbc"/main/java/org/altoradb/jdbc/*.java \
@@ -26,4 +27,5 @@ mkdir "$work/classes"
     "$tools/PortablePackageTest.java"
 "$JAVA" -ea -cp "$work/classes:$jdbc/main/resources" org.altoradb.jdbc.PortablePackageTest \
     "$server" "$work/package-linux" "$work/package-call-linux" "$work/package-dictionary-linux" \
-    "$work/package-bind-linux" "$work/package-define-linux" "$work/db" "$work/api-db" "$work/sessions-db"
+    "$work/package-bind-linux" "$work/package-define-linux" "$work/db" "$work/api-db" "$work/sessions-db" \
+    "$work/package-define-loss-linux"
