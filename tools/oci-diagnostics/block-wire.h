@@ -67,6 +67,12 @@ PackageStatus block_execute(BlockPlan *plan,const PackageWire *wire,uint64_t ses
 // alive while reading outputs. Text can be empty even when non-NULL.
 const BlockValue *block_output(const BlockPlan *plan,uint32_t slot);
 
+// Drop borrowed results before the caller releases temporary E buffers.
+static inline void block_clear_outputs(BlockPlan *plan) {
+    plan->available=0;
+    for (unsigned i=0;i<BLOCK_MAX_SLOTS;i++) plan->outputs[i]=(BlockValue){0};
+}
+
 // R on the same channel. Success or loss of the channel clears the plan.
 PackageStatus block_release(BlockPlan *plan,const PackageWire *wire,uint64_t session);
 
