@@ -202,11 +202,16 @@ const SUB: &str = "
 fn subprograms_parse_complete_bodies_before_looking_up_names_or_types() {
     let db = Instance::new(Database::new().unwrap()).unwrap();
     let s = db.open_session().unwrap();
-    let syntax = |sql: &str| s.package_ddl_syntax(sql, true);
+    let syntax = |sql: &str| s.parse_package_ddl(sql);
     let (key, replace) = syntax(SUB).unwrap();
     assert_eq!(key.part, PackagePart::Body);
     assert_eq!(replace, Some(true));
-    assert_eq!(s.parse_package_ddl(SUB), Err(SYNTAX));
+    assert_eq!(
+        Context::Session(&s)
+            .parse_package_create(SUB, "APP")
+            .unwrap(),
+        (key, true)
+    );
     for (from, to) in [
         ("return number is", "return number as"),
         ("z out number) as", "z out number) is"),
@@ -246,7 +251,7 @@ fn subprograms_parse_complete_bodies_before_looking_up_names_or_types() {
 fn subprograms_are_local_to_one_implementation_and_one_declaration_level() {
     let db = Instance::new(Database::new().unwrap()).unwrap();
     let mut s = db.open_session().unwrap();
-    let syntax = |sql: &str| s.package_ddl_syntax(sql, true);
+    let syntax = |sql: &str| s.parse_package_ddl(sql);
     let helper = "procedure save_n is begin return; end save_n;";
     let sibling = "procedure q as begin save_n(); end q;";
     let one =
@@ -307,7 +312,7 @@ fn subprogram_call_and_expression_parentheses_share_a_depth_limit() {
             "(".repeat(16),
             ")".repeat(16 + n)
         );
-        s.package_ddl_syntax(&SUB.replace("return x", &format!("return {expr}")), true)
+        s.parse_package_ddl(&SUB.replace("return x", &format!("return {expr}")))
     };
     nested(16).unwrap();
     assert_eq!(nested(17), Err(Error("NESTING_LIMIT")));
