@@ -1,5 +1,5 @@
-//! Журнал v1–v4. Работа с байтами без файлов и блокировок.
-use crate::{ColumnType, Error, TableColumn, Value};
+//! Журнал v1–v5. Работа с байтами без файлов и блокировок.
+use crate::{storage::DatabaseFormat, ColumnType, Error, TableColumn, Value};
 
 mod decode;
 pub use decode::PackageImage;
@@ -23,15 +23,24 @@ pub(crate) enum WalVersion {
     V2 = 2,
     V3 = 3,
     V4 = 4,
+    V5 = 5,
 }
 
 impl WalVersion {
     pub(crate) fn typed(self) -> bool {
-        self == Self::V4
+        self == Self::V4 || self.functions()
+    }
+
+    pub(crate) fn rights(self) -> bool {
+        self != Self::V1
     }
 
     pub(crate) fn packages(self) -> bool {
-        matches!(self, Self::V3 | Self::V4)
+        matches!(self, Self::V3 | Self::V4 | Self::V5)
+    }
+
+    pub(crate) fn functions(self) -> bool {
+        self == Self::V5
     }
 }
 const PREFIX: usize = 32;
@@ -69,7 +78,11 @@ pub(crate) fn encode_header(wal: WalVersion, id: [u8; 16]) -> [u8; HEADER_LEN] {
     bytes
 }
 
-pub(crate) fn check_header(bytes: &[u8], id: [u8; 16], typed: bool) -> Result<WalVersion, Error> {
+pub(crate) fn check_header(
+    bytes: &[u8],
+    id: [u8; 16],
+    format: DatabaseFormat,
+) -> Result<WalVersion, Error> {
     if bytes.len() != HEADER_LEN
         || &bytes[..8] != MAGIC
         || bytes[10..12] != (HEADER_LEN as u16).to_le_bytes()
@@ -78,12 +91,16 @@ pub(crate) fn check_header(bytes: &[u8], id: [u8; 16], typed: bool) -> Result<Wa
         return Err(Error("INVALID_JOURNAL_HEADER"));
     }
     let wal = match u16::from_le_bytes([bytes[8], bytes[9]]) {
-        1 if !typed => WalVersion::V1,
-        2 if !typed => WalVersion::V2,
-        3 if !typed => WalVersion::V3,
-        4 if typed => WalVersion::V4,
+        1 => WalVersion::V1,
+        2 => WalVersion::V2,
+        3 => WalVersion::V3,
+        4 => WalVersion::V4,
+        5 => WalVersion::V5,
         _ => return Err(Error("UNSUPPORTED_JOURNAL_FORMAT")),
     };
+    if DatabaseFormat::for_wal(wal) != format {
+        return Err(Error("UNSUPPORTED_JOURNAL_FORMAT"));
+    }
     if bytes[12..28] != id {
         return Err(Error("JOURNAL_DATABASE_MISMATCH"));
     }
@@ -252,15 +269,11 @@ impl Order {
 
     fn objects(&self, kind: u8, version: u64) -> Result<(u64, u64), Error> {
         match (self, kind) {
-            (Self::First(WalVersion::V2 | WalVersion::V3 | WalVersion::V4), PRINCIPAL | SCHEMA)
-            | (Self::NeedSchema { .. }, SCHEMA) => Ok((1, u64::MAX)),
-            (Self::First(WalVersion::V2 | WalVersion::V3 | WalVersion::V4), SET_PRIVILEGES)
-                if version > 0 =>
-            {
-                Ok((1, version))
-            }
+            (Self::First(wal), PRINCIPAL | SCHEMA) if wal.rights() => Ok((1, u64::MAX)),
+            (Self::NeedSchema { .. }, SCHEMA) => Ok((1, u64::MAX)),
+            (Self::First(wal), SET_PRIVILEGES) if wal.rights() && version > 0 => Ok((1, version)),
             (Self::NeedBinding(id), BIND_SCHEMA) => Ok((*id, *id)),
-            (Self::First(WalVersion::V3 | WalVersion::V4), PACKAGE) => Ok((1, u64::MAX)),
+            (Self::First(wal), PACKAGE) if wal.packages() => Ok((1, u64::MAX)),
             (Self::First(_), CREATE) => {
                 let id = version.checked_add(1).ok_or(OVERFLOW)?;
                 Ok((id, id))
@@ -347,16 +360,14 @@ impl Order {
                 columns,
                 ..
             } => {
-                if !valid_name(schema)
-                    || !valid_name(table)
-                    || !valid_columns(columns, matches!(self, Self::First(WalVersion::V4)))
+                let Self::First(wal) = self else {
+                    return Err(INVALID);
+                };
+                if !valid_name(schema) || !valid_name(table) || !valid_columns(columns, wal.typed())
                 {
                     return Err(INVALID);
                 }
-                *self = if matches!(
-                    self,
-                    Self::First(WalVersion::V2 | WalVersion::V3 | WalVersion::V4)
-                ) {
+                *self = if wal.rights() {
                     Self::NeedBinding(id)
                 } else {
                     Self::Ddl

@@ -2,7 +2,7 @@
 use super::codec::{self, Group, Position, WalVersion, HEADER_LEN};
 #[cfg(any(test, feature = "journal-test"))]
 use super::probe::{JournalProbe, Step};
-use crate::Error;
+use crate::{storage::DatabaseFormat, Error};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
@@ -47,7 +47,8 @@ impl Journal {
         Ok(Self::disk(file, version, Some(Position::START)))
     }
 
-    pub(crate) fn open(dir: &Path, id: [u8; 16], legacy: bool, typed: bool) -> Result<Self, Error> {
+    pub(crate) fn open(dir: &Path, id: [u8; 16], format: DatabaseFormat) -> Result<Self, Error> {
+        let legacy = format == DatabaseFormat::Legacy;
         let path = dir.join(NAME);
         let info = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound && legacy => return Ok(Self::Legacy),
@@ -76,7 +77,7 @@ impl Journal {
         }
         let mut header = [0; HEADER_LEN];
         file.read_exact(&mut header).map_err(|_| IO)?;
-        let version = codec::check_header(&header, id, typed)?;
+        let version = codec::check_header(&header, id, format)?;
         // До успешной проверки групп и синхронизации добавление запрещено.
         Ok(Self::disk(file, version, None))
     }

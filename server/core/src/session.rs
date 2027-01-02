@@ -114,6 +114,27 @@ impl Database {
         Ok(Self::with_tables(storage, tables))
     }
 
+    #[cfg(test)]
+    pub(crate) fn create_typed_functions(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Ok(Self::from_storage(storage::Storage::create_version(
+            path.as_ref(),
+            crate::journal::codec::WalVersion::V5,
+        )?))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_typed_functions(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_typed_functions_with_diagnostics(path).map_err(|e| e.error)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_typed_functions_with_diagnostics(
+        path: impl AsRef<Path>,
+    ) -> Result<Self, OpenError> {
+        let (storage, tables) = storage::Storage::open_typed_functions(path.as_ref())?;
+        Ok(Self::with_tables(storage, tables))
+    }
+
     /// Открывает существующую базу с исключительной блокировкой.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Self::open_with_diagnostics(path).map_err(|e| e.error)
@@ -1226,6 +1247,8 @@ mod date_predicates;
 mod number_predicates;
 #[cfg(test)]
 mod package_cursor_pins;
+#[cfg(test)]
+mod storage_profiles;
 
 #[cfg(test)]
 mod tests {

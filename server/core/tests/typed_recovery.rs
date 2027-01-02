@@ -259,10 +259,12 @@ fn empty_database_requires_matching_versions_before_recovery() {
     drop(Database::create_typed(&dir.0).unwrap());
     dir.reject(false, "UNSUPPORTED_DATABASE_FORMAT", None);
     let mut header = dir.read(WAL);
-    header[8] = 3;
-    reseal(&mut header);
-    dir.write(WAL, &header);
-    dir.reject(true, "UNSUPPORTED_JOURNAL_FORMAT", None);
+    for other in [3, 5] {
+        header[8] = other;
+        reseal(&mut header);
+        dir.write(WAL, &[header.as_slice(), &[56]].concat());
+        dir.reject(true, "UNSUPPORTED_JOURNAL_FORMAT", None);
+    }
     let old = Dir::new();
     drop(Database::create_with_packages(&old.0).unwrap());
     old.reject(true, "UNSUPPORTED_DATABASE_FORMAT", None);

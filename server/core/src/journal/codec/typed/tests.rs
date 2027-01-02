@@ -120,10 +120,10 @@ fn only_the_new_header_pair_is_valid_and_old_readers_stay_closed() {
     let (db, wal) = headers(ID);
     assert!(Journal::open(&db, &wal).is_ok());
     assert_eq!(
-        super::super::check_header(&wal, ID, false),
+        super::super::check_header(&wal, ID, crate::storage::DatabaseFormat::Standard),
         Err(Error("UNSUPPORTED_JOURNAL_FORMAT"))
     );
-    for (d, w) in [(2, 4), (3, 3), (3, 2), (3, 1), (4, 4), (3, 5)] {
+    for (d, w) in [(2, 4), (3, 3), (3, 2), (3, 1), (4, 4), (3, 5), (4, 5)] {
         let (mut db, mut wal) = (db, wal);
         db[8] = d;
         wal[8] = w;

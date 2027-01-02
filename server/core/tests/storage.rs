@@ -406,6 +406,8 @@ fn normal_open_rejects_typed_headers_before_touching_the_tail() {
     let checkpoint = journal.encode_checkpoint(&snapshot).unwrap();
     assert_eq!(journal.decode_checkpoint(&checkpoint).unwrap(), snapshot);
     for (dv, wv, code) in [
+        (4, 5, "UNSUPPORTED_DATABASE_FORMAT"),
+        (2, 5, "UNSUPPORTED_JOURNAL_FORMAT"),
         (3, 4, "UNSUPPORTED_DATABASE_FORMAT"),
         (3, 3, "UNSUPPORTED_DATABASE_FORMAT"),
         (2, 4, "UNSUPPORTED_JOURNAL_FORMAT"),
