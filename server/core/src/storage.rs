@@ -1,5 +1,9 @@
 //! Формат и владение каталогом описаны в storage.md.
-use crate::{journal::file::Journal, table_catalog::TableCatalog, Error, OpenError};
+use crate::{
+    journal::{codec::WalVersion, file::Journal},
+    table_catalog::TableCatalog,
+    Error, OpenError,
+};
 use fs2::FileExt;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
@@ -8,8 +12,6 @@ use std::sync::Mutex;
 
 const HEADER: &str = "altora.db";
 const MAGIC: &[u8; 8] = b"AltoraDB";
-const VERSION: u16 = 2;
-const TYPED_VERSION: u16 = 3;
 const SIZE: usize = 32;
 const INVALID: Error = Error("INVALID_DATABASE_HEADER");
 const IO: Error = Error("STORAGE_IO");
@@ -31,7 +33,31 @@ fn encode(id: [u8; 16], version: u16) -> [u8; SIZE] {
     bytes
 }
 
-fn decode(bytes: &[u8; SIZE], typed: bool) -> Result<([u8; 16], u16), Error> {
+// Формат заголовка связывает базу с конкретным семейством журналов.
+// При открытии тот же выбор проверяется до чтения первой группы.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub(crate) enum DatabaseFormat {
+    Legacy = 1,
+    Standard = 2,
+    Typed = 3,
+    TypedFunctions = 4,
+}
+
+impl DatabaseFormat {
+    pub(crate) fn for_wal(wal: WalVersion) -> Self {
+        match wal {
+            WalVersion::V1 | WalVersion::V2 | WalVersion::V3 => Self::Standard,
+            WalVersion::V4 => Self::Typed,
+            WalVersion::V5 => Self::TypedFunctions,
+        }
+    }
+}
+
+fn decode(
+    bytes: &[u8; SIZE],
+    profile: DatabaseFormat,
+) -> Result<([u8; 16], DatabaseFormat), Error> {
     if &bytes[..8] != MAGIC
         || bytes[10..12] != (SIZE as u16).to_le_bytes()
         || bytes[28..] != crc32fast::hash(&bytes[..28]).to_le_bytes()
@@ -39,13 +65,15 @@ fn decode(bytes: &[u8; SIZE], typed: bool) -> Result<([u8; 16], u16), Error> {
         return Err(INVALID);
     }
     let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
-    if !matches!(
-        (typed, version),
-        (false, 1 | VERSION) | (true, TYPED_VERSION)
-    ) {
+    let format = if profile == DatabaseFormat::Standard && version == DatabaseFormat::Legacy as u16
+    {
+        DatabaseFormat::Legacy
+    } else if version == profile as u16 {
+        profile
+    } else {
         return Err(Error("UNSUPPORTED_DATABASE_FORMAT"));
-    }
-    Ok((bytes[12..28].try_into().unwrap(), version))
+    };
+    Ok((bytes[12..28].try_into().unwrap(), format))
 }
 
 pub(super) enum Phase {
@@ -80,8 +108,7 @@ impl Writer {
     pub(super) fn metadata(lock: &Mutex<Self>) -> Result<std::sync::MutexGuard<'_, Self>, Error> {
         let writer = lock.lock().map_err(|_| crate::journal::file::RECOVERY)?;
         writer.require_writable()?;
-        if matches!(&writer.journal, Journal::Disk(file) if file.version == crate::journal::codec::WalVersion::V1)
-        {
+        if matches!(&writer.journal, Journal::Disk(file) if !file.version.rights()) {
             return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
         }
         Ok(writer)
@@ -109,12 +136,9 @@ impl Storage {
     }
 
     pub(super) fn create(dir: &Path) -> Result<Self, Error> {
-        Self::create_version(dir, crate::journal::codec::WalVersion::V2)
+        Self::create_version(dir, WalVersion::V2)
     }
-    pub(super) fn create_version(
-        dir: &Path,
-        version: crate::journal::codec::WalVersion,
-    ) -> Result<Self, Error> {
+    pub(super) fn create_version(dir: &Path, version: WalVersion) -> Result<Self, Error> {
         // Рабочий каталог общий для всех потоков процесса. Привязываем
         // относительное имя один раз до первой операции с файлами базы.
         let target = std::path::absolute(dir).map_err(|_| IO)?;
@@ -134,11 +158,7 @@ impl Storage {
         #[cfg(unix)]
         sync_dir(dir)?;
         let mut file = &header.0;
-        let db_version = if version.typed() {
-            TYPED_VERSION
-        } else {
-            VERSION
-        };
+        let db_version = DatabaseFormat::for_wal(version) as u16;
         file.write_all(&encode(id, db_version)).map_err(|_| IO)?;
         file.sync_all().map_err(|_| IO)?;
         fs::rename(pending, dir.join(HEADER)).map_err(|_| IO)?;
@@ -157,14 +177,22 @@ impl Storage {
     }
 
     pub(super) fn open(dir: &Path) -> Result<(Self, TableCatalog), OpenError> {
-        Self::open_profile(dir, false)
+        Self::open_profile(dir, DatabaseFormat::Standard)
     }
 
     pub(super) fn open_typed(dir: &Path) -> Result<(Self, TableCatalog), OpenError> {
-        Self::open_profile(dir, true)
+        Self::open_profile(dir, DatabaseFormat::Typed)
     }
 
-    fn open_profile(dir: &Path, typed: bool) -> Result<(Self, TableCatalog), OpenError> {
+    #[cfg(test)]
+    pub(super) fn open_typed_functions(dir: &Path) -> Result<(Self, TableCatalog), OpenError> {
+        Self::open_profile(dir, DatabaseFormat::TypedFunctions)
+    }
+
+    fn open_profile(
+        dir: &Path,
+        profile: DatabaseFormat,
+    ) -> Result<(Self, TableCatalog), OpenError> {
         let target = std::path::absolute(dir).map_err(|_| IO)?;
         let absolute = fs::canonicalize(target).map_err(|err| match err.kind() {
             ErrorKind::NotFound => Error("DATABASE_NOT_FOUND"),
@@ -186,8 +214,8 @@ impl Storage {
         }
         let mut bytes = [0; SIZE];
         file.read_exact(&mut bytes).map_err(|_| IO)?;
-        let (id, version) = decode(&bytes, typed)?;
-        let mut journal = Journal::open(&absolute, id, version == 1, typed)?;
+        let (id, format) = decode(&bytes, profile)?;
+        let mut journal = Journal::open(&absolute, id, format)?;
         let snapshot = crate::checkpoint::load(&absolute, id)?;
         let tables = crate::session::initial_catalog(id);
         let tables = match &mut journal {

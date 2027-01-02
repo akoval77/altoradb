@@ -80,7 +80,7 @@ impl Catalog {
 
     pub(super) fn prepare_metadata(&self, change: Metadata) -> Result<Publication, Error> {
         if let Some(wal) = self.wal {
-            if wal == WalVersion::V1 {
+            if !wal.rights() {
                 return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
             }
             let changes = match &change {
@@ -277,10 +277,7 @@ impl Catalog {
             }
         };
         let mut changes = vec![change];
-        if matches!(
-            self.wal,
-            Some(WalVersion::V2 | WalVersion::V3 | WalVersion::V4)
-        ) {
+        if self.wal.is_some_and(WalVersion::rights) {
             if let Install::Create(_, table) = &install {
                 changes.push(Change::BindSchema {
                     object_id: table.version,

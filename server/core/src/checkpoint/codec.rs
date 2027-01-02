@@ -199,7 +199,7 @@ pub(super) fn decode(input: impl Read, len: u64, id: [u8; 16]) -> Result<Loaded,
     let mut input = checked.by_ref().take(size);
     let rights = match version {
         WalVersion::V1 => None,
-        WalVersion::V2 | WalVersion::V3 | WalVersion::V4 => {
+        WalVersion::V2 | WalVersion::V3 | WalVersion::V4 | WalVersion::V5 => {
             Some(rights::decode(&mut input, count)?)
         }
     };

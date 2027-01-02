@@ -94,19 +94,22 @@ fn header_binds_version_size_checksum_and_database() {
         header.as_slice(),
         hex("416c746f7261574c01002000000102030405060708090a0b0c0d0e0f1a587a4e")
     );
-    assert_eq!(check_header(&header, id, false), Ok(WalVersion::V1));
     assert_eq!(
-        check_header(&header, [0; 16], false),
+        check_header(&header, id, DatabaseFormat::Standard),
+        Ok(WalVersion::V1)
+    );
+    assert_eq!(
+        check_header(&header, [0; 16], DatabaseFormat::Standard),
         Err(Error("JOURNAL_DATABASE_MISMATCH"))
     );
     for len in 0..32 {
-        assert!(check_header(&header[..len], id, false).is_err());
+        assert!(check_header(&header[..len], id, DatabaseFormat::Standard).is_err());
     }
     for byte in 0..32 {
         let mut bad = header;
         bad[byte] ^= 1;
         assert_eq!(
-            check_header(&bad, id, false),
+            check_header(&bad, id, DatabaseFormat::Standard),
             Err(Error("INVALID_JOURNAL_HEADER"))
         );
     }
@@ -114,7 +117,7 @@ fn header_binds_version_size_checksum_and_database() {
     let crc = crc32fast::hash(&header[..28]);
     header[28..].copy_from_slice(&crc.to_le_bytes());
     assert_eq!(
-        check_header(&header, id, false),
+        check_header(&header, id, DatabaseFormat::Standard),
         Err(Error("UNSUPPORTED_JOURNAL_FORMAT"))
     );
 }

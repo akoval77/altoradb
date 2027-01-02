@@ -51,7 +51,7 @@ impl TableCatalog {
                 }
                 None
             }
-            WalVersion::V2 | WalVersion::V3 | WalVersion::V4 => {
+            WalVersion::V2 | WalVersion::V3 | WalVersion::V4 | WalVersion::V5 => {
                 let mut rights = Rights::default();
                 catalog.identities.snapshot(&mut rights);
                 rights.grants = catalog.privileges.snapshot();
