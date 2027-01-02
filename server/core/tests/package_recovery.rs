@@ -2522,3 +2522,415 @@ fn column_type_recovery_uses_the_package_owners_select_privilege() {
         assert_eq!(ada.execute_output(&fresh, &args).unwrap(), [Number(7)]);
     });
 }
+
+const QUOTE_TABLE: &str =
+    "create table altora.stock(id number not null, qty number, held number, zone varchar2(16))";
+const QUOTE_CALL: &str = "begin altora.stock_quote.check_pick(:id, :free, :need, :status); end;";
+const QUOTE_SIGNATURE: &str = concat!(
+    "procedure check_pick(p_id in number, p_free out number, ",
+    "p_need in number, p_status out varchar2(16))"
+);
+
+fn quote_body() -> String {
+    format!(
+        "create or replace package body altora.stock_quote as
+         {QUOTE_SIGNATURE} as
+           v_bin altora.stock%rowtype;
+           v_need altora.stock.qty%type := p_need;
+         begin
+           p_free := null;
+           if p_id is null or p_id <= 0 or v_need is null or v_need <= 0 then
+             p_status := 'ввод';
+           else
+             select * into v_bin from altora.stock where id = p_id;
+             /*ёж*/ if v_bin.held is null or v_bin.qty is null or v_bin.held < 0
+                or v_bin.qty < 0 or v_bin.held > v_bin.qty then
+               p_status := 'сверка';
+             else
+               v_bin.qty := v_bin.qty - v_bin.held;
+               p_free := v_bin.qty;
+               if v_bin.qty < v_need then p_status := 'мало';
+               elsif v_bin.zone is null then p_status := 'без зоны';
+               else p_status := 'готово'; end if;
+             end if;
+           end if;
+         exception
+           when no_data_found then p_status := 'пропуск';
+           when too_many_rows then p_status := 'дубль';
+         end check_pick; end stock_quote;"
+    )
+    .replace('\n', "\r\n")
+}
+
+fn quote_schema(s: &mut Session) -> u64 {
+    s.execute_ddl(QUOTE_TABLE).unwrap();
+    for row in [
+        "1,7,2,'юг'",
+        "2,5,5,'юг'",
+        "3,null,0,'юг'",
+        "4,7,0,null",
+        "6,2,0,'юг'",
+        "6,3,0,'север'",
+    ] {
+        s.execute_insert(&format!("insert into altora.stock values ({row})"), &[])
+            .unwrap();
+    }
+    s.table("altora.stock").unwrap().version
+}
+
+fn quote_after_recovery(s: &mut Session, reordered: bool) {
+    use altora_core::{
+        OutputBind::{In, Out},
+        Value::{Null, Text},
+    };
+
+    let plan = s.prepare_output(QUOTE_CALL).unwrap();
+    for (id, need, free, status) in [
+        (Number(1), Number(5), Number(5), "готово"),
+        (Number(1), Number(6), Number(5), "мало"),
+        (Null, Number(5), Null, "ввод"),
+        (Number(6), Number(0), Null, "ввод"),
+        (Number(5), Number(1), Null, "пропуск"),
+        (Number(1), Number(5), Number(5), "готово"),
+    ] {
+        let args = [In(id), Out(8), In(need), Out(16)];
+        assert_eq!(
+            s.execute_output(&plan, &args).unwrap(),
+            [free, Text(status.into())]
+        );
+    }
+    if !reordered {
+        for (id, free, status) in [
+            (2, Number(0), "мало"),
+            (3, Null, "сверка"),
+            (4, Number(7), "без зоны"),
+            (6, Null, "дубль"),
+        ] {
+            let args = [In(Number(id)), Out(8), In(Number(1)), Out(16)];
+            assert_eq!(
+                s.execute_output(&plan, &args).unwrap(),
+                [free, Text(status.into())]
+            );
+        }
+    }
+    let table = s.table("altora.stock").unwrap();
+    let (second, third) = if reordered { (2, 7) } else { (7, 2) };
+    assert!(s
+        .row_snapshot(&table)
+        .unwrap()
+        .scan()
+        .any(|row| { row == [Number(1), Number(second), Number(third), Text("юг".into())] }));
+}
+
+#[test]
+fn rowtype_diagnostics_and_reordered_fields_survive_wal_and_checkpoint_recovery() {
+    recovery_cases(recover_stock_quote);
+}
+
+fn recover_stock_quote(typed: bool, snapshot: bool) {
+    let (db, reopen) = recovery_database(typed, snapshot);
+    let mut s = db.open_session().unwrap();
+    let stock = quote_schema(&mut s);
+    let package = "altora.stock_quote";
+    let compile = "alter package altora.stock_quote compile body";
+    let spec = format!("create package {package} as {QUOTE_SIGNATURE}; end;");
+    let signature = s.execute_package_ddl(&spec).unwrap();
+    assert_eq!(signature.specification.generation, 8);
+    assert_eq!(signature.specification.source.as_bytes(), spec.as_bytes());
+    assert_eq!(signature.specification.status, Valid);
+    let source = quote_body();
+    let typo = source.replacen("v_bin.held", "v_bin.absent", 1);
+    let check_error = |info: &altora_core::PackageInfo, text: &str, generation: u64| {
+        assert_eq!(info.specification, signature.specification);
+        let b = info.body.as_ref().unwrap();
+        assert_eq!((b.status, b.generation), (Invalid, generation));
+        assert_eq!(b.source.as_bytes(), text.as_bytes());
+        assert_eq!(b.specification_generation, None);
+        assert!(b.dependencies.is_empty());
+        assert_eq!(b.invalidation, None);
+        let d = b.diagnostic.unwrap();
+        let column = "             /*ёж*/ if v_bin.".chars().count() + 1;
+        assert_eq!(
+            (d.part, d.error.code(), d.line, d.column),
+            (PackagePart::Body, "UNKNOWN_NAME", 11, column)
+        );
+    };
+    let check_valid = |info: &altora_core::PackageInfo, generation: u64, version: u64| {
+        assert_eq!(info.specification, signature.specification);
+        let b = info.body.as_ref().unwrap();
+        assert_eq!((b.status, b.generation), (Valid, generation));
+        assert_eq!(b.source.as_bytes(), source.as_bytes());
+        assert_eq!(b.specification_generation, Some(8));
+        assert_eq!(b.diagnostic, None);
+        assert_eq!(b.invalidation, None);
+        assert_eq!(
+            b.dependencies.as_ref(),
+            [PackageDependency {
+                schema: "ALTORA".into(),
+                name: "STOCK".into(),
+                version,
+            }]
+        );
+    };
+    let invalid = s.execute_package_ddl(&typo).unwrap();
+    check_error(&invalid, &typo, 9);
+    drop(s);
+
+    let db = reopen(db, 9);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), invalid);
+    assert_eq!(
+        s.prepare_output(QUOTE_CALL).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    let fixed = s.execute_package_ddl(&source).unwrap();
+    check_valid(&fixed, 10, stock);
+    quote_after_recovery(&mut s, false);
+    drop(s);
+
+    let db = reopen(db, 10);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), fixed);
+    assert_eq!(s.table("altora.stock").unwrap().version, stock);
+    quote_after_recovery(&mut s, false);
+    s.execute_ddl("drop table altora.stock").unwrap();
+    let dropped = s.package_info(package).unwrap();
+    let b = dropped.body.as_ref().unwrap();
+    assert_eq!((b.status, b.generation), (Invalid, 10));
+    assert_eq!(b.invalidation, Some(TableDropped));
+    assert_eq!(b.dependencies, fixed.body.as_ref().unwrap().dependencies);
+    s.execute_ddl(&QUOTE_TABLE.replace("held number, ", ""))
+        .unwrap();
+    let missing = s.table("altora.stock").unwrap().version;
+    assert_ne!(missing, stock);
+    assert_eq!(s.package_info(package).unwrap(), dropped);
+    drop(s);
+
+    let db = reopen(db, 12);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), dropped);
+    assert_eq!(s.table("altora.stock").unwrap().version, missing);
+    assert_eq!(
+        s.prepare_output(QUOTE_CALL).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    let broken = s.execute_package_ddl(compile).unwrap();
+    check_error(&broken, &source, 13);
+    drop(s);
+
+    let db = reopen(db, 13);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), broken);
+    s.execute_ddl("drop table altora.stock").unwrap();
+    s.execute_ddl(&QUOTE_TABLE.replace("qty number, held", "held number, qty"))
+        .unwrap();
+    s.execute_insert("insert into altora.stock values (1,2,7,'юг')", &[])
+        .unwrap();
+    let reordered = s.table("altora.stock").unwrap().version;
+    assert_ne!(reordered, stock);
+    assert_ne!(reordered, missing);
+    assert_eq!(s.package_info(package).unwrap(), broken);
+    assert_eq!(
+        s.prepare_output(QUOTE_CALL).unwrap_err().code(),
+        "INVALID_PACKAGE"
+    );
+    let rebound = s.execute_package_ddl(compile).unwrap();
+    check_valid(&rebound, 17, reordered);
+    quote_after_recovery(&mut s, true);
+    drop(s);
+
+    let db = reopen(db, 17);
+    let mut s = db.open_session().unwrap();
+    assert_eq!(s.package_info(package).unwrap(), rebound);
+    assert_eq!(s.table("altora.stock").unwrap().version, reordered);
+    quote_after_recovery(&mut s, true);
+}
+
+#[test]
+fn rowtype_slots_and_values_do_not_extend_the_package_image() {
+    for typed in [false, true] {
+        let dir = Dir::new();
+        let storage = if typed {
+            Database::create_typed(&dir.0).unwrap()
+        } else {
+            Database::create_with_packages(&dir.0).unwrap()
+        };
+        let db = Instance::new(storage).unwrap();
+        let mut s = db.open_session().unwrap();
+        let version = quote_schema(&mut s);
+        let spec = format!("create package altora.stock_quote as {QUOTE_SIGNATURE}; end;");
+        let start = dir.read(WAL).len();
+        s.execute_package_ddl(&spec).unwrap();
+        let wal = dir.read(WAL);
+        // Сверяем весь образ спецификации, включая четыре скалярных параметра.
+        let mut expected = Vec::from(1u64.to_le_bytes());
+        expected.extend_from_slice(b"\x0bSTOCK_QUOTE");
+        expected.extend_from_slice(&8u64.to_le_bytes());
+        expected.push(1);
+        expected.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+        expected.extend_from_slice(spec.as_bytes());
+        let signature = b"\x01\x00\x0aCHECK_PICK\x04\
+                          \x04P_ID\x01\x01\x00\x00\
+                          \x06P_FREE\x02\x01\x00\x00\
+                          \x06P_NEED\x01\x01\x00\x00\
+                          \x08P_STATUS\x02\x02\x10\x00";
+        expected.extend_from_slice(&(signature.len() as u32).to_le_bytes());
+        expected.extend_from_slice(signature);
+        expected.push(0);
+        assert_eq!(&wal[start + 32..wal.len() - 76], expected);
+
+        // В теле остаются поколение, статус, исходник, версия спецификации
+        // и единственная зависимость от STOCK. Слоты полей здесь не хранятся.
+        *expected.last_mut().unwrap() = 1;
+        let source = quote_body();
+        let installed = s.execute_package_ddl(&source).unwrap();
+        assert_eq!(installed.body.as_ref().unwrap().status, Valid);
+        expected.extend_from_slice(&9u64.to_le_bytes());
+        expected.push(1);
+        expected.extend_from_slice(&(source.len() as u32).to_le_bytes());
+        expected.extend_from_slice(source.as_bytes());
+        expected.extend_from_slice(&8u64.to_le_bytes());
+        expected.extend_from_slice(&1u16.to_le_bytes());
+        expected.extend_from_slice(b"\x06ALTORA\x05STOCK");
+        expected.extend_from_slice(&version.to_le_bytes());
+        let published = dir.read(WAL);
+        assert_eq!(&published[wal.len() + 32..published.len() - 76], expected);
+        quote_after_recovery(&mut s, false);
+        assert_eq!(dir.read(WAL), published);
+        #[cfg(unix)]
+        {
+            db.checkpoint().unwrap();
+            let ckp = dir.read(CKP);
+            let end = ckp.len() - 4;
+            let start = end - expected.len();
+            assert_eq!(
+                &ckp[start - 4..start],
+                &(expected.len() as u32).to_le_bytes()
+            );
+            assert_eq!(&ckp[start..end], expected);
+        }
+    }
+}
+
+#[test]
+fn rowtype_as_an_identifier_survives_wal_and_checkpoint_recovery() {
+    recovery_cases(|typed, snapshot| {
+        let (db, reopen) = recovery_database(typed, snapshot);
+        let mut s = db.open_session().unwrap();
+        let header = "procedure rowtype(v out number)";
+        s.execute_package_ddl(&format!("create package app.rowtype as {header}; end;"))
+            .unwrap();
+        let old = s
+            .execute_package_ddl(&format!(
+                "create package body app.rowtype as {header} as
+                 RoWtYpE number := 6; begin v := rowtype + 1; end rowtype; end rowtype;"
+            ))
+            .unwrap();
+        assert_eq!(old.body.as_ref().unwrap().status, Valid);
+        drop(s);
+
+        let db = reopen(db, 2);
+        let mut s = db.open_session().unwrap();
+        assert_eq!(s.package_info("app.rowtype").unwrap(), old);
+        let plan = s
+            .prepare_output("begin app.rowtype.rowtype(:v); end;")
+            .unwrap();
+        assert_eq!(
+            s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+            [Number(7)]
+        );
+    });
+}
+
+#[test]
+fn rowtype_only_dependency_uses_the_package_owners_select_during_recovery() {
+    recovery_cases(|typed, snapshot| {
+        let (db, reopen) = recovery_database(typed, snapshot);
+        db.create_principal("ada").unwrap();
+        let mut admin = db.open_session().unwrap();
+        let mut ada = db.open_session_as("ada").unwrap();
+        admin.execute_ddl(TABLE).unwrap();
+        let table = admin.table("app.t").unwrap();
+        admin.grant(&table, "ada", &[Metadata]).unwrap();
+        let signature = ada.execute_package_ddl(SPEC).unwrap();
+        let source = concat!(
+            "create package body p as\r\n",
+            "procedure q(v out number) as\r\n",
+            "  function pick(k in number) return number is\r\n",
+            "  begin if k = 1 then declare\r\n",
+            "    /*ёж*/ r app.t%rowtype;\r\n",
+            "  begin r.n := 1; return r.n; end; end if; return 7; end pick;\r\n",
+            "begin v := pick(0); end; end;"
+        );
+        let call = "begin ada.p.q(:v); end;";
+        let denied = ada.execute_package_ddl(source).unwrap();
+        let b = denied.body.as_ref().unwrap();
+        assert_eq!((b.status, b.generation), (Invalid, 5));
+        let d = b.diagnostic.unwrap();
+        let column = "    /*ёж*/ r ".chars().count() + 1;
+        assert_eq!(
+            (d.part, d.error.code(), d.line, d.column),
+            (PackagePart::Body, "NO_TABLE", 5, column)
+        );
+        drop((ada, admin));
+
+        let db = reopen(db, 5);
+        let mut admin = db.open_session().unwrap();
+        let mut ada = db.open_session_as("ada").unwrap();
+        assert_eq!(ada.package_info("p").unwrap(), denied);
+        let t = admin.table("app.t").unwrap();
+        assert_eq!(t.version, table.version);
+        admin.revoke(&t, "ada", &[Metadata]).unwrap();
+        admin.grant(&t, "ada", &[Select]).unwrap();
+        let bound = ada.execute_package_ddl(COMPILE).unwrap();
+        assert_eq!(bound.specification, signature.specification);
+        let body = bound.body.as_ref().unwrap();
+        assert_eq!((body.status, body.generation), (Valid, 8));
+        assert_eq!(body.specification_generation, Some(4));
+        assert_eq!(
+            body.dependencies.as_ref(),
+            [PackageDependency {
+                schema: "APP".into(),
+                name: "T".into(),
+                version: t.version,
+            }]
+        );
+        drop((ada, admin));
+
+        let db = reopen(db, 8);
+        let mut admin = db.open_session().unwrap();
+        let mut ada = db.open_session_as("ada").unwrap();
+        assert_eq!(ada.package_info("p").unwrap(), bound);
+        assert_eq!(admin.prepare_output(call).unwrap_err().code(), "NO_PACKAGE");
+        let t = admin.table("app.t").unwrap();
+        assert!(ada.has_privilege(&t, Select).unwrap());
+        assert!(!ada.has_privilege(&t, Metadata).unwrap());
+        let plan = ada.prepare_output(call).unwrap();
+        let args = [OutputBind::Out(8)];
+        assert_eq!(ada.execute_output(&plan, &args).unwrap(), [Number(7)]);
+        admin.revoke(&t, "ada", &[Select]).unwrap();
+        admin.grant(&t, "ada", &[Select]).unwrap();
+        let revoked = ada.package_info("p").unwrap();
+        let body = revoked.body.as_ref().unwrap();
+        assert_eq!((body.status, body.generation), (Invalid, 8));
+        assert_eq!(body.invalidation, Some(SelectRevoked));
+        assert_eq!(body.dependencies, bound.body.as_ref().unwrap().dependencies);
+        drop((plan, ada, admin));
+
+        let db = reopen(db, 10);
+        let mut ada = db.open_session_as("ada").unwrap();
+        assert_eq!(ada.package_info("p").unwrap(), revoked);
+        assert_eq!(
+            ada.prepare_output(call).unwrap_err().code(),
+            "INVALID_PACKAGE"
+        );
+        let repaired = ada.execute_package_ddl(COMPILE).unwrap();
+        assert_eq!(repaired.specification, bound.specification);
+        let body = repaired.body.as_ref().unwrap();
+        assert_eq!((body.status, body.generation), (Valid, 11));
+        assert_eq!(body.source.as_bytes(), source.as_bytes());
+        assert_eq!(body.dependencies, bound.body.as_ref().unwrap().dependencies);
+        let fresh = ada.prepare_output(call).unwrap();
+        assert_eq!(ada.execute_output(&fresh, &args).unwrap(), [Number(7)]);
+    });
+}
