@@ -37,7 +37,7 @@ pub(crate) fn prepare(session: &Session, sql: &str) -> Result<Plan, Error> {
     prepare_parser(session, &mut parser(sql)?)
 }
 
-// Восстановление допускает только SELECT из явно указанной таблицы.
+// При восстановлении план пакета ссылается только на явно указанную таблицу.
 // Поиск выполняется от имени владельца в ещё не опубликованном каталоге.
 #[derive(Clone, Copy)]
 pub(crate) enum Context<'a> {
@@ -51,6 +51,20 @@ impl<'a> Context<'a> {
     pub(super) fn lookup_select_table(self, name: TableName) -> Result<Arc<crate::Table>, Error> {
         match self {
             Self::Session(session) => session.lookup_table(name, crate::Privilege::Select),
+            Self::Recovery(lookup) => lookup(name),
+        }
+    }
+
+    pub(super) fn lookup_insert_table(
+        self,
+        name: TableName,
+        schema: &str,
+    ) -> Result<Arc<crate::Table>, Error> {
+        if !name.in_schema(schema) {
+            return Err(Error("NO_TABLE"));
+        }
+        match self {
+            Self::Session(session) => session.lookup_table(name, crate::Privilege::Insert),
             Self::Recovery(lookup) => lookup(name),
         }
     }

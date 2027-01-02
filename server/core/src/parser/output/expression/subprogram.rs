@@ -30,11 +30,18 @@ impl BlockParser<'_> {
             .local_routine(&name)
             .filter(|_| self.binding(&name).is_none())
             .ok_or(Error("UNKNOWN_NAME"))?;
-        let returns = self.procedure.as_ref().unwrap().routines[index]
-            .signature
-            .returns;
+        let scope = self.procedure.as_ref().unwrap();
+        let routine = &scope.routines[index];
+        let returns = routine.signature.returns;
         if function != returns.is_some() {
             return Err(TYPE_MISMATCH);
+        }
+        // Все доступные помощники уже связаны, включая их собственные вызовы.
+        if routine.has_insert {
+            if scope.returns.is_some() {
+                return Err(SYNTAX);
+            }
+            self.has_insert = true;
         }
         if function {
             // Вызов процедуры уже учтён отдельной командой.

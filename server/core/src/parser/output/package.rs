@@ -88,6 +88,7 @@ impl PackageSpecification {
 }
 
 pub(super) struct LocalRoutine {
+    pub has_insert: bool,
     pub signature: LocalSignature,
     pub code: BlockCode,
 }
@@ -146,6 +147,7 @@ impl PackageBody {
 // переменных задаём у каждой процедуры заново.
 #[derive(Default)]
 pub(super) struct Scope {
+    pub schema: String,
     pub first_local: usize,
     pub dependencies: Vec<PackageDependency>,
     pub routines: Vec<LocalRoutine>,
@@ -289,6 +291,10 @@ impl BlockParser<'_> {
 
     fn body(&mut self, schema: &str, spec: &PackageSpecification) -> Result<PackageBody, Error> {
         let mut interface = self.header(schema, Some(spec))?;
+        self.procedure = Some(Scope {
+            schema: interface.schema.clone(),
+            ..Scope::default()
+        });
         let names: HashMap<_, _> = spec
             .procedures
             .iter()
@@ -335,7 +341,7 @@ impl BlockParser<'_> {
             initial,
             code,
             routines,
-            dependencies: self.procedure.take().unwrap_or_default().dependencies,
+            dependencies: self.procedure.take().unwrap().dependencies,
         })
     }
 
@@ -344,7 +350,7 @@ impl BlockParser<'_> {
         procedure: &PackageProcedure,
     ) -> Result<(BlockCode, Vec<LocalRoutine>), Error> {
         self.p.expect(Word("AS"))?;
-        let scope = self.procedure.get_or_insert_default();
+        let scope = self.procedure.as_mut().unwrap();
         scope.first_local = self.locals.len();
         self.action_count = 0;
         self.reset_paths();
@@ -363,12 +369,18 @@ impl BlockParser<'_> {
                 return Err(Error("DUPLICATE_NAME"));
             }
             // Вызов становится доступен только после успешного END.
+            self.has_insert = false;
             let code = self.helper_body(&signature)?;
+            let has_insert = std::mem::take(&mut self.has_insert);
             self.procedure
                 .as_mut()
                 .unwrap()
                 .routines
-                .push(LocalRoutine { signature, code });
+                .push(LocalRoutine {
+                    signature,
+                    code,
+                    has_insert,
+                });
         }
         let code = self.routine_body(&procedure.name, |b| b.executable(actions, 0, 0, false))?;
         self.subprograms = false;

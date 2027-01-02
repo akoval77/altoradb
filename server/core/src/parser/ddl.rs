@@ -24,6 +24,10 @@ impl TableName {
         self.schema.is_some()
     }
 
+    pub(super) fn in_schema(&self, schema: &str) -> bool {
+        self.schema.as_deref() == Some(schema)
+    }
+
     // Имена источников в хранимом объявлении не зависят от профиля
     // словаря в сессии, создавшей пакет.
     pub(super) fn is_builtin_source(&self) -> bool {

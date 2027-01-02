@@ -460,3 +460,63 @@ fn rowtype_is_package_local_and_is_still_an_ordinary_identifier() {
     s.parse_package_ddl(old).unwrap();
     s.compile_package_body(old, &spec).unwrap();
 }
+
+#[test]
+fn insert_syntax_checks_qualified_target_and_one_full_row_without_lookup() {
+    let shape = |stmt: &str| {
+        let sql = format!(
+            "create package body p as procedure q as begin
+             if 0=1 then {stmt}; end if; end; end;"
+        );
+        let mut parser =
+            BlockParser::new(Context::Recovery(&|_| panic!("каталог до DDL")), &sql).unwrap();
+        parser.allow_insert = true;
+        parser.create_syntax("APP")?;
+        Ok(parser.has_insert)
+    };
+    for stmt in [
+        "InSeRt /* ; */ -- ёж\r\n iNtO app.t VALUES (n)",
+        "insert into app.t values (-9223372036854775808,+1,'зона ''юг''',NULL,insert)",
+        "insert into app.t values ('; end; rollback; :bad')",
+    ] {
+        assert_eq!(shape(stmt), Ok(true), "{stmt}");
+    }
+    let full = ["n"; 32].join(",");
+    assert_eq!(
+        shape(&format!("insert into app.t values ({full})")),
+        Ok(true)
+    );
+    assert_eq!(
+        shape(&format!("insert into app.t values ({full},n)")),
+        Err(Error("COLUMN_LIMIT"))
+    );
+    for tail in [
+        "app.t values ()",
+        "app.t values (1,)",
+        "app.t values (1,,2)",
+        "app.t values (select n from app.t)",
+        "app.t select n from app.t",
+        "app.t (n) values (1)",
+        "app.t values (r.n)",
+        "app.t values (f())",
+        "app.t values ((1))",
+        "app.t values (x+1)",
+        "app.t values (-x)",
+        "app.t values (1),(2)",
+        "app.t values (1) returning n into v",
+        "sys.dual values (1)",
+        "sys.user_source values (1)",
+        "app.t values (end)",
+    ] {
+        assert_eq!(shape(&format!("insert into {tail}")), Err(SYNTAX), "{tail}");
+    }
+    assert_eq!(
+        shape("insert into t values (1)"),
+        Err(Error("TABLE_SCHEMA_REQUIRED"))
+    );
+    assert_eq!(
+        shape("insert into app.t values (:v)"),
+        Err(Error("BIND_IN_PACKAGE"))
+    );
+    assert_eq!(shape("insert := 1"), Ok(false));
+}

@@ -95,6 +95,10 @@ impl BlockParser<'_> {
         };
         self.end_named(&name)?;
         self.p.expect(Token::End)?;
+        // Запрещаем публикацию только после проверки всего хвоста DDL.
+        if self.has_insert && !self.allow_insert {
+            return Err(SYNTAX);
+        }
         Ok((AlterPackage { schema, name, part }, replace))
     }
 
@@ -331,6 +335,9 @@ impl BlockParser<'_> {
                 self.p.expect(Symbol(b')'))?;
             } else if self.p.consume(Word("SELECT"))? {
                 self.select_syntax()?;
+            } else if self.starts_insert()? {
+                self.insert_syntax()?;
+                self.has_insert = true;
             } else if self.subprograms && self.starts_statement("RETURN")? {
                 self.p.advance()?;
                 if !self.p.at(Symbol(b';')) {

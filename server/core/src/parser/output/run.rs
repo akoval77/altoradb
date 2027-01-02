@@ -253,6 +253,10 @@ impl<'a> Frame<'a> {
                     return Err(Error("INVALID_PLAN"))
                 }
                 Action::Select(query) => self.select(query, 0)?,
+                Action::Insert { table, values } => {
+                    debug_assert_eq!(table.columns.len(), values.len());
+                    return Err(Error("INVALID_PLAN"));
+                }
                 Action::Enable(None) => self.output.enable(),
                 Action::Enable(Some(size)) => {
                     self.output

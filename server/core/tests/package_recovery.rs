@@ -1733,6 +1733,33 @@ fn check_ddl_rejections(mismatch: &str, cases: &[(String, &str)]) {
 }
 
 #[test]
+fn insert_checks_the_entire_ddl_and_rejects_publication_before_commit() {
+    let body = BODY.replace(
+        "select n into v from app.t;",
+        "insert into app.t values (7);",
+    );
+    let mismatch = body.replace("v out number", "v in number");
+    let cases = [
+        (mismatch.replace("app.t", "t"), "TABLE_SCHEMA_REQUIRED"),
+        (mismatch.replace("(7)", "(7,)"), "SYNTAX"),
+        (mismatch.replace("(7)", "(:bad)"), "BIND_IN_PACKAGE"),
+        (
+            mismatch.replace("end; end;", "end; end wrong;"),
+            "END_NAME_MISMATCH",
+        ),
+        (
+            mismatch.replace("end; end;", "v := :bad; end; end;"),
+            "BIND_IN_PACKAGE",
+        ),
+        (format!("{mismatch} rollback;"), "SYNTAX"),
+        (mismatch.clone(), "SYNTAX"),
+        (body.replace("(7)", "(unknown_name)"), "SYNTAX"),
+        (body, "SYNTAX"),
+    ];
+    check_ddl_rejections(&mismatch, &cases);
+}
+
+#[test]
 fn cursor_for_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
     let cursor = BODY.replace(
         "select n into v from app.t;",

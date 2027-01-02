@@ -17,6 +17,7 @@ mod call;
 mod condition;
 use condition::Condition;
 mod expression;
+mod insert;
 mod into;
 pub(crate) mod package;
 mod run;
@@ -148,6 +149,10 @@ enum Action {
     },
     Return(Option<Expr>),
     Select(Box<SelectInto>),
+    Insert {
+        table: std::sync::Arc<crate::Table>,
+        values: Vec<Expr>,
+    },
     PutLine(Expr),
     GetLine {
         line: usize,
@@ -217,6 +222,10 @@ struct BlockParser<'a> {
     p: Parser<'a>,
     action_count: usize,
     procedure: Option<package::Scope>,
+    // До поддержки отката план доступен только во внутренних проверках.
+    allow_insert: bool,
+    // При проверке DDL — для всего тела, при связывании — для текущей подпрограммы.
+    has_insert: bool,
     // Только в текущей реализации с локальными FUNCTION / PROCEDURE.
     subprograms: bool,
     // Разность до и после разбора блока учитывает вложенные циклы и WHEN.
@@ -277,6 +286,8 @@ impl<'a> BlockParser<'a> {
         Ok(Self {
             context,
             procedure: None,
+            allow_insert: false,
+            has_insert: false,
             subprograms: false,
             cursor_count: 0,
             cursor_syntax: CursorSyntax::None,
@@ -800,6 +811,9 @@ impl BlockParser<'_> {
                 self.array_assignment()?
             } else if self.p.at(Word("SELECT")) {
                 self.select_into()?
+            } else if self.procedure.is_some() && self.allow_insert && self.starts_insert()? {
+                let insert = self.insert_syntax()?;
+                self.bind_insert(insert)?
             } else if self.subprograms && self.starts_statement("RETURN")? {
                 self.p.advance()?;
                 let returns = self.procedure.as_ref().unwrap().returns;
