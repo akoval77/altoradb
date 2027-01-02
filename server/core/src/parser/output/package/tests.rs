@@ -351,3 +351,4 @@ mod cursor;
 mod insert;
 mod rowtype;
 mod subprograms;
+mod update;

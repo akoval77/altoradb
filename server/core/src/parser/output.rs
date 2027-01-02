@@ -100,6 +100,7 @@ enum Program {
 struct BlockCode {
     has_cursor: bool,
     has_insert: bool,
+    has_update: bool,
     local_types: Vec<ColumnType>,
     initializers: Vec<Step>,
     actions: Vec<Step>,
@@ -154,6 +155,16 @@ enum Action {
     Insert {
         table: std::sync::Arc<crate::Table>,
         values: Vec<Expr>,
+    },
+    // Временное ограничение до подключения обеих машин исполнения.
+    #[cfg_attr(not(test), expect(dead_code))]
+    Update {
+        table: std::sync::Arc<crate::Table>,
+        // Пары индексов столбца и скалярной переменной.
+        assignment: (usize, usize),
+        predicates: Vec<(usize, usize)>,
+        count_slot: usize,
+        count_offset: usize,
     },
     PutLine(Expr),
     GetLine {
@@ -224,7 +235,7 @@ struct BlockParser<'a> {
     p: Parser<'a>,
     action_count: usize,
     procedure: Option<package::Scope>,
-    // Считаем и прямые INSERT, и обращения к уже связанным пишущим процедурам.
+    // Считаем команды и вызовы уже связанных пишущих процедур по виду записи.
     insert_count: usize,
     update_count: usize,
     // Только в текущей реализации с локальными FUNCTION / PROCEDURE.
@@ -371,6 +382,7 @@ impl BlockParser<'_> {
     ) -> Result<BlockCode, Error> {
         let cursors = self.cursor_count;
         let inserts = self.insert_count;
+        let updates = self.update_count;
         // Снимки до неудачных INTO принадлежат телу этого блока.
         let outer = std::mem::take(&mut self.on_error);
         let actions = self.actions(depth, in_loop)?;
@@ -394,6 +406,7 @@ impl BlockParser<'_> {
         Ok(BlockCode {
             has_cursor: self.cursor_count != cursors,
             has_insert: self.insert_count != inserts,
+            has_update: self.update_count != updates,
             local_types: self.locals[first..].iter().map(|l| l.ty).collect(),
             initializers,
             actions,
@@ -751,6 +764,27 @@ impl BlockParser<'_> {
         Ok((target_offset, target))
     }
 
+    fn bind_write_target(
+        &mut self,
+        target_offset: usize,
+        target: super::ddl::TableName,
+        privilege: crate::Privilege,
+    ) -> Result<std::sync::Arc<crate::Table>, Error> {
+        let scope = self.procedure.as_mut().unwrap();
+        if scope.returns.is_some() {
+            return Err(SYNTAX);
+        }
+        self.error_offset = Some(target_offset);
+        let table = self
+            .context
+            .lookup_write_table(target, &scope.schema, privilege)?;
+        if table.has_exact_columns() {
+            return Err(Error("UNSUPPORTED_COLUMN_TYPE"));
+        }
+        scope.depend_on(&table)?;
+        Ok(table)
+    }
+
     fn actions(&mut self, depth: usize, in_loop: bool) -> Result<Vec<Step>, Error> {
         if self.supports_blocks() && (self.at_action_end() || self.starts_statement("ELSIF")?) {
             return Err(SYNTAX);
@@ -832,10 +866,8 @@ impl BlockParser<'_> {
                 let insert = self.insert_syntax()?;
                 self.bind_insert(insert)?
             } else if self.procedure.is_some() && self.starts_statement("UPDATE")? {
-                self.update_syntax()?;
-                // Прямую компиляцию откроем вместе с исполнением UPDATE.
-                self.error_offset = Some(offset);
-                return Err(SYNTAX);
+                let update = self.update_syntax()?;
+                self.bind_update(update)?
             } else if self.subprograms && self.starts_statement("RETURN")? {
                 self.p.advance()?;
                 let returns = self.procedure.as_ref().unwrap().returns;

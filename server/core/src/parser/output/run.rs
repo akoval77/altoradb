@@ -279,6 +279,7 @@ impl<'a> Frame<'a> {
                     return Err(Error("INVALID_PLAN"))
                 }
                 Action::Select(query) => self.select(query, 0)?,
+                Action::Update { .. } => return Err(Error("INVALID_PLAN")),
                 Action::Insert { table, values } => self.insert(table, values)?,
                 Action::Enable(None) => self.output.enable(),
                 Action::Enable(Some(size)) => {
