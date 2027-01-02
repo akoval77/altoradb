@@ -398,3 +398,42 @@ fn subprogram_unknown_named_argument_has_a_body_diagnostic_after_commit() {
     assert!(sees_row(&peer));
     assert_eq!(owner.rollback_to("s"), Err(Error("NO_SAVEPOINT")));
 }
+
+#[test]
+fn column_type_only_ddl_commits_before_a_binding_error() {
+    let (_, mut a, b) = setup();
+    let old = b.package_info("p").unwrap();
+    let source = LOCAL.replace("as begin", "as x app.t.n%TYPE; begin");
+    let bad = source.replace("app.t.n", "app.t.missing");
+    let spec = a.compile_package_specification(SPEC).unwrap();
+    pending_row(&mut a);
+    let before = b.journal_position().unwrap();
+    a.compile_package_body(&source, &spec).unwrap();
+    let error = a.compile_package_body(&bad, &spec).unwrap_err();
+    assert_eq!(error.error.code(), "UNKNOWN_NAME");
+    assert_eq!(a.execute_package_ddl_status(&bad), Err(Error("SYNTAX")));
+    assert_eq!(b.journal_position().unwrap(), before);
+    assert_eq!(b.package_info("p").unwrap(), old);
+    assert!(!sees_row(&b));
+    a.rollback_to("s").unwrap();
+    assert!(sees_row(&a));
+
+    // Пока CREATE с %TYPE закрыт, проверяем вторую фазу только внутри
+    // модуля на базе в памяти с известной целью CREATE OR REPLACE.
+    let target = AlterPackage {
+        schema: "ADA".into(),
+        name: "P".into(),
+        part: PackagePart::Body,
+    };
+    let (info, status) = a
+        .publish_parsed_package(&bad, target, Some(true), || {})
+        .unwrap();
+    assert_eq!(status.part, PackagePart::Body);
+    assert_eq!(status.status, PackageStatus::Invalid);
+    assert_eq!(status.diagnostic, Some(error));
+    assert_eq!(info.specification, old.specification);
+    assert_eq!(b.package_info("p").unwrap(), info);
+    assert!(definition(&b).code.is_none());
+    assert!(sees_row(&b));
+    assert_eq!(a.rollback_to("s"), Err(Error("NO_SAVEPOINT")));
+}
