@@ -393,10 +393,27 @@ impl call::Call {
         binds: &[OutputBind],
         execution: &Execution<'_>,
     ) -> Result<Vec<Value>, BlockError> {
+        let at_call = |error| BlockError::at(&plan.sql, self.offset, error);
+        let body = session.package_code(&self.package).map_err(at_call)?;
+        let run = |s: &mut Session| self.execute_body(s, &body, plan, binds, execution);
+        if body.code[self.procedure].has_insert {
+            session.with_call_rollback(at_call, run)
+        } else {
+            run(session)
+        }
+    }
+
+    fn execute_body(
+        &self,
+        session: &mut Session,
+        body: &package::PackageBody,
+        plan: &OutputPlan,
+        binds: &[OutputBind],
+        execution: &Execution<'_>,
+    ) -> Result<Vec<Value>, BlockError> {
         use call::Argument;
         let at = |offset, error| BlockError::at(&plan.sql, offset, error);
         let at_call = |e| at(self.offset, e);
-        let body = session.package_code(&self.package).map_err(at_call)?;
         let code = &body.code[self.procedure];
         let mut private = session.package_values(&self.package, &body.initial);
         let first = PARAM_LIMIT + private.len();

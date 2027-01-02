@@ -181,6 +181,11 @@ impl Catalog {
         self.prepare_rows(tx.id, Some(session), tables).map(Some)
     }
 
+    // Существующая транзакция без записей может содержать точки клиента.
+    fn call_mark(&self, session: SessionId) -> Option<(u64, usize)> {
+        self.active.get(&session).map(|tx| (tx.id, tx.undo.len()))
+    }
+
     fn rollback_to(&mut self, session: SessionId, name: &str) -> Result<(), Error> {
         let missing = Error("NO_SAVEPOINT");
         let tx = self.active.get_mut(&session).ok_or(missing)?;
@@ -190,7 +195,17 @@ impl Catalog {
             .position(|(n, _)| n == name)
             .ok_or(missing)?;
         tx.points.truncate(index + 1);
-        for entry in tx.undo.drain(tx.points[index].1..).rev() {
+        let keep = tx.points[index].1;
+        self.undo_to(session, keep)
+    }
+
+    fn undo_to(&mut self, session: SessionId, keep: usize) -> Result<(), Error> {
+        let tx = self.active.get_mut(&session).ok_or(UNAVAILABLE)?;
+        if keep > tx.undo.len() || tx.points.last().is_some_and(|&(_, pos)| pos > keep) {
+            return Err(UNAVAILABLE);
+        }
+        // Номера изменений и строк уже выданы и повторно не используются.
+        for entry in tx.undo.drain(keep..).rev() {
             let delta = tx.deltas.get_mut(&entry.table).unwrap();
             delta.undo(entry.rows);
             self.locks.release(session, tx.id, &entry.resources);
@@ -203,6 +218,54 @@ impl Catalog {
 }
 
 impl Session {
+    /// Вызов не управляет транзакцией и не занимает именованную точку.
+    /// Успех оставляет все изменения клиенту, включая решение о фиксации.
+    pub(crate) fn with_call_rollback<T, E>(
+        &mut self,
+        at_call: impl Fn(Error) -> E,
+        run: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        if !self.manual {
+            return Err(at_call(Error("TX_DISABLED")));
+        }
+        let mark = self.call_mark().map_err(&at_call)?;
+        let result = run(self);
+        if result.is_err() {
+            self.rollback_call(mark).map_err(at_call)?;
+        }
+        result
+    }
+
+    fn call_mark(&self) -> Result<Option<(u64, usize)>, Error> {
+        Ok(self
+            .tables()
+            .0
+            .read()
+            .map_err(|_| UNAVAILABLE)?
+            .call_mark(self.id()))
+    }
+
+    fn rollback_call(&self, mark: Option<(u64, usize)>) -> Result<(), Error> {
+        // Если до записи не дошли, не ждём писателя. После отмены запроса
+        // сам откат выполняем без повторной проверки флага отмены.
+        if self.call_mark()? == mark {
+            return Ok(());
+        }
+        let writer = self.writer(Access::Rollback)?;
+        let mut catalog = writer.catalog()?;
+        let id = self.id();
+        if let Some((tx, keep)) = mark {
+            if catalog.active.get(&id).map(|active| active.id) != Some(tx) {
+                return Err(UNAVAILABLE);
+            }
+            catalog.undo_to(id, keep)
+        } else {
+            catalog.undo_to(id, 0)?;
+            catalog.finish(id);
+            Ok(())
+        }
+    }
+
     /// Собирает статистику вторичного индекса по подтверждённым строкам.
     /// Требует SELECT и отсутствия своих незавершённых изменений этой таблицы.
     /// Статистика хранится только в памяти, до первой публикации изменений строк.
@@ -605,3 +668,6 @@ mod tests {
         assert_eq!(a.row_snapshot(&t).unwrap().scan().len(), 3);
     }
 }
+
+#[cfg(test)]
+mod calls;

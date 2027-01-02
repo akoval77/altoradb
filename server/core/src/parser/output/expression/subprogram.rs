@@ -37,11 +37,11 @@ impl BlockParser<'_> {
             return Err(TYPE_MISMATCH);
         }
         // Все доступные помощники уже связаны, включая их собственные вызовы.
-        if routine.has_insert {
+        if routine.code.has_insert {
             if scope.returns.is_some() {
                 return Err(SYNTAX);
             }
-            self.has_insert = true;
+            self.insert_count += 1;
         }
         if function {
             // Вызов процедуры уже учтён отдельной командой.

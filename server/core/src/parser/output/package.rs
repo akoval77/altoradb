@@ -88,7 +88,6 @@ impl PackageSpecification {
 }
 
 pub(super) struct LocalRoutine {
-    pub has_insert: bool,
     pub signature: LocalSignature,
     pub code: BlockCode,
 }
@@ -369,18 +368,12 @@ impl BlockParser<'_> {
                 return Err(Error("DUPLICATE_NAME"));
             }
             // Вызов становится доступен только после успешного END.
-            self.has_insert = false;
             let code = self.helper_body(&signature)?;
-            let has_insert = std::mem::take(&mut self.has_insert);
             self.procedure
                 .as_mut()
                 .unwrap()
                 .routines
-                .push(LocalRoutine {
-                    signature,
-                    code,
-                    has_insert,
-                });
+                .push(LocalRoutine { signature, code });
         }
         let code = self.routine_body(&procedure.name, |b| b.executable(actions, 0, 0, false))?;
         self.subprograms = false;

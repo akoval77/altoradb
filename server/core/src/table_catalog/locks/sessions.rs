@@ -370,3 +370,30 @@ fn revoke_while_waiting_prevents_retry_and_releases_the_waiter() {
     write(&mut beta, "insert into t values (1,22)");
     assert_eq!(value(&beta, 1), Some(22));
 }
+
+#[test]
+fn failed_call_wakes_only_waiters_for_its_own_new_locks() {
+    let [mut a, b, c, auto] = fixture();
+    write(&mut a, ONE);
+    let first = Pending::start(b, ONE);
+    let mut second = None;
+    let result = a.with_call_rollback(std::convert::identity, |s| {
+        write(s, TWO);
+        second = Some(Pending::start(c, TWO));
+        counts(s, 4, 2);
+        Err::<(), _>(Error("CANCELLED"))
+    });
+    assert_eq!(result, Err(Error("CANCELLED")));
+    second
+        .unwrap()
+        .finish(Ok(Outcome::Affected(1)))
+        .commit()
+        .unwrap();
+    counts(&a, 2, 1);
+    assert_eq!(value(&a, 1), Some(11));
+    assert_eq!(value(&auto, 1), Some(10));
+    assert_eq!(value(&auto, 2), Some(22));
+    a.rollback().unwrap();
+    first.finish(Ok(Outcome::Affected(1))).commit().unwrap();
+    counts(&auto, 0, 0);
+}
