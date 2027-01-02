@@ -361,10 +361,29 @@ public final class PortablePackageTest {
         }
 
         void sql(String sql, String expected) throws Exception {
+            sendSql("SQL", sql, expected);
+        }
+
+        void prepareScalar(String sql) throws Exception {
+            stage = "P4 SCALAR PREPARE " + encoding.name();
+            sendSql("SCALAR", sql, "SCALAR OK");
+        }
+
+        void widenScalar() throws Exception {
+            command("SCALAR_WIDE", "SCALAR_WIDE OK");
+        }
+
+        void scalar(Long key, Long expected, int width) throws Exception {
+            check(width == 4 || width == 8);
+            String fields = expected == null ? "-1 0 0" : "0 " + width + " 0 " + expected;
+            command("SCALAR_EXEC " + (key == null ? "NULL" : key), "SCALAR OK " + fields);
+        }
+
+        private void sendSql(String operation, String sql, String expected) throws Exception {
             byte[] bytes = sql.getBytes(encoding);
             check(sql.equals(new String(bytes, encoding)));
             var input = io.client().getOutputStream();
-            input.write(("SQL " + bytes.length + "\n").getBytes(US_ASCII));
+            input.write((operation + " " + bytes.length + "\n").getBytes(US_ASCII));
             input.write(bytes);
             input.flush();
             io.expect(expected);
@@ -1541,6 +1560,128 @@ public final class PortablePackageTest {
         }
     }
 
+    private static void seedScalar(Connection db) throws SQLException {
+        stage = "P4 SCALAR SEED";
+        try (var s = db.createStatement()) {
+            Reserve.ddl(s, "create table altora.stock(id number not null, qty number, "
+                    + "held number, zone varchar2(16))");
+            for (String row : List.of("1,7,2,'юг'", "2,8,8,'север'", "3,null,0,'юг'",
+                    "4294967297,4294967298,2,'юг'")) {
+                check(s.executeUpdate("insert into altora.stock values (" + row + ")") == 1);
+            }
+        }
+        db.commit();
+    }
+
+    // A missing row and a row containing a NULL quantity are distinct.
+    private static Long quantity(Connection db, long key, Long expected, boolean present) throws SQLException {
+        stage = "SCALAR JDBC SELECT PREPARE";
+        try (var s = db.prepareStatement("select qty from altora.stock where id = ?")) {
+            String checkStage = "SCALAR JDBC " + (!present ? "ABSENT"
+                    : expected == null ? "NULL RESULT" : "NUMBER");
+            stage = checkStage + " BIND";
+            s.setLong(1, key);
+            stage = checkStage + " EXECUTE";
+            try (var rows = s.executeQuery()) {
+                stage = checkStage + " FETCH";
+                check(rows.next() == present);
+                if (!present) return null;
+                long n = rows.getLong(1);
+                stage = checkStage + " COMPARE";
+                Long result = rows.wasNull() ? null : n;
+                check(Objects.equals(result, expected) && !rows.next());
+                return result;
+            }
+        }
+    }
+
+    private static void selectInto(Connection db, BindClient c) throws Exception {
+        String block = "begin select qty into :p1 from altora.stock where id = :p2; end;";
+        for (String side : List.of("A", "B")) {
+            step(c, "USE " + side);
+            c.prepareScalar(block);
+        }
+        step(c, "USE A");
+        c.scalar(1L, quantity(db, 1L, 7L, true), 4);
+        c.scalar(3L, quantity(db, 3L, null, true), 4);
+        step(c, "USE B");
+        long big = 4294967297L;
+        Long qty = quantity(db, big, 4294967298L, true);
+        c.command("SCALAR_EXEC " + big, "REJECTED OUT_CAPACITY");
+        c.widenScalar();
+        c.scalar(big, qty, 8);
+        c.scalar(3L, quantity(db, 3L, null, true), 8);
+        quantity(db, 55L, null, false);
+        c.command("SCALAR_EXEC 55", "REJECTED NO_DATA_FOUND");
+        c.scalar(2L, quantity(db, 2L, 8L, true), 8);
+        // NULL in an ordinary numeric predicate has its own rejection
+        // in both SELECT and SELECT INTO (server/core/dbms-output.md).
+        stage = "SCALAR JDBC NULL INPUT";
+        try (var s = db.prepareStatement("select qty from altora.stock where id = ?")) {
+            s.setNull(1, java.sql.Types.NUMERIC);
+            try {
+                s.executeQuery().close();
+                throw new AssertionError();
+            } catch (V6Session.ServerError error) {
+                check("TYPE_MISMATCH".equals(error.code()));
+            }
+            c.command("SCALAR_EXEC NULL", "REJECTED TYPE_MISMATCH");
+            stage = "SCALAR JDBC REUSE";
+            s.setLong(1, big);
+            try (var rows = s.executeQuery()) {
+                check(rows.next() && rows.getLong(1) == qty && !rows.wasNull() && !rows.next());
+            }
+            c.scalar(big, qty, 8);
+        }
+
+        stage = "P4 SCALAR JDBC UPDATE";
+        try (var s = db.createStatement()) {
+            check(s.executeUpdate("update altora.stock set qty = 0 where id = 1") == 1);
+        }
+        quantity(db, 1L, 0L, true); // the writer sees its own update
+        c.scalar(1L, 7L, 8);
+        step(c, "USE A");
+        c.scalar(1L, 7L, 4);
+        db.commit();
+        Long zero = quantity(db, 1L, 0L, true);
+        c.scalar(1L, zero, 4);
+        step(c, "USE B");
+        c.scalar(1L, zero, 8);
+
+        stage = "P4 SCALAR JDBC BOUNDARIES";
+        try (var s = db.prepareStatement("insert into altora.stock values (?, ?, 0, 'юг')")) {
+            for (long key : new long[]{Long.MIN_VALUE, Long.MAX_VALUE}) {
+                s.setLong(1, key);
+                s.setLong(2, key);
+                check(s.executeUpdate() == 1);
+            }
+        }
+        db.commit();
+        for (long key : new long[]{Long.MIN_VALUE, Long.MAX_VALUE})
+            c.scalar(key, quantity(db, key, key, true), 8);
+        step(c, "RELEASE_SCALAR");
+        step(c, "USE A");
+        c.scalar(2L, quantity(db, 2L, 8L, true), 4);
+        step(c, "RELEASE_SCALAR");
+    }
+
+    private static void scalarProfiles(String server, String definer) throws Exception {
+        for (String profile : List.of("cp1251", "utf16le")) {
+            stage = "P4 SCALAR CREATE " + profile;
+            Charset encoding = profile.equals("cp1251") ? Charset.forName("windows-1251") : UTF_16LE;
+            ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--typed-memory",
+                    "--allow-package-ddl", "--package-dictionary"), port -> {
+                try (var db = connect(port, 12)) {
+                    db.setAutoCommit(false);
+                    seedScalar(db);
+                    client(definer, port, true, profile, true,
+                            io -> selectInto(db, new BindClient(io, encoding)));
+                }
+            });
+            System.out.println("P4 SCALAR " + profile + " SELECT INTO INT64 OK");
+        }
+    }
+
     private static void sessionProcess(int port, String definer, String profile,
                                        boolean reopen, boolean reserve) throws Exception {
         Charset encoding = profile.equals("cp1251") ? Charset.forName("windows-1251") : UTF_16LE;
@@ -1697,6 +1838,10 @@ public final class PortablePackageTest {
 
     public static void main(String[] args) {
         try {
+            if (args.length == 3 && args[0].equals("--scalar")) {
+                scalarProfiles(args[1], args[2]);
+                return;
+            }
             check(args.length >= 8 && args.length <= 10);
             run(args[0], args[1], args[2], args[3], args[4], args[5],
                     Path.of(args[6]).toAbsolutePath().toString());

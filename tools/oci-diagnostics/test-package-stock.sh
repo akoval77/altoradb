@@ -26,6 +26,8 @@ mkdir "$work/classes"
     "$jdbc"/test/java/org/altoradb/jdbc/*.java \
     "$tools/PortablePackageTest.java"
 "$JAVA" -ea -cp "$work/classes:$jdbc/main/resources" org.altoradb.jdbc.PortablePackageTest \
+    --scalar "$server" "$work/package-define-linux"
+"$JAVA" -ea -cp "$work/classes:$jdbc/main/resources" org.altoradb.jdbc.PortablePackageTest \
     "$server" "$work/package-linux" "$work/package-call-linux" "$work/package-dictionary-linux" \
     "$work/package-bind-linux" "$work/package-define-linux" "$work/db" "$work/api-db" "$work/sessions-db" \
     "$work/package-define-loss-linux"

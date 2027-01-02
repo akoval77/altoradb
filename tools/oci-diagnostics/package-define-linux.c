@@ -1,5 +1,6 @@
 // The parent sends SQL and compares application bytes over private pipes.
 #include "package-api.h"
+#include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -9,7 +10,7 @@
 #include <unistd.h>
 
 enum { ROWS=2, MAX_FIELDS=8, PAIR_CAPACITY=12, RESERVE_CAPACITY=16 };
-enum { QUERY, SEARCH, GET, ENABLE, RESERVE, RELEASE_HOLD, INSPECT, PENDING, COMMANDS };
+enum { QUERY, SEARCH, GET, ENABLE, RESERVE, RELEASE_HOLD, INSPECT, SCALAR, PENDING, COMMANDS };
 
 typedef struct {
     int32_t number;
@@ -40,6 +41,15 @@ typedef struct {
 } StockCall;
 
 typedef struct {
+    PackageBindId out,in;
+    int64_t key,large;
+    int32_t small;
+    int16_t indicator[2];
+    uint16_t length[2],rcode[2];
+    bool wide;
+} Scalar;
+
+typedef struct {
     PackageEnvironment *environment; // NULL for the original single-session path
     PackageSession *session;
     PackageCommand *commands[COMMANDS];
@@ -49,6 +59,7 @@ typedef struct {
     int16_t input_ind;
     Pair search,line;
     StockCall place,release_hold,inspect;
+    Scalar scalar;
 } Client;
 
 static void clear(Select *s) {
@@ -269,6 +280,75 @@ static PackageStatus stock(Client *c,unsigned role,const char *args) {
     return PACKAGE_OK;
 }
 
+// P1 is always the result. Widen only its registration, never prepare
+// again or execute implicitly. Each client keeps its own descriptors.
+static PackageStatus scalar_out(Client *c,bool wide) {
+    Scalar *s=&c->scalar;
+    PackageCommand *cmd=c->commands[SCALAR];
+    if (!cmd || (wide && (!s->out || s->wide))) return PACKAGE_INPUT;
+    PackageBuffer b={wide ? (void *)&s->large : (void *)&s->small,
+                     s->indicator,s->length,s->rcode,PACKAGE_SQLT_INT,wide ? 8u : 4u};
+    PackageBindId id=s->out;
+    PackageStatus status=package_command_bind_by_pos(cmd,1,&id,b);
+    if (status!=PACKAGE_OK) return status;
+    if (!id || (wide && id!=s->out)) return PACKAGE_PROTOCOL;
+    s->out=id;
+    s->wide=wide;
+    return PACKAGE_OK;
+}
+
+static PackageStatus bind_scalar(Client *c) {
+    PackageCommand *cmd=c->commands[SCALAR];
+    const PackageBlockDescription *d=package_command_describe(cmd);
+    if (!d || d->count!=2 || d->slots[0].direction!=PACKAGE_OUT ||
+        d->slots[1].direction!=PACKAGE_IN || d->slots[0].width || d->slots[1].width ||
+        strcmp(d->slots[0].name,"P1") || strcmp(d->slots[1].name,"P2")) return PACKAGE_PROTOCOL;
+    Scalar *s=&c->scalar;
+    *s=(Scalar){.large=-1,.small=-2,.indicator={-1,0}};
+    PackageStatus status=scalar_out(c,false);
+    if (status!=PACKAGE_OK) return status;
+    PackageBuffer input={&s->key,s->indicator+1,s->length+1,s->rcode+1,PACKAGE_SQLT_INT,8};
+    status=package_command_bind_by_name(cmd,":p2",&s->in,input);
+    if (status!=PACKAGE_OK) return status;
+    if (!s->in || s->in==s->out) return PACKAGE_PROTOCOL;
+    puts("SCALAR OK");
+    return PACKAGE_OK;
+}
+
+static PackageStatus execute_scalar(Client *c,const char *arg) {
+    c->active=SCALAR;
+    Scalar *s=&c->scalar;
+    if (!strcmp(arg,"NULL")) {
+        s->indicator[1]=-1;
+        s->length[1]=0;
+    } else {
+        const char *digits=arg+(*arg=='-');
+        if (*digits<'0' || *digits>'9') return PACKAGE_INPUT;
+        char *end;
+        errno=0;
+        intmax_t key=strtoimax(arg,&end,10);
+        if (*end || errno || key<INT64_MIN || key>INT64_MAX) return PACKAGE_INPUT;
+        s->key=(int64_t)key;
+        s->indicator[1]=0;
+        s->length[1]=8;
+    }
+    s->rcode[0]=s->rcode[1]=UINT16_MAX;
+    Scalar before;
+    memcpy(&before,s,sizeof(before));
+    PackageStatus status=package_command_execute(c->commands[SCALAR],c->session,1,PACKAGE_DEFAULT);
+    if (status!=PACKAGE_OK) return memcmp(&before,s,sizeof(before)) ? PACKAGE_PROTOCOL : status;
+    if (s->rcode[0] || s->rcode[1] || s->key!=before.key ||
+        s->indicator[1]!=before.indicator[1] || s->length[1]!=before.length[1] ||
+        (s->wide ? s->small!=before.small : s->large!=before.large)) return PACKAGE_PROTOCOL;
+    if (s->indicator[0]==-1) {
+        if (s->length[0] || s->small!=before.small || s->large!=before.large) return PACKAGE_PROTOCOL;
+    } else if (s->indicator[0] || s->length[0]!=(s->wide ? 8 : 4)) return PACKAGE_PROTOCOL;
+    printf("SCALAR OK %d %u %u",s->indicator[0],(unsigned)s->length[0],(unsigned)s->rcode[0]);
+    if (!s->indicator[0]) printf(" %" PRId64,s->wide ? s->large : (int64_t)s->small);
+    putchar('\n');
+    return PACKAGE_OK;
+}
+
 // The library chooses the statement kind. Keep separate handles so a
 // publication or call can run while the parent is reading a snapshot.
 static PackageStatus submit(Client *c,const void *sql,size_t length,unsigned block_role) {
@@ -283,6 +363,7 @@ static PackageStatus submit(Client *c,const void *sql,size_t length,unsigned blo
     PackageStatus status=package_command_prepare(cmd,sql,length);
     if (status!=PACKAGE_OK) return status;
     PackageKind kind=package_command_kind(cmd);
+    if (block_role==SCALAR && kind!=PACKAGE_BLOCK) return PACKAGE_INPUT;
     if (kind==PACKAGE_DDL) {
         status=package_command_execute(cmd,c->session,1,0);
         if (status!=PACKAGE_OK) return status;
@@ -299,6 +380,7 @@ static PackageStatus submit(Client *c,const void *sql,size_t length,unsigned blo
     *pending=NULL;
     if (role==QUERY) return open_select(c);
     if (role==ENABLE) return PACKAGE_OK;
+    if (role==SCALAR) return bind_scalar(c);
     if (role==RESERVE || role==RELEASE_HOLD || role==INSPECT) return bind_stock(c,role);
     status=bind_pair(c,role);
     if (status==PACKAGE_OK && role==SEARCH) puts("PREPARE OK");
@@ -332,14 +414,15 @@ static PackageStatus release_all(Client *c) {
 }
 
 static PackageStatus command(Client *c,const char *line) {
-    if (!strncmp(line,"SQL ",4)) {
-        const char *size=line+4;
+    bool scalar=c->environment && !strncmp(line,"SCALAR ",7);
+    if (scalar || !strncmp(line,"SQL ",4)) {
+        const char *size=line+(scalar ? 7 : 4);
         if (strspn(size,"0123456789")!=strlen(size)) return PACKAGE_INPUT;
         unsigned long n=strtoul(size,NULL,10);
         if (!n || n>65536*c->unit) return PACKAGE_INPUT;
         uint8_t *sql=malloc(n);
         if (!sql) return PACKAGE_INPUT;
-        PackageStatus status=fread(sql,1,n,stdin)==n ? submit(c,sql,n,SEARCH) : PACKAGE_INPUT;
+        PackageStatus status=fread(sql,1,n,stdin)==n ? submit(c,sql,n,scalar ? SCALAR : SEARCH) : PACKAGE_INPUT;
         free(sql);
         return status;
     }
@@ -431,6 +514,9 @@ static PackageStatus session_command(Client *clients,Client **current,const char
         return PACKAGE_OK;
     }
 #endif
+    else if (!strncmp(line,"SCALAR_EXEC ",12)) return execute_scalar(c,line+12);
+    else if (!strcmp(line,"SCALAR_WIDE")) status=scalar_out(c,true);
+    else if (!strcmp(line,"RELEASE_SCALAR")) status=release(c,SCALAR);
     else if (!strcmp(line,"COMMIT")) return tx_result(package_session_commit(c->session));
     else if (!strcmp(line,"ROLLBACK")) return tx_result(package_session_rollback(c->session));
     else if (!strncmp(line,"SAVEPOINT ",10))
