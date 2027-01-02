@@ -225,6 +225,8 @@ struct BlockParser<'a> {
     // В обоих проходах включаем грамматику полей с первого объявления
     // %ROWTYPE. Видимость конкретных имён проверяется при связывании.
     rowtype_syntax: bool,
+    // До готовности SELECT INTO связывание доступно только внутренним тестам.
+    bind_rowtype: bool,
     records: Vec<Record<'a>>,
     slots: Vec<Slot>,
     links: Vec<(usize, usize, usize)>,
@@ -281,6 +283,7 @@ impl<'a> BlockParser<'a> {
             cursor_count: 0,
             cursor_syntax: CursorSyntax::None,
             rowtype_syntax: false,
+            bind_rowtype: false,
             records: Vec::new(),
             sql,
             p,
@@ -397,6 +400,7 @@ impl BlockParser<'_> {
 
     fn nested_block(&mut self, depth: usize, in_loop: bool) -> Result<Action, Error> {
         let first = self.locals.len();
+        let first_record = self.records.len();
         let mut initializers = Vec::new();
         if self.p.consume(Word("DECLARE"))? {
             self.declarations(&mut initializers, true)?;
@@ -405,6 +409,7 @@ impl BlockParser<'_> {
         let code = self.executable(initializers, first, depth + 1, in_loop)?;
         self.p.expect(Word("END"))?;
         self.locals.truncate(first);
+        self.records.truncate(first_record);
         Ok(Action::Block(Box::new(code)))
     }
 
@@ -852,12 +857,8 @@ impl<'a> BlockParser<'a> {
     }
 
     fn check_index_name(&mut self, header: &ForHeader<'_>) -> Result<(), Error> {
-        if self.local(header.name).is_ok()
+        if self.binding(header.name).is_some()
             || (header.cursor && self.local_routine(header.name).is_some())
-            || self
-                .records
-                .iter()
-                .any(|r| r.name.eq_ignore_ascii_case(header.name))
         {
             self.error_offset = Some(header.offset);
             return Err(Error("DUPLICATE_NAME"));

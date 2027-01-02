@@ -314,6 +314,7 @@ impl BlockParser<'_> {
             let (code, routines) = self.implementation(&procedure)?;
             implementations[i] = Some((procedure, code, routines));
             self.locals.truncate(initial.len());
+            self.records.clear();
         }
         if !self.p.at(Word("END")) {
             return Err(SYNTAX);
@@ -355,7 +356,7 @@ impl BlockParser<'_> {
         while self.starts_subprogram() {
             let signature = self.local_signature()?;
             if signature.name == procedure.name
-                || self.local(&signature.name).is_ok()
+                || self.binding(&signature.name).is_some()
                 || self.local_routine(&signature.name).is_some()
             {
                 self.error_offset = Some(signature.offset);
@@ -395,6 +396,7 @@ impl BlockParser<'_> {
         // В кадре помощника недоступны даже закрытые переменные пакета.
         // Список зависимостей и счётчик команд общие для всех тел.
         let outer = std::mem::take(&mut self.locals);
+        let outer_records = std::mem::take(&mut self.records);
         self.reset_paths();
         let scope = self.procedure.as_mut().unwrap();
         let first = std::mem::replace(&mut scope.first_local, signature.params.len());
@@ -431,6 +433,7 @@ impl BlockParser<'_> {
         }
         let code = self.routine_body(&signature.name, |b| b.executable(actions, 0, 0, false))?;
         self.locals = outer;
+        self.records = outer_records;
         let scope = self.procedure.as_mut().unwrap();
         scope.first_local = first;
         scope.returns = None;

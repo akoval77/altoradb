@@ -35,6 +35,11 @@ pub(super) enum DeclarationType {
     },
 }
 
+pub(super) enum Binding {
+    Scalar(usize),
+    Record(usize),
+}
+
 pub(super) enum Expr {
     Literal(Value),
     Slot(usize),
@@ -177,16 +182,48 @@ impl<'a> BlockParser<'a> {
         }
     }
 
-    fn local_type(&mut self) -> Result<ColumnType, Error> {
+    fn declaration_dependency(&mut self, table: &crate::Table) -> Result<(), Error> {
+        if table.has_exact_columns() {
+            return Err(Error("UNSUPPORTED_COLUMN_TYPE"));
+        }
+        self.procedure.as_mut().unwrap().depend_on(table)
+    }
+
+    // Для записи сразу добавляем поля. Только скаляр может иметь инициализатор.
+    fn bind_declaration(&mut self, name: &'a str) -> Result<Option<ColumnType>, Error> {
         if self.procedure.is_none() {
-            return self.scalar_type();
+            return self.scalar_type().map(Some);
         }
         match self.declaration_type()? {
-            DeclarationType::Scalar(ty) => Ok(ty),
-            // Прямой compile_package_body может миновать проход DDL.
-            DeclarationType::Row { table_offset, .. } => {
+            DeclarationType::Scalar(ty) => Ok(Some(ty)),
+            DeclarationType::Row {
+                table,
+                table_offset,
+            } => {
                 self.error_offset = Some(table_offset);
-                Err(SYNTAX)
+                if !self.bind_rowtype {
+                    return Err(SYNTAX);
+                }
+                let table = self.context.lookup_select_table(table)?;
+                self.declaration_dependency(&table)?;
+                let first = PARAM_LIMIT + self.locals.len();
+                let mut fields = Vec::with_capacity(table.columns.len());
+                for column in &table.columns {
+                    self.check_local_limit()?;
+                    fields.push(column.name.clone());
+                    self.locals.push(Local {
+                        name: "",
+                        ty: column.column_type,
+                        write_error: None,
+                    });
+                }
+                self.records.push(Record {
+                    name,
+                    first,
+                    fields,
+                });
+                self.error_offset = None;
+                Ok(None)
             }
             DeclarationType::Column {
                 table,
@@ -204,12 +241,9 @@ impl<'a> BlockParser<'a> {
                         self.error_offset = Some(column_offset);
                         Error("UNKNOWN_NAME")
                     })?;
-                if table.has_exact_columns() {
-                    return Err(Error("UNSUPPORTED_COLUMN_TYPE"));
-                }
-                self.procedure.as_mut().unwrap().depend_on(&table)?;
+                self.declaration_dependency(&table)?;
                 self.error_offset = None;
-                Ok(field.column_type)
+                Ok(Some(field.column_type))
             }
         }
     }
@@ -241,10 +275,13 @@ impl<'a> BlockParser<'a> {
             ) {
                 return Err(SYNTAX);
             }
-            if self.locals[first..]
-                .iter()
-                .any(|l| l.name.eq_ignore_ascii_case(name))
-            {
+            if self.binding(name).is_some_and(|binding| {
+                let slot = match binding {
+                    Binding::Scalar(slot) => slot,
+                    Binding::Record(index) => self.records[index].first,
+                };
+                slot >= PARAM_LIMIT + first
+            }) {
                 return Err(Error("DUPLICATE_NAME"));
             }
             self.check_local_limit()?;
@@ -280,21 +317,22 @@ impl<'a> BlockParser<'a> {
                 self.error_offset = Some(offset);
                 return Err(SYNTAX);
             }
-            let ty = self.local_type()?;
-            if self.p.consume(Token::Assign)? {
-                let expr = self.input(ty)?;
-                let target = PARAM_LIMIT + self.locals.len();
-                steps.push(Step {
-                    offset,
-                    action: Action::Assign { target, expr },
+            if let Some(ty) = self.bind_declaration(name)? {
+                if self.p.consume(Token::Assign)? {
+                    let expr = self.input(ty)?;
+                    let target = PARAM_LIMIT + self.locals.len();
+                    steps.push(Step {
+                        offset,
+                        action: Action::Assign { target, expr },
+                    });
+                }
+                self.locals.push(Local {
+                    name,
+                    ty,
+                    write_error: None,
                 });
             }
             self.p.expect(Symbol(b';'))?;
-            self.locals.push(Local {
-                name,
-                ty,
-                write_error: None,
-            });
             if self.p.at(Word("BEGIN"))
                 || (!nested
                     && self.procedure.is_some()
@@ -306,12 +344,27 @@ impl<'a> BlockParser<'a> {
         }
     }
 
-    pub(super) fn local(&self, name: &str) -> Result<usize, Error> {
-        self.locals
+    // Порядок слотов общий для скаляров и полей. У ближайшего
+    // объявления первый слот больше, даже при затенении другим видом имени.
+    pub(super) fn binding(&self, name: &str) -> Option<Binding> {
+        let scalar = self
+            .locals
             .iter()
             .rposition(|l| l.name.eq_ignore_ascii_case(name))
-            .map(|i| PARAM_LIMIT + i)
-            .ok_or(Error("UNKNOWN_NAME"))
+            .map(|i| PARAM_LIMIT + i);
+        if let Some(index) = self.records.iter().rposition(|r| {
+            scalar.is_none_or(|slot| r.first > slot) && r.name.eq_ignore_ascii_case(name)
+        }) {
+            return Some(Binding::Record(index));
+        }
+        scalar.map(Binding::Scalar)
+    }
+
+    pub(super) fn local(&self, name: &str) -> Result<usize, Error> {
+        match self.binding(name) {
+            Some(Binding::Scalar(slot)) => Ok(slot),
+            _ => Err(Error("UNKNOWN_NAME")),
+        }
     }
 
     pub(super) fn slot(&mut self, name: &str) -> Result<usize, Error> {
@@ -361,16 +414,10 @@ impl<'a> BlockParser<'a> {
 
     // Оставляем парсер на последнем имени ссылки, как для обычной переменной.
     fn reference(&mut self, name: &str) -> Result<usize, Error> {
-        // Совпадение с записью возможно только у скаляра вложенного блока.
-        if let Ok(slot) = self.local(name) {
-            return Ok(slot);
-        }
-        let record = self
-            .records
-            .iter()
-            .rev()
-            .find(|r| r.name.eq_ignore_ascii_case(name))
-            .ok_or(Error("UNKNOWN_NAME"))?;
+        let record = match self.binding(name).ok_or(Error("UNKNOWN_NAME"))? {
+            Binding::Scalar(slot) => return Ok(slot),
+            Binding::Record(index) => &self.records[index],
+        };
         let offset = self.offset();
         self.p.advance()?;
         if !self.p.at(Symbol(b'.')) || self.p.rest.starts_with('.') {
@@ -381,12 +428,7 @@ impl<'a> BlockParser<'a> {
         let Word(field) = self.p.current else {
             return Err(SYNTAX);
         };
-        record
-            .fields
-            .iter()
-            .position(|f| f.eq_ignore_ascii_case(field))
-            .map(|i| record.first + i)
-            .ok_or(Error("UNKNOWN_NAME"))
+        record.field(field)
     }
 
     pub(super) fn target(&mut self) -> Result<usize, Error> {

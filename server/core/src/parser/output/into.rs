@@ -15,11 +15,22 @@ pub(super) struct BoundQuery {
     pub inputs: Vec<usize>,
 }
 
-// Только во время связывания тела цикла. Имена полей берём из описания плана.
+// Запись существует только при связывании. Порядок полей даёт определение
+// таблицы (%ROWTYPE) или проекция курсора. Право записи хранится в Local.
 pub(super) struct Record<'a> {
     pub name: &'a str,
     pub first: usize,
     pub fields: Vec<String>,
+}
+
+impl Record<'_> {
+    pub(super) fn field(&self, name: &str) -> Result<usize, Error> {
+        self.fields
+            .iter()
+            .position(|f| f.eq_ignore_ascii_case(name))
+            .map(|i| self.first + i)
+            .ok_or(Error("UNKNOWN_NAME"))
+    }
 }
 
 pub(super) struct CursorFor {
@@ -126,12 +137,15 @@ impl<'a> BlockParser<'a> {
         into: Option<(usize, usize)>,
     ) -> Result<BoundQuery, Error> {
         let mut query = parser(sql)?;
-        // У слотов записи нет самостоятельных имён в SQL.
+        // Поля записи безымянны. Запись скрывает и одноимённый внешний
+        // скаляр, иначе имена в SQL и PL/SQL разрешались бы по-разному.
         query.locals = self
             .locals
             .iter()
             .map(|l| l.name)
-            .filter(|name| !name.is_empty())
+            .filter(|name| {
+                !name.is_empty() && (self.records.is_empty() || self.local(name).is_ok())
+            })
             .collect();
         // Регистрируем только ссылки, распознанные грамматикой SELECT.
         // Например, DESC в ORDER BY id DESC не является именем.
