@@ -684,6 +684,96 @@ try (var c = java.sql.DriverManager.getConnection(url, options);
 (SQLState 01000) и сверяет позицию ошибки с USER_ERRORS и текстом в USER_SOURCE. После исправления
 и повторного открытия проверяет USER_ARGUMENTS, оба выхода и пустой лист.
 
+### Свободный остаток по складской записи
+
+Из семи единиц товара две уже отложены. Процедура `stock_quote.check_pick`
+вычитает их в [локальной записи %ROWTYPE](../../server/core/packages.md#локальная-запись-по-таблице).
+Для заказа на пять единиц она вернёт `5` и «готово». Вызов ничего не резервирует.
+
+Используйте `url` и `options` из [примера v12](#процедура-пакета-в-v12).
+Чтобы на одном сервере можно было выполнить все примеры, здесь таблица
+называется `quote_stock`. У неё нет уникального ключа, поэтому поиск по
+номеру ячейки может вернуть несколько строк.
+
+```java
+try (var c = java.sql.DriverManager.getConnection(url, options);
+     var s = c.createStatement()) {
+    c.setAutoCommit(false);
+    s.execute("create table altora.quote_stock(id number not null, qty number, "
+            + "held number, zone varchar2(16))");
+    for (String row : new String[]{"1,7,2,'юг'", "2,5,5,'юг'", "3,null,0,'юг'",
+            "4,7,0,null", "6,2,0,'юг'", "6,3,0,'север'"}) {
+        s.executeUpdate("insert into altora.quote_stock values (" + row + ")");
+    }
+    c.commit();
+    String signature = "procedure check_pick(p_id in number, p_free out number, "
+            + "p_need in number, p_status out varchar2(16))";
+    s.execute("create package altora.stock_quote as " + signature + "; end;");
+    if (s.getWarnings() != null) throw s.getWarnings();
+    s.execute("""
+        create package body altora.stock_quote as
+          @signature@ as
+            v_bin altora.quote_stock%ROWTYPE;
+          begin
+            p_free := null;
+            if p_id is null or p_id <= 0 or p_need is null or p_need <= 0 then
+              p_status := 'ввод';
+            else
+              select * into v_bin from altora.quote_stock where id = p_id;
+              if v_bin.qty is null or v_bin.held is null or v_bin.qty < 0
+                 or v_bin.held < 0 or v_bin.held > v_bin.qty then
+                p_status := 'сверка';
+              else
+                v_bin.qty := v_bin.qty - v_bin.held;
+                p_free := v_bin.qty;
+                if v_bin.qty < p_need then p_status := 'мало';
+                elsif v_bin.zone is null then p_status := 'без зоны';
+                else p_status := 'готово'; end if;
+              end if;
+            end if;
+          exception
+            when no_data_found then p_status := 'пропуск';
+            when too_many_rows then p_status := 'дубль';
+          end check_pick;
+        end stock_quote;
+        """.replace("@signature@", signature));
+    if (s.getWarnings() != null) throw s.getWarnings();
+
+    try (var p = c.prepareCall("begin altora.stock_quote.check_pick(?, ?, ?, ?); end;")) {
+        p.registerOutParameter(2, java.sql.Types.NUMERIC);
+        p.registerOutParameter(4, java.sql.Types.VARCHAR);
+        p.setLong(3, 5);
+        Long[] quantities = {5L, 0L, null, 7L, null, null};
+        String[] statuses = {"готово", "мало", "сверка", "без зоны", "пропуск", "дубль"};
+        for (int i = 0; i < quantities.length; i++) {
+            p.setLong(1, i + 1);
+            p.execute();
+            long free = p.getLong(2);
+            Long quantity = p.wasNull() ? null : free;
+            String status = p.getString(4);
+            if (p.wasNull() || !statuses[i].equals(status)
+                    || !java.util.Objects.equals(quantities[i], quantity)) throw new AssertionError();
+        }
+    }
+}
+```
+
+Для ячейки 2 свободно ноль единиц, для ячейки 3 количество неизвестно.
+В обоих случаях `getLong(2)` вернёт 0. Вызовите `wasNull()` сразу после
+чтения, до обращения к статусу в позиции 4.
+
+[Сквозной тест](src/test/java/org/altoradb/jdbc/StockQuoteServerTest.java)
+использует `altora.stock` в отдельной типизированной базе и два соединения v12.
+Запуски с `--create-typed DIR` и `--open-typed DIR` требуют флагов
+`--allow-package-ddl --package-dictionary` для проверки пакета и его словаря.
+Тест сверяет предупреждение SQLState 01000 при опечатке `v_bin.absent`
+с USER_ERRORS и USER_SOURCE, затем проверяет USER_ARGUMENTS после исправления.
+Когда первое соединение заменяет условие на `v_bin.qty <= p_need`,
+старый вызов во втором соединении даёт STALE_PACKAGE, чтение обоих OUT
+даёт HY010. Подготовьте новый CallableStatement. Теперь при пяти свободных
+единицах для заказа на пять ответ «мало», для заказа на четыре — «готово».
+Правило сохраняется после повторного открытия базы.
+
 ### Выбор версии для одного подключения
 
 По умолчанию или со свойством `protocolVersion=6` драйвер запрашивает v6. Для точных чисел и дат в SELECT из DUAL передайте строку `"7"` через Properties. URL остаётся прежним. Версию нельзя изменить в открытом соединении. Если сервер отказал, драйвер передаёт ошибку приложению без повторного подключения. На обычном сервере клиенты v6 и v7 могут работать одновременно.
