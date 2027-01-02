@@ -59,6 +59,13 @@ PackageStatus dictionary_define_by_pos(DictionaryDefines *defs,uint32_t position
 // Borrow by one-based position until replacement, R or disconnect.
 const DictionaryArray *dictionary_define_buffer(const DictionaryDefines *defs,uint32_t position);
 
+// Local conversion of the current dictionary_batch only. Application
+// arrays must be disjoint and independent of the plan and wire storage.
+// PACKAGE_INPUT for missing batch or invalid arrays, PACKAGE_OUTPUT for
+// conversion failure. On either error all application arrays are unchanged.
+// Does not advance the cursor, retain cells or update Fetch counters.
+PackageStatus dictionary_define_deliver(const DictionaryDefines *defs);
+
 // Local metadata from P. Count is zero without a live preparation.
 // Get returns an independent descriptor or NULL for failure. Positions
 // start at one. Borrow attributes only for this preparation, until free.

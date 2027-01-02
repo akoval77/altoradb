@@ -1,4 +1,5 @@
 #include "dictionary-define.h"
+#include <iconv.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,4 +127,143 @@ PackageStatus dictionary_define_by_pos(DictionaryDefines *defs,uint32_t position
     defs->arrays[position-1]=(DictionaryArray){buffer,capacity};
     *id=(DictionaryDefineId){defs->generation,position};
     return PACKAGE_OK;
+}
+
+typedef struct {
+    uintptr_t first,last;
+} OutputRange;
+
+static bool add_output(OutputRange *ranges,unsigned *count,const void *data,size_t bytes) {
+    if (!data || !bytes) return true;
+    uintptr_t first=(uintptr_t)data;
+    if (bytes-1>UINTPTR_MAX-first) return false;
+    uintptr_t last=first+(bytes-1);
+    for (unsigned i=0;i<*count;i++)
+        if (first<=ranges[i].last && ranges[i].first<=last) return false;
+    ranges[(*count)++]=(OutputRange){first,last};
+    return true;
+}
+
+// Rows are bounded by dictionary_limit (at most 1024), strides by UINT16_MAX.
+static bool arrays_ready(const DictionaryDefines *defs,uint32_t rows) {
+    OutputRange ranges[4*DICTIONARY_MAX_COLUMNS];
+    unsigned count=0;
+    for (uint32_t c=0;c<defs->plan.description.count;c++) {
+        const DictionaryArray *a=&defs->arrays[c];
+        Buffer b=a->buffer;
+        if (!b.data || a->capacity<rows ||
+            !add_output(ranges,&count,b.data,rows*b.stride) ||
+            !add_output(ranges,&count,b.indicator,rows*sizeof(*b.indicator)) ||
+            !add_output(ranges,&count,b.length,rows*sizeof(*b.length)) ||
+            !add_output(ranges,&count,b.rcode,rows*sizeof(*b.rcode))) return false;
+    }
+    return true;
+}
+
+typedef struct {
+    char *text;
+    uint16_t bytes;
+} ConvertedText;
+
+// As for Bind, use explicit stateless encodings and check the round trip.
+// A converter can silently discard Unicode tag characters even without IGNORE.
+static bool convert_text(iconv_t decode,iconv_t encode,char *scratch,
+                         const DictionaryCell *cell,ConvertedText *out,size_t capacity) {
+    char *src=(char *)cell->text,*dest=out->text;
+    size_t input=cell->length,left=capacity;
+    if (iconv(decode,&src,&input,&dest,&left) || input) return false;
+    out->bytes=(uint16_t)(capacity-left);
+
+    src=out->text;
+    input=out->bytes;
+    dest=scratch;
+    left=cell->length;
+    return !iconv(encode,&src,&input,&dest,&left) && !input && !left &&
+           !memcmp(scratch,cell->text,cell->length);
+}
+
+static bool stage_cells(const DictionaryDefines *defs,const DictionaryBatch *batch,
+                        ConvertedText *out,char *text,char *scratch) {
+    unsigned unit=defs->wide ? 2 : 1;
+    const char *encoding=defs->wide ? "UTF-16LE" : "CP1251";
+    iconv_t decode=(iconv_t)-1,encode=(iconv_t)-1;
+    bool ok=false;
+    uint32_t cols=defs->plan.description.count;
+    for (uint32_t i=0;i<batch->count*cols;i++) {
+        const DictionaryCell *cell=&batch->cells[i];
+        Buffer b=defs->arrays[i%cols].buffer;
+        if (cell->tag==DICTIONARY_NULL) {
+            if (!b.indicator) goto done;
+        } else if (cell->tag==DICTIONARY_NUMBER) {
+            if (!fits_output(b,defs->wide,cell->number)) goto done;
+        } else {
+            out[i]=(ConvertedText){text,0};
+            if (!cell->length) continue;
+            if (decode==(iconv_t)-1) {
+                decode=iconv_open(encoding,"UTF-8");
+                encode=iconv_open("UTF-8",encoding);
+                if (decode==(iconv_t)-1 || encode==(iconv_t)-1) goto done;
+            }
+            size_t capacity=unit*cell->length;
+            if (!convert_text(decode,encode,scratch,cell,&out[i],capacity) ||
+                out[i].bytes+(b.type==SQLT_STR ? unit : 0)>b.stride) goto done;
+            text+=out[i].bytes;
+        }
+    }
+    ok=true;
+done:
+    if (decode!=(iconv_t)-1) iconv_close(decode);
+    if (encode!=(iconv_t)-1) iconv_close(encode);
+    return ok;
+}
+
+static void publish_cells(const DictionaryDefines *defs,const DictionaryBatch *batch,
+                          const ConvertedText *out) {
+    uint32_t cols=defs->plan.description.count;
+    for (uint32_t c=0;c<cols;c++) {
+        Buffer b=defs->arrays[c].buffer;
+        for (uint32_t r=0;r<batch->count;r++) {
+            uint32_t i=r*cols+c;
+            const DictionaryCell *cell=&batch->cells[i];
+            uint16_t bytes=0;
+            if (cell->tag==DICTIONARY_NUMBER) {
+                bytes=write_output(b,defs->wide,r,cell->number);
+            } else if (cell->tag==DICTIONARY_TEXT) {
+                unsigned char *dest=(unsigned char *)b.data+r*b.stride;
+                bytes=out[i].bytes;
+                if (bytes) memcpy(dest,out[i].text,bytes);
+                finish_text(b,defs->wide,dest,bytes,false);
+            }
+            // DATA_LENGTH is the only nullable column. Leave its data untouched.
+            int16_t indicator=cell->tag==DICTIONARY_NULL ? -1 : 0;
+            if (b.indicator) memcpy(b.indicator+r,&indicator,sizeof(indicator));
+            if (b.length) memcpy(b.length+r,&bytes,sizeof(bytes));
+            if (b.rcode) memset(b.rcode+r,0,sizeof(*b.rcode));
+        }
+    }
+}
+
+PackageStatus dictionary_define_deliver(const DictionaryDefines *defs) {
+    uint32_t cols=dictionary_param_count(defs);
+    const DictionaryBatch *batch=cols && defs->executed ? dictionary_batch(&defs->plan) : NULL;
+    if (!batch || !arrays_ready(defs,batch->count)) return PACKAGE_INPUT;
+    if (!batch->count) return PACKAGE_OK;
+
+    // F already checked tags, lengths and UTF-8. At most 1024*32 cells and
+    // one frame of text. Reserve at most two output bytes per UTF-8 byte
+    // plus one reusable UTF-8 buffer for checking the longest text cell.
+    size_t slots=batch->count*cols,bytes=0,longest=0;
+    for (size_t i=0;i<slots;i++) {
+        size_t n=batch->cells[i].length;
+        bytes+=n;
+        if (n>longest) longest=n;
+    }
+    size_t capacity=bytes*(defs->wide ? 2 : 1);
+    ConvertedText *out=malloc(slots*sizeof(*out)+capacity+longest);
+    if (!out) return PACKAGE_OUTPUT;
+    char *text=(char *)(out+slots);
+    bool ok=stage_cells(defs,batch,out,text,text+capacity);
+    if (ok) publish_cells(defs,batch,out);
+    free(out);
+    return ok ? PACKAGE_OK : PACKAGE_OUTPUT;
 }
