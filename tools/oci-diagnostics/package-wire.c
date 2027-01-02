@@ -69,8 +69,8 @@ int package_sql_valid(const char *sql,uint32_t size) {
     return 1;
 }
 
-static int valid_code(const uint8_t *code,uint32_t length) {
-    if (!length || length>PACKAGE_CODE_MAX) return 0;
+int package_code_valid(const uint8_t *code,uint32_t length) {
+    if (!code || !length || length>PACKAGE_CODE_MAX) return 0;
     for (uint32_t i=0;i<length;i++) {
         uint8_t c=code[i];
         if (c>='A' && c<='Z') continue;
@@ -92,7 +92,7 @@ static PackageStatus publication(const uint8_t *reply,uint32_t length,
         if (!line || !column || (uint64_t)(line-1)+(column-1)>MAX_SQL) return PACKAGE_PROTOCOL;
         const uint8_t *code=reply+CODE_OFFSET;
         uint32_t bytes=length-CODE_OFFSET;
-        if (!valid_code(code,bytes)) return PACKAGE_PROTOCOL;
+        if (!package_code_valid(code,bytes)) return PACKAGE_PROTOCOL;
         result->line=line;
         result->column=column;
         memcpy(result->code,code,bytes);
