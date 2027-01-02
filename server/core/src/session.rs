@@ -1192,6 +1192,8 @@ mod combined_paths;
 mod date_predicates;
 #[cfg(test)]
 mod number_predicates;
+#[cfg(test)]
+mod package_cursor_pins;
 
 #[cfg(test)]
 mod tests {
