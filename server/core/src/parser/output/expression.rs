@@ -20,6 +20,17 @@ pub(super) struct Slot {
     null_test: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DeclarationType {
+    Scalar(ColumnType),
+    Column {
+        table: crate::parser::ddl::TableName,
+        table_offset: usize,
+        column: String,
+        column_offset: usize,
+    },
+}
+
 pub(super) enum Expr {
     Literal(Value),
     Slot(usize),
@@ -106,6 +117,37 @@ impl<'a> BlockParser<'a> {
         Ok(ty)
     }
 
+    pub(super) fn declaration_type(&mut self) -> Result<DeclarationType, Error> {
+        if self.p.at(Word("NUMBER")) || self.p.at(Word("VARCHAR2")) {
+            return self.scalar_type().map(DeclarationType::Scalar);
+        }
+        self.p.percent_suffix = true;
+        let reference = self.column_type_reference();
+        self.p.percent_suffix = false;
+        reference
+    }
+
+    fn column_type_reference(&mut self) -> Result<DeclarationType, Error> {
+        let table_offset = self.offset();
+        let table = self.p.table_name()?;
+        if table.has_schema() && self.p.consume(Symbol(b'%'))? {
+            self.p.expect(Word("TYPE"))?;
+            // В t.c%TYPE оба имени уже поглощены table_name.
+            return Err(Error("TABLE_SCHEMA_REQUIRED"));
+        }
+        self.p.expect(Symbol(b'.'))?;
+        let column_offset = self.offset();
+        let column = self.p.ddl_name()?;
+        self.p.expect(Symbol(b'%'))?;
+        self.p.expect(Word("TYPE"))?;
+        Ok(DeclarationType::Column {
+            table,
+            table_offset,
+            column,
+            column_offset,
+        })
+    }
+
     pub(super) fn check_local_limit(&self) -> Result<(), Error> {
         let first_local = self.procedure.as_ref().map_or(0, |s| s.first_local);
         if self.locals.len() - first_local == LOCAL_LIMIT {
@@ -172,7 +214,18 @@ impl<'a> BlockParser<'a> {
                 self.error_offset = Some(offset);
                 return Err(SYNTAX);
             }
-            let ty = self.scalar_type()?;
+            let ty = if self.procedure.is_some() {
+                match self.declaration_type()? {
+                    DeclarationType::Scalar(ty) => ty,
+                    DeclarationType::Column { table_offset, .. } => {
+                        // До разрешения ссылки не подставляем фиктивный тип.
+                        self.error_offset = Some(table_offset);
+                        return Err(SYNTAX);
+                    }
+                }
+            } else {
+                self.scalar_type()?
+            };
             if self.p.consume(Token::Assign)? {
                 let expr = self.input(ty)?;
                 let target = PARAM_LIMIT + self.locals.len();

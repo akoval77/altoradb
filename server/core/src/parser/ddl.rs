@@ -13,12 +13,17 @@ pub(crate) fn identifier(input: &str) -> Result<String, Error> {
 
 pub(crate) type Name = (String, String);
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TableName {
     schema: Option<String>,
     table: String,
 }
 
 impl TableName {
+    pub(super) fn has_schema(&self) -> bool {
+        self.schema.is_some()
+    }
+
     pub(super) fn dictionary(&self, packages: bool) -> Option<crate::select::View> {
         match self.schema.as_deref() {
             None | Some("SYS") => crate::select::View::lookup(&self.table, packages),

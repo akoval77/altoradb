@@ -171,3 +171,139 @@ fn cursor_for_keeps_outer_expression_scope_after_inner_end_loop() {
     let invalid = body.replace("v := 'b';", "v := ('b');");
     assert_eq!(s.parse_package_ddl(&invalid), Err(SYNTAX));
 }
+
+const PICK: &str = "create or replace package body p as
+    procedure q(v out number) as
+      type AlToRa /* ёж */ . -- точка
+          Pick_List . Stock_Id /* % */ % -- суффикс
+          tYpe := 1;
+      function f return number is x altora.t.type%type; begin return x; end;
+      procedure g is y altora.type.n%TYPE; begin y := f(); end;
+    begin
+      declare z type.t.n%TYPE := type; begin v := z; end;
+    end;
+end;";
+
+fn column_shape(sql: &str) -> Result<bool, Error> {
+    let context = Context::Recovery(&|_| panic!("каталог до фиксации DDL"));
+    let mut parser = BlockParser::new(context, sql).unwrap();
+    parser.create_shape("ALTORA")?;
+    Ok(parser.has_column_type)
+}
+
+#[test]
+fn column_type_keeps_qualified_names_and_byte_offsets() {
+    let sql = "/* ёж */\r\n  AlToRa /* . */ . Pick_List -- %\r\n . /* я */ ZoNe % /* . */ tYpe;";
+    let mut parser = BlockParser::new(Context::Recovery(&|_| unreachable!()), sql).unwrap();
+    assert_eq!(
+        parser.declaration_type().unwrap(),
+        expression::DeclarationType::Column {
+            table: crate::parser::ddl::name("ALTORA.PICK_LIST").unwrap(),
+            table_offset: sql.find("AlToRa").unwrap(),
+            column: "ZONE".into(),
+            column_offset: sql.find("ZoNe").unwrap(),
+        }
+    );
+    parser.p.expect(Symbol(b';')).unwrap();
+    parser.p.expect(Token::End).unwrap();
+}
+
+#[test]
+fn column_type_is_local_and_stays_unpublished() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let s = db.open_session().unwrap();
+    let context = Context::Recovery(&|_| panic!("поиск при проверке формы"));
+    for body in [
+        PICK,
+        "create package body p as procedure q as
+            procedure f is x a.b.c%TYPE; begin x := 1; end;
+            begin f(); end; end;",
+        "create package body p as procedure q as begin
+            if 0 = 1 then declare x a.b.c%TYPE; begin x := 1; end; end if;
+            end; end;",
+    ] {
+        assert_eq!(column_shape(body), Ok(true));
+        assert_eq!(context.parse_package_create(body, "ALTORA"), Err(SYNTAX));
+        assert_eq!(s.parse_package_ddl(body), Err(SYNTAX));
+    }
+    let spec = s
+        .compile_package_specification("create package p as procedure q(v out number); end;")
+        .unwrap();
+    let error = s.compile_package_body(PICK, &spec).unwrap_err();
+    assert_eq!((error.error, error.line, error.column), (SYNTAX, 3, 12));
+    let sql = "create package body p as procedure q(v out number) as
+        type number; a varchar2(20) := 'a.b.c%TYPE :x'; begin type := 1; v := type; end; end;";
+    assert_eq!(column_shape(sql), Ok(false));
+    s.compile_package_body(sql, &spec).unwrap();
+}
+
+#[test]
+fn column_type_does_not_expand_other_type_or_expression_contexts() {
+    for bad in [
+        "create package p as procedure q(v out a.b.c%type); end;",
+        "create package body p as x a.b.c%type; end;",
+        "create package body p as procedure q(v in a.b.c%type) as begin v := 0; end; end;",
+    ] {
+        assert_eq!(column_shape(bad), Err(SYNTAX), "{bad}");
+    }
+    for bad in [
+        "function f(n in a.b.c%type) return number",
+        "function f return a.b.c%type",
+    ] {
+        assert_eq!(
+            column_shape(&PICK.replace("function f return number", bad)),
+            Err(SYNTAX)
+        );
+    }
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let s = db.open_session().unwrap();
+    let anonymous = "declare x a.b.c%TYPE; begin x := 1; end;";
+    assert!(s.prepare_output(anonymous).is_err());
+    assert!(s.prepare_extended_output(anonymous).is_err());
+    assert_eq!(
+        crate::parser::prepare("select 5 % 2 from dual").err(),
+        Some(SYNTAX)
+    );
+}
+
+#[test]
+fn column_type_rejects_broken_references_and_tails_before_binding() {
+    let sql = "create package body p as procedure q as x a.b.c%TYPE; begin x := 1; end; end;";
+    for invalid in [
+        "x%TYPE",
+        "a.b.%TYPE",
+        "a..c%TYPE",
+        ".b.c%TYPE",
+        "a.b.c%",
+        "a.b.c TYPE",
+        "a.b.c%ROWTYPE",
+        "a.b%ROWTYPE",
+        "a.b.c.d%TYPE",
+        "a.b.c%TYPE(3)",
+        "(a.b.c%TYPE)",
+        "a.b.c%TYPE.d",
+        "a.b.c%%TYPE",
+        "a.b.from%TYPE",
+        "number % 2",
+    ] {
+        assert_eq!(
+            column_shape(&sql.replace("a.b.c%TYPE", invalid)),
+            Err(SYNTAX),
+            "{invalid}"
+        );
+    }
+    assert_eq!(
+        column_shape(&sql.replace("a.b.c%TYPE", "b.c%TYPE")),
+        Err(Error("TABLE_SCHEMA_REQUIRED"))
+    );
+    for (tail, code) in [
+        ("x := 4 % 2;", "SYNTAX"),
+        ("x := :external;", "BIND_IN_PACKAGE"),
+        ("x := 1; /*", "SYNTAX"),
+    ] {
+        assert_eq!(
+            column_shape(&sql.replace("x := 1;", tail)),
+            Err(Error(code))
+        );
+    }
+}
