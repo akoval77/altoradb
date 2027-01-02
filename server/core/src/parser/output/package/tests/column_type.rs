@@ -45,8 +45,11 @@ fn declarations_share_dependencies_with_queries_in_first_use_order() {
             assert!(body.code[0].initializers.is_empty());
             assert_eq!(body.routines[0][0].code.local_types, [Number]);
         }
-        // Даже в полностью связанной процедуре пока нельзя публиковать %TYPE.
-        assert_eq!(s.execute_package_ddl(sql), Err(SYNTAX));
+        s.execute_package_ddl(SPEC).unwrap();
+        let package = s.execute_package_ddl(sql).unwrap();
+        let body = package.body.as_ref().unwrap();
+        assert_eq!(body.status, crate::PackageStatus::Valid, "{body:?}");
+        assert_eq!(&*body.dependencies, &expected);
     }
 }
 

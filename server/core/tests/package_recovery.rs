@@ -1774,7 +1774,7 @@ fn column_type_checks_the_entire_ddl_before_commit_even_after_a_signature_mismat
     let body = BODY.replace("as begin", "as x app.t.n%TYPE; begin");
     let mismatch = body.replace("v out number", "v in number");
     let cases = [
-        (body, "SYNTAX"),
+        (body.replace("app.t.n", "app.t."), "SYNTAX"),
         (mismatch.replace("app.t.n", "t.n"), "TABLE_SCHEMA_REQUIRED"),
         (mismatch.replace("%TYPE", "%ROWTYPE"), "SYNTAX"),
         (mismatch.replace("%TYPE", "%TYPE(8)"), "SYNTAX"),

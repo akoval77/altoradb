@@ -65,16 +65,6 @@ impl Context<'_> {
 
 impl BlockParser<'_> {
     fn create_syntax(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
-        let unit = self.create_shape(default_schema)?;
-        // До подключения связывания и исполнения даже Invalid с %TYPE
-        // нельзя публиковать или принимать при восстановлении.
-        if self.has_column_type {
-            return Err(SYNTAX);
-        }
-        Ok(unit)
-    }
-
-    fn create_shape(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
         self.p.comparisons = true;
         self.p.allow_binds = false;
         let replace = self.create_prefix()?;
@@ -112,8 +102,8 @@ impl BlockParser<'_> {
         self.member_name()?;
         if private {
             self.scalar_type()?;
-        } else if let expression::DeclarationType::Column { .. } = self.declaration_type()? {
-            self.has_column_type = true;
+        } else {
+            self.declaration_type()?;
         }
         if self.p.consume(Token::Assign)? {
             if private {
