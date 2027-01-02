@@ -503,3 +503,140 @@ fn nested_handlers_share_the_depth_limit_with_their_bodies() {
         "NESTING_LIMIT"
     );
 }
+
+#[test]
+fn raise_uses_the_nearest_handler_and_leaves_a_failing_handler_for_both_executors() {
+    for locals in ["", "procedure unused is begin return; end;"] {
+        let mut s = session();
+        s.execute_package_ddl(RUN).unwrap();
+        let body = with_handler(
+            locals,
+            "v := 10;
+             begin
+               if k = 1 then
+                 declare x number := 2; begin
+                   RaIsE /* ёж */ no_data_found;
+                   v := -1;
+                 exception when no_data_found then v := v + x; end;
+               elsif k = 2 then
+                 raise no_data_found;
+               elsif k = 3 then
+                 select qty into v from app.stock where id = 4;
+               end if;
+               v := v + 1;
+             exception
+               when too_many_rows then v := 30; raise no_data_found;
+               when no_data_found then v := 20; raise no_data_found;
+             end;
+             v := v + 100;",
+            "v := v + 1000;",
+        );
+        let status = s.execute_package_ddl_status(&body).unwrap();
+        assert_eq!(
+            status.status,
+            PackageStatus::Valid,
+            "{:?}",
+            status.diagnostic
+        );
+        let call = s.prepare_output("begin app.p.run(:k,:v); end;").unwrap();
+        for (k, expected) in [(1, 113), (2, 1020), (3, 1030), (4, 111)] {
+            assert_eq!(
+                s.execute_output(&call, &[In(Number(k)), Out(8)]).unwrap(),
+                [Number(expected)]
+            );
+        }
+    }
+}
+
+#[test]
+fn raise_unwinds_a_helper_without_copying_out_and_preserves_its_identifier() {
+    let mut s = session();
+    s.execute_package_ddl(RUN).unwrap();
+    let body = with_handler(
+        "procedure raise(x out number) is begin x := 500; raise no_data_found; end raise;",
+        "v := k; raise /* no_data_found */ (v); v := -1;",
+        "v := v + 1;",
+    );
+    s.execute_package_ddl(&body).unwrap();
+    let plan = s.prepare_output("begin app.p.run(:k,:v); end;").unwrap();
+    assert_eq!(
+        s.execute_output(&plan, &[In(Number(6)), Out(8)]).unwrap(),
+        [Number(7)]
+    );
+}
+
+#[test]
+fn raise_is_one_step_in_both_executors() {
+    for locals in ["", "procedure unused is begin return; end;"] {
+        let mut s = session();
+        s.execute_package_ddl(RUN).unwrap();
+        let body = with_handler(
+            locals,
+            "for i in 1..k loop v := i; end loop; raise no_data_found;",
+            "v := v + 1;",
+        );
+        s.execute_package_ddl(&body).unwrap();
+        let plan = s.prepare_output("begin app.p.run(:k,:v); end;").unwrap();
+        // Вход в FOR, k присваиваний, RAISE и команда обработчика.
+        assert_eq!(
+            s.execute_output(&plan, &[In(Number(4094)), Out(8)])
+                .unwrap_err()
+                .code(),
+            "STEP_LIMIT"
+        );
+        assert_eq!(
+            s.execute_output(&plan, &[In(Number(4093)), Out(8)])
+                .unwrap(),
+            [Number(4094)]
+        );
+    }
+}
+
+#[test]
+fn raise_rejects_other_exceptions_functions_and_anonymous_blocks() {
+    let mut s = session();
+    let spec = s.compile_package_specification(RUN).unwrap();
+    let initial = s.execute_package_ddl(RUN).unwrap();
+    for (locals, action) in [
+        ("", "raise;"),
+        ("", "raise other;"),
+        ("", "raise too_many_rows;"),
+        ("", "raise no_data_found(1);"),
+        ("", "raise no_data_found + 1;"),
+        (
+            "function f return number is begin begin raise no_data_found; end; return 1; end;",
+            "v := f();",
+        ),
+    ] {
+        let body = with_handler(locals, action, "v := 1;");
+        assert_eq!(
+            s.compile_package_body(&body, &spec)
+                .unwrap_err()
+                .error
+                .code(),
+            "SYNTAX",
+            "{body}"
+        );
+        assert_eq!(
+            s.execute_package_ddl(&body).unwrap_err().code(),
+            "SYNTAX",
+            "{body}"
+        );
+        assert_eq!(s.package_info("app.p").unwrap(), initial);
+    }
+    for sql in [
+        "begin raise no_data_found; end;",
+        "declare raise number; begin raise no_data_found; exception when no_data_found then raise := 1; end;",
+    ] {
+        assert!(s.prepare_output(sql).is_err());
+        assert!(s.prepare_extended_output(sql).is_err());
+    }
+    let body = with_handler("", "raise no_data_found; v := missing;", "v := 1;");
+    assert_eq!(
+        s.compile_package_body(&body, &spec)
+            .unwrap_err()
+            .error
+            .code(),
+        "UNKNOWN_NAME"
+    );
+}

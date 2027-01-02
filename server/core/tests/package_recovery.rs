@@ -3489,7 +3489,7 @@ fn recover_reservation(typed: bool, snapshot: bool) {
 }
 
 #[test]
-fn update_and_sql_identifiers_keep_their_old_meaning_after_recovery() {
+fn update_sql_and_raise_identifiers_keep_their_old_meaning_after_recovery() {
     recovery_cases(|typed, snapshot| {
         for (code, expected) in [
             (
@@ -3501,6 +3501,19 @@ fn update_and_sql_identifiers_keep_their_old_meaning_after_recovery() {
                 "procedure update(sql out number) is begin sql := 8; end update;
                  begin update /* set */ (v);",
                 8,
+            ),
+            (
+                "raise number; begin raise /* no_data_found */ := 6; v := raise + 1;",
+                7,
+            ),
+            (
+                "procedure raise(x out number) is begin x := 8; end raise;
+                 begin raise /* no_data_found */ (v);",
+                8,
+            ),
+            (
+                "begin raise no_data_found; v := 0; exception when no_data_found then v := 9;",
+                9,
             ),
         ] {
             let (db, reopen) = recovery_database(typed, snapshot);
@@ -3519,7 +3532,6 @@ fn update_and_sql_identifiers_keep_their_old_meaning_after_recovery() {
             let db = reopen(db, 2);
             let mut s = db.open_session().unwrap();
             assert_eq!(s.package_info("p").unwrap(), original);
-            // Прежний помощник не требует ни флага записи, ни ручной транзакции.
             let plan = s.prepare_output("begin p.q(:v); end;").unwrap();
             assert_eq!(
                 s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),

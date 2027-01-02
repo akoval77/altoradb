@@ -352,3 +352,37 @@ mod insert;
 mod rowtype;
 mod subprograms;
 mod update;
+
+#[test]
+fn raise_reaches_only_the_missing_row_handler_and_has_no_fallthrough() {
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let s = db.open_session().unwrap();
+    for (tail, caught) in [
+        ("", false),
+        (
+            "exception when too_many_rows then dbms_output.put_line('wrong');",
+            false,
+        ),
+        (
+            "exception when no_data_found then dbms_output.put_line('caught');",
+            true,
+        ),
+        (
+            "exception when no_data_found then raise no_data_found;",
+            false,
+        ),
+    ] {
+        let sql =
+            format!("begin raise no_data_found; dbms_output.put_line('skipped'); {tail} end;");
+        let mut b = BlockParser::new(Context::Session(&s), &sql).unwrap();
+        b.procedure = Some(Scope::default());
+        b.p.expect(Word("BEGIN")).unwrap();
+        let mut before = [false; PARAM_LIMIT];
+        before[2] = true;
+        b.assigned = Some(before);
+        let code = b.executable(Vec::new(), 0, 0, false).unwrap();
+        assert!(matches!(code.actions[0].action, Action::RaiseNoDataFound));
+        assert_eq!(b.assigned, caught.then_some(before), "{tail}");
+        assert_eq!(b.on_error, [(!caught).then_some(before), None], "{tail}");
+    }
+}

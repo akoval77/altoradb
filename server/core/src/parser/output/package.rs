@@ -150,7 +150,6 @@ pub(super) struct Scope {
     pub first_local: usize,
     pub dependencies: Vec<PackageDependency>,
     pub routines: Vec<LocalRoutine>,
-    pub returns: Option<ColumnType>,
 }
 
 impl Scope {
@@ -405,7 +404,7 @@ impl BlockParser<'_> {
         self.reset_paths();
         let scope = self.procedure.as_mut().unwrap();
         let first = std::mem::replace(&mut scope.first_local, signature.params.len());
-        scope.returns = signature.returns;
+        self.returns = signature.returns;
         for (i, formal) in signature.params.iter().enumerate() {
             self.error_offset = Some(formal.offset);
             if i == PARAM_LIMIT {
@@ -441,7 +440,7 @@ impl BlockParser<'_> {
         self.records = outer_records;
         let scope = self.procedure.as_mut().unwrap();
         scope.first_local = first;
-        scope.returns = None;
+        self.returns = None;
         self.reset_paths();
         Ok(code)
     }

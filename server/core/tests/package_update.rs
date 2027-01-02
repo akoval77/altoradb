@@ -840,3 +840,126 @@ fn each_rowcount_belongs_to_the_immediately_preceding_update() {
         balance(&s, 1, 0);
     });
 }
+
+#[test]
+fn raise_after_update_rolls_back_only_unhandled_calls_and_preserves_client_locks() {
+    each_case(|db, local| {
+        let (mut a, mut b) = tables(db);
+        a.execute_insert("insert into altora.stock_balance values (6,7,0,'юг')", &[])
+            .unwrap();
+        let header = "procedure change_n(k in number, old_n in number, new_n in number,
+                      catch_it in number, n out number, serial_n out number)";
+        install(&mut a, &format!(
+            "create package altora.reserve_api as {header}; procedure read_calls(n out number); end;"
+        ));
+        install(
+            &mut a,
+            &format!(
+                "create package body altora.reserve_api as calls number := 0;
+             {header} as {}
+             begin
+               calls := calls + 1;
+               serial_n := calls;
+               dbms_output.put_line('change');
+               update altora.stock_balance set held = new_n where id = k and held = old_n;
+               n := sql%rowcount;
+               begin
+                 raise no_data_found;
+               exception when no_data_found then
+                 if catch_it = 0 then raise no_data_found; end if;
+               end;
+             end;
+             procedure read_calls(n out number) as begin n := calls; end;
+             end;",
+                helper(local)
+            ),
+        );
+        a.enable_transactions();
+        a.enable_package_update();
+        b.enable_transactions();
+        a.dbms_output().enable();
+        let plan = a
+            .prepare_output(
+                "begin altora.reserve_api.change_n(:k,:prev,:next_n,:catch_it,:n,:serial_n); end;",
+            )
+            .unwrap();
+        let change = |id, old, new, catch| {
+            [
+                In(Number(id)),
+                In(Number(old)),
+                In(Number(new)),
+                In(Number(catch)),
+                Out(8),
+                Out(8),
+            ]
+        };
+        assert_eq!(
+            a.execute_output(&plan, &change(1, 0, 3, 1)).unwrap(),
+            [Number(1), Number(1)]
+        );
+        calls(&mut a, 1);
+        lines(&mut a, &["change"]);
+        balance(&a, 1, 3);
+        balance(&b, 1, 0);
+        a.savepoint("keep").unwrap();
+        a.execute_insert("insert into altora.stock_hold values (91,1,1,'юг')", &[])
+            .unwrap();
+        for (id, old) in [(1, 3), (6, 0)] {
+            a.dbms_output().put_line("old").unwrap();
+            a.dbms_output().put("part").unwrap();
+            let applied = Cell::new(0);
+            let observe = |point| {
+                if point == Checkpoint::Apply {
+                    applied.set(applied.get() + 1);
+                }
+                false
+            };
+            let err = a
+                .execute_output_with_diagnostics(
+                    &plan,
+                    &change(id, old, 4, 0),
+                    &Execution::new(&observe, &|| false),
+                )
+                .unwrap_err();
+            assert_eq!(err.error.code(), "NO_DATA_FOUND");
+            assert_eq!(applied.get(), 1);
+            balance(&a, 1, 3);
+            balance(&a, 6, 0);
+            holds(&a, &[[91, 1, 1]]);
+            calls(&mut a, 1);
+            a.dbms_output().put_line("ial").unwrap();
+            lines(&mut a, &["old", "partial"]);
+            probe(
+                &mut b,
+                "update altora.stock_balance set held=2 where id=1",
+                true,
+            );
+            probe(
+                &mut b,
+                "update altora.stock_balance set held=2 where id=6",
+                false,
+            );
+            b.rollback().unwrap();
+        }
+        a.rollback_to("keep").unwrap();
+        holds(&a, &[]);
+        assert_eq!(
+            a.execute_output(&plan, &change(6, 0, 4, 1)).unwrap(),
+            [Number(1), Number(2)]
+        );
+        balance(&a, 6, 4);
+        probe(
+            &mut b,
+            "update altora.stock_balance set held=2 where id=6",
+            true,
+        );
+        a.rollback_to("keep").unwrap();
+        balance(&a, 1, 3);
+        balance(&a, 6, 0);
+        calls(&mut a, 2);
+        lines(&mut a, &["change"]);
+        a.commit().unwrap();
+        balance(&b, 1, 3);
+        balance(&b, 6, 0);
+    });
+}
