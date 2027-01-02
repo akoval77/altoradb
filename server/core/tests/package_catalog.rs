@@ -1495,16 +1495,20 @@ fn column_type_is_rejected_before_commit_on_wal_v1_and_v2() {
 
 #[test]
 fn column_type_rejected_in_both_anonymous_profiles_keeps_the_transaction() {
+    check_anonymous_rejection("x ada.u.n%type; begin x := 7; :v := x; end;");
+}
+
+fn check_anonymous_rejection(declaration_and_block: &str) {
     let mut f = setup();
     pending(&mut f.ada, "ada.u");
     let before = f.peer.package_info("q").unwrap();
     #[cfg(feature = "journal-test")]
     let position = f.peer.journal_position().unwrap();
-    let outer = "declare x ada.u.n%type; begin x := 7; :v := x; end;";
-    let nested = "begin declare x ada.u.n%type; begin x := 7; :v := x; end; end;";
-    rejected(f.ada.prepare_output(outer), "SYNTAX");
+    let outer = format!("declare {declaration_and_block}");
+    let nested = format!("begin {outer} end;");
+    rejected(f.ada.prepare_output(&outer), "SYNTAX");
     // Вложенный DECLARE входит только в расширенный профиль.
-    for sql in [outer, nested] {
+    for sql in [&outer, &nested] {
         assert_eq!(
             f.ada.prepare_extended_output(sql).unwrap_err().error.code(),
             "SYNTAX"
@@ -1514,4 +1518,182 @@ fn column_type_rejected_in_both_anonymous_profiles_keeps_the_transaction() {
     assert_eq!(f.peer.journal_position().unwrap(), position);
     assert_eq!(f.peer.package_info("q").unwrap(), before);
     still_pending(&mut f.ada, &f.peer, "ada.u");
+}
+
+const SKIPPED_ROWTYPE: &str = concat!(
+    "CREATE OR REPLACE PACKAGE BODY p AS\r\n",
+    "  PROCEDURE read_n(v OUT NUMBER) AS\r\n",
+    "    FUNCTION pick(k IN NUMBER) RETURN NUMBER IS\r\n",
+    "    BEGIN IF k = 1 THEN DECLARE\r\n",
+    "      /*ёж*/ r app.t%ROWTYPE;\r\n",
+    "      BEGIN r.n := 1; RETURN r.n; END;\r\n",
+    "    END IF; RETURN 7; END pick;\r\n",
+    "  BEGIN v := pick(0); END read_n; END p;"
+);
+
+#[test]
+fn skipped_rowtype_in_a_helper_requires_only_select_and_tracks_revocation() {
+    let mut f = setup();
+    let t = f.admin.table("app.t").unwrap();
+    assert!(f.ada.has_privilege(&t, Metadata).unwrap());
+    assert!(!f.ada.has_privilege(&t, Select).unwrap());
+    let signature = f.ada.execute_package_ddl(SPEC).unwrap();
+    let spec = signature.specification.generation;
+    let denied = f.ada.execute_package_ddl(SKIPPED_ROWTYPE).unwrap();
+    let column = "      /*ёж*/ r ".chars().count() + 1;
+    failed_body(&denied, SKIPPED_ROWTYPE, spec + 1, "NO_TABLE", column);
+    assert_eq!(f.peer.package_info("p").unwrap(), denied);
+
+    f.admin.revoke(&t, "ADA", &[Metadata]).unwrap();
+    f.admin.grant(&t, "ADA", &[Select]).unwrap();
+    assert!(!f.ada.has_privilege(&t, Metadata).unwrap());
+    assert!(f.ada.has_privilege(&t, Select).unwrap());
+    let call = "begin ada.p.read_n(:v); end;";
+    let args = [OutputBind::Out(8)];
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    let deps = &[("APP", "T", t.version)];
+    let first = f.ada.execute_package_ddl(COMPILE).unwrap();
+    bound_body(&first, SKIPPED_ROWTYPE, spec + 4, spec, deps, None);
+    rejected(f.ben.prepare_output(call), "NO_PACKAGE");
+    let old = f.peer.prepare_output(call).unwrap();
+    assert_eq!(f.peer.execute_output(&old, &args).unwrap(), [Number(7)]);
+
+    f.admin.revoke(&t, "ADA", &[Select]).unwrap();
+    let revoked = f.peer.package_info("p").unwrap();
+    bound_body(
+        &revoked,
+        SKIPPED_ROWTYPE,
+        spec + 4,
+        spec,
+        deps,
+        Some(SelectRevoked),
+    );
+    rejected(f.peer.execute_output(&old, &args), "STALE_PACKAGE");
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    f.admin.grant(&t, "ADA", &[Select]).unwrap();
+    assert_eq!(f.peer.package_info("p").unwrap(), revoked);
+    rejected(f.peer.prepare_output(call), "INVALID_PACKAGE");
+    let restored = f.ada.execute_package_ddl(COMPILE).unwrap();
+    assert_eq!(restored.specification, signature.specification);
+    bound_body(&restored, SKIPPED_ROWTYPE, spec + 7, spec, deps, None);
+    rejected(f.peer.execute_output(&old, &args), "STALE_PACKAGE");
+    let fresh = f.peer.prepare_output(call).unwrap();
+    assert_eq!(f.peer.execute_output(&fresh, &args).unwrap(), [Number(7)]);
+}
+
+#[test]
+fn rowtype_type_and_select_share_one_dependency_and_rebind_reordered_stock() {
+    use altora_core::{
+        OutputBind::{In, Out},
+        Value::Text,
+    };
+
+    let db = Instance::new(Database::new().unwrap()).unwrap();
+    let mut owner = db.open_session().unwrap();
+    let mut peer = db.open_session().unwrap();
+    let table =
+        "create table altora.stock(id number not null, qty number, held number, zone varchar2(16))";
+    let drop_stock = "drop table altora.stock";
+    let package = "altora.stock_quote";
+    let header = concat!(
+        "procedure check_pick(p_id in number, p_free out number, ",
+        "p_need in number, p_status out varchar2(16))"
+    );
+    let spec = format!("create package {package} as {header}; end;");
+    // Привязка %TYPE к qty остаётся корректной и без held.
+    let source = format!(
+        "create or replace package body {package} as\r\n\
+         {header} as\r\n\
+         v_bin altora.stock%rowtype; v_need altora.stock.qty%type := p_need;\r\n\
+         begin select * into v_bin from altora.stock where id = p_id;\r\n\
+         /*ёж*/ v_bin.qty := v_bin.qty - v_bin.held;\r\n\
+         p_free := v_bin.qty;\r\n\
+         if v_bin.qty < v_need then p_status := 'мало'; else p_status := 'готово'; end if;\r\n\
+         end check_pick; end stock_quote;"
+    );
+    let call = "begin altora.stock_quote.check_pick(:id, :free, :need, :status); end;";
+    let compile = "alter package altora.stock_quote compile body";
+    let args = [In(Number(1)), Out(8), In(Number(5)), Out(16)];
+    let expected = [Number(5), Text("готово".into())];
+
+    owner.execute_ddl(table).unwrap();
+    owner
+        .execute_insert("insert into altora.stock values (1,7,2,'юг')", &[])
+        .unwrap();
+    let version = owner.table("altora.stock").unwrap().version;
+    let signature = owner.execute_package_ddl(&spec).unwrap();
+    let generation = signature.specification.generation;
+    let installed = owner.execute_package_ddl(&source).unwrap();
+    let deps = &[("ALTORA", "STOCK", version)];
+    bound_body(&installed, &source, generation + 1, generation, deps, None);
+    let old = peer.prepare_output(call).unwrap();
+    assert_eq!(peer.execute_output(&old, &args).unwrap(), expected);
+
+    owner.execute_ddl(drop_stock).unwrap();
+    let dropped = peer.package_info(package).unwrap();
+    bound_body(
+        &dropped,
+        &source,
+        generation + 1,
+        generation,
+        deps,
+        Some(TableDropped),
+    );
+    rejected(peer.execute_output(&old, &args), "STALE_PACKAGE");
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+
+    owner
+        .execute_ddl(&table.replace("held number, ", ""))
+        .unwrap();
+    let missing = owner.table("altora.stock").unwrap().version;
+    assert_ne!(missing, version);
+    assert_eq!(peer.package_info(package).unwrap(), dropped);
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+    let broken = owner.execute_package_ddl(compile).unwrap();
+    let column = "/*ёж*/ v_bin.qty := v_bin.qty - v_bin.".chars().count() + 1;
+    failed_body(&broken, &source, generation + 4, "UNKNOWN_NAME", column);
+    assert_eq!(broken.specification, signature.specification);
+    assert_eq!(peer.package_info(package).unwrap(), broken);
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+    rejected(peer.execute_output(&old, &args), "STALE_PACKAGE");
+
+    owner.execute_ddl(drop_stock).unwrap();
+    owner
+        .execute_ddl(&table.replace("qty number, held", "held number, qty"))
+        .unwrap();
+    owner
+        .execute_insert("insert into altora.stock values (1,2,7,'юг')", &[])
+        .unwrap();
+    let reordered = owner.table("altora.stock").unwrap().version;
+    assert_ne!(reordered, version);
+    assert_ne!(reordered, missing);
+    assert_eq!(peer.package_info(package).unwrap(), broken);
+    rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+    let fixed = owner.execute_package_ddl(compile).unwrap();
+    assert_eq!(fixed.specification, signature.specification);
+    bound_body(
+        &fixed,
+        &source,
+        generation + 8,
+        generation,
+        &[("ALTORA", "STOCK", reordered)],
+        None,
+    );
+    assert_eq!(peer.package_info(package).unwrap(), fixed);
+    rejected(peer.execute_output(&old, &args), "STALE_PACKAGE");
+    let fresh = peer.prepare_output(call).unwrap();
+    assert_eq!(peer.execute_output(&fresh, &args).unwrap(), expected);
+}
+
+#[test]
+fn rowtype_respects_the_wal_v1_and_v2_guard_before_commit() {
+    check_wal_v1_and_v2_guard(
+        "create package body p as procedure read_n(v out number) as
+         r app.t%rowtype; begin select * into r from app.t; v := r.n; end; end;",
+    );
+}
+
+#[test]
+fn rowtype_is_rejected_in_both_anonymous_profiles_before_commit() {
+    check_anonymous_rejection("r ada.u%rowtype; begin :v := 7; end;");
 }
