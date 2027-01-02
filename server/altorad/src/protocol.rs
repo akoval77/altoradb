@@ -339,6 +339,7 @@ impl<'a> Connection<'a> {
                     },
                 ) = (version, self.packages)
                 {
+                    self.session.enable_package_functions();
                     if dictionary {
                         self.session.enable_package_dictionary();
                     }
