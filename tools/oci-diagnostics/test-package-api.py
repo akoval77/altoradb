@@ -413,6 +413,51 @@ def changed():
         b.done(0)
 
 
+def scalar_assignment(profile):
+    # Synthetic metadata only. Both live channels deliberately share the
+    # same numeric session and plan IDs. No SQL execution is assumed here.
+    sql = b"begin :p1 := altora.warehouse.free_qty(:p2); end;"
+    if profile == "utf16le":
+        sql = sql.ljust(160)
+    slots = (("P1", 2, 0), ("P2", 1, 0))
+
+    def describe(listener):
+        with listener.accept()[0] as conn:
+            temp = Peer(conn, 101)
+            bind.Client.block(temp, 11, sql, slots)
+            temp.release(11)
+            temp.done(2)
+
+    def request(p, capacity, key):
+        p.request(b"E", struct.pack("<QI", 7, 2) + bind.out(capacity) + b"\x01" + bind.cell(key))
+
+    with server("scalar-" + profile, session_ids=(101, 101), with_listener=True) as ((a, b), listener):
+        describe(listener)
+        bind.Client.block(a, 7, sql, slots)
+        request(a, 8, 1)
+        a.reply(bind.result(5))
+        for changed in ((("P2", 2, 0), ("P1", 1, 0)), (("P1", 1, 0), ("P2", 2, 0))):
+            describe(listener)
+            bind.Client.block(b, 7, sql, changed)
+            b.release(7)
+
+        describe(listener)
+        # No P or E on A for the invalid length. B gets only one live P.
+        bind.Client.block(b, 7, sql, slots)
+        request(b, 4, 4294967297)
+        b.reply(b"OUT_CAPACITY", 1)
+        for key, value in ((4294967297, 4294967296), (2, 0), (3, None)):
+            request(b, 8, key)
+            b.reply(bind.result(value))
+        request(b, 8, 1)
+        b.conn.shutdown(socket.SHUT_WR)
+        b.done(10)
+        request(a, 8, 4294967297)
+        a.reply(bind.result(4294967296))
+        a.release(7)
+        a.done(4)
+
+
 def deferred_output():
     sql = b"begin dbms_output.get_line(:s,:n); end;"
     slots = (("S", 2, 32767), ("N", 2, 0))
@@ -559,6 +604,7 @@ if __name__ == "__main__":
                 lost_confirmation(sys.argv[2], encoding, fault)
         temporary(encoding)
         deferred(encoding)
+        scalar_assignment(encoding)
     changed()
     deferred_output()
     owner_loss()
@@ -582,6 +628,7 @@ if __name__ == "__main__":
     print("PASS API T refusal, journal uncertainty and owner loss")
     if len(sys.argv) == 3:
         print("PASS API single COMMIT loss observer and invalid confirmations")
+    print("PASS API scalar OUT first, 64-bit rebind and owner loss")
     print("PASS API SAVEPOINT, cursor continuity, Bind and Define across T")
     print("PASS API diagnostics, reprepare, plan limit and channel loss")
     print("PASS API public client, v12 handshake, Prepare, Bind, Define, Execute and Fetch")

@@ -820,6 +820,113 @@ static void changed(uint16_t port) {
     package_environment_close(&env);
 }
 
+typedef struct {
+    int64_t key,result;
+    int32_t narrow;
+    int16_t indicator[2];
+    uint16_t length[2],rcode[2];
+} Scalar;
+
+static PackageBuffer scalar_out(Scalar *s,int narrow) {
+    return (PackageBuffer){narrow ? (void *)&s->narrow : (void *)&s->result,
+                           s->indicator,s->length,s->rcode,PACKAGE_SQLT_INT,narrow ? 4u : 8u};
+}
+
+static PackageBindId scalar_prepare(PackageCommand *cmd,PackageProfile profile,Scalar *s,int narrow) {
+    char sql[161]="begin :p1 := altora.warehouse.free_qty(:p2); end;";
+    if (profile==PACKAGE_UTF16LE) {
+        // Exercise the short-write wrapper (127 bytes) during both P calls.
+        size_t n=strlen(sql);
+        memset(sql+n,' ',sizeof(sql)-1-n);
+    }
+    prepare(cmd,profile,sql,PACKAGE_BLOCK,0);
+    const PackageBlockDescription *d=package_command_describe(cmd);
+    assert(d && d->count==2);
+    assert(!strcmp(d->slots[0].name,"P1") && d->slots[0].direction==PACKAGE_OUT && !d->slots[0].width);
+    assert(!strcmp(d->slots[1].name,"P2") && d->slots[1].direction==PACKAGE_IN && !d->slots[1].width);
+
+    *s=(Scalar){.key=INT64_C(4294967297),.result=-17,.narrow=-18,
+                .indicator={-1,0},.length={19,8},.rcode={20,21}};
+    PackageBuffer input={&s->key,s->indicator+1,s->length+1,s->rcode+1,PACKAGE_SQLT_INT,8};
+    PackageBindId out=0,in=0;
+    assert(package_command_bind_by_pos(cmd,1,&out,scalar_out(s,narrow))==PACKAGE_OK);
+    assert(package_command_bind_by_name(cmd,":p2",&in,input)==PACKAGE_OK);
+    assert(in && out && in!=out);
+    return out;
+}
+
+static void scalar_refusal(PackageCommand *cmd,PackageSession *session,const Scalar *s,
+                           PackageStatus expected) {
+    Scalar before;
+    memcpy(&before,s,sizeof(before));
+    assert(package_command_execute(cmd,session,1,PACKAGE_DEFAULT)==expected);
+    assert(!memcmp(&before,s,sizeof(before)));
+}
+
+static void scalar_call(PackageCommand *cmd,PackageSession *session,Scalar *s,
+                        int64_t key,int64_t result,int missing) {
+    s->key=key;
+    s->rcode[0]=s->rcode[1]=99;
+    assert(package_command_execute(cmd,session,1,PACKAGE_DEFAULT)==PACKAGE_OK);
+    assert(s->result==result && s->narrow==-18 && !s->rcode[0] && !s->rcode[1]);
+    assert(s->indicator[0]==(missing ? -1 : 0) && s->length[0]==(missing ? 0 : 8));
+    assert(s->key==key && !s->indicator[1] && s->length[1]==8);
+}
+
+static void scalar_assignment(uint16_t port,PackageProfile profile) {
+    PackageEnvironment *env=NULL;
+    PackageSession *a=NULL,*b=NULL;
+    PackageCommand *active=NULL,*pending=NULL;
+    Scalar left,right;
+    assert(package_environment_create(&env,port,5000,profile)==PACKAGE_OK);
+    assert(package_environment_open(env,&a)==PACKAGE_OK);
+    assert(package_environment_open(env,&b)==PACKAGE_OK);
+    assert(package_environment_command(env,&active)==PACKAGE_OK);
+    assert(package_environment_command(env,&pending)==PACKAGE_OK);
+    scalar_prepare(active,profile,&left,0);
+    scalar_call(active,a,&left,1,5,0);
+    const PackageBlockDescription *prior=package_command_describe(active);
+
+    // Final P changes only the order of names, then only the directions.
+    for (unsigned i=0;i<2;i++) {
+        scalar_prepare(pending,profile,&right,1);
+        scalar_refusal(pending,b,&right,PACKAGE_INPUT);
+        assert(package_command_kind(pending)==PACKAGE_NONE && !package_command_describe(pending));
+        scalar_refusal(pending,a,&right,PACKAGE_INPUT);
+    }
+
+    PackageBindId out=scalar_prepare(pending,profile,&right,1);
+    const PackageBlockDescription *desc=package_command_describe(pending);
+    right.length[1]=4;
+    scalar_refusal(pending,a,&right,PACKAGE_INPUT);
+    right.length[1]=8;
+    scalar_refusal(pending,b,&right,PACKAGE_REJECTED);
+    diagnostic(pending,"OUT_CAPACITY");
+    scalar_refusal(pending,a,&right,PACKAGE_INPUT);
+    assert(package_command_describe(pending)==desc);
+
+    // Only P1 gets a new buffer. P2 stays bound by reference on B.
+    PackageBindId original=out;
+    assert(package_command_bind_by_name(pending,"P1",&out,scalar_out(&right,0))==PACKAGE_OK);
+    assert(out==original);
+    scalar_call(pending,b,&right,INT64_C(4294967297),INT64_C(4294967296),0);
+    diagnostic(pending,"");
+    scalar_call(pending,b,&right,2,0,0);
+    right.result=-42;
+    scalar_call(pending,b,&right,3,-42,1); // NULL leaves the data bytes intact.
+
+    right.key=1;
+    right.rcode[0]=right.rcode[1]=77;
+    scalar_refusal(pending,b,&right,PACKAGE_TRANSPORT);
+    assert(!package_command_describe(pending));
+    scalar_refusal(pending,a,&right,PACKAGE_INPUT);
+    assert(package_command_describe(active)==prior && left.result==5);
+    scalar_call(active,a,&left,INT64_C(4294967297),INT64_C(4294967296),0);
+    assert(package_command_free(&pending)==PACKAGE_OK);
+    assert(package_command_free(&active)==PACKAGE_OK);
+    package_environment_close(&env);
+}
+
 static void deferred_output(uint16_t port) {
     PackageEnvironment *env=NULL;
     PackageSession *a=NULL,*b=NULL;
@@ -960,6 +1067,10 @@ int main(int argc,char **argv) {
         return 0;
     }
     PackageProfile profile=!strcmp(argv[2],"utf16le") ? PACKAGE_UTF16LE : PACKAGE_CP1251;
+    if (!strcmp(argv[2],"scalar-cp1251") || !strcmp(argv[2],"scalar-utf16le")) {
+        scalar_assignment(port,!strcmp(argv[2],"scalar-utf16le") ? PACKAGE_UTF16LE : PACKAGE_CP1251);
+        return 0;
+    }
     if (!strcmp(argv[2],"defer-output")) {
         deferred_output(port);
         return 0;
