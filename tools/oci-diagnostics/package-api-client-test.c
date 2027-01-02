@@ -590,12 +590,36 @@ static void deferred(uint16_t port,PackageProfile profile) {
     assert(package_command_execute(c.block,a,1,PACKAGE_DESCRIBE_ONLY)==PACKAGE_INPUT);
     assert(package_command_execute(c.block,other,1,0)==PACKAGE_INPUT && c.output==99);
     const PackageBlockDescription *before=package_command_describe(c.block);
+    assert(package_command_execute(c.ddl,other,1,0)==PACKAGE_INPUT);
+    assert(package_command_execute(c.ddl,a,0,0)==PACKAGE_INPUT);
+    assert(package_command_execute(c.ddl,a,1,PACKAGE_DESCRIBE_ONLY)==PACKAGE_INPUT);
     c.session=b;
     call(&c,4,3);
     assert(package_command_describe(c.block)==before);
     assert(package_command_execute(c.block,a,1,0)==PACKAGE_INPUT);
     call(&c,2,1);
     assert(package_command_bind_by_pos(c.block,1,&c.bind,in)==PACKAGE_OK);
+
+    assert(package_command_execute(c.ddl,b,1,0)==PACKAGE_OK);
+    PackageResult warning=package_command_result(c.ddl);
+    assert(warning.invalid && warning.part==PACKAGE_BODY && warning.line==9 && warning.column==14);
+    assert(!strcmp(warning.code,"UNKNOWN_NAME"));
+    assert(package_command_execute(c.ddl,a,1,0)==PACKAGE_INPUT);
+    // The earlier E returned 1. Invalidating its plan must not change OUT.
+    assert(package_command_execute(c.block,b,1,0)==PACKAGE_REJECTED);
+    diagnostic(c.block,"STALE_PACKAGE");
+    assert(!package_command_describe(c.block));
+    assert(package_command_execute(c.block,b,1,0)==PACKAGE_INPUT);
+    assert(package_command_execute(c.block,a,1,0)==PACKAGE_INPUT);
+    assert(c.output==1 && !c.indicator && !c.rcode && c.length==4);
+
+    prepare(c.ddl,profile,"alter package p compile body",PACKAGE_DDL,PACKAGE_BODY);
+    assert(package_command_execute(c.ddl,b,1,0)==PACKAGE_REJECTED);
+    diagnostic(c.ddl,"DDL_DISABLED");
+    assert(package_command_execute(c.ddl,a,1,0)==PACKAGE_INPUT);
+    assert(package_command_execute(c.ddl,b,1,0)==PACKAGE_OK);
+    PackageResult valid=package_command_result(c.ddl);
+    assert(valid.part==PACKAGE_BODY && !valid.invalid && !valid.code[0]);
     assert(package_command_execute(c.query,a,0,PACKAGE_DESCRIBE_ONLY)==PACKAGE_OK);
     assert(package_command_execute(c.query,b,0,0)==PACKAGE_INPUT);
     assert(package_command_param_attributes(c.query,c.param)==attr);
@@ -605,6 +629,7 @@ static void deferred(uint16_t port,PackageProfile profile) {
         assert(c.columns[4].data[0]==1 && c.columns[4].data[1]==2);
         assert(c.columns[7].indicator[0]==-1);
     }
+    assert(package_command_close_cursor(c.query)==PACKAGE_OK);
     Column *last=&c.columns[7];
     PackageBuffer lastbuf={last->data,last->indicator,last->length,last->rcode,PACKAGE_SQLT_INT,1};
     assert(package_command_define_by_pos(c.query,8,&c.define,lastbuf,2,0)==PACKAGE_OK);
@@ -664,6 +689,121 @@ static void changed(uint16_t port) {
     package_environment_close(&env);
 }
 
+static void deferred_output(uint16_t port) {
+    PackageEnvironment *env=NULL;
+    PackageSession *a=NULL,*b=NULL;
+    PackageCommand *cmd=NULL;
+    assert(package_environment_create(&env,port,5000,PACKAGE_CP1251)==PACKAGE_OK);
+    assert(package_environment_open(env,&a)==PACKAGE_OK);
+    assert(package_environment_open(env,&b)==PACKAGE_OK);
+    assert(package_environment_command(env,&cmd)==PACKAGE_OK);
+    prepare(cmd,PACKAGE_CP1251,"begin dbms_output.get_line(:s,:n); end;",PACKAGE_BLOCK,0);
+    char text[8]="before";
+    int32_t number=42;
+    int16_t indicators[2]={-1,-1};
+    uint16_t lengths[2]={19,20},rcodes[2]={21,22};
+    PackageBuffer s={text,indicators,lengths,rcodes,PACKAGE_SQLT_STR,3};
+    PackageBuffer n={&number,indicators+1,lengths+1,rcodes+1,PACKAGE_SQLT_INT,4};
+    PackageBindId first=0,last=0;
+    assert(package_command_bind_by_pos(cmd,1,&first,s)==PACKAGE_OK);
+    assert(package_command_bind_by_pos(cmd,2,&last,n)==PACKAGE_OK);
+    assert(package_command_execute(cmd,a,1,0)==PACKAGE_REJECTED);
+    diagnostic(cmd,"OUT_CAPACITY");
+    assert(package_command_execute(cmd,b,1,0)==PACKAGE_INPUT);
+    s.bytes=sizeof(text);
+    assert(package_command_bind_by_pos(cmd,1,&first,s)==PACKAGE_OK);
+    // The server consumed the line. Its text does not fit the code page.
+    assert(package_command_execute(cmd,a,1,0)==PACKAGE_OUTPUT);
+    diagnostic(cmd,"");
+    assert(package_command_execute(cmd,b,1,0)==PACKAGE_INPUT);
+    assert(!memcmp(text,"before\0",sizeof(text)) && number==42);
+    assert(indicators[0]==-1 && indicators[1]==-1 && lengths[0]==19 && lengths[1]==20);
+    assert(rcodes[0]==21 && rcodes[1]==22);
+    assert(package_command_free(&cmd)==PACKAGE_OK);
+    package_environment_close(&env);
+}
+
+static void owner_loss(uint16_t port,const char *mode) {
+    PackageEnvironment *env=NULL;
+    PackageSession *a=NULL,*b=NULL;
+    PackageCommand *prior=NULL,*pending=NULL;
+    Commands good={0},lost={0};
+    assert(package_environment_create(&env,port,5000,PACKAGE_CP1251)==PACKAGE_OK);
+    assert(package_environment_open(env,&a)==PACKAGE_OK);
+    assert(package_environment_open(env,&b)==PACKAGE_OK);
+    assert(package_command_create(a,&prior)==PACKAGE_OK);
+    prepare(prior,PACKAGE_CP1251,"alter package p compile body",PACKAGE_DDL,PACKAGE_BODY);
+    assert(package_environment_command(env,&good.query)==PACKAGE_OK);
+    assert(package_environment_command(env,&good.ddl)==PACKAGE_OK);
+    prepare(good.query,PACKAGE_CP1251,query_sql,PACKAGE_SELECT,0);
+    register_columns(&good,PACKAGE_CP1251);
+    assert(package_command_execute(good.query,b,0,0)==PACKAGE_OK);
+    fetch(good.query,PACKAGE_OK,0,2,2);
+    prepare(good.ddl,PACKAGE_CP1251,"alter package p compile body",PACKAGE_DDL,PACKAGE_BODY);
+    assert(package_command_execute(good.ddl,b,1,0)==PACKAGE_OK);
+    assert(package_environment_command(env,&pending)==PACKAGE_OK);
+    prepare(pending,PACKAGE_CP1251,query_sql,PACKAGE_SELECT,0);
+    PackageParam *param=package_command_param_get(pending,1);
+    assert(param && package_command_param_attributes(pending,param));
+    PackageCommand *fault=NULL;
+    assert(package_environment_command(env,&fault)==PACKAGE_OK);
+    unsigned iterations=1;
+    if (!strcmp(mode,"owner-G")) {
+        char text[257];
+        memset(text,' ',228);
+        strcpy(text+228,"alter package p compile body");
+        prepare(fault,PACKAGE_CP1251,text,PACKAGE_DDL,PACKAGE_BODY);
+        assert(package_command_execute(fault,a,1,0)==PACKAGE_TRANSPORT);
+    } else if (!strcmp(mode,"owner-F")) {
+        iterations=0;
+        lost.query=fault;
+        prepare(fault,PACKAGE_CP1251,query_sql,PACKAGE_SELECT,0);
+        register_columns(&lost,PACKAGE_CP1251);
+        assert(package_command_execute(fault,a,0,0)==PACKAGE_OK);
+        Column before[8];
+        memset(lost.columns,0x55,sizeof(lost.columns));
+        memcpy(before,lost.columns,sizeof(before));
+        fetch(fault,PACKAGE_PROTOCOL,PACKAGE_FETCH_ERROR,0,0);
+        assert(!memcmp(before,lost.columns,sizeof(before)));
+        assert(!package_command_param_attributes(fault,lost.param));
+        package_param_free(&lost.param);
+    } else {
+        prepare(fault,PACKAGE_CP1251,block_sql,PACKAGE_BLOCK,0);
+        lost.output=17;
+        PackageBuffer in={&lost.input,NULL,NULL,NULL,PACKAGE_SQLT_INT,4};
+        PackageBuffer out={&lost.output,&lost.indicator,NULL,NULL,PACKAGE_SQLT_INT,4};
+        PackageBindId id=0;
+        assert(package_command_bind_by_pos(fault,1,&lost.bind,in)==PACKAGE_OK);
+        assert(package_command_bind_by_pos(fault,2,&id,out)==PACKAGE_OK);
+        assert(package_command_execute(fault,a,1,0)==PACKAGE_TRANSPORT);
+        assert(lost.output==17 && !lost.indicator);
+    }
+    assert(package_command_kind(fault)==PACKAGE_NONE && package_command_kind(prior)==PACKAGE_NONE);
+    assert(package_command_execute(fault,b,iterations,0)==PACKAGE_INPUT);
+    assert(package_command_kind(pending)==PACKAGE_NONE && !package_command_param_attributes(pending,param));
+    assert(package_command_execute(pending,b,0,0)==PACKAGE_INPUT);
+    assert(package_command_create(a,&lost.block)==PACKAGE_INPUT);
+    package_session_close(&a);
+
+    // B's original descriptor, cursor, next row, arrays and warning all survive.
+    assert(package_command_param_attributes(good.query,good.param));
+    assert(package_command_row_count(good.query)==2);
+    fetch(good.query,PACKAGE_OK,PACKAGE_NO_DATA,1,3);
+    assert(good.columns[4].data[0]==3 && good.columns[7].data[0]==16);
+    assert(package_command_close_cursor(good.query)==PACKAGE_OK);
+    assert(package_command_part(good.ddl)==PACKAGE_BODY);
+    PackageResult warning=package_command_result(good.ddl);
+    assert(warning.invalid && warning.line==9 && warning.column==14 && !strcmp(warning.code,"UNKNOWN_NAME"));
+    package_param_free(&good.param);
+    package_param_free(&param);
+    assert(package_command_free(&fault)==PACKAGE_OK);
+    assert(package_command_free(&prior)==PACKAGE_OK);
+    assert(package_command_free(&pending)==PACKAGE_OK);
+    assert(package_command_free(&good.query)==PACKAGE_OK);
+    assert(package_command_free(&good.ddl)==PACKAGE_OK);
+    package_environment_close(&env);
+}
+
 int main(int argc,char **argv) {
     assert(argc==3);
     uint16_t port=(uint16_t)atoi(argv[1]);
@@ -672,6 +812,14 @@ int main(int argc,char **argv) {
         return 0;
     }
     PackageProfile profile=!strcmp(argv[2],"utf16le") ? PACKAGE_UTF16LE : PACKAGE_CP1251;
+    if (!strcmp(argv[2],"defer-output")) {
+        deferred_output(port);
+        return 0;
+    }
+    if (!strncmp(argv[2],"owner-",6)) {
+        owner_loss(port,argv[2]);
+        return 0;
+    }
     if (!strcmp(argv[2],"changed")) {
         changed(port);
         return 0;
