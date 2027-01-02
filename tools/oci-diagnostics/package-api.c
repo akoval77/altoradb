@@ -26,6 +26,7 @@ struct PackageCommand {
     PackageSession *owner;
     PackageCommand *next;
     PackageKind kind;
+    SqlBlock block_shape;
     bool release_only; // final description changed and R was refused
     PackageResult result;
     char *pending_sql; // exact UTF-8 retained only until owner selection or reset
@@ -120,6 +121,7 @@ static void discard(PackageCommand *command) {
     if (command->kind==PACKAGE_DDL) package_release(command->plan.ddl);
     forget_pending(command);
     command->release_only=false;
+    command->block_shape=SBL_NONE;
     command->kind=PACKAGE_NONE;
 }
 
@@ -365,6 +367,7 @@ static PackageStatus prepare_utf8(PackageCommand *command,const char *sql,uint32
         return PACKAGE_OK;
     }
     if (shape.kind==SK_PLSQL) {
+        command->block_shape=shape.block;
         if (!session) return prepare_unbound(command,sql,length,NULL);
         command->plan.block=(BlockBindings){0};
         PackageStatus status=block_bind_prepare(&command->plan.block,&session->wire,session->id,
@@ -386,10 +389,16 @@ static PackageStatus prepare_utf8(PackageCommand *command,const char *sql,uint32
 }
 
 PackageStatus package_command_prepare(PackageCommand *command,const void *text,size_t bytes) {
+    return package_command_prepare_ex(command,text,bytes,1,PACKAGE_DEFAULT);
+}
+
+PackageStatus package_command_prepare_ex(PackageCommand *command,const void *text,size_t bytes,
+                                         uint32_t syntax,uint32_t mode) {
     if (!command || (!command->environment && !live(command->owner)))
         return finish(command,PACKAGE_INPUT);
     PackageStatus status=release_plan(command);
     if (status!=PACKAGE_OK) return finish(command,status);
+    if (syntax!=1 || mode!=PACKAGE_DEFAULT) return finish(command,PACKAGE_INPUT);
     if (command->environment) {
         unsigned active=0;
         command->owner=NULL;
@@ -418,6 +427,22 @@ PackageStatus package_command_prepare(PackageCommand *command,const void *text,s
 const PackageBlockDescription *package_command_describe(const PackageCommand *command) {
     if (package_command_kind(command)!=PACKAGE_BLOCK) return NULL;
     return block_bind_describe(&command->plan.block);
+}
+
+uint16_t package_command_statement_type(const PackageCommand *command) {
+    switch (package_command_kind(command)) {
+    case PACKAGE_SELECT: return 1;
+    case PACKAGE_DDL: return package_ddl_type(command->plan.ddl);
+    case PACKAGE_BLOCK:
+        if (!package_command_describe(command)) return 0;
+        return command->block_shape==SBL_BEGIN ? 8 : 9;
+    default: return 0;
+    }
+}
+
+uint32_t package_command_bind_count(const PackageCommand *command) {
+    const PackageBlockDescription *description=package_command_describe(command);
+    return description ? description->count : 0;
 }
 
 uint32_t package_command_param_count(const PackageCommand *command) {

@@ -1,5 +1,6 @@
 #include "package-statement.h"
 #include "sql-shape.h"
+#include "sql-token.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -8,6 +9,7 @@ struct PackageStatement {
     uint64_t session;
     uint32_t size;
     uint8_t part;
+    uint16_t type;
     char pending_sql[];
 };
 
@@ -20,12 +22,18 @@ PackageStatement *package_prepare(const char *sql,uint32_t size) {
     s->session=0;
     s->size=size;
     s->part=part;
+    const char *cursor=sql;
+    s->type=is(scan_token(&cursor,sql+size,true),"ALTER") ? 7 : 5;
     memcpy(s->pending_sql,sql,size);
     return s;
 }
 
 uint8_t package_describe(const PackageStatement *s) {
     return s ? s->part : 0;
+}
+
+uint16_t package_ddl_type(const PackageStatement *s) {
+    return s && s->part ? s->type : 0;
 }
 
 PackageStatus package_execute(PackageStatement *s,const PackageWire *wire,
