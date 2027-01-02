@@ -2008,3 +2008,204 @@ fn package_update_respects_the_wal_v1_and_v2_guard_before_commit() {
          end; end;",
     );
 }
+
+#[test]
+fn skipped_delete_alone_tracks_the_table_and_rebinds_only_after_recompilation() {
+    use altora_core::OutputBind::{In, Out};
+
+    let name = "altora.stock_hold";
+    let table = "create table altora.stock_hold(request_id number primary key, need number)";
+    let drop_target = "drop table altora.stock_hold";
+    let package = "altora.reserve_api";
+    let header = "procedure remove_n(k in number, v in number, n out number)";
+    let spec = format!("create package {package} as {header}; end;");
+    let compile = "alter package altora.reserve_api compile body";
+    let call = "begin altora.reserve_api.remove_n(:k,:v,:n); end;";
+    // Кроме DELETE, ссылок на stock_hold нет. Первый разрешённый вызов обходит удаление.
+    let prefix = "/*ёж*/ delete from ";
+    let source = format!(
+        "create package body {package} as\r\n\
+         {header} as\r\n\
+         begin n := 0;\r\n\
+         if k > 0 then\r\n\
+         {prefix}altora.stock_hold where request_id = k and need = v;\r\n\
+         n := sql%rowcount; end if; end remove_n; end reserve_api;"
+    );
+    let args = |k, v| [In(Number(k)), In(Number(v)), Out(8)];
+    for database in [Database::new(), Database::new_typed()] {
+        let db = Instance::new(database.unwrap()).unwrap();
+        let mut owner = db.open_session().unwrap();
+        let mut peer = db.open_session().unwrap();
+        owner.execute_ddl(table).unwrap();
+        owner
+            .execute_insert("insert into altora.stock_hold values (201,3)", &[])
+            .unwrap();
+        let version = owner.table(name).unwrap().version;
+        let signature = owner.execute_package_ddl(&spec).unwrap();
+        let generation = signature.specification.generation;
+        let installed = owner.execute_package_ddl(&source).unwrap();
+        let deps = &[("ALTORA", "STOCK_HOLD", version)];
+        bound_body(&installed, &source, generation + 1, generation, deps, None);
+        peer.enable_transactions();
+        let old = peer.prepare_output(call).unwrap();
+        rejected(
+            peer.execute_output(&old, &args(201, 3)),
+            "PACKAGE_DELETE_DISABLED",
+        );
+        assert!(!peer.has_pending_writes().unwrap());
+        peer.enable_package_delete();
+        assert_eq!(peer.execute_output(&old, &args(0, 3)).unwrap(), [Number(0)]);
+        peer.rollback().unwrap();
+
+        owner.execute_ddl(drop_target).unwrap();
+        let dropped = peer.package_info(package).unwrap();
+        bound_body(
+            &dropped,
+            &source,
+            generation + 1,
+            generation,
+            deps,
+            Some(TableDropped),
+        );
+        // Даже вызов, пропускающий DELETE, требует актуального тела.
+        rejected(peer.execute_output(&old, &args(0, 3)), "STALE_PACKAGE");
+        rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+        owner
+            .execute_ddl(&table.replace("primary key", "not null"))
+            .unwrap();
+        let keyless = owner.table(name).unwrap().version;
+        assert_ne!(keyless, version);
+        assert_eq!(peer.package_info(package).unwrap(), dropped);
+        let broken = owner.execute_package_ddl(compile).unwrap();
+        failed_body(
+            &broken,
+            &source,
+            generation + 4,
+            "NO_PRIMARY_KEY",
+            prefix.chars().count() + 1,
+        );
+        assert_eq!(broken.specification, signature.specification);
+        rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+
+        owner.execute_ddl(drop_target).unwrap();
+        owner
+            .execute_ddl(
+                "create table altora.stock_hold(need number, request_id number primary key)",
+            )
+            .unwrap();
+        owner
+            .execute_insert("insert into altora.stock_hold values (3,201)", &[])
+            .unwrap();
+        let restored = owner.table(name).unwrap();
+        assert_ne!(restored.version, version);
+        assert_ne!(restored.version, keyless);
+        assert_eq!(peer.package_info(package).unwrap(), broken);
+        rejected(peer.prepare_output(call), "INVALID_PACKAGE");
+        let fixed = owner.execute_package_ddl(compile).unwrap();
+        bound_body(
+            &fixed,
+            &source,
+            generation + 8,
+            generation,
+            &[("ALTORA", "STOCK_HOLD", restored.version)],
+            None,
+        );
+        assert_eq!(fixed.specification, signature.specification);
+        assert_eq!(peer.package_info(package).unwrap(), fixed);
+        rejected(peer.execute_output(&old, &args(201, 3)), "STALE_PACKAGE");
+        let fresh = peer.prepare_output(call).unwrap();
+        assert_eq!(
+            peer.execute_output(&fresh, &args(201, 4)).unwrap(),
+            [Number(0)]
+        );
+        assert!(!peer.has_pending_writes().unwrap());
+        assert_eq!(
+            peer.execute_output(&fresh, &args(201, 3)).unwrap(),
+            [Number(1)]
+        );
+        assert_eq!(peer.row_by_key(&restored, &Number(201)).unwrap(), None);
+        let before = owner.row_by_key(&restored, &Number(201)).unwrap().unwrap();
+        assert_eq!(before.1, [Number(3), Number(201)]);
+        peer.rollback().unwrap();
+        assert_eq!(
+            peer.row_by_key(&restored, &Number(201)).unwrap(),
+            Some(before)
+        );
+    }
+}
+
+#[test]
+fn ordinary_delete_grant_does_not_authorize_foreign_package_writes() {
+    use altora_core::Privilege::Delete;
+
+    for database in [Database::new(), Database::new_typed()] {
+        let db = Instance::new(database.unwrap()).unwrap();
+        db.create_principal("OTHER").unwrap();
+        let mut other = db.open_session_as("OTHER").unwrap();
+        let mut s = db.open_session().unwrap();
+        other
+            .execute_ddl(
+                "create table other.stock_hold(request_id number primary key, need number)",
+            )
+            .unwrap();
+        other
+            .execute_insert("insert into other.stock_hold values (201,3)", &[])
+            .unwrap();
+        let target = other.table("other.stock_hold").unwrap();
+        other.grant(&target, s.user(), &[Select, Delete]).unwrap();
+        assert!(s.has_privilege(&target, Select).unwrap());
+        assert!(s.has_privilege(&target, Delete).unwrap());
+        let header = "procedure remove_n(k in number, v in number, n out number)";
+        let package = "altora.reserve_api";
+        let spec = format!("create package {package} as {header}; end;");
+        let prefix = "/*ёж*/ delete from ";
+        let source = format!(
+            "create package body {package} as\r\n\
+             {header} as\r\n\
+             begin n := 0;\r\n\
+             if 0 = 1 then\r\n\
+             {prefix}other.stock_hold where request_id = k and need = v;\r\n\
+             n := sql%rowcount; end if; end remove_n; end reserve_api;"
+        );
+        let signature = s.execute_package_ddl(&spec).unwrap();
+        s.enable_package_delete();
+        s.set_current_schema("OTHER").unwrap();
+        let bad = s.execute_package_ddl(&source).unwrap();
+        let generation = signature.specification.generation;
+        failed_body(
+            &bad,
+            &source,
+            generation + 1,
+            "NO_TABLE",
+            prefix.chars().count() + 1,
+        );
+        let recompiled = s
+            .execute_package_ddl("alter package altora.reserve_api compile body")
+            .unwrap();
+        failed_body(
+            &recompiled,
+            &source,
+            generation + 2,
+            "NO_TABLE",
+            prefix.chars().count() + 1,
+        );
+        assert_eq!(recompiled.specification, signature.specification);
+        rejected(
+            s.prepare_output("begin altora.reserve_api.remove_n(:k,:v,:n); end;"),
+            "INVALID_PACKAGE",
+        );
+        assert!(other.row_by_key(&target, &Number(201)).unwrap().is_some());
+    }
+}
+
+#[test]
+fn package_delete_respects_the_wal_v1_and_v2_guard_before_commit() {
+    check_wal_v1_and_v2_guard(
+        "create package body app.p as procedure read_n(v out number) as
+           k number; prev number;
+         begin
+           delete from app.t where id = k and n = prev;
+           v := sql%rowcount;
+         end; end;",
+    );
+}

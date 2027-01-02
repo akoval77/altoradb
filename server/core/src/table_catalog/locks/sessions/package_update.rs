@@ -9,6 +9,8 @@ use crate::{
     Value::{self, Null, Text},
 };
 
+mod package_delete;
+
 const BALANCE: &str = "altora.stock_balance";
 const HOLD: &str = "altora.stock_hold";
 const CALL: &str = "begin altora.reserve_api.place(:req,:id,:need,:changed,:free,:status); end;";
@@ -210,8 +212,12 @@ struct Waiting {
 }
 
 impl Waiting {
-    fn start(mut b: Session, input: [i64; 3]) -> Self {
-        let (plan, _) = b.prepare_with_output(CALL).unwrap();
+    fn start(b: Session, input: [i64; 3]) -> Self {
+        Self::start_call(b, CALL, args(input))
+    }
+
+    fn start_call<const N: usize>(mut b: Session, sql: &str, binds: [OutputBind; N]) -> Self {
+        let (plan, _) = b.prepare_with_output(sql).unwrap();
         let (registered, event) = mpsc::channel();
         let (send, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -232,11 +238,8 @@ impl Waiting {
                 }
                 flag.load(Ordering::Acquire)
             };
-            let out = b.execute_output_prepared_with(
-                plan,
-                &args(input),
-                &Execution::new(&stop, &|| false),
-            );
+            let out =
+                b.execute_output_prepared_with(plan, &binds, &Execution::new(&stop, &|| false));
             send.send((b, out, expired.get())).unwrap();
         });
         event
