@@ -8,12 +8,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { ROWS=2, MAX_FIELDS=8 };
-enum { QUERY, SEARCH, GET, ENABLE, PENDING, COMMANDS };
+enum { ROWS=2, MAX_FIELDS=8, PAIR_CAPACITY=12, RESERVE_CAPACITY=16 };
+enum { QUERY, SEARCH, GET, ENABLE, RESERVE, PENDING, COMMANDS };
 
 typedef struct {
     int32_t number;
-    uint8_t text[26];
+    uint8_t text[2*(RESERVE_CAPACITY+1)]; // widest status, UTF-16LE plus terminator
     int16_t number_ind,text_ind;
     uint16_t number_len,text_len,number_rc,text_rc;
 } Pair;
@@ -31,6 +31,14 @@ typedef struct {
 } Select;
 
 typedef struct {
+    int32_t input[3],changed;
+    int16_t indicator;
+    uint16_t length,rcode;
+    Pair remaining;
+} Reservation;
+
+typedef struct {
+    PackageEnvironment *environment; // NULL for the original single-session path
     PackageSession *session;
     PackageCommand *commands[COMMANDS];
     unsigned unit,active;
@@ -38,6 +46,7 @@ typedef struct {
     int32_t input;
     int16_t input_ind;
     Pair search,line;
+    Reservation reservation;
 } Client;
 
 static void clear(Select *s) {
@@ -54,8 +63,11 @@ static void bytes(const uint8_t *data,uint32_t length) {
 static PackageStatus open_select(Client *client) {
     Select *s=&client->select;
     PackageCommand *q=client->commands[QUERY];
-    PackageStatus status=package_command_execute(q,client->session,0,PACKAGE_DESCRIBE_ONLY);
-    if (status!=PACKAGE_OK) return status;
+    PackageStatus status;
+    if (!client->environment) {
+        status=package_command_execute(q,client->session,0,PACKAGE_DESCRIBE_ONLY);
+        if (status!=PACKAGE_OK) return status;
+    }
     uint32_t count=package_command_param_count(q);
     if (!count || count>MAX_FIELDS) return PACKAGE_PROTOCOL;
     s->count=count;
@@ -77,6 +89,12 @@ static PackageStatus open_select(Client *client) {
         PackageBuffer b={col->data,col->indicator,col->length,col->rcode,
                          text ? PACKAGE_SQLT_STR : PACKAGE_SQLT_INT,col->stride};
         status=package_command_define_by_pos(q,i+1,&id,b,ROWS,0);
+        if (status!=PACKAGE_OK) return status;
+    }
+    // In the two-session mode the metadata and all Define registrations
+    // predate owner selection. DESCRIBE_ONLY performs the final P.
+    if (client->environment) {
+        status=package_command_execute(q,client->session,0,PACKAGE_DESCRIBE_ONLY);
         if (status!=PACKAGE_OK) return status;
     }
     status=package_command_execute(q,client->session,0,0);
@@ -142,11 +160,32 @@ static PackageStatus bind_pair(Client *c,unsigned role) {
     }
     Pair *p=search ? &c->search : &c->line;
     PackageBuffer number={&p->number,&p->number_ind,&p->number_len,&p->number_rc,PACKAGE_SQLT_INT,4};
-    PackageBuffer text={p->text,&p->text_ind,&p->text_len,&p->text_rc,PACKAGE_SQLT_STR,13*c->unit};
+    PackageBuffer text={p->text,&p->text_ind,&p->text_len,&p->text_rc,PACKAGE_SQLT_STR,(PAIR_CAPACITY+1)*c->unit};
     PackageBindId n=0,str=0;
     PackageStatus status=package_command_bind_by_pos(cmd,2,&n,number);
     if (status!=PACKAGE_OK) return status;
     return package_command_bind_by_name(cmd,d->slots[t].name,&str,text);
+}
+
+static bool valid_pair(const Pair *p,const Pair *before,unsigned unit,unsigned capacity) {
+    if (p->number_rc || p->text_rc) return false;
+    if (p->number_ind==-1) {
+        if (p->number_len || p->number!=before->number) return false;
+    } else if (p->number_ind || p->number_len!=4) return false;
+    if (p->text_ind==-1) {
+        if (p->text_len || memcmp(before->text,p->text,sizeof(p->text))) return false;
+    } else {
+        if (p->text_ind || p->text_len%unit || p->text_len>capacity*unit) return false;
+        for (unsigned i=0;i<unit;i++) if (p->text[p->text_len+i]) return false;
+    }
+    return true;
+}
+
+static void write_pair(const Pair *p) {
+    printf(" %d %u %" PRId32 " %d",p->number_ind,(unsigned)p->number_len,
+           p->number_ind ? 0 : p->number,p->text_ind);
+    bytes(p->text,p->text_len);
+    putchar('\n');
 }
 
 static PackageStatus pair(Client *c,unsigned role) {
@@ -156,21 +195,56 @@ static PackageStatus pair(Client *c,unsigned role) {
     memcpy(&before,p,sizeof(before));
     PackageStatus status=package_command_execute(c->commands[role],c->session,1,0);
     if (status!=PACKAGE_OK) return memcmp(&before,p,sizeof(before)) ? PACKAGE_PROTOCOL : status;
-    if (p->number_rc || p->text_rc) return PACKAGE_PROTOCOL;
-    if (p->number_ind==-1) {
-        if (p->number_len || p->number!=before.number) return PACKAGE_PROTOCOL;
-    } else if (p->number_ind || p->number_len!=4) return PACKAGE_PROTOCOL;
-    if (p->text_ind==-1) {
-        if (p->text_len || memcmp(before.text,p->text,sizeof(p->text))) return PACKAGE_PROTOCOL;
-    } else {
-        if (p->text_ind || p->text_len%c->unit || p->text_len>12*c->unit) return PACKAGE_PROTOCOL;
-        for (unsigned i=0;i<c->unit;i++) if (p->text[p->text_len+i]) return PACKAGE_PROTOCOL;
-    }
+    if (!valid_pair(p,&before,c->unit,PAIR_CAPACITY)) return PACKAGE_PROTOCOL;
     if (role==GET && (p->number_ind || p->number!=(p->text_ind==-1))) return PACKAGE_PROTOCOL;
-    printf("%s OK %d %u %" PRId32 " %d",role==SEARCH ? "SEARCH" : "GET_LINE",
-           p->number_ind,(unsigned)p->number_len,p->number_ind ? 0 : p->number,p->text_ind);
-    bytes(p->text,p->text_len);
-    putchar('\n');
+    printf("%s OK",role==SEARCH ? "SEARCH" : "GET_LINE");
+    write_pair(p);
+    return PACKAGE_OK;
+}
+
+static PackageStatus bind_reserve(Client *c) {
+    PackageCommand *cmd=c->commands[RESERVE];
+    const PackageBlockDescription *d=package_command_describe(cmd);
+    if (!d || d->count!=6) return PACKAGE_PROTOCOL;
+    Reservation *r=&c->reservation;
+    Pair *p=&r->remaining;
+    PackageBuffer buffers[]={
+        {&r->input[0],NULL,NULL,NULL,PACKAGE_SQLT_INT,4},
+        {&r->input[1],NULL,NULL,NULL,PACKAGE_SQLT_INT,4},
+        {&r->input[2],NULL,NULL,NULL,PACKAGE_SQLT_INT,4},
+        {&r->changed,&r->indicator,&r->length,&r->rcode,PACKAGE_SQLT_INT,4},
+        {&p->number,&p->number_ind,&p->number_len,&p->number_rc,PACKAGE_SQLT_INT,4},
+        {p->text,&p->text_ind,&p->text_len,&p->text_rc,PACKAGE_SQLT_STR,(RESERVE_CAPACITY+1)*c->unit}
+    };
+    for (unsigned i=0;i<6;i++) {
+        if (d->slots[i].direction!=(i<3 ? PACKAGE_IN : PACKAGE_OUT) ||
+            d->slots[i].width!=(i==5 ? PACKAGE_MAX_TEXT : 0u)) return PACKAGE_PROTOCOL;
+        PackageBindId id=0;
+        PackageStatus status=package_command_bind_by_pos(cmd,i+1,&id,buffers[i]);
+        if (status!=PACKAGE_OK) return status;
+    }
+    return PACKAGE_OK;
+}
+
+static PackageStatus place(Client *c,const char *args) {
+    c->active=RESERVE;
+    Reservation *r=&c->reservation;
+    for (unsigned i=0;i<3;i++) {
+        if (*args<'0' || *args>'9') return PACKAGE_INPUT;
+        char *end;
+        unsigned long value=strtoul(args,&end,10);
+        if (value>INT32_MAX || *end!=(i<2 ? ' ' : '\0')) return PACKAGE_INPUT;
+        r->input[i]=(int32_t)value;
+        args=end+1;
+    }
+    Reservation before;
+    memcpy(&before,r,sizeof(before));
+    PackageStatus status=package_command_execute(c->commands[RESERVE],c->session,1,0);
+    if (status!=PACKAGE_OK) return memcmp(&before,r,sizeof(before)) ? PACKAGE_PROTOCOL : status;
+    if (r->indicator || r->length!=4 || r->rcode ||
+        !valid_pair(&r->remaining,&before.remaining,c->unit,RESERVE_CAPACITY)) return PACKAGE_PROTOCOL;
+    printf("PLACE OK %d %u %" PRId32,r->indicator,(unsigned)r->length,r->changed);
+    write_pair(&r->remaining);
     return PACKAGE_OK;
 }
 
@@ -180,7 +254,8 @@ static PackageStatus submit(Client *c,const void *sql,size_t length,unsigned blo
     c->active=PENDING;
     PackageCommand **pending=&c->commands[PENDING];
     if (!*pending) {
-        PackageStatus status=package_command_create(c->session,pending);
+        PackageStatus status=c->environment ? package_environment_command(c->environment,pending)
+                                            : package_command_create(c->session,pending);
         if (status!=PACKAGE_OK) return status;
     }
     PackageCommand *cmd=*pending;
@@ -203,6 +278,7 @@ static PackageStatus submit(Client *c,const void *sql,size_t length,unsigned blo
     *pending=NULL;
     if (role==QUERY) return open_select(c);
     if (role==ENABLE) return PACKAGE_OK;
+    if (role==RESERVE) return bind_reserve(c);
     status=bind_pair(c,role);
     if (status==PACKAGE_OK && role==SEARCH) puts("PREPARE OK");
     return status;
@@ -223,6 +299,15 @@ static PackageStatus release(Client *c,unsigned role) {
     PackageStatus status=package_command_free(&c->commands[role]);
     if (role==QUERY && status==PACKAGE_OK) clear(&c->select);
     return status;
+}
+
+static PackageStatus release_all(Client *c) {
+    for (unsigned i=0;i<COMMANDS;i++) {
+        if (!c->commands[i]) continue;
+        PackageStatus status=release(c,i);
+        if (status!=PACKAGE_OK) return status;
+    }
+    return PACKAGE_OK;
 }
 
 static PackageStatus command(Client *c,const char *line) {
@@ -265,21 +350,74 @@ static PackageStatus command(Client *c,const char *line) {
         return status==PACKAGE_OK ? pair(c,GET) : status;
     } else if (!strcmp(line,"RELEASE")) status=release(c,SEARCH);
     else if (!strcmp(line,"RELEASE_SELECT")) status=release(c,QUERY);
-    else if (!strcmp(line,"CLOSE")) {
-        for (unsigned i=0;i<COMMANDS && status==PACKAGE_OK;i++)
-            if (c->commands[i]) status=release(c,i);
-    } else return PACKAGE_INPUT;
+    else if (!strcmp(line,"CLOSE")) status=release_all(c);
+    else return PACKAGE_INPUT;
     if (status==PACKAGE_OK) printf("%s OK\n",line);
     return status;
 }
 
-static int commands(Client *c) {
-    char line[32];
+// Exercise the public Execute API even for deliberately invalid calls.
+// Keep the original output bytes, lengths, indicators and return codes.
+static PackageStatus reject_search(Client *b,PackageSession *session,unsigned mode) {
+    Pair before;
+    memcpy(&before,&b->search,sizeof(before));
+    b->input=4;
+    b->input_ind=0;
+    PackageStatus status=package_command_execute(b->commands[SEARCH],session,1,mode);
+    if (status!=PACKAGE_INPUT || memcmp(&before,&b->search,sizeof(before))) return PACKAGE_PROTOCOL;
+    return PACKAGE_OK;
+}
+
+static PackageStatus end_b(Client *b,bool reopen) {
+    PackageCommand *old=b->commands[reopen ? SEARCH : RESERVE];
+    if (package_command_kind(old)!=PACKAGE_BLOCK) return PACKAGE_INPUT;
+    // Close the live channel first. DROP_B must not issue any DDL or T.
+    if (package_environment_end(b->environment,&b->session)!=PACKAGE_OK) return PACKAGE_PROTOCOL;
+    if (reopen && package_environment_open(b->environment,&b->session)!=PACKAGE_OK)
+        return PACKAGE_TRANSPORT;
+    if (package_command_kind(old)!=PACKAGE_NONE) return PACKAGE_PROTOCOL;
+    if (reopen && reject_search(b,b->session,PACKAGE_DEFAULT)!=PACKAGE_OK) return PACKAGE_PROTOCOL;
+    if (release_all(b)!=PACKAGE_OK) return PACKAGE_PROTOCOL;
+    *b=(Client){.environment=b->environment,.unit=b->unit,.session=b->session};
+    return PACKAGE_OK;
+}
+
+static PackageStatus session_command(Client *clients,Client **current,const char *line) {
+    Client *a=clients,*b=clients+1,*c=*current;
+    PackageStatus status=PACKAGE_OK;
+    if (!strcmp(line,"USE A") || !strcmp(line,"USE B")) {
+        *current=line[4]=='A' ? a : b;
+        if (!(*current)->session) return PACKAGE_INPUT;
+    } else if (!c->session) return PACKAGE_INPUT;
+    else if (c==b && (!strcmp(line,"INVALID_A") || !strcmp(line,"OWNER_A"))) {
+        if (package_command_kind(b->commands[SEARCH])!=PACKAGE_BLOCK) return PACKAGE_INPUT;
+        status=reject_search(b,a->session,!strcmp(line,"INVALID_A") ? PACKAGE_DESCRIBE_ONLY : PACKAGE_DEFAULT);
+    } else if (c==b && (!strcmp(line,"RELOGIN_B") || !strcmp(line,"DROP_B"))) {
+        status=end_b(b,!strcmp(line,"RELOGIN_B"));
+    } else if (c==b && !strcmp(line,"RESERVE")) {
+        status=fixed(b,"begin altora.reserve_api.place(:p1,:p2,:p3,:p4,:p5,:p6); end;",RESERVE);
+    } else if (c==b && !strncmp(line,"PLACE ",6)) return place(b,line+6);
+    else return command(c,line);
+    if (status==PACKAGE_OK) printf("%s OK\n",line);
+    return status;
+}
+
+static int commands(Client *clients) {
+    Client *c=clients;
+    char line[sizeof("PLACE 2147483647 2147483647 2147483647\n")];
     while (fgets(line,sizeof(line),stdin)) {
         char *end=strchr(line,'\n');
         if (!end) return EXIT_FAILURE;
         *end=0;
-        PackageStatus status=command(c,line);
+        if (c->environment && !strcmp(line,"CLOSE")) {
+            if (release_all(clients)!=PACKAGE_OK || release_all(clients+1)!=PACKAGE_OK)
+                return EXIT_FAILURE;
+            package_environment_close(&clients->environment);
+            puts("CLOSE OK");
+            if (fflush(stdout) || ferror(stdout) || fgetc(stdin)!=EOF) return EXIT_FAILURE;
+            return ferror(stdin) ? EXIT_FAILURE : EXIT_SUCCESS;
+        }
+        PackageStatus status=c->environment ? session_command(clients,&c,line) : command(c,line);
         if (status==PACKAGE_REJECTED) {
             PackageCommand *cmd=c->commands[c->active];
             PackageResult r=package_command_result(cmd);
@@ -294,20 +432,35 @@ static int commands(Client *c) {
 
 int main(int argc,char **argv) {
     struct stat input,output;
-    if (argc!=3 || !*argv[1] || strspn(argv[1],"0123456789")!=strlen(argv[1]) ||
+    bool sessions=argc==4 && !strcmp(argv[3],"sessions");
+    if ((argc!=3 && !sessions) || !*argv[1] || strspn(argv[1],"0123456789")!=strlen(argv[1]) ||
         (strcmp(argv[2],"cp1251") && strcmp(argv[2],"utf16le")) ||
         fstat(STDIN_FILENO,&input) || !S_ISFIFO(input.st_mode) ||
         fstat(STDOUT_FILENO,&output) || !S_ISFIFO(output.st_mode)) return EXIT_FAILURE;
     unsigned long port=strtoul(argv[1],NULL,10);
     if (!port || port>65535) return EXIT_FAILURE;
-    Client c={.unit=!strcmp(argv[2],"utf16le") ? 2u : 1u};
-    PackageProfile profile=c.unit==2 ? PACKAGE_UTF16LE : PACKAGE_CP1251;
-    if (package_session_open(&c.session,(uint16_t)port,5000,profile)!=PACKAGE_OK) return EXIT_FAILURE;
+    unsigned unit=!strcmp(argv[2],"utf16le") ? 2u : 1u;
+    PackageProfile profile=unit==2 ? PACKAGE_UTF16LE : PACKAGE_CP1251;
+    Client clients[2]={{.unit=unit},{.unit=unit}};
+    Client *a=clients,*b=clients+1;
+    if (sessions) {
+        if (package_environment_create(&a->environment,(uint16_t)port,5000,profile)!=PACKAGE_OK)
+            return EXIT_FAILURE;
+        b->environment=a->environment;
+        if (package_environment_open(a->environment,&a->session)!=PACKAGE_OK ||
+            package_environment_open(b->environment,&b->session)!=PACKAGE_OK) {
+            package_environment_close(&a->environment);
+            return EXIT_FAILURE;
+        }
+    } else if (package_session_open(&a->session,(uint16_t)port,5000,profile)!=PACKAGE_OK)
+        return EXIT_FAILURE;
     puts("H OK");
-    int rc=fflush(stdout) ? EXIT_FAILURE : commands(&c);
-    package_session_close(&c.session);
-    for (unsigned i=0;i<COMMANDS;i++)
-        if (c.commands[i]) package_command_free(&c.commands[i]);
-    clear(&c.select);
+    int rc=fflush(stdout) ? EXIT_FAILURE : commands(clients);
+    if (sessions) package_environment_close(&a->environment);
+    else package_session_close(&a->session);
+    for (unsigned i=0;i<(sessions ? 2u : 1u);i++) {
+        if (release_all(&clients[i])!=PACKAGE_OK) rc=EXIT_FAILURE;
+        clear(&clients[i].select);
+    }
     return rc;
 }

@@ -979,6 +979,274 @@ public final class PortablePackageTest {
                 port -> apiSessions(port, definer, true));
     }
 
+    // A and B share one C process, one profile, and one environment. USE
+    // selects the client's buffer set. Only Execute may choose an owner.
+    private static void step(BindClient c, String command) throws Exception {
+        c.command(command, command + " OK");
+    }
+
+    private static void enableBoth(BindClient c) throws Exception {
+        for (String use : List.of("USE A", "USE B")) {
+            step(c, use);
+            step(c, "ENABLE");
+            c.line(null);
+        }
+    }
+
+    private static void publishDeferred(Connection observer, BindClient c) throws Exception {
+        step(c, "USE A");
+        stage = "P4 SESSIONS SPEC";
+        c.sql(SPEC, "SPECIFICATION VALID");
+        stage = "P4 SESSIONS BAD";
+        c.sql(BAD, INVALID);
+        step(c, "USE B");
+        defineInvalid(observer, c);
+        // First observe A's error on B. Recompile separately to compare
+        // the JDBC warning without overwriting evidence from the C DDL.
+        stage = "P4 SESSIONS WARNING";
+        try (var s = observer.createStatement()) {
+            check(!s.execute(COMPILE) && s.getUpdateCount() == 0);
+            var warning = s.getWarnings();
+            check(warning != null && "01000".equals(warning.getSQLState()));
+            check(warning.getNextWarning() == null);
+            check("PACKAGE BODY INVALID UNKNOWN_NAME (строка 9, столбец 14)".equals(warning.getMessage()));
+        }
+        step(c, "USE A");
+        stage = "P4 SESSIONS BODY";
+        c.sql(BODY, "BODY VALID");
+        valid(observer);
+        check(new DefineCursor(observer, c, "ERRORS").read(true).isEmpty());
+        step(c, "PREPARE");
+        step(c, "USE B");
+        step(c, "PREPARE");
+        step(c, "INVALID_A");
+        step(c, "USE A");
+        try (var old = observer.prepareCall(CALL)) {
+            register(old);
+            c.compare(old, 4L, 3L, "найден", 0);
+            c.line(null);
+            var snapshot = new DefineCursor(observer, c, "BODY");
+            check(snapshot.fetch(1));
+            step(c, "USE B");
+            stage = "P4 SESSIONS REPLACE";
+            c.sql(CHANGED, "BODY VALID");
+            step(c, "USE A");
+            snapshot.source(BODY, false);
+            new DefineCursor(observer, c, "EXECUTE").source(CHANGED, true);
+            stale(old);
+            c.command("SEARCH 4", "REJECTED STALE_PACKAGE");
+            step(c, "RELEASE");
+        }
+    }
+
+    private static void twoOwners(Connection observer, BindClient c, boolean reopen) throws Exception {
+        enableBoth(c);
+        if (reopen) {
+            stage = "P4 SESSIONS RECOVERY";
+            valid(observer);
+            new DefineCursor(observer, c, "BODY").source(CHANGED, true);
+            step(c, "PREPARE");
+            step(c, "INVALID_A");
+        } else {
+            publishDeferred(observer, c);
+        }
+        // On the create path B's registration predates the new body.
+        step(c, "USE B");
+        try (var call = observer.prepareCall(CALL)) {
+            register(call);
+            c.compare(call, 4L, 1L, "найден", 0);
+            step(c, "OWNER_A");
+            step(c, "USE A");
+            c.line(null);
+            step(c, "USE B");
+            apiOutput(c, "первый");
+            step(c, "USE A");
+            step(c, "PREPARE");
+            c.compare(call, 4L, 1L, "найден", 0);
+            apiOutput(c, "первый");
+            step(c, "USE B");
+            c.compare(call, 4L, 1L, "найден", 0);
+            apiOutput(c, "повтор");
+            step(c, "RELOGIN_B");
+            step(c, "ENABLE");
+            c.line(null);
+            step(c, "PREPARE");
+            c.compare(call, 4L, 1L, "найден", 0);
+            apiOutput(c, "первый");
+            step(c, "RELEASE");
+            step(c, "USE A");
+            c.compare(call, 4L, 1L, "найден", 0);
+            apiOutput(c, "повтор");
+            step(c, "RELEASE");
+        }
+    }
+
+    // Same SQL as StockReserveServerTest. Its private JDBC fixtures are
+    // deliberately not part of the portable client's build contract.
+    private static final class Reserve {
+        private static final String SIGNATURE = "procedure place(p_request in number, p_id in number, "
+                + "p_need in number, p_changed out number, p_free out number, p_status out varchar2(16))";
+        private static final String SPEC = "create package altora.reserve_api as " + SIGNATURE + "; end;";
+        private static final String BODY = """
+                create or replace package body altora.reserve_api as
+                  @signature@ as
+                    v_bin altora.stock_balance%rowtype;
+                    v_qty number;
+                    v_old number;
+                    v_new number;
+                    v_zone altora.stock_hold.zone%type;
+                    v_count number;
+                  begin
+                    p_changed := 0;
+                    p_free := null;
+                    if p_request is null or p_request <= 0 or p_id is null or p_id <= 0
+                       or p_need is null or p_need <= 0 then
+                      p_status := 'ввод';
+                    else
+                      select * into v_bin from altora.stock_balance where id = p_id;
+                      if v_bin.qty is null or v_bin.held is null or v_bin.qty < 0
+                         or v_bin.held < 0 or v_bin.held > v_bin.qty then
+                        p_status := 'сверка';
+                      elsif v_bin.qty - v_bin.held < p_need then
+                        p_status := 'мало';
+                      elsif v_bin.zone is null then
+                        p_status := 'без зоны';
+                      else
+                        v_qty := v_bin.qty;
+                        v_old := v_bin.held;
+                        v_zone := v_bin.zone;
+                        v_new := v_old + p_need;
+                        update altora.stock_balance set held = v_new
+                          where id = p_id and qty = v_qty and held = /* прежнее */ v_old and zone = v_zone;
+                        v_count := sql%rowcount;
+                        p_changed := v_count;
+                        if v_count = 0 then
+                          p_status := 'повтор';
+                        else
+                          insert into altora.stock_hold values (p_request, p_id, p_need, v_zone);
+                          p_free := v_qty - v_new;
+                          p_status := 'резерв';
+                        end if;
+                      end if;
+                    end if;
+                  exception
+                    when no_data_found then p_status := 'пропуск';
+                  end place;
+                end reserve_api;
+                """.replace("@signature@", SIGNATURE);
+        private static final String CALL = "begin altora.reserve_api.place(?, ?, ?, ?, ?, ?); end;";
+
+        static void ddl(java.sql.Statement s, String sql) throws SQLException {
+            check(!s.execute(sql) && s.getUpdateCount() == 0 && s.getWarnings() == null);
+        }
+
+        static void seed(Connection observer) throws SQLException {
+            stage = "P4 SESSIONS RESERVE SEED";
+            try (var s = observer.createStatement()) {
+                ddl(s, "create table altora.stock_balance(id number primary key, "
+                        + "qty number, held number, zone varchar2(16))");
+                ddl(s, "create table altora.stock_hold(request_id number primary key, "
+                        + "stock_id number not null, need number not null, zone varchar2(16) not null)");
+                check(s.executeUpdate("insert into altora.stock_balance values (1,7,0,'юг')") == 1);
+                observer.commit();
+                ddl(s, SPEC);
+                ddl(s, BODY);
+            }
+            state(observer, false);
+        }
+
+        static void state(Connection observer, boolean held) throws SQLException {
+            stage = "P4 SESSIONS RESERVE VISIBILITY";
+            try (var s = observer.createStatement();
+                 var rows = s.executeQuery("select * from altora.stock_balance order by id")) {
+                check(rows.next() && "1".equals(rows.getString(1)) && "7".equals(rows.getString(2)));
+                check((held ? "3" : "0").equals(rows.getString(3)) && "юг".equals(rows.getString(4)));
+                check(!rows.next());
+            }
+            try (var s = observer.createStatement();
+                 var rows = s.executeQuery("select * from altora.stock_hold order by request_id")) {
+                if (held) {
+                    check(rows.next() && "201".equals(rows.getString(1)) && "1".equals(rows.getString(2)));
+                    check("3".equals(rows.getString(3)) && "юг".equals(rows.getString(4)));
+                }
+                check(!rows.next());
+            }
+        }
+
+        static void run(Connection observer, BindClient c) throws Exception {
+            step(c, "USE A");
+            step(c, "ENABLE");
+            c.line(null);
+            step(c, "USE B");
+            step(c, "RESERVE");
+            c.command("PLACE 201 1 3", "PLACE OK 0 4 1" + c.result(4L, "резерв"));
+            state(observer, false);
+            c.command("PLACE 202 1 5", "PLACE OK 0 4 0" + c.result(null, "мало"));
+            state(observer, false);
+            // Longest command line, plus 14 UTF-8 bytes in the returned status.
+            c.command("PLACE 2147483647 2147483647 2147483647", "PLACE OK 0 4 0" + c.result(null, "пропуск"));
+            state(observer, false);
+            step(c, "DROP_B");
+            step(c, "USE A");
+            c.line(null); // A's previously bound GET must remain usable.
+            state(observer, false);
+            stage = "P4 SESSIONS RESERVE RETRY";
+            try (var p = observer.prepareCall(CALL)) {
+                p.registerOutParameter(4, java.sql.Types.NUMERIC);
+                p.registerOutParameter(5, java.sql.Types.NUMERIC);
+                p.registerOutParameter(6, java.sql.Types.VARCHAR);
+                p.setLong(1, 201);
+                p.setLong(2, 1);
+                p.setLong(3, 3);
+                check(!p.execute() && p.getUpdateCount() == -1);
+                check(p.getLong(4) == 1 && !p.wasNull());
+                check(p.getLong(5) == 4 && !p.wasNull());
+                check("резерв".equals(p.getString(6)) && !p.wasNull());
+                state(observer, true);
+            } finally {
+                observer.rollback();
+            }
+            state(observer, false);
+        }
+    }
+
+    private static void sessionProcess(int port, String definer, String profile,
+                                       boolean reopen, boolean reserve) throws Exception {
+        Charset encoding = profile.equals("cp1251") ? Charset.forName("windows-1251") : UTF_16LE;
+        try (var observer = connect(port, 12)) {
+            observer.setAutoCommit(false);
+            if (reserve) Reserve.seed(observer);
+            client(definer, port, true, profile, true, io -> {
+                var c = new BindClient(io, encoding);
+                if (reserve) Reserve.run(observer, c);
+                else twoOwners(observer, c, reopen);
+            });
+        }
+    }
+
+    private static void sessionProfiles(String server, String definer, String prefix) throws Exception {
+        for (String profile : List.of("cp1251", "utf16le")) {
+            String db = prefix + "-" + profile;
+            stage = "P4 SESSIONS CREATE " + profile;
+            ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--create-typed", db,
+                    "--allow-package-ddl", "--package-dictionary"), port -> {
+                seed(port);
+                sessionProcess(port, definer, profile, false, false);
+            });
+            System.out.println("P4 SESSIONS " + profile + " UNKNOWN_NAME 9 14 STALE_PACKAGE OWNER OK");
+            stage = "P4 SESSIONS OPEN " + profile;
+            ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--open-typed", db,
+                    "--allow-package-ddl", "--package-dictionary"),
+                    port -> sessionProcess(port, definer, profile, true, false));
+            System.out.println("P4 SESSIONS " + profile + " REOPEN OK");
+            stage = "P4 SESSIONS RESERVE " + profile;
+            ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--create-typed", db + "-reserve",
+                    "--allow-package-ddl", "--package-dictionary", "--allow-package-insert",
+                    "--allow-package-update"), port -> sessionProcess(port, definer, profile, false, true));
+            System.out.println("P4 SESSIONS " + profile + " RESERVE ROLLBACK OK");
+        }
+    }
+
     @FunctionalInterface
     private interface Scenario {
         void run(Client client) throws Exception;
@@ -1003,9 +1271,15 @@ public final class PortablePackageTest {
 
     private static void client(String executable, int port, boolean enabled, String profile,
                                Scenario scenario) throws Exception {
+        client(executable, port, enabled, profile, false, scenario);
+    }
+
+    private static void client(String executable, int port, boolean enabled, String profile,
+                               boolean sessions, Scenario scenario) throws Exception {
         stage = enabled ? "H ENABLED" : "H DISABLED";
         var command = new ProcessBuilder(executable, Integer.toString(port));
         if (profile != null) command.command().add(profile);
+        if (sessions) command.command().add("sessions");
         Process process = command.redirectError(ProcessBuilder.Redirect.DISCARD).start();
         try {
             var replies = new BufferedReader(new InputStreamReader(process.getInputStream(), US_ASCII));
@@ -1091,10 +1365,13 @@ public final class PortablePackageTest {
 
     public static void main(String[] args) {
         try {
-            check(args.length == 8);
+            check(args.length == 8 || args.length == 9);
             run(args[0], args[1], args[2], args[3], args[4], args[5],
                     Path.of(args[6]).toAbsolutePath().toString());
             api(args[0], args[5], Path.of(args[7]).toAbsolutePath().toString());
+            if (args.length == 9) {
+                sessionProfiles(args[0], args[5], Path.of(args[8]).toAbsolutePath().toString());
+            }
             System.out.println("PASS P4");
         } catch (Exception | AssertionError failure) {
             // Keep SQL, result cells, paths and session details out of reports.
