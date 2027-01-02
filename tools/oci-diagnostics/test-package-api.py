@@ -1,5 +1,6 @@
 """Match complete v12 requests and their count without logging client SQL."""
 import signal
+import socket
 import struct
 from importlib import import_module
 
@@ -39,50 +40,164 @@ def routing(profile):
         p.done(24)
 
 
+bind = import_module("test-package-bind")
+QUERY = b"select * from user_arguments order by position"
+BLOCK = b"begin p.f(:a,:b); end;"
+
+
+def query(p):
+    p.request(b"P", QUERY)
+    return Reader.description(p, "USER", "ARGUMENTS")[0]
+
+
+def block(p, plan):
+    bind.Client.block(p, plan, BLOCK, [("A", 1, 0), ("B", 2, 0)])
+
+
+def setup(p):
+    query(p)
+    block(p, 2)
+
+
+def execute(p, cursor, plan=1):
+    p.request(b"E", struct.pack("<QI", plan, 0))
+    p.reply(struct.pack("<BQ", 1, cursor))
+
+
+def fetch(p, cursor, rows):
+    p.request(b"F", struct.pack("<QI", cursor, 2))
+    p.reply(struct.pack("<I", len(rows)) + b"".join(bind.cell(v) for row in rows for v in row))
+
+
+def call(p, value, result):
+    p.request(b"E", struct.pack("<QIB", 2, 2, 1) + bind.cell(value) + bind.out(4))
+    if isinstance(result, bytes):
+        p.reply(result, 1)
+    elif result is not None:
+        p.reply(bind.result(result))
+
+
 def interleaved():
-    bind = import_module("test-package-bind")
     with server("interleaved") as peers:
         # Identical plan IDs on both channels, different text profiles.
         for p in peers:
-            p.request(b"P", b"select * from user_arguments order by position")
-            Reader.description(p, "USER", "ARGUMENTS")
-            bind.Client.block(p, 2, b"begin p.f(:a,:b); end;", [("A", 1, 0), ("B", 2, 0)])
+            setup(p)
         for p in peers:
-            def execute(cursor):
-                p.request(b"E", struct.pack("<QI", 1, 0))
-                p.reply(struct.pack("<BQ", 1, cursor))
-
-            def fetch(cursor, rows):
-                p.request(b"F", struct.pack("<QI", cursor, 2))
-                p.reply(struct.pack("<I", len(rows)) + b"".join(bind.cell(v) for row in rows for v in row))
-
-            def call(value, result):
-                p.request(b"E", struct.pack("<QIB", 2, 2, 1) + bind.cell(value) + bind.out(4))
-                p.reply(bind.result(result))
-
             # A bad iteration count, then a bad mode on an active cursor.
             # Neither the refused Execute nor its subsequent Fetch sends data.
             for cursor in (10, 11):
-                execute(cursor)
-                fetch(cursor, bind.ARGS[:2])
-            execute(3)
-            fetch(3, bind.ARGS[:2])
-            call(4, 3)
+                execute(p, cursor)
+                fetch(p, cursor, bind.ARGS[:2])
+            execute(p, 3)
+            fetch(p, 3, bind.ARGS[:2])
+            call(p, 4, 3)
             p.request(b"G", DDL)
             p.reply(bytes([2, 0]))
-            call(2, 1)
-            fetch(3, bind.ARGS[2:])
+            call(p, 2, 1)
+            fetch(p, 3, bind.ARGS[2:])
             p.request(b"X", struct.pack("<Q", 3))
             p.reply()
-            execute(4)
-            fetch(4, [bind.ARGS[0], bind.ARGS[-1][:-1] + (128,)])
-            execute(5)
+            execute(p, 4)
+            fetch(p, 4, [bind.ARGS[0], bind.ARGS[-1][:-1] + (128,)])
+            execute(p, 5)
             p.request(b"X", struct.pack("<Q", 5))
             p.reply()
             p.release(2)
             p.release(1)
         for p in peers:
             p.done(19)
+
+
+def refuse(p, operation, plan, code):
+    p.request(operation, struct.pack("<Q", plan))
+    p.reply(code, 1)
+
+
+def reprepare():
+    with server("reprepare") as (p,):
+        setup(p)
+        p.request(b"G", DDL)
+        p.reply(struct.pack("<BBII", 2, 1, 9, 14) + b"UNKNOWN_NAME")
+        refuse(p, b"R", 2, b"PLAN_BUSY")
+        execute(p, 3)
+        fetch(p, 3, bind.ARGS[:2])
+        refuse(p, b"R", 1, b"PLAN_BUSY")
+        call(p, 4, 3)
+        fetch(p, 3, bind.ARGS[2:])
+        p.release(1)
+        plan = query(p)
+        execute(p, 4, plan)
+        call(p, 4, b"STALE_PACKAGE")
+        p.release(2)
+        p.request(b"P", BLOCK)
+        p.reply(b"INVALID_PACKAGE", 1)
+        p.request(b"G", DDL)
+        p.reply(b"DDL_DISABLED", 1)
+        block(p, 2)
+        p.request(b"G", DDL)
+        p.reply(bytes([2, 0]))
+        p.release(2)
+        p.release(plan)
+        p.done(20)
+
+
+def refusals():
+    with server("refusals") as (p,):
+        setup(p)
+        execute(p, 3)
+        p.request(b"F", struct.pack("<QI", 3, 2))
+        p.reply(b"NO_CURSOR", 1)
+        execute(p, 4)
+        fetch(p, 4, bind.ARGS[:2])
+        refuse(p, b"X", 4, b"NO_STATEMENT")
+        p.release(2)
+        bind.Client.block(p, 5, b"begin p.g(:t); end;", [("T", 2, 32767)])
+        p.request(b"E", struct.pack("<QI", 5, 1) + bind.out(7))
+        p.reply(bind.result("\U0001f600"))  # outside CP1251
+        refuse(p, b"R", 5, b"NO_STATEMENT")
+        p.done(11)
+
+
+def limits():
+    for mode in ("limit", "excess"):
+        with server(mode) as (p,):
+            for i in range(8):
+                query(p)
+                block(p, 2*i + 2)
+            if mode == "excess":
+                query(p)  # A successful 17th plan violates the protocol.
+                p.done(17)
+                continue
+            p.request(b"P", QUERY)
+            p.reply(b"STATEMENT_LIMIT", 1)
+            p.request(b"G", DDL.rjust(256))
+            p.reply(bytes([2, 0]))
+            p.release(2)
+            query(p)
+            execute(p, 30)
+            p.done(21)
+
+
+def loss():
+    for mode in ("lost-G", "lost-E", "bad-F"):
+        ids = (101, 101) if mode == "bad-F" else (101,)
+        with server(mode, session_ids=ids) as peers:
+            p = peers[0]
+            setup(p)
+            execute(p, 3)
+            if mode == "bad-F":
+                p.request(b"F", struct.pack("<QI", 3, 2))
+                p.reply(struct.pack("<I", 1))  # row missing
+                other = peers[1]
+                other.release(query(other))
+                other.done(2)
+            else:
+                if mode == "lost-G":
+                    p.request(b"G", DDL)
+                else:
+                    call(p, 0, None)
+                p.conn.shutdown(socket.SHUT_WR)
+            p.done(4)
 
 
 if __name__ == "__main__":
@@ -94,4 +209,9 @@ if __name__ == "__main__":
         Reader.description(peer, "USER", "ERRORS", wrong="TEXT")
         peer.done(1)
     interleaved()
+    reprepare()
+    refusals()
+    limits()
+    loss()
+    print("PASS API diagnostics, reprepare, plan limit and channel loss")
     print("PASS API public client, v12 handshake, Prepare, Bind, Define, Execute and Fetch")

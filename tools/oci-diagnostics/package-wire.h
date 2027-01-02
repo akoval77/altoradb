@@ -40,14 +40,6 @@ typedef struct {
 PackageStatus package_hello(const PackageWire *wire,PackageHello *hello);
 void package_forget(PackageHello *hello);
 
-enum { PACKAGE_CODE_MAX=40 };
-
-typedef struct {
-    uint8_t part,invalid;
-    uint32_t line,column;
-    char code[PACKAGE_CODE_MAX+1];
-} PackageResult;
-
 // Same grammar for server refusals and publication warnings.
 int package_code_valid(const uint8_t *code,uint32_t length);
 

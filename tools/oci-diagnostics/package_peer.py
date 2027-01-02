@@ -66,7 +66,7 @@ class Peer:
 
 
 @contextlib.contextmanager
-def server(mode):
+def server(mode, *, session_ids=None):
     with socket.socket() as listener, contextlib.ExitStack() as stack:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -75,9 +75,11 @@ def server(mode):
         with subprocess.Popen([sys.argv[1], str(port), mode]) as client:
             try:
                 peers = []
-                for n in range(2 if mode == "interleaved" else 1):
+                if session_ids is None:
+                    session_ids = (101, 102) if mode == "interleaved" else (101,)
+                for session in session_ids:
                     conn, _ = listener.accept()
-                    peers.append(Peer(stack.enter_context(conn), 101 + n))
+                    peers.append(Peer(stack.enter_context(conn), session))
                 yield peers
                 assert client.wait(timeout=5) == 0, mode
                 # No automatic reconnect queued, even after a lost reply.
