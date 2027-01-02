@@ -268,3 +268,119 @@ fn revocation_or_drop_before_binding_publishes_a_diagnostic_without_code() {
 }
 
 mod dictionary;
+
+const LOCAL_BODY: &str = concat!(
+    "create or replace package body p as\r\n",
+    "  /*ёж*/ procedure read_n(v out number) as\r\n",
+    "    function f(x in number default 1) return number is\r\n",
+    "    begin return x; end f;\r\n",
+    "    procedure g(a in number, b out number) as\r\n",
+    "    begin b := f(a); exception when no_data_found then b := f(); end g;\r\n",
+    "  begin g(1, b => v); end read_n; end p;"
+);
+
+// До подключения исполнения проверяем новый синтаксис на заведомо
+// несовместимой сигнатуре. Дальше идёт обычный путь фиксации и публикации.
+fn subprogram_ddl(s: &Session, sql: &str) -> Result<Arc<PackageInfo>, Error> {
+    let parsed = s.package_ddl_syntax(sql, true)?;
+    s.publish_parsed_package(sql, parsed, || {})
+        .map(|(info, _)| info)
+}
+
+fn pending_row(s: &mut Session) {
+    s.enable_transactions();
+    s.execute_insert("insert into u values (17)", &[]).unwrap();
+    s.savepoint("s").unwrap();
+}
+
+fn sees_row(s: &Session) -> bool {
+    let u = s.table("u").unwrap();
+    s.row_snapshot(&u)
+        .unwrap()
+        .scan()
+        .any(|row| row == [Number(17)])
+}
+
+#[test]
+fn subprogram_syntax_errors_precede_commit_and_signature_checks() {
+    let (_, mut owner, peer) = setup();
+    let saved = definition(&peer);
+    pending_row(&mut owner);
+    let before = peer.journal_position().unwrap();
+    // Даже корректную новую программу публичный API пока не устанавливает.
+    assert_eq!(owner.execute_package_ddl(LOCAL_BODY), Err(Error("SYNTAX")));
+    let mismatch = LOCAL_BODY.replace("v out number", "v in number");
+    for (from, to, code) in [
+        ("default 1", "default", "SYNTAX"),
+        ("end f;", "end g;", "END_NAME_MISMATCH"),
+        ("end g;", "end f;", "END_NAME_MISMATCH"),
+        ("end g;", "end g", "SYNTAX"),
+        ("return x;", "continue;", "SYNTAX"),
+        ("b := f();", "exit when 1=1;", "SYNTAX"),
+        ("b := f();", "continue;", "SYNTAX"),
+        ("b := f();", "b := f(x => );", "SYNTAX"),
+        ("b := f();", "b := f(x => 1, 2);", "SYNTAX"),
+        ("b := f();", "b := f(1,);", "SYNTAX"),
+        ("b := f();", "b := f(,1);", "SYNTAX"),
+        ("b := f();", "b := f((1);", "SYNTAX"),
+        ("b := f();", "b := f(1 + );", "SYNTAX"),
+        ("g(1, b => v)", "g(a => 1, v)", "SYNTAX"),
+        ("g(1, b => v)", "g(=> 1, v)", "SYNTAX"),
+        ("g(1, b => v)", "g(1, b => v))", "SYNTAX"),
+        ("g(1, b => v)", "g(1, b => v", "SYNTAX"),
+        ("g(1, b => v)", "g(1, b => v); continue", "SYNTAX"),
+        ("end read_n;", "end p;", "END_NAME_MISMATCH"),
+        ("end p;", "end p; rollback;", "SYNTAX"),
+    ] {
+        let sql = mismatch.replace(from, to);
+        assert_eq!(subprogram_ddl(&owner, &sql), Err(Error(code)), "{sql}");
+        assert_eq!(peer.journal_position().unwrap(), before);
+        assert!(Arc::ptr_eq(&definition(&peer), &saved));
+        assert!(sees_row(&owner));
+        assert!(!sees_row(&peer));
+        owner.rollback_to("s").unwrap();
+    }
+}
+
+#[test]
+fn subprogram_semantic_errors_commit_only_on_ddl_and_keep_character_positions() {
+    for (header, token, code) in [
+        ("missing(v out number)", "missing", "UNKNOWN_NAME"),
+        ("read_n(v in number)", "in number", "DIRECTION_MISMATCH"),
+        ("read_n(v out varchar2(8))", "varchar2", "TYPE_MISMATCH"),
+        ("read_n()", ")", "PARAM_COUNT"),
+    ] {
+        let (_, mut owner, peer) = setup();
+        let saved = definition(&peer);
+        let spec = owner.compile_package_specification(SPEC).unwrap();
+        let sql = LOCAL_BODY
+            .replace("read_n(v out number)", header)
+            .replace("end read_n;", "end;");
+        pending_row(&mut owner);
+        let before = peer.journal_position().unwrap();
+        let direct = owner.compile_package_body(&sql, &spec).unwrap_err();
+        let prefix = sql.lines().nth(1).unwrap().split_once(token).unwrap().0;
+        assert_eq!(direct.part, PackagePart::Body);
+        assert_eq!(
+            (direct.error.code(), direct.line, direct.column),
+            (code, 2, prefix.chars().count() + 1)
+        );
+        assert_eq!(peer.journal_position().unwrap(), before);
+        assert!(Arc::ptr_eq(&definition(&peer), &saved));
+        assert!(!sees_row(&peer));
+        owner.rollback_to("s").unwrap();
+        assert!(sees_row(&owner));
+
+        let info = subprogram_ddl(&owner, &sql).unwrap();
+        let body = info.body.as_ref().unwrap();
+        assert_eq!(body.status, PackageStatus::Invalid);
+        assert_eq!(body.diagnostic, Some(direct));
+        assert_eq!(body.generation, before.0 + 2);
+        assert_eq!(peer.journal_position().unwrap().0, before.0 + 2);
+        assert_eq!(info.specification, saved.info.specification);
+        assert_eq!(peer.package_info("p").unwrap(), info);
+        assert!(definition(&peer).code.is_none());
+        assert!(sees_row(&peer));
+        assert_eq!(owner.rollback_to("s"), Err(Error("NO_SAVEPOINT")));
+    }
+}

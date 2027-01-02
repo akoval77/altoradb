@@ -246,6 +246,10 @@ impl Context<'_> {
 }
 
 impl BlockParser<'_> {
+    fn starts_subprogram(&self) -> bool {
+        self.p.at(Word("FUNCTION")) || self.p.at(Word("PROCEDURE"))
+    }
+
     fn specification(&mut self, schema: &str) -> Result<PackageSpecification, Error> {
         let mut spec = self.header(schema, None)?;
         let mut names = HashSet::new();
@@ -327,9 +331,19 @@ impl BlockParser<'_> {
         if !self.p.at(Word("BEGIN")) {
             self.declarations(&mut actions, false)?;
         }
+        self.routine_body(&procedure.name, |b| b.executable(actions, 0, 0, false))
+    }
+
+    // Каждый помощник, как и публичная процедура, начинает свой блок
+    // вне циклов. Оба прохода требуют одинакового завершения тела.
+    fn routine_body<T>(
+        &mut self,
+        name: &str,
+        block: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         self.p.expect(Word("BEGIN"))?;
-        let code = self.executable(actions, 0, 0, false)?;
-        self.end_named(&procedure.name)?;
-        Ok(code)
+        let result = block(self)?;
+        self.end_named(name)?;
+        Ok(result)
     }
 }

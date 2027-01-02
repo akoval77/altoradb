@@ -201,6 +201,8 @@ struct BlockParser<'a> {
     p: Parser<'a>,
     action_count: usize,
     procedure: Option<package::Scope>,
+    // Только в текущей реализации с локальными FUNCTION / PROCEDURE.
+    subprograms: bool,
     slots: Vec<Slot>,
     links: Vec<(usize, usize, usize)>,
     locals: Vec<Local<'a>>,
@@ -252,6 +254,7 @@ impl<'a> BlockParser<'a> {
         Ok(Self {
             context,
             procedure: None,
+            subprograms: false,
             sql,
             p,
             action_count: 0,

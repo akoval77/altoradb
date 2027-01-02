@@ -4,6 +4,23 @@ use super::*;
 
 const PRIVATE_LIMIT: usize = 64;
 
+// До фиксации собираем только исходную сигнатуру. При связывании те же
+// смещения нужны для диагностики повторов, направлений и значений DEFAULT.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LocalSignature {
+    pub offset: usize,
+    pub name: String,
+    pub params: Vec<LocalParam>,
+    pub returns: Option<ColumnType>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LocalParam {
+    pub offset: usize,
+    pub param: OutputParam,
+    pub default: Option<(usize, Value)>,
+}
+
 pub(super) fn reserved(name: &str) -> bool {
     matches!(
         name,
@@ -142,6 +159,99 @@ impl<'a> BlockParser<'a> {
             write_error: None,
         });
         Ok(value)
+    }
+
+    pub(super) fn local_signature(&mut self) -> Result<LocalSignature, Error> {
+        let function = self.p.consume(Word("FUNCTION"))?;
+        if !function {
+            self.p.expect(Word("PROCEDURE"))?;
+        }
+        let offset = self.offset();
+        let name = self.member_name()?;
+        let mut params = Vec::new();
+        if self.p.consume(Symbol(b'('))? && !self.p.consume(Symbol(b')'))? {
+            loop {
+                let offset = self.offset();
+                let name = self.member_name()?;
+                let direction = if self.p.consume(Word("IN"))? {
+                    BindDirection::In
+                } else {
+                    self.p.expect(Word("OUT"))?;
+                    BindDirection::Out
+                };
+                let column_type = self.scalar_type()?;
+                let default = if self.p.consume(Word("DEFAULT"))? {
+                    let start = self.offset();
+                    let Scalar::Literal(value) = self.p.scalar()? else {
+                        return Err(SYNTAX);
+                    };
+                    Some((start, value))
+                } else {
+                    None
+                };
+                params.push(LocalParam {
+                    offset,
+                    param: OutputParam {
+                        name,
+                        direction,
+                        column_type,
+                    },
+                    default,
+                });
+                if !self.p.consume(Symbol(b','))? {
+                    break;
+                }
+            }
+            self.p.expect(Symbol(b')'))?;
+        }
+        let returns = if function {
+            self.p.expect(Word("RETURN"))?;
+            Some(self.scalar_type()?)
+        } else {
+            None
+        };
+        if !self.p.consume(Word("AS"))? {
+            self.p.expect(Word("IS"))?;
+        }
+        Ok(LocalSignature {
+            offset,
+            name,
+            params,
+            returns,
+        })
+    }
+
+    // У обоих проходов общие разделители и порядок аргументов. Само
+    // выражение разбирает вызывающий код, пока не известны типы и слоты.
+    pub(in crate::parser::output) fn call_arguments(
+        &mut self,
+        mut argument: impl FnMut(&mut Self, usize, Option<String>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.p.expect(Symbol(b'('))?;
+        if self.p.consume(Symbol(b')'))? {
+            return Ok(());
+        }
+        let mut named = false;
+        loop {
+            let offset = self.offset();
+            let mut tail = self.p.rest;
+            let name = if matches!(self.p.current, Word(_))
+                && crate::parser::scan(&mut tail, true)?.0 == Token::Named
+            {
+                let name = self.member_name()?;
+                self.p.expect(Token::Named)?;
+                named = true;
+                Some(name)
+            } else if named {
+                return Err(SYNTAX);
+            } else {
+                None
+            };
+            argument(self, offset, name)?;
+            if !self.p.consume(Symbol(b','))? {
+                return self.p.expect(Symbol(b')'));
+            }
+        }
     }
 
     pub(super) fn parameters(

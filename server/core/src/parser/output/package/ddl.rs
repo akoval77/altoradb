@@ -27,6 +27,15 @@ impl Session {
         &self,
         sql: &str,
     ) -> Result<(AlterPackage, Option<bool>), Error> {
+        // Не устанавливаем тело с помощниками, пока нет исполнения вызовов.
+        self.package_ddl_syntax(sql, false)
+    }
+
+    pub(crate) fn package_ddl_syntax(
+        &self,
+        sql: &str,
+        allow_subprograms: bool,
+    ) -> Result<(AlterPackage, Option<bool>), Error> {
         let mut b = BlockParser::new(Context::Session(self), sql).map_err(|e| e.error)?;
         if b.p.at(Word("ALTER")) {
             return self
@@ -34,7 +43,7 @@ impl Session {
                 .map(|key| (key, None))
                 .map_err(|e| e.error);
         }
-        b.create_syntax(self.current_schema())
+        b.create_syntax(self.current_schema(), allow_subprograms)
             .map(|(key, replace)| (key, Some(replace)))
     }
 }
@@ -47,12 +56,16 @@ impl Context<'_> {
     ) -> Result<(AlterPackage, bool), Error> {
         BlockParser::new(self, sql)
             .map_err(|e| e.error)?
-            .create_syntax(schema)
+            .create_syntax(schema, false)
     }
 }
 
 impl BlockParser<'_> {
-    fn create_syntax(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
+    fn create_syntax(
+        &mut self,
+        default_schema: &str,
+        allow_subprograms: bool,
+    ) -> Result<(AlterPackage, bool), Error> {
         self.p.comparisons = true;
         self.p.allow_binds = false;
         self.p.unbound_name = Some(operand_name);
@@ -72,13 +85,13 @@ impl BlockParser<'_> {
                 self.declaration_syntax(true)?;
             }
             while self.p.at(Word("PROCEDURE")) {
-                self.procedure_syntax(true)?;
+                self.procedure_syntax(true, allow_subprograms)?;
             }
             PackagePart::Body
         } else {
-            self.procedure_syntax(false)?;
+            self.procedure_syntax(false, false)?;
             while self.p.at(Word("PROCEDURE")) {
-                self.procedure_syntax(false)?;
+                self.procedure_syntax(false, false)?;
             }
             PackagePart::Specification
         };
@@ -100,7 +113,7 @@ impl BlockParser<'_> {
         self.p.expect(Symbol(b';'))
     }
 
-    fn procedure_syntax(&mut self, body: bool) -> Result<(), Error> {
+    fn procedure_syntax(&mut self, body: bool, allow_subprograms: bool) -> Result<(), Error> {
         self.p.expect(Word("PROCEDURE"))?;
         let name = self.member_name()?;
         if self.p.consume(Symbol(b'('))? && !self.p.consume(Symbol(b')'))? {
@@ -120,14 +133,82 @@ impl BlockParser<'_> {
             return self.p.expect(Symbol(b';'));
         }
         self.p.expect(Word("AS"))?;
-        while !self.p.consume(Word("BEGIN"))? {
+        while !self.p.at(Word("BEGIN")) && !self.starts_subprogram() {
             self.declaration_syntax(false)?;
         }
-        self.block_syntax(0, false)?;
-        self.end_named(&name)
+        if self.starts_subprogram() {
+            if !allow_subprograms {
+                return Err(SYNTAX);
+            }
+            self.subprograms = true;
+            while self.starts_subprogram() {
+                let signature = self.local_signature()?;
+                while !self.p.at(Word("BEGIN")) {
+                    self.declaration_syntax(false)?;
+                }
+                self.routine_syntax(&signature.name)?;
+            }
+        }
+        self.routine_syntax(&name)?;
+        self.subprograms = false;
+        Ok(())
+    }
+
+    fn routine_syntax(&mut self, name: &str) -> Result<(), Error> {
+        self.routine_body(name, |b| b.block_syntax(0, false))
     }
 
     fn value_syntax(&mut self) -> Result<(), Error> {
+        if self.subprograms {
+            self.local_expression_syntax(0)
+        } else {
+            self.scalar_syntax()
+        }
+    }
+
+    // Вложенные вызовы и скобки делят одну границу. Для проверки формы
+    // достаточно чередовать операнды и операции, приоритет нужен при связывании.
+    fn local_expression_syntax(&mut self, depth: usize) -> Result<(), Error> {
+        loop {
+            let mut level = depth;
+            while matches!(self.p.current, Symbol(b'+' | b'-')) {
+                self.p.advance()?;
+                level += 1;
+            }
+            if level > 32 {
+                return Err(Error("NESTING_LIMIT"));
+            }
+            match self.p.current {
+                Token::Number(_) | Token::Text(_) => self.p.advance()?,
+                Word(name) => {
+                    operand_name(name)?;
+                    self.p.advance()?;
+                    if self.p.at(Symbol(b'(')) && !name.eq_ignore_ascii_case("NULL") {
+                        self.call_syntax(level)?;
+                    }
+                }
+                Symbol(b'(') => {
+                    self.p.advance()?;
+                    self.local_expression_syntax(level + 1)?;
+                    self.p.expect(Symbol(b')'))?;
+                }
+                _ => return Err(SYNTAX),
+            }
+            if !matches!(self.p.current, Symbol(b'+' | b'-' | b'*' | b'/')) {
+                return Ok(());
+            }
+            self.p.advance()?;
+        }
+    }
+
+    fn call_syntax(&mut self, depth: usize) -> Result<(), Error> {
+        if depth >= 32 {
+            return Err(Error("NESTING_LIMIT"));
+        }
+        self.call_arguments(|parser, _, _| parser.local_expression_syntax(depth + 1))
+    }
+
+    fn scalar_syntax(&mut self) -> Result<(), Error> {
         if matches!(self.p.current, Token::Text(_)) {
             self.p.advance()
         } else {
@@ -145,7 +226,8 @@ impl BlockParser<'_> {
             return Err(SYNTAX);
         }
         self.p.advance()?;
-        self.value_syntax()
+        // WHERE остаётся в прежней грамматике SQL.
+        self.scalar_syntax()
     }
 
     fn block_syntax(&mut self, depth: usize, in_loop: bool) -> Result<(), Error> {
@@ -214,10 +296,19 @@ impl BlockParser<'_> {
                 self.p.expect(Symbol(b')'))?;
             } else if self.p.consume(Word("SELECT"))? {
                 self.select_syntax()?;
+            } else if self.subprograms && self.starts_statement("RETURN")? {
+                self.p.advance()?;
+                if !self.p.at(Symbol(b';')) {
+                    self.value_syntax()?;
+                }
             } else {
                 self.member_name()?;
-                self.p.expect(Token::Assign)?;
-                self.value_syntax()?;
+                if self.subprograms && self.p.at(Symbol(b'(')) {
+                    self.call_syntax(0)?;
+                } else {
+                    self.p.expect(Token::Assign)?;
+                    self.value_syntax()?;
+                }
             }
             self.p.expect(Symbol(b';'))?;
             if self.at_action_end() || self.starts_statement("ELSIF")? {
