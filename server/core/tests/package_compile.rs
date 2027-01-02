@@ -848,3 +848,99 @@ fn nested_loop_diagnostics_point_to_the_original_body_tokens() {
         );
     }
 }
+
+#[test]
+fn public_function_signatures_keep_member_order_and_separate_result_types() {
+    use altora_core::PackageMember::{Function, Procedure};
+    let s = session();
+    let spec = s
+        .compile_package_specification(
+            "create package p as
+           function free_qty(p_id in number) return number;
+           procedure read_qty(p_id in number, qty out number);
+           function raise(dup_val_on_index in number) return number;
+           procedure f;
+         end p;",
+        )
+        .unwrap();
+    assert_eq!(
+        spec.members(),
+        [Function(0), Procedure(0), Function(1), Procedure(1)]
+    );
+    assert_eq!(spec.procedures().len(), 2);
+    assert_eq!(spec.procedures()[0].name, "READ_QTY");
+    assert_eq!(spec.procedures()[1].name, "F");
+    assert_eq!(spec.functions().len(), 2);
+    let first = &spec.functions()[0];
+    assert_eq!(first.name, "FREE_QTY");
+    assert_eq!(
+        first.params,
+        [OutputParam {
+            name: "P_ID".into(),
+            direction: In,
+            column_type: Number
+        }]
+    );
+    assert_eq!(first.returns, Number);
+    let source = "create package body p as
+      procedure f as begin dbms_output.put_line('function'); end;
+      function raise(dup_val_on_index in number) return number as begin return dup_val_on_index; end raise;
+      procedure read_qty(p_id in number, qty out number) as begin qty := p_id; end;
+      function free_qty(p_id in number) return number as begin return p_id; end free_qty;
+      end p;";
+    let body = s.compile_package_body(source, &spec).unwrap();
+    assert_eq!(spec.members(), body.members());
+    assert_eq!(spec.procedures(), body.procedures());
+    assert_eq!(spec.functions(), body.functions());
+    for bad in [
+        source.replace("procedure f as", "function f(x in number) return number as"),
+        source.replace("function free_qty", "procedure free_qty"),
+        source.replace("p_id in number) return", "other in number) return"),
+        source.replace("end free_qty;", "end read_qty;"),
+        source.replace(
+            "procedure f as",
+            "procedure f as begin return; end; procedure f as",
+        ),
+        source.replace(
+            "procedure f as",
+            "procedure f as begin dbms_output.put_line('x'); end; procedure f as",
+        ),
+    ] {
+        assert!(s.compile_package_body(&bad, &spec).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn public_functions_accept_only_one_explicit_numeric_input_and_a_numeric_result() {
+    let s = session();
+    for declaration in [
+        "function f return number",
+        "function f() return number",
+        "function f(x number) return number",
+        "function f(x in number, y in number) return number",
+        "function f(x out number) return number",
+        "function f(x in out number) return number",
+        "function f(x in number default 1) return number",
+        "function f(x in varchar2(3)) return number",
+        "function f(x in number) return varchar2(3)",
+        "function f(x in number)",
+    ] {
+        let sql = format!("create package p as {declaration}; end;");
+        assert!(s.compile_package_specification(&sql).is_err(), "{sql}");
+    }
+    let f = "function f(x in number) return number";
+    for members in [
+        format!("{f}; procedure F"),
+        format!("procedure F; {f}"),
+        format!("{f}; {f}"),
+    ] {
+        let sql = format!("create package p as {members}; end;");
+        assert_eq!(
+            s.compile_package_specification(&sql)
+                .unwrap_err()
+                .error
+                .code(),
+            "DUPLICATE_PROCEDURE"
+        );
+    }
+}

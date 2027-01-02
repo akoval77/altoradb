@@ -7,6 +7,7 @@ use super::{
     Catalog, PrincipalId, Privilege, SchemaId, Table, UNAVAILABLE,
 };
 use crate::journal::codec::PackageImage;
+use crate::parser::output::package::CreatePackage;
 use crate::parser::select::Context;
 use crate::{
     AlterPackage, Error, PackageBody, PackageDependency, PackageError, PackagePart,
@@ -81,7 +82,16 @@ pub struct PackageInfo {
 pub(super) type Key = (SchemaId, String);
 pub(super) type Invalidations = Vec<(Key, Arc<Definition>)>;
 
+// Признак относится к исходнику. У INVALID может не остаться ни
+// скомпилированного интерфейса, ни кода. ALTER сохраняет оба признака.
+#[derive(Clone, Copy, Default)]
+struct FunctionParts {
+    specification: bool,
+    body: bool,
+}
+
 pub(super) struct Definition {
+    functions: FunctionParts,
     info: Arc<PackageInfo>,
     interface: Option<Arc<PackageSpecification>>,
     code: Option<Arc<PackageBody>>,
@@ -93,6 +103,9 @@ pub(crate) type DictionaryPackage = (Arc<PackageInfo>, Option<Arc<PackageSpecifi
 
 impl Definition {
     pub(super) fn image(&self, schema: SchemaId) -> Result<PackageImage, Error> {
+        if self.functions.specification || self.functions.body {
+            return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
+        }
         PackageImage::encode(schema.number(), &self.info, self.interface.as_deref())
     }
 }
@@ -141,6 +154,7 @@ impl PackagePartInfo {
 // Исходные данные для компиляции без блокировки каталога. Писатель базы
 // остаётся захваченным от предварительной фиксации до установки.
 struct Compilation {
+    functions: FunctionParts,
     key: Key,
     target: AlterPackage,
     previous: Option<Arc<Definition>>,
@@ -180,6 +194,7 @@ impl Compilation {
             }
         };
         Ok(Definition {
+            functions: self.functions,
             info: Arc::new(PackageInfo {
                 schema: schema.clone(),
                 name: self.target.name.clone(),
@@ -231,10 +246,14 @@ impl Catalog {
                 .cloned()
         };
         let context = Context::Recovery(&lookup);
-        let (target, replace) = context
+        let (target, create) = context
             .parse_package_create(&sql, schema)
             .map_err(|_| invalid)?;
-        if target.schema != schema || target.name != image.name || target.part != part {
+        if create.has_functions
+            || target.schema != schema
+            || target.name != image.name
+            || target.part != part
+        {
             return Err(invalid);
         }
         // ALTER повторяет ранее принятый CREATE без изменения его текста.
@@ -242,10 +261,11 @@ impl Catalog {
             PackagePart::Specification => Some(&d.info.specification),
             PackagePart::Body => d.info.body.as_ref(),
         });
-        if !replace && old.is_some_and(|p| p.source.as_ref() != sql) {
+        if !create.replace && old.is_some_and(|p| p.source.as_ref() != sql) {
             return Err(invalid);
         }
         let input = Compilation {
+            functions: FunctionParts::default(),
             key,
             target,
             previous: previous.cloned(),
@@ -263,7 +283,7 @@ impl Catalog {
         &self,
         actor: PrincipalId,
         target: AlterPackage,
-        create: Option<bool>,
+        create: Option<CreatePackage>,
         sql: &str,
     ) -> Result<Compilation, Error> {
         if self.active.values().any(|tx| tx.has_writes()) {
@@ -276,12 +296,20 @@ impl Catalog {
             PackagePart::Specification => Some(&d.info.specification),
             PackagePart::Body => d.info.body.as_ref(),
         });
-        let source = match create {
+        let mut functions = previous.map_or_else(FunctionParts::default, |d| d.functions);
+        if let Some(create) = create {
+            match target.part {
+                PackagePart::Specification => functions.specification = create.has_functions,
+                PackagePart::Body => functions.body = create.has_functions,
+            }
+        }
+        let source = match create.map(|c| c.replace) {
             Some(false) if part.is_some() => return Err(Error("PACKAGE_EXISTS")),
             Some(_) => Arc::from(sql),
             None => part.ok_or(NO_PACKAGE)?.source.clone(),
         };
         Ok(Compilation {
+            functions,
             key,
             target,
             previous: previous.cloned(),
@@ -369,6 +397,7 @@ impl Catalog {
             replacements.push((
                 key.clone(),
                 Arc::new(Definition {
+                    functions: definition.functions,
                     info: Arc::new(info),
                     interface: definition.interface.clone(),
                     code: None,
@@ -416,7 +445,7 @@ impl Session {
     ) -> Result<(Arc<PackageInfo>, PackageDdlStatus), Error> {
         let (target, create) = self.parse_package_ddl(sql)?;
         let mut writer = self.writer(Access::Write)?;
-        writer.require_package_support()?;
+        writer.require_package_support(create.is_some_and(|c| c.has_functions))?;
         writer.commit(Boundary::BeforeDdl)?;
         let actor = self.principal_id();
         let input = writer.catalog()?.compilation(actor, target, create, sql)?;

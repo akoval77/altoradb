@@ -490,3 +490,27 @@ fn lost_transaction_before_publication_does_not_publish_package_changes() {
         assert_eq!(s.execute_output(&read, &[Out(8)]).unwrap(), [Number(1)]);
     }
 }
+
+#[test]
+fn function_metadata_stays_out_of_old_package_images_even_when_binding_fails() {
+    let (_, mut a, b) = setup();
+    let current = definition(&b);
+    for sql in [
+        "create or replace package p as function f(x in number) return number; end;",
+        "create or replace package p as procedure q; procedure q; function f(x in number) return number; end;",
+        "create or replace package body p as function f(x in number) return number as begin return x; end; end;",
+    ] {
+        let (target, create) = a.parse_package_ddl(sql).unwrap();
+        assert!(create.unwrap().has_functions);
+        let input = a.tables().0.read().unwrap()
+            .compilation(a.principal_id(), target, create, sql).unwrap();
+        let compiled = input.compile(Context::Session(&a)).unwrap();
+        let unsupported = Error("UNSUPPORTED_JOURNAL_METADATA");
+        assert_eq!(compiled.image(input.key.0).unwrap_err(), unsupported);
+        if let Some(interface) = compiled.interface.as_deref().filter(|i| !i.functions().is_empty()) {
+            assert_eq!(PackageImage::encode(input.key.0.number(), &compiled.info, Some(interface)).unwrap_err(), unsupported);
+        }
+        assert_eq!(a.execute_package_ddl(sql).unwrap_err(), Error("PACKAGE_FUNCTION_DISABLED"));
+        assert!(Arc::ptr_eq(&current, &definition(&b)));
+    }
+}

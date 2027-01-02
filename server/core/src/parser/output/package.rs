@@ -53,6 +53,28 @@ pub struct PackageProcedure {
     pub params: Vec<OutputParam>,
 }
 
+/// У функции есть тип результата, не входящий в список параметров.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PackageFunction {
+    pub name: String,
+    pub params: Vec<OutputParam>,
+    pub returns: ColumnType,
+}
+
+/// Индекс в procedures() или functions(). Позиция в members() задаёт
+/// общий порядок объявления и индекс кода независимо от порядка тел.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageMember {
+    Procedure(usize),
+    Function(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CreatePackage {
+    pub replace: bool,
+    pub has_functions: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageDependency {
     pub schema: String,
@@ -67,6 +89,8 @@ pub struct PackageSpecification {
     name: String,
     replace: bool,
     procedures: Vec<PackageProcedure>,
+    functions: Vec<PackageFunction>,
+    members: Vec<PackageMember>,
 }
 
 impl PackageSpecification {
@@ -84,6 +108,43 @@ impl PackageSpecification {
 
     pub fn procedures(&self) -> &[PackageProcedure] {
         &self.procedures
+    }
+
+    pub fn functions(&self) -> &[PackageFunction] {
+        &self.functions
+    }
+
+    pub fn members(&self) -> &[PackageMember] {
+        &self.members
+    }
+
+    fn signature(&self, member: PackageMember) -> (&str, &[OutputParam], Option<ColumnType>) {
+        match member {
+            PackageMember::Procedure(i) => {
+                let p = &self.procedures[i];
+                (&p.name, &p.params, None)
+            }
+            PackageMember::Function(i) => {
+                let f = &self.functions[i];
+                (&f.name, &f.params, Some(f.returns))
+            }
+        }
+    }
+
+    fn add(&mut self, name: String, params: Vec<OutputParam>, returns: Option<ColumnType>) {
+        if let Some(returns) = returns {
+            self.members
+                .push(PackageMember::Function(self.functions.len()));
+            self.functions.push(PackageFunction {
+                name,
+                params,
+                returns,
+            });
+        } else {
+            self.members
+                .push(PackageMember::Procedure(self.procedures.len()));
+            self.procedures.push(PackageProcedure { name, params });
+        }
     }
 }
 
@@ -109,7 +170,8 @@ impl std::fmt::Debug for PackageBody {
             .field("schema", &self.schema())
             .field("name", &self.name())
             .field("private_count", &self.initial.len())
-            .field("procedure_count", &self.code.len())
+            .field("procedure_count", &self.procedures().len())
+            .field("function_count", &self.functions().len())
             .field(
                 "helper_count",
                 &self.routines.iter().map(Vec::len).sum::<usize>(),
@@ -135,6 +197,14 @@ impl PackageBody {
     /// Порядок спецификации сохраняется независимо от порядка реализаций.
     pub fn procedures(&self) -> &[PackageProcedure] {
         self.interface.procedures()
+    }
+
+    pub fn functions(&self) -> &[PackageFunction] {
+        self.interface.functions()
+    }
+
+    pub fn members(&self) -> &[PackageMember] {
+        self.interface.members()
     }
 
     pub fn dependencies(&self) -> &[PackageDependency] {
@@ -267,17 +337,17 @@ impl BlockParser<'_> {
         let mut spec = self.header(schema, None)?;
         let mut names = HashSet::new();
         loop {
-            self.p.expect(Word("PROCEDURE"))?;
+            let function = self.public_kind()?;
             let offset = self.offset();
             let name = self.member_name()?;
             if !names.insert(name.clone()) {
                 self.error_offset = Some(offset);
                 return Err(Error("DUPLICATE_PROCEDURE"));
             }
-            let params = self.parameters(None)?;
+            let (params, returns) = self.public_signature(function, None)?;
             self.locals.clear();
             self.p.expect(Symbol(b';'))?;
-            spec.procedures.push(PackageProcedure { name, params });
+            spec.add(name, params, returns);
             if self.p.at(Word("END")) {
                 break;
             }
@@ -294,17 +364,18 @@ impl BlockParser<'_> {
             ..Scope::default()
         });
         let names: HashMap<_, _> = spec
-            .procedures
+            .members
             .iter()
             .enumerate()
-            .map(|(i, p)| (p.name.as_str(), i))
+            .map(|(i, &member)| (spec.signature(member).0, i))
             .collect();
         let mut initial = Vec::new();
-        while !self.p.at(Word("PROCEDURE")) && !self.p.at(Word("END")) {
+        while !self.starts_subprogram() && !self.p.at(Word("END")) {
             initial.push(self.private_variable(&names)?);
         }
         let mut implementations: Vec<_> = (0..names.len()).map(|_| None).collect();
-        while self.p.consume(Word("PROCEDURE"))? {
+        while self.starts_subprogram() {
+            let function = self.public_kind()?;
             let offset = self.offset();
             let name = self.member_name()?;
             self.error_offset = Some(offset);
@@ -312,11 +383,14 @@ impl BlockParser<'_> {
             if implementations[i].is_some() {
                 return Err(Error("DUPLICATE_PROCEDURE"));
             }
+            let (_, expected, result) = spec.signature(spec.members[i]);
+            if function != result.is_some() {
+                return Err(TYPE_MISMATCH);
+            }
             self.error_offset = None;
-            let params = self.parameters(Some(&spec.procedures[i].params))?;
-            let procedure = PackageProcedure { name, params };
-            let (code, routines) = self.implementation(&procedure)?;
-            implementations[i] = Some((procedure, code, routines));
+            let (params, returns) = self.public_signature(function, Some(expected))?;
+            let (code, routines) = self.implementation(&name, returns)?;
+            implementations[i] = Some((name, params, returns, code, routines));
             self.locals.truncate(initial.len());
             self.records.clear();
         }
@@ -326,9 +400,9 @@ impl BlockParser<'_> {
         let mut code = Vec::with_capacity(implementations.len());
         let mut routines = Vec::with_capacity(implementations.len());
         for entry in implementations {
-            let (procedure, implementation, helpers) =
+            let (name, params, returns, implementation, helpers) =
                 entry.ok_or(Error("MISSING_IMPLEMENTATION"))?;
-            interface.procedures.push(procedure);
+            interface.add(name, params, returns);
             code.push(implementation);
             routines.push(helpers);
         }
@@ -345,11 +419,13 @@ impl BlockParser<'_> {
 
     fn implementation(
         &mut self,
-        procedure: &PackageProcedure,
+        name: &str,
+        returns: Option<ColumnType>,
     ) -> Result<(BlockCode, Vec<LocalRoutine>), Error> {
         self.p.expect(Word("AS"))?;
         let scope = self.procedure.as_mut().unwrap();
         scope.first_local = self.locals.len();
+        self.returns = returns;
         self.action_count = 0;
         self.reset_paths();
         let mut actions = Vec::new();
@@ -357,9 +433,12 @@ impl BlockParser<'_> {
             self.declarations(&mut actions, false)?;
         }
         self.subprograms = self.starts_subprogram();
+        if returns.is_some() && self.subprograms {
+            return Err(SYNTAX);
+        }
         while self.starts_subprogram() {
             let signature = self.local_signature()?;
-            if signature.name == procedure.name
+            if signature.name == name
                 || self.binding(&signature.name).is_some()
                 || self.local_routine(&signature.name).is_some()
             {
@@ -374,8 +453,9 @@ impl BlockParser<'_> {
                 .routines
                 .push(LocalRoutine { signature, code });
         }
-        let code = self.routine_body(&procedure.name, |b| b.executable(actions, 0, 0, false))?;
+        let code = self.routine_body(name, |b| b.executable(actions, 0, 0, false))?;
         self.subprograms = false;
+        self.returns = None;
         Ok((
             code,
             std::mem::take(&mut self.procedure.as_mut().unwrap().routines),

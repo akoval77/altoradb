@@ -41,8 +41,8 @@ pub use journal::codec::typed as typed_codec;
 pub use journal::probe as journal_test;
 pub use parameter::Parameter;
 pub use parser::output::package::{
-    AlterPackage, PackageBody, PackageDependency, PackageError, PackagePart, PackageProcedure,
-    PackageSpecification,
+    AlterPackage, PackageBody, PackageDependency, PackageError, PackageFunction, PackageMember,
+    PackagePart, PackageProcedure, PackageSpecification,
 };
 pub use parser::{
     dml::DmlPlan,

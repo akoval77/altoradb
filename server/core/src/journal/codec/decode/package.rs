@@ -81,6 +81,10 @@ fn specification(
     let offset = buf.len();
     buf.extend_from_slice(&[0; 4]);
     if let Some(spec) = spec {
+        // В образе v3/v4 нет типа результата и порядка смешанных членов.
+        if !spec.functions().is_empty() {
+            return Err(Error("UNSUPPORTED_JOURNAL_METADATA"));
+        }
         let count = u16::try_from(spec.procedures().len()).map_err(|_| OVERFLOW)?;
         buf.extend_from_slice(&count.to_le_bytes());
         for procedure in spec.procedures() {

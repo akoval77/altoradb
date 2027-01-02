@@ -118,7 +118,13 @@ fn syntax_pass_consumes_nested_actions_without_resolving_names_or_columns() {
         (unit.schema.as_str(), unit.name.as_str()),
         ("APP", "EXAMPLE")
     );
-    assert_eq!(replace, Some(true));
+    assert_eq!(
+        replace,
+        Some(CreatePackage {
+            replace: true,
+            has_functions: false
+        })
+    );
     for broken in [
         sql.replace("id, label", "id,"),
         sql.replace("app.absent", "sys.dual"),
@@ -136,7 +142,13 @@ fn syntax_pass_consumes_nested_actions_without_resolving_names_or_columns() {
         assert_eq!(s.parse_package_ddl(&broken), Err(SYNTAX), "{broken}");
     }
     let spec = "create package p as procedure q(); procedure q; end;";
-    assert_eq!(s.parse_package_ddl(spec).unwrap().1, Some(false));
+    assert_eq!(
+        s.parse_package_ddl(spec).unwrap().1,
+        Some(CreatePackage {
+            replace: false,
+            has_functions: false
+        })
+    );
     assert_eq!(
         s.parse_package_ddl(&format!("{spec} drop table app.t")),
         Err(SYNTAX)
@@ -205,12 +217,24 @@ fn subprograms_parse_complete_bodies_before_looking_up_names_or_types() {
     let syntax = |sql: &str| s.parse_package_ddl(sql);
     let (key, replace) = syntax(SUB).unwrap();
     assert_eq!(key.part, PackagePart::Body);
-    assert_eq!(replace, Some(true));
+    assert_eq!(
+        replace,
+        Some(CreatePackage {
+            replace: true,
+            has_functions: false
+        })
+    );
     assert_eq!(
         Context::Session(&s)
             .parse_package_create(SUB, "APP")
             .unwrap(),
-        (key, true)
+        (
+            key,
+            CreatePackage {
+                replace: true,
+                has_functions: false
+            }
+        )
     );
     for (from, to) in [
         ("return number is", "return number as"),

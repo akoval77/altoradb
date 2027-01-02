@@ -101,6 +101,8 @@ impl<'a> BlockParser<'a> {
             name,
             replace,
             procedures: Vec::new(),
+            functions: Vec::new(),
+            members: Vec::new(),
         })
     }
 
@@ -254,10 +256,46 @@ impl<'a> BlockParser<'a> {
         }
     }
 
-    pub(super) fn parameters(
+    pub(super) fn public_kind(&mut self) -> Result<bool, Error> {
+        if self.p.consume(Word("FUNCTION"))? {
+            return Ok(true);
+        }
+        self.p.expect(Word("PROCEDURE"))?;
+        Ok(false)
+    }
+
+    pub(super) fn public_signature(
         &mut self,
+        function: bool,
         expected: Option<&[OutputParam]>,
-    ) -> Result<Vec<OutputParam>, Error> {
+    ) -> Result<(Vec<OutputParam>, Option<ColumnType>), Error> {
+        let start = self.offset();
+        let params = self.parameters(expected)?;
+        if !function {
+            return Ok((params, None));
+        }
+        self.error_offset = Some(start);
+        let [input] = params.as_slice() else {
+            return Err(Error("PARAM_COUNT"));
+        };
+        if input.direction != BindDirection::In {
+            return Err(Error("DIRECTION_MISMATCH"));
+        }
+        if input.column_type != ColumnType::Number {
+            return Err(TYPE_MISMATCH);
+        }
+        self.error_offset = None;
+        self.p.expect(Word("RETURN"))?;
+        let offset = self.offset();
+        let returns = self.scalar_type()?;
+        if returns != ColumnType::Number {
+            self.error_offset = Some(offset);
+            return Err(TYPE_MISMATCH);
+        }
+        Ok((params, Some(returns)))
+    }
+
+    fn parameters(&mut self, expected: Option<&[OutputParam]>) -> Result<Vec<OutputParam>, Error> {
         let mut params = Vec::new();
         let parens = self.p.consume(Symbol(b'('))?;
         if parens && !self.p.at(Symbol(b')')) {

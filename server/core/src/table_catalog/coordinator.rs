@@ -105,10 +105,11 @@ impl<'a> WriteGuard<'a> {
 
     // Проверяем поддержку пакетов до BeforeDdl,
     // но уже после проверки состояния писателя и заголовка базы.
-    pub(super) fn require_package_support(&self) -> Result<(), Error> {
+    pub(super) fn require_package_support(&self, has_functions: bool) -> Result<(), Error> {
         match &self.writer.journal {
+            Journal::Temporary if has_functions => Err(Error("PACKAGE_FUNCTION_DISABLED")),
             Journal::Temporary => Ok(()),
-            Journal::Disk(file) if file.version.packages() => Ok(()),
+            Journal::Disk(file) if !has_functions && file.version.packages() => Ok(()),
             _ => Err(Error("UNSUPPORTED_JOURNAL_METADATA")),
         }
     }

@@ -4167,3 +4167,109 @@ fn raise_and_dup_val_on_index_keep_their_identifier_roles_beside_handlers_after_
         }
     });
 }
+
+#[test]
+fn public_functions_never_cross_before_ddl_on_package_journals() {
+    recovery_cases(|typed, snapshot| {
+        let (db, reopen) = recovery_database(typed, snapshot);
+        let mut s = db.open_session().unwrap();
+        s.execute_ddl(TABLE).unwrap();
+        s.execute_package_ddl(SPEC).unwrap();
+        // FUNCTION встречается в локальном объявлении, комментарии и литерале.
+        let original = s
+            .execute_package_ddl(
+                "create package body p as /* function hidden(x in number) return number; */
+             procedure q(v out number) as
+               function twice(x in number) return number is begin return x + x; end;
+             begin dbms_output.put_line('FUNCTION'); v := twice(3); end q; end p;",
+            )
+            .unwrap();
+        drop(s);
+
+        let db = reopen(db, 3);
+        let mut s = db.open_session().unwrap();
+        let peer = db.open_session().unwrap();
+        let plan = s.prepare_output("begin p.q(:v); end;").unwrap();
+        let count = |s: &Session| {
+            let table = s.table("app.t").unwrap();
+            s.row_snapshot(&table).unwrap().scan().len()
+        };
+        s.enable_transactions();
+        s.execute_insert("insert into app.t values (5)", &[])
+            .unwrap();
+        s.savepoint("keep").unwrap();
+        #[cfg(feature = "journal-test")]
+        let position = s.journal_position().unwrap();
+
+        for prefix in ["create", "create or replace"] {
+            for part in [
+                "package p as function f(n in number) return number; end;",
+                "package body p as function f(n in number) return number as begin return n; end; end;",
+                // При связывании ошибка возникла бы до объявления функции.
+                "package p as procedure q; procedure Q; function f(n in number) return number; end;",
+                "package body p as procedure missing as begin z := 2; end;
+                 function f(n in number) return number as begin return missing; end; end;",
+                "package p as function f(n out number) return varchar2(5); end;",
+            ] {
+                let sql = format!("{prefix} {part}");
+                s.execute_insert("insert into app.t values (7)", &[]).unwrap();
+                for (command, code) in [
+                    (format!("{sql} commit;"), "SYNTAX"),
+                    (sql, "UNSUPPORTED_JOURNAL_METADATA"),
+                ] {
+                    assert_eq!(s.execute_package_ddl_status(&command).unwrap_err().code(), code, "{command}");
+                    assert_eq!(s.package_info("p").unwrap(), original);
+                    assert_eq!(s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(), [Number(6)]);
+                    assert_eq!((count(&s), count(&peer)), (2, 0));
+                    #[cfg(feature = "journal-test")]
+                    assert_eq!(s.journal_position().unwrap(), position);
+                }
+                s.rollback_to("keep").unwrap();
+                assert_eq!(count(&s), 1);
+            }
+        }
+        s.commit().unwrap();
+        drop((s, peer));
+        let db = reopen(db, 4);
+        let mut s = db.open_session().unwrap();
+        let table = s.table("app.t").unwrap();
+        let rows = s.row_snapshot(&table).unwrap();
+        assert!(rows.scan().eq([[Number(5)].as_slice()]));
+        assert_eq!(s.package_info("p").unwrap(), original);
+        let plan = s.prepare_output("begin p.q(:v); end;").unwrap();
+        assert_eq!(
+            s.execute_output(&plan, &[OutputBind::Out(8)]).unwrap(),
+            [Number(6)]
+        );
+    });
+}
+
+#[test]
+fn invalid_procedure_diagnostic_cannot_hide_a_public_function_in_the_journal() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut s = db.open_session().unwrap();
+    let start = dir.read(WAL).len();
+    let first = "create package p as procedure q; procedure q; ";
+    let function = "function f(n in number) return number;";
+    let sql = format!(
+        "{first}{:<width$} end;",
+        "procedure f;",
+        width = function.len()
+    );
+    let info = s.execute_package_ddl(&sql).unwrap();
+    assert_eq!(info.specification.status, Invalid);
+    assert_eq!(
+        info.specification.diagnostic.unwrap().error.code(),
+        "DUPLICATE_PROCEDURE"
+    );
+    drop((s, db));
+    // Диагностика первого повтора совпадает, сигнатура INVALID пуста.
+    // Только полный синтаксический разбор заметит новый вид в конце.
+    let mut bytes = dir.read(WAL);
+    let begin = offset(&bytes, &sql) + first.len();
+    bytes[begin..begin + function.len()].copy_from_slice(function.as_bytes());
+    let commit = bytes.len() - 76;
+    fix_group(&mut bytes, start, commit);
+    dir.reject(WAL, &bytes, "INVALID_JOURNAL", Some(start));
+}
