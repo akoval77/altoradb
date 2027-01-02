@@ -34,14 +34,26 @@ typedef struct {
     char *output;
 } BlockBind;
 
-// Initialize with {0}. Keep one instance per server plan. Do not copy or
-// modify it while live. Serialize calls and keep the transport context alive.
-typedef struct {
+// One per channel. All fields and live plans must remain at stable
+// addresses until R or channel close. Serialize operations per channel.
+typedef struct BlockSession {
+    void *context;
+    const uint64_t *session;
+    const char *error;
+    struct BlockPlan *plans;
+} BlockSession;
+
+// Called by the transport on every close, including a failed G or T.
+void block_disconnect(BlockSession *blocks);
+
+// Initialize with {0}. Do not copy or modify a live plan.
+typedef struct BlockPlan {
+    struct BlockPlan *next;
     PackageWire owner;
     uint64_t session,id;
     BlockDescription description;
     BlockValue outputs[BLOCK_MAX_SLOTS];
-    uint8_t available;
+    uint8_t available,stale;
 } BlockPlan;
 
 // P on an established v12 channel. Pass its session ID from H. Refusals
@@ -49,11 +61,13 @@ typedef struct {
 PackageStatus block_prepare(BlockPlan *plan,const PackageWire *wire,uint64_t session,
                             const char *sql,uint32_t size);
 
-// Borrow the local description until release. NULL for an empty plan.
+// Borrow until stale, released or disconnected. NULL if unavailable.
 const BlockDescription *block_describe(const BlockPlan *plan);
 
 // One E. Input text is UTF-8 without NUL. Empty input text becomes NULL.
 // Every attempt invalidates earlier outputs, including on a local error.
+// STALE_PACKAGE permits only R. NO_STATEMENT forgets the plan. On
+// PACKAGE_REJECTED read wire->blocks->error before the next exchange.
 PackageStatus block_execute(BlockPlan *plan,const PackageWire *wire,uint64_t session,
                             const BlockBind *binds,uint32_t count);
 

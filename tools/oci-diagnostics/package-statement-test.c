@@ -33,7 +33,7 @@ static void close_channel(void *context) {
 
 int main(void) {
     Peer first={0},second={0};
-    PackageWire wire={&first,exchange,close_channel};
+    PackageWire wire={&first,exchange,close_channel,NULL};
     PackageResult result;
     assert(!package_prepare("commit",6));
     assert(!package_prepare(sql,sizeof(sql))); // trailing NUL
@@ -63,7 +63,7 @@ int main(void) {
     assert(package_execute(s,&wire,33,&result)==PACKAGE_INPUT);
     assert(!first.calls && second.calls==1 && !first.closes && !second.closes);
 
-    PackageWire same={&second,exchange,close_channel};
+    PackageWire same={&second,exchange,close_channel,NULL};
     second.status=PACKAGE_REJECTED;
     assert(package_execute(s,&same,22,&result)==PACKAGE_REJECTED);
     assert(second.calls==2 && !second.closes);

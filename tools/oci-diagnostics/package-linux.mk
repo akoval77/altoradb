@@ -2,7 +2,8 @@
 CC = gcc
 CFLAGS = -O2
 COMMON = -std=c11 -pedantic -Wall -Wextra -Werror
-SOURCES = package-linux.c package-loopback.c package-wire.c package-statement.c sql-shape.c
+WIRE = package-loopback.c package-wire.c block-wire.c
+SOURCES = package-linux.c $(WIRE) package-statement.c sql-shape.c
 
 .PHONY: package-linux check
 package-linux:
@@ -20,4 +21,8 @@ check:
 	$(MAKE) -f package-linux.mk package-linux OUT="$$out/test"; \
 	python3 -B test-package-loopback.py "$$out/test"; \
 	$(CC) $(COMMON) $(CFLAGS) $(SOURCES) package-short-io-test.c -Wl,--wrap=send,--wrap=recv -o "$$out/test"; \
-	python3 -B test-package-loopback.py "$$out/test" --short-io
+	python3 -B test-package-loopback.py "$$out/test" --short-io; \
+	$(CC) $(COMMON) $(CFLAGS) $(WIRE) block-loopback-test.c -o "$$out/test"; \
+	python3 -B test-block-loopback.py "$$out/test"; \
+	$(CC) $(COMMON) $(CFLAGS) $(WIRE) block-loopback-test.c package-short-io-test.c -Wl,--wrap=send,--wrap=recv -o "$$out/test"; \
+	python3 -B test-block-loopback.py "$$out/test" --short-io
