@@ -21,7 +21,7 @@ mod into;
 pub(crate) mod package;
 mod run;
 use expression::{Expr, Slot};
-use into::SelectInto;
+use into::{CursorFor, CursorSource, Record, SelectInto};
 
 const LINE: ColumnType = ColumnType::Varchar2(LINE_LIMIT);
 const ARRAY_INDEX: Error = Error("ARRAY_INDEX");
@@ -166,6 +166,8 @@ enum Action {
         reverse: bool,
         body: Vec<Step>,
     },
+    #[cfg_attr(not(test), expect(dead_code, reason = "исполнение CUR пока закрыто"))]
+    CursorFor(Box<CursorFor>),
     Continue,
     ExitWhen(Condition),
     While {
@@ -210,6 +212,7 @@ struct BlockParser<'a> {
     subprograms: bool,
     // Первый проход DDL должен проверить остаток тела и после курсорного FOR.
     has_cursor_for: bool,
+    records: Vec<Record<'a>>,
     slots: Vec<Slot>,
     links: Vec<(usize, usize, usize)>,
     locals: Vec<Local<'a>>,
@@ -263,6 +266,7 @@ impl<'a> BlockParser<'a> {
             procedure: None,
             subprograms: false,
             has_cursor_for: false,
+            records: Vec::new(),
             sql,
             p,
             action_count: 0,
@@ -628,17 +632,16 @@ impl BlockParser<'_> {
     fn for_action(&mut self, depth: usize) -> Result<Action, Error> {
         let header = self.for_header()?;
         if header.cursor {
-            // Связывание записи ещё не включено, в том числе в анонимных блоках.
-            return Err(SYNTAX);
+            if self.procedure.is_none() {
+                return Err(SYNTAX);
+            }
+            return self.cursor_for(header, depth);
         }
         let (lower, upper, reverse) = self.for_range(|s| s.input(Number))?;
         self.for_loop_start()?;
-        self.error_offset = Some(header.offset);
-        if self.local(header.name).is_ok() {
-            return Err(Error("DUPLICATE_NAME"));
-        }
-        self.check_local_limit()?;
-        self.error_offset = None;
+        self.check_index_name(&header)?;
+        self.check_local_limit()
+            .inspect_err(|_| self.error_offset = Some(header.offset))?;
 
         // Индекс виден только в теле. Соседние циклы делят один слот.
         let index = PARAM_LIMIT + self.locals.len();
@@ -806,6 +809,20 @@ impl<'a> BlockParser<'a> {
             offset,
             cursor,
         })
+    }
+
+    fn check_index_name(&mut self, header: &ForHeader<'_>) -> Result<(), Error> {
+        if self.local(header.name).is_ok()
+            || (header.cursor && self.local_routine(header.name).is_some())
+            || self
+                .records
+                .iter()
+                .any(|r| r.name.eq_ignore_ascii_case(header.name))
+        {
+            self.error_offset = Some(header.offset);
+            return Err(Error("DUPLICATE_NAME"));
+        }
+        Ok(())
     }
 
     fn for_range<T>(

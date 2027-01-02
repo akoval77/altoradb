@@ -244,7 +244,9 @@ impl<'a> Frame<'a> {
                     self.values[*target] = value;
                 }
                 // Этот исполнитель не имеет стека локальных вызовов.
-                Action::Call { .. } | Action::Return(_) => return Err(Error("INVALID_PLAN")),
+                Action::Call { .. } | Action::Return(_) | Action::CursorFor(_) => {
+                    return Err(Error("INVALID_PLAN"))
+                }
                 Action::Select(query) => self.select(query)?,
                 Action::Enable(None) => self.output.enable(),
                 Action::Enable(Some(size)) => {

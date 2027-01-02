@@ -298,12 +298,7 @@ impl BlockParser<'_> {
                 self.p.expect(Word("LOOP"))?;
             } else if self.starts_statement("FOR")? {
                 if self.for_header()?.cursor {
-                    self.p.expect(Symbol(b'('))?;
-                    self.p.expect(Word("SELECT"))?;
-                    self.projection_syntax()?;
-                    self.select_tail_syntax()?;
-                    self.p.expect(Symbol(b')'))?;
-                    self.has_cursor_for = true;
+                    self.cursor_source()?;
                 } else {
                     self.for_range(Self::value_syntax)?;
                 }
@@ -342,13 +337,36 @@ impl BlockParser<'_> {
         }
     }
 
-    fn projection_syntax(&mut self) -> Result<(), Error> {
+    // Прямой compile_package_body может миновать проход DDL. Разбираем
+    // тот же ограниченный SELECT и сохраняем координаты до связывания.
+    pub(in crate::parser::output) fn cursor_source(&mut self) -> Result<CursorSource, Error> {
+        self.p.expect(Symbol(b'('))?;
+        let start = self.offset();
+        self.p.expect(Word("SELECT"))?;
+        let mut fields = Vec::new();
+        self.projection_syntax(|offset| fields.push(offset))?;
+        let previous = self.p.unbound_name.replace(operand_name);
+        let source = self.select_tail_syntax()?;
+        self.p.unbound_name = previous;
+        let end = self.offset();
+        self.p.expect(Symbol(b')'))?;
+        self.has_cursor_for = true;
+        Ok(CursorSource {
+            start,
+            end,
+            source,
+            fields,
+        })
+    }
+
+    fn projection_syntax(&mut self, mut field: impl FnMut(usize)) -> Result<(), Error> {
         loop {
             // В select_into первый INTO завершает список проекции,
             // даже если в самой таблице есть одноимённый столбец.
             if self.p.at(Word("INTO")) {
                 return Err(SYNTAX);
             }
+            field(self.offset());
             self.p.ddl_name()?;
             if !self.p.consume(Symbol(b','))? {
                 return Ok(());
@@ -358,7 +376,7 @@ impl BlockParser<'_> {
 
     fn select_syntax(&mut self) -> Result<(), Error> {
         if !self.p.consume(Symbol(b'*'))? {
-            self.projection_syntax()?;
+            self.projection_syntax(|_| {})?;
         }
         self.p.expect(Word("INTO"))?;
         loop {
@@ -368,11 +386,12 @@ impl BlockParser<'_> {
                 break;
             }
         }
-        self.select_tail_syntax()
+        self.select_tail_syntax().map(|_| ())
     }
 
-    fn select_tail_syntax(&mut self) -> Result<(), Error> {
+    fn select_tail_syntax(&mut self) -> Result<usize, Error> {
         self.p.expect(Word("FROM"))?;
+        let source = self.offset();
         let schema = self.p.ddl_name()?;
         if !self.p.consume(Symbol(b'.'))? {
             return Err(Error("TABLE_SCHEMA_REQUIRED"));
@@ -397,6 +416,6 @@ impl BlockParser<'_> {
             }
             self.p.direction(0)?;
         }
-        Ok(())
+        Ok(source)
     }
 }

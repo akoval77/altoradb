@@ -177,11 +177,14 @@ impl BlockParser<'_> {
         if let Word(name) = token {
             if !name.eq_ignore_ascii_case("NULL") {
                 if self.starts_local_call()? {
+                    if !self.subprograms {
+                        return Err(SYNTAX);
+                    }
                     let (call, ty) = self.bind_local_call(code, depth, true)?;
                     code.push(Instruction::Call(call));
                     return Ok(ty);
                 }
-                let slot = self.local(name)?;
+                let slot = self.reference(name)?;
                 self.p.advance()?;
                 code.push(Instruction::Load(slot));
                 return Ok(self.ty(slot));
