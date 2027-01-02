@@ -74,7 +74,8 @@ static PackageStatus exchange(void *context,uint8_t op,const uint8_t *request,
         *length=sizeof(executed);
     } else if (op=='F') {
         assert(size==12 && !memcmp(request,executed+1,8));
-        assert(peer->rows && peer->bytes<=capacity);
+        static const uint8_t two[]={2,0,0,0};
+        assert(!memcmp(request+8,two,4) && peer->rows && peer->bytes<=capacity);
         memcpy(reply,peer->rows,peer->bytes);
         *length=peer->bytes;
     } else {
@@ -580,6 +581,122 @@ static void last_cell(bool wide) {
     assert(dictionary_define_release(&defs)==PACKAGE_OK && !*peer.expected);
 }
 
+static void check_fetch(DictionaryDefines *defs,int rc,PackageStatus status,
+                        unsigned fetched,unsigned total) {
+    DictionaryFetch result=dictionary_define_fetch(defs,2,DICTIONARY_FETCH_NEXT,0,0);
+    assert(result.rc==rc && result.status==status);
+    assert(defs->fetched==fetched && defs->total==total);
+}
+
+static void bad_arrays(DictionaryDefines *defs,Output *app) {
+    check_fetch(defs,-1,PACKAGE_INPUT,0,0);
+    define(defs,1,output(&app[0],SQLT_STR),18,2);
+    check_fetch(defs,-1,PACKAGE_INPUT,0,0);
+    Buffer number=output(&app[1],SQLT_INT);
+    define(defs,2,number,4,1);
+    check_fetch(defs,-1,PACKAGE_INPUT,0,0);
+    for (unsigned i=0;i<7;i++) {
+        Buffer b=number;
+        switch (i) {
+        case 0: b.data=(void *)(UINTPTR_MAX-6); break;
+        case 1: b.indicator=(int16_t *)(UINTPTR_MAX-1); break;
+        case 2: b.length=(uint16_t *)(UINTPTR_MAX-1); break;
+        case 3: b.rcode=(uint16_t *)(UINTPTR_MAX-1); break;
+        case 4: b.data=app[0].data+35; break;
+        case 5: b.rcode=app[0].length+1; break;
+        case 6: b.length=b.rcode; break;
+        }
+        define(defs,2,b,4,2);
+        check_fetch(defs,-1,PACKAGE_INPUT,0,0);
+    }
+    define(defs,2,number,4,2);
+    assert(dictionary_define_fetch(defs,2,1,0,0).status==PACKAGE_INPUT);
+    assert(dictionary_define_fetch(defs,2,2,-1,0).status==PACKAGE_INPUT);
+    assert(dictionary_define_fetch(defs,2,2,1,0).status==PACKAGE_INPUT);
+    assert(dictionary_define_fetch(defs,2,2,0,1).status==PACKAGE_INPUT);
+    assert(dictionary_define_fetch(defs,UINT32_MAX,2,0,0).status==PACKAGE_INPUT);
+}
+
+static void sequential(bool wide) {
+    static const uint8_t first[]={2,0,0,0,
+        2,6,0,0,0,'P','_','L','A','S','T',0,
+        2,4,0,0,0,'P','_','I','D',0};
+    static const uint8_t last[]={1,0,0,0,
+        2,8,0,0,0,'P','_','S','T','A','T','U','S',1,16,0,0,0,0,0,0,0};
+    static const uint8_t empty[]={0,0,0,0};
+    unsigned unit=wide ? 2 : 1;
+    Peer peer;
+    PackageWire wire=channel(&peer,"PEFFXEFFEFFEFFR");
+    DictionaryDefines defs={0};
+    Output app[2],saved[2];
+    memset(app,0x55,sizeof(app));
+    assert(prepare(&defs,&wire,&argument_lengths,wide)==PACKAGE_OK);
+    check_fetch(&defs,-1,PACKAGE_INPUT,0,0);
+    assert(dictionary_define_execute(&defs,0,0)==PACKAGE_OK);
+    bad_arrays(&defs,app);
+    peer.rows=first;
+    peer.bytes=sizeof(first);
+    check_fetch(&defs,0,PACKAGE_OK,2,2);
+    assert(app[0].length[0]==6*unit && app[0].length[1]==4*unit);
+    assert(app[1].indicator[0]==-1 && app[1].indicator[1]==-1);
+    memcpy(saved,app,sizeof(app));
+    peer.rows=last;
+    peer.bytes=sizeof(last);
+    check_fetch(&defs,100,PACKAGE_OK,1,3);
+    assert(app[0].length[0]==8*unit && !app[1].indicator[0] && app[1].data[0]==16);
+    for (unsigned i=0;i<2;i++) {
+        unsigned stride=i ? 4 : 18;
+        assert(!memcmp(app[i].data+stride,saved[i].data+stride,sizeof(app[i].data)-stride));
+        assert(app[i].indicator[1]==saved[i].indicator[1] && app[i].length[1]==saved[i].length[1]);
+        assert(app[i].rcode[1]==saved[i].rcode[1]);
+    }
+    memcpy(saved,app,sizeof(app));
+    check_fetch(&defs,100,PACKAGE_OK,0,3);
+    assert(!memcmp(app,saved,sizeof(app)));
+    assert(dictionary_define_execute(&defs,0,DICTIONARY_DESCRIBE_ONLY)==PACKAGE_OK);
+    check_fetch(&defs,-1,PACKAGE_INPUT,0,0);
+
+    // Exact multiple: only an additional empty F discovers EOF.
+    assert(dictionary_define_execute(&defs,0,0)==PACKAGE_OK);
+    peer.rows=first;
+    peer.bytes=sizeof(first);
+    check_fetch(&defs,0,PACKAGE_OK,2,2);
+    memcpy(saved,app,sizeof(app));
+    peer.rows=empty;
+    peer.bytes=sizeof(empty);
+    check_fetch(&defs,100,PACKAGE_OK,0,2);
+    check_fetch(&defs,100,PACKAGE_OK,0,2);
+    assert(!memcmp(app,saved,sizeof(app)));
+
+    // A conversion error on the short second batch must not look like EOF.
+    define(&defs,1,output(&app[0],SQLT_STR),7*unit,2);
+    assert(dictionary_define_execute(&defs,0,0)==PACKAGE_OK);
+    peer.rows=first;
+    peer.bytes=sizeof(first);
+    check_fetch(&defs,0,PACKAGE_OK,2,2);
+    memcpy(saved,app,sizeof(app));
+    peer.rows=last;
+    peer.bytes=sizeof(last);
+    check_fetch(&defs,-1,PACKAGE_OUTPUT,0,2);
+    assert(!memcmp(app,saved,sizeof(app)));
+    check_fetch(&defs,-1,PACKAGE_INPUT,0,2);
+    define(&defs,1,output(&app[0],SQLT_STR),9*unit,2);
+    check_fetch(&defs,-1,PACKAGE_INPUT,0,2);
+    assert(dictionary_define_deliver(&defs)==PACKAGE_INPUT && !memcmp(app,saved,sizeof(app)));
+
+    assert(dictionary_define_execute(&defs,0,0)==PACKAGE_OK && !defs.total && !defs.fetched);
+    peer.rows=first;
+    peer.bytes=sizeof(first);
+    check_fetch(&defs,0,PACKAGE_OK,2,2);
+    assert(app[0].length[0]==6*unit && app[0].length[1]==4*unit);
+    peer.rows=last;
+    peer.bytes=sizeof(last);
+    check_fetch(&defs,100,PACKAGE_OK,1,3);
+    assert(app[0].length[0]==8*unit && app[1].data[0]==16);
+    assert(dictionary_define_release(&defs)==PACKAGE_OK && !*peer.expected);
+    check_fetch(&defs,-1,PACKAGE_INPUT,0,0);
+}
+
 int main(void) {
     for (int wide=0;wide<=1;wide++) {
         metadata(&source,wide);
@@ -591,10 +708,11 @@ int main(void) {
         numbers(wide);
         strings(wide);
         last_cell(wide);
+        sequential(wide);
     }
     ownership();
     foreign_ids();
     failures();
-    puts("dictionary define metadata, registration and output: ok");
+    puts("dictionary define metadata, registration, output and fetch: ok");
     return 0;
 }

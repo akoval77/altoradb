@@ -1,6 +1,7 @@
 // Synthetic sessions. No SQL, values or session data are printed.
 #include "package-loopback.h"
 #include "block-bind.h"
+#include "dictionary-define.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -106,6 +107,62 @@ static void limits(PackageLoopback *c) {
     assert(!c->blocks.plans && !c->blocks.dictionary);
 }
 
+static void define_failure(PackageLoopback *c,BlockBindings *call,const char *mode) {
+    DictionaryDefines d={0};
+    assert(dictionary_define_prepare(&d,&c->wire,source,sizeof(source)-1,&columns,false)==PACKAGE_OK);
+    assert(dictionary_limit(&d.plan)==255);
+    assert(dictionary_define_execute(&d,0,0)==PACKAGE_OK);
+    struct {
+        uint8_t data[6][256*8];
+        uint16_t length[6][256];
+    } app,saved;
+    memset(&app,0x55,sizeof(app));
+    DictionaryDefineId id={0};
+    for (unsigned i=0;i<6;i++) {
+        Buffer b={.data=app.data[i],.length=app.length[i],
+                  .type=columns.columns[i].tag==DICTIONARY_NUMBER ? SQLT_INT : SQLT_CHR};
+        assert(dictionary_define_by_pos(&d,i+1,&id,b,8,256,0)==PACKAGE_OK);
+    }
+    // All arrays can hold 256 rows. Only the projection limits this F.
+    assert(dictionary_define_fetch(&d,0,2,0,0).status==PACKAGE_INPUT);
+    assert(dictionary_define_fetch(&d,256,2,0,0).status==PACKAGE_INPUT);
+    assert(c->last==3);
+    DictionaryFetch result=dictionary_define_fetch(&d,255,2,0,0);
+    assert(!result.rc && result.status==PACKAGE_OK && d.fetched==255 && d.total==255);
+    assert(app.data[3][254*8]==255 && app.length[5][254]==1 && app.data[5][254*8]==0xb8);
+    assert(app.length[5][255]==0x5555 && app.data[5][255*8]==0x55);
+    memcpy(&saved,&app,sizeof(app));
+    result=dictionary_define_fetch(&d,2,2,0,0);
+    assert(result.rc==-1 && !d.fetched && d.total==255 && !memcmp(&app,&saved,sizeof(app)));
+    assert(dictionary_define_fetch(&d,2,2,0,0).status==PACKAGE_INPUT && c->last==5);
+    assert(!dictionary_batch(&d.plan));
+    if (!strcmp(mode,"NO_CURSOR") || !strcmp(mode,"NO_STATEMENT")) {
+        assert(result.status==PACKAGE_REJECTED && !strcmp(c->error,mode));
+        assert(c->fd>=0 && block_bind_buffer(call,1) && block_bind_buffer(call,2));
+        if (!strcmp(mode,"NO_CURSOR")) {
+            assert(!d.plan.cursor && dictionary_define_buffer(&d,6));
+            assert(dictionary_define_execute(&d,0,0)==PACKAGE_OK);
+            result=dictionary_define_fetch(&d,2,2,0,0);
+            assert(result.rc==100 && result.status==PACKAGE_OK && d.fetched==1 && d.total==1);
+            assert(app.data[3][0]==1 && app.data[5][0]=='x');
+            assert(dictionary_define_release(&d)==PACKAGE_OK);
+        } else {
+            assert(!dictionary_param_count(&d) && !dictionary_define_buffer(&d,1));
+            assert(dictionary_define_execute(&d,0,0)==PACKAGE_INPUT);
+            assert(dictionary_define_release(&d)==PACKAGE_INPUT);
+        }
+        assert(block_bind_release(call,&c->wire,c->session)==PACKAGE_OK);
+    } else {
+        assert(result.status==(!strcmp(mode,"eof") ? PACKAGE_TRANSPORT : PACKAGE_PROTOCOL));
+        assert(c->fd<0 && !c->session && !c->blocks.plans && !c->blocks.dictionary);
+        assert(!dictionary_define_buffer(&d,1) && !dictionary_param_count(&d));
+        assert(!block_bind_buffer(call,1) && !block_bind_buffer(call,2));
+        assert(block_bind_execute(call,&c->wire,c->session)==PACKAGE_INPUT);
+        assert(dictionary_define_execute(&d,0,0)==PACKAGE_INPUT);
+        assert(dictionary_define_release(&d)==PACKAGE_INPUT);
+    }
+}
+
 static void failure(PackageLoopback *c,const char *mode) {
     static const char sql[]="begin p.f(:s,:n); end;";
     BlockBindings call={0};
@@ -118,6 +175,10 @@ static void failure(PackageLoopback *c,const char *mode) {
     BlockDescriptor s=0,out=0;
     assert(block_bind_by_name(&call,":s",&s,text)==PACKAGE_OK);
     assert(block_bind_by_pos(&call,2,&out,number)==PACKAGE_OK);
+    if (!strncmp(mode,"define-",7)) {
+        define_failure(c,&call,mode+7);
+        return;
+    }
     DictionaryPlan x={0},y={0};
     open_cursor(c,&x);
     assert(dictionary_fetch(&x,1)==PACKAGE_OK && dictionary_batch(&x)->count==1);

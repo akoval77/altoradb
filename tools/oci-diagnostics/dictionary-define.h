@@ -20,7 +20,7 @@ typedef struct {
 } DictionaryArray;
 
 // Initialize with {0}. Keep the wrapper at a stable address, use only
-// these P/E/R wrappers and serialize operations with the channel.
+// these P/E/F/X/R wrappers and serialize operations with the channel.
 typedef struct {
     DictionaryPlan plan;
     uint64_t generation;
@@ -58,6 +58,19 @@ PackageStatus dictionary_define_by_pos(DictionaryDefines *defs,uint32_t position
                                        uint32_t capacity,uint32_t mode);
 // Borrow by one-based position until replacement, R or disconnect.
 const DictionaryArray *dictionary_define_buffer(const DictionaryDefines *defs,uint32_t position);
+
+enum { DICTIONARY_FETCH_NEXT=2, DICTIONARY_NO_DATA=100, DICTIONARY_FETCH_ERROR=-1 };
+typedef struct {
+    int rc; // 0 for a full batch, 100 for a short or empty batch, -1 on error.
+    PackageStatus status; // PACKAGE_OK for both 0 and 100.
+} DictionaryFetch;
+
+// One forward batch, zero offset and mode. Read fetched (ROWS_FETCHED)
+// even on NO_DATA. total (ROW_COUNT) counts only published rows since E.
+// Argument/array checks precede F. An error after F requires a new E on
+// a surviving plan. No automatic retry. DESCRIBE_ONLY closes the cursor.
+DictionaryFetch dictionary_define_fetch(DictionaryDefines *defs,uint32_t limit,
+                                        uint16_t orientation,int32_t offset,uint32_t mode);
 
 // Local conversion of the current dictionary_batch only. Application
 // arrays must be disjoint and independent of the plan and wire storage.

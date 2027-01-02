@@ -44,9 +44,9 @@ check:
 	python3 -B test-block-loopback.py "$$out/test"; \
 	$(CC) $(COMMON) $(CFLAGS) $(WIRE) block-loopback-test.c package-short-io-test.c -Wl,--wrap=send,--wrap=recv -o "$$out/test"; \
 	python3 -B test-block-loopback.py "$$out/test" --short-io; \
-	$(CC) $(COMMON) $(CFLAGS) $(WIRE) block-bind.c dictionary-loopback-test.c -o "$$out/test"; \
+	$(CC) $(COMMON) $(CFLAGS) $(WIRE) block-bind.c dictionary-define.c dictionary-loopback-test.c -o "$$out/test"; \
 	python3 -B test-dictionary-loopback.py "$$out/test"; \
-	$(CC) $(COMMON) $(CFLAGS) $(WIRE) block-bind.c dictionary-loopback-test.c package-short-io-test.c -Wl,--wrap=send,--wrap=recv -o "$$out/test"; \
+	$(CC) $(COMMON) $(CFLAGS) $(WIRE) block-bind.c dictionary-define.c dictionary-loopback-test.c package-short-io-test.c -Wl,--wrap=send,--wrap=recv -o "$$out/test"; \
 	python3 -B test-dictionary-loopback.py "$$out/test" --short-io; \
 	$(MAKE) -f package-linux.mk package-dictionary-linux OUT="$$out/test"; \
 	python3 -B test-package-dictionary.py "$$out/test"; \

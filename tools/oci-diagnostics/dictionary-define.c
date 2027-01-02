@@ -243,10 +243,8 @@ static void publish_cells(const DictionaryDefines *defs,const DictionaryBatch *b
     }
 }
 
-PackageStatus dictionary_define_deliver(const DictionaryDefines *defs) {
-    uint32_t cols=dictionary_param_count(defs);
-    const DictionaryBatch *batch=cols && defs->executed ? dictionary_batch(&defs->plan) : NULL;
-    if (!batch || !arrays_ready(defs,batch->count)) return PACKAGE_INPUT;
+static PackageStatus deliver_batch(const DictionaryDefines *defs,const DictionaryBatch *batch) {
+    uint32_t cols=defs->plan.description.count;
     if (!batch->count) return PACKAGE_OK;
 
     // F already checked tags, lengths and UTF-8. At most 1024*32 cells and
@@ -266,4 +264,39 @@ PackageStatus dictionary_define_deliver(const DictionaryDefines *defs) {
     if (ok) publish_cells(defs,batch,out);
     free(out);
     return ok ? PACKAGE_OK : PACKAGE_OUTPUT;
+}
+
+PackageStatus dictionary_define_deliver(const DictionaryDefines *defs) {
+    if (!dictionary_param_count(defs) || !defs->executed) return PACKAGE_INPUT;
+    const DictionaryBatch *batch=dictionary_batch(&defs->plan);
+    if (!batch || !arrays_ready(defs,batch->count)) return PACKAGE_INPUT;
+    return deliver_batch(defs,batch);
+}
+
+DictionaryFetch dictionary_define_fetch(DictionaryDefines *defs,uint32_t limit,
+                                        uint16_t orientation,int32_t offset,uint32_t mode) {
+    const DictionaryFetch invalid={DICTIONARY_FETCH_ERROR,PACKAGE_INPUT};
+    if (!defs) return invalid;
+    defs->fetched=0;
+    if (!defs->executed || !dictionary_param_count(defs) || !defs->plan.cursor ||
+        orientation!=DICTIONARY_FETCH_NEXT || offset || mode ||
+        !limit || limit>dictionary_limit(&defs->plan)) return invalid;
+    if (defs->plan.exhausted) return (DictionaryFetch){DICTIONARY_NO_DATA,PACKAGE_OK};
+    if (!arrays_ready(defs,limit)) return invalid;
+
+    PackageStatus status=dictionary_fetch(&defs->plan,limit);
+    if (status==PACKAGE_OK) {
+        const DictionaryBatch *batch=dictionary_batch(&defs->plan);
+        status=batch->count>UINT32_MAX-defs->total ? PACKAGE_OUTPUT : deliver_batch(defs,batch);
+        if (status==PACKAGE_OK) {
+            defs->fetched=batch->count;
+            defs->total+=batch->count;
+            return (DictionaryFetch){batch->count<limit ? DICTIONARY_NO_DATA : 0,PACKAGE_OK};
+        }
+    }
+    // F may have consumed rows, including on a local conversion failure.
+    // Only a new E can restore a known position. Keep total and registrations
+    // on a surviving plan, leaving channel/plan invalidation to dictionary-wire.
+    defs->executed=false;
+    return (DictionaryFetch){DICTIONARY_FETCH_ERROR,status};
 }
