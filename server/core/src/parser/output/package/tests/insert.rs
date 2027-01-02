@@ -167,7 +167,7 @@ fn insert_is_forbidden_in_functions_even_through_a_chain_of_helpers() {
         procedure add_row is begin
           if 0=1 then insert into app.t values (1,'юг',2); end if;
         end;
-        procedure forward_row is begin add_row(); end;
+        procedure forward_row is begin begin add_row(); end; end;
         procedure noop is begin dbms_output.put_line('ok'); end;
         function f return number is begin noop(); return 1; end;
         begin forward_row(); end; end;";
@@ -175,8 +175,15 @@ fn insert_is_forbidden_in_functions_even_through_a_chain_of_helpers() {
     for context in [Context::Session(&s), Context::Recovery(&lookup)] {
         let body = bind(context, sql).unwrap();
         let helpers = &body.routines[0];
-        assert!(helpers[0].has_insert && helpers[1].has_insert);
-        assert!(!helpers[2].has_insert && !helpers[3].has_insert);
+        assert!(helpers[0].code.has_insert && helpers[1].code.has_insert);
+        assert!(body.code[0].has_insert);
+        let read_only = bind(
+            context,
+            &sql.replace("begin forward_row();", "begin noop();"),
+        )
+        .unwrap();
+        assert!(!read_only.code[0].has_insert);
+        assert!(!helpers[2].code.has_insert && !helpers[3].code.has_insert);
         assert_eq!(body.dependencies().len(), 1);
         for action in [
             "insert into app.t values (1,null,2)",

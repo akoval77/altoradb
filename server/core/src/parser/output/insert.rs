@@ -72,7 +72,7 @@ impl BlockParser<'_> {
         if scope.returns.is_some() {
             return Err(SYNTAX);
         }
-        self.has_insert = true;
+        self.insert_count += 1;
         self.error_offset = Some(source.target_offset);
         let table = self
             .context

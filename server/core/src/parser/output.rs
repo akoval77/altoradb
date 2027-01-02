@@ -98,6 +98,7 @@ enum Program {
 // У проверенного кода процедуры нет владельца-сессии и значений переменных.
 struct BlockCode {
     has_cursor: bool,
+    has_insert: bool,
     local_types: Vec<ColumnType>,
     initializers: Vec<Step>,
     actions: Vec<Step>,
@@ -224,8 +225,8 @@ struct BlockParser<'a> {
     procedure: Option<package::Scope>,
     // До поддержки отката план доступен только во внутренних проверках.
     allow_insert: bool,
-    // При проверке DDL — для всего тела, при связывании — для текущей подпрограммы.
-    has_insert: bool,
+    // Считаем и прямые INSERT, и обращения к уже связанным пишущим процедурам.
+    insert_count: usize,
     // Только в текущей реализации с локальными FUNCTION / PROCEDURE.
     subprograms: bool,
     // Разность до и после разбора блока учитывает вложенные циклы и WHEN.
@@ -287,7 +288,7 @@ impl<'a> BlockParser<'a> {
             context,
             procedure: None,
             allow_insert: false,
-            has_insert: false,
+            insert_count: 0,
             subprograms: false,
             cursor_count: 0,
             cursor_syntax: CursorSyntax::None,
@@ -369,6 +370,7 @@ impl BlockParser<'_> {
         in_loop: bool,
     ) -> Result<BlockCode, Error> {
         let cursors = self.cursor_count;
+        let inserts = self.insert_count;
         // Снимки до неудачных INTO принадлежат телу этого блока.
         let outer = std::mem::take(&mut self.on_error);
         let actions = self.actions(depth, in_loop)?;
@@ -391,6 +393,7 @@ impl BlockParser<'_> {
         self.assigned = success;
         Ok(BlockCode {
             has_cursor: self.cursor_count != cursors,
+            has_insert: self.insert_count != inserts,
             local_types: self.locals[first..].iter().map(|l| l.ty).collect(),
             initializers,
             actions,
