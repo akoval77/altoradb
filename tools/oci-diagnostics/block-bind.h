@@ -32,7 +32,9 @@ bool block_bind_ready(BlockBindings *bindings);
 // for this slot of this preparation. Failure leaves both descriptor and
 // registration unchanged. Keep the pointed-to storage live through use.
 // Positions are one-based. Names are ASCII C strings in either profile.
-// For NUMBER, bind a native signed int32_t or, for IN only, int64_t.
+// For NUMBER, bind a native signed int32_t or int64_t. OUT and IN OUT
+// require an indicator. A non-NULL output uses the full registered width.
+// NULL sets the length to zero and leaves the data bytes unchanged.
 // A non-NULL input's optional length must equal the registered byte size.
 // An indicator of -1 suppresses both the length and data reads.
 PackageStatus block_bind_by_pos(BlockBindings *bindings,uint32_t position,

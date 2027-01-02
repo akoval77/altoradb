@@ -243,6 +243,126 @@ static void in_out(void) {
     close_channel(&p);
 }
 
+typedef struct {
+    _Alignas(int64_t) uint8_t number[3][10]; // unaligned values with guard bytes
+    uint8_t text[10];
+    int16_t indicator[4];
+    uint16_t length[4],rcode[4];
+} Mixed;
+
+static void unchanged(Peer *p,const Mixed *app,PackageStatus status) {
+    Mixed before;
+    memcpy(&before,app,sizeof(before));
+    execute(p,status);
+    assert(!memcmp(app,&before,sizeof(before)));
+}
+
+static void mixed_numbers(bool wide) {
+    const uint8_t desc[]={ID,5,0,0,0,0,4,0,0,0,1,'A',1,'B',1,'C',1,'D',
+                          BLOCK_IN_OUT,NUMBER,BLOCK_OUT,NUMBER,BLOCK_OUT,NUMBER,BLOCK_OUT,TEXT};
+    const uint8_t initial[]={ID,4,0,0,0,3,0,8,0,0,0,2,4,0,0,0,2,8,0,0,0,2,4,0,0,0};
+    uint8_t next[]={ID,4,0,0,0,3,1,255,255,255,255,255,255,255,127,8,0,0,0,
+                    2,4,0,0,0,2,8,0,0,0,2,4,0,0,0};
+    uint8_t reply[]={3,4,0,0,0,1,255,255,255,255,255,255,255,127,
+                     1,0,0,0,128,255,255,255,255,1,0,0,0,0,0,0,0,128,
+                     2,4,0,0,0,0xf0,0x9f,0x98,0x80};
+    Peer p;
+    prepare(&p,desc,sizeof(desc),wide);
+    Mixed app,expected;
+    memset(&app,0x55,sizeof(app));
+    app.indicator[0]=-1; // input NULL, including a deliberately stale length
+    BlockBuffer number[3];
+    for (unsigned i=0;i<3;i++) {
+        number[i]=(BlockBuffer){app.number[i]+1,NULL,app.length+i,app.rcode+i,
+                               BLOCK_SQLT_INT,i==1 ? 4u : 8u};
+        BlockDescriptor id=0;
+        assert(block_bind_by_pos(&p.bindings,i+1,&id,number[i])==PACKAGE_INPUT && !id);
+        number[i].indicator=app.indicator+i;
+        bind_at(&p,i+1,number[i]);
+    }
+    unsigned unit=wide ? 2 : 1;
+    bind_at(&p,4,(BlockBuffer){app.text,app.indicator+3,app.length+3,app.rcode+3,
+                              BLOCK_SQLT_STR,5*unit});
+    p.request=initial;
+    p.size=sizeof(initial);
+    p.reply=reply;
+    p.length=sizeof(reply);
+    // Only the upper four bytes of the 8-byte IN OUT or OUT overlap.
+    for (unsigned i=0;i<3;i+=2) {
+        BlockBuffer alias=number[1];
+        alias.data=app.number[i]+5;
+        bind_at(&p,2,alias);
+        unchanged(&p,&app,PACKAGE_INPUT);
+    }
+    bind_at(&p,2,number[1]);
+    p.status=PACKAGE_REJECTED;
+    p.code="OUT_CAPACITY";
+    unchanged(&p,&app,PACKAGE_REJECTED);
+    assert(!p.closes && !strcmp(p.session.error,"OUT_CAPACITY"));
+    p.status=PACKAGE_OK;
+    // Only the last output fails conversion to CP1251.
+    if (!wide) unchanged(&p,&app,PACKAGE_OUTPUT);
+
+    reply[33]=1;
+    reply[37]='x';
+    p.length=sizeof(reply)-3;
+    memcpy(&expected,&app,sizeof(expected));
+    memset(expected.indicator,0,sizeof(expected.indicator));
+    memset(expected.rcode,0,sizeof(expected.rcode));
+    expected.length[0]=expected.length[2]=8;
+    expected.length[1]=4;
+    expected.length[3]=(uint16_t)unit;
+    int64_t high=INT64_MAX,low=INT64_MIN,zero=0;
+    int32_t small=INT32_MIN;
+    memcpy(expected.number[0]+1,&high,8);
+    memcpy(expected.number[1]+1,&small,4);
+    memcpy(expected.number[2]+1,&low,8);
+    memset(expected.text,0,2*unit);
+    expected.text[0]='x';
+    execute(&p,PACKAGE_OK);
+    assert(!memcmp(&app,&expected,sizeof(app)));
+
+    // The previous IN OUT is now the input. Reverse its sign and check
+    // that numeric zero has the full registered length at both widths.
+    p.request=next;
+    p.size=sizeof(next);
+    memset(reply+6,0,8);
+    reply[13]=128;
+    memset(reply+15,0,8);
+    memset(reply+24,0,8);
+    memcpy(expected.number[0]+1,&low,8);
+    small=0;
+    memcpy(expected.number[1]+1,&small,4);
+    memcpy(expected.number[2]+1,&zero,8);
+    execute(&p,PACKAGE_OK);
+    assert(!memcmp(&app,&expected,sizeof(app)));
+
+    memset(next+14,0,8);
+    next[21]=128;
+    const uint8_t nulls[]={3,4,0,0,0,0,0,0,0};
+    p.reply=nulls;
+    p.length=sizeof(nulls);
+    for (unsigned i=0;i<4;i++) {
+        expected.indicator[i]=-1;
+        expected.length[i]=0;
+    }
+    execute(&p,PACKAGE_OK);
+    assert(!memcmp(&app,&expected,sizeof(app)));
+
+    // A successful frame claiming INT32_MAX+1 in B is malformed. Even
+    // the preceding valid 64-bit result must remain unpublished.
+    p.request=initial;
+    p.size=sizeof(initial);
+    p.reply=reply;
+    p.length=sizeof(reply)-3;
+    reply[6]=1;
+    reply[18]=128;
+    memset(app.rcode,0x55,sizeof(app.rcode));
+    unchanged(&p,&app,PACKAGE_PROTOCOL);
+    assert(p.closes==1);
+    unchanged(&p,&app,PACKAGE_INPUT);
+}
+
 static void limits(bool wide) {
     const uint8_t desc[]={ID,5,0,0,0,0,2,0,0,0,1,'A',1,'B',BLOCK_OUT,NUMBER,BLOCK_OUT,TEXT};
     uint8_t request[]={ID,2,0,0,0,2,4,0,0,0,2,255,127,0,0};
@@ -282,6 +402,8 @@ static void limits(bool wide) {
 }
 
 int main(void) {
+    mixed_numbers(false);
+    mixed_numbers(true);
     limits(false);
     limits(true);
     success(false);

@@ -194,6 +194,39 @@ static void numbers(void) {
     }
 }
 
+static void mixed_numbers(void) {
+    Peer p;
+    const uint8_t desc[]={PLAN_ID,5,0,0,0,0,2,0,0,0,1,'A',1,'B',
+                          BLOCK_IN_OUT,0,0,0,0,BLOCK_OUT,0,0,0,0};
+    const uint8_t request[]={PLAN_ID,2,0,0,0,3,0,8,0,0,0,2,4,0,0,0};
+    const uint8_t reply[]={3,2,0,0,0,1,0,0,0,0,0,0,0,128,1,255,255,255,127,255,255,255,255};
+    prepare(&p,desc,sizeof(desc));
+    BlockBind b[]={{.capacity=8},{.capacity=4}};
+    p.request=request;
+    p.size=sizeof(request);
+    p.reply=reply;
+    p.capacity=p.length=sizeof(reply);
+    p.status=PACKAGE_REJECTED;
+    assert(run(&p,b)==PACKAGE_REJECTED && !strcmp(p.blocks.error,"OUT_CAPACITY"));
+    assert(p.calls==1 && !p.closes && !block_output(&p.plan,0) && !block_output(&p.plan,1));
+
+    // The reply needs eight bytes for INT32_MIN-1. Accept it only after
+    // an explicit capacity change on B, then check the same result at 4.
+    uint8_t larger[sizeof(request)];
+    memcpy(larger,request,sizeof(request));
+    larger[sizeof(larger)-4]=8;
+    p.status=PACKAGE_OK;
+    p.request=larger;
+    b[1].capacity=8;
+    assert(run(&p,b)==PACKAGE_OK && p.calls==2);
+    assert(block_output(&p.plan,0)->number==INT64_MIN);
+    assert(block_output(&p.plan,1)->number==(int64_t)INT32_MIN-1);
+    b[1].capacity=4;
+    p.request=request;
+    assert(run(&p,b)==PACKAGE_PROTOCOL && p.calls==3 && p.closes==1);
+    assert(!block_output(&p.plan,0) && !block_output(&p.plan,1));
+}
+
 static void text_values(void) {
     Peer p;
     const uint8_t desc[]={PLAN_ID,5,0,0,0,0,1,0,0,0, 1,'S', 3,255,127,0,0};
@@ -307,6 +340,7 @@ int main(void) {
     stock_calls();
     bad_replies();
     numbers();
+    mixed_numbers();
     text_values();
     frame_limits(BLOCK_IN);
     frame_limits(BLOCK_OUT);
