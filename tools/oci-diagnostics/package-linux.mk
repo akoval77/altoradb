@@ -26,7 +26,10 @@ package-bind-linux:
 
 package-define-linux:
 	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-define-linux'; exit 1; }
-	$(CC) $(COMMON) $(CFLAGS) package-define-linux.c dictionary-define.c block-bind.c $(WIRE) -o "$(OUT)"
+	@set -eu; out=$$(mktemp -d); trap 'rm -rf -- "$$out"' EXIT; \
+	$(MAKE) -f package-linux.mk package-api OUT="$$out/libpackage-api.a"; \
+	cp package-api.h package-define-linux.c "$$out/"; \
+	$(CC) $(COMMON) $(CFLAGS) "$$out/package-define-linux.c" "$$out/libpackage-api.a" -o "$(OUT)"
 
 # Build a fresh archive in a private directory, never update an old archive
 # in place (it might still contain objects no longer present in API_SOURCES).

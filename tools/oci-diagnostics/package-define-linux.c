@@ -1,23 +1,44 @@
-// Fixed SELECTs and a bound call on one v12 session. Only the test parent
-// may read stdout. It compares the application bytes without logging them.
-#include "dictionary-define.h"
-#include "package-bind-client.h"
-#include "package-dictionary-queries.h"
+// The parent sends SQL and compares application bytes over private pipes.
+#include "package-api.h"
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
-enum { ROWS=2 };
+enum { ROWS=2, MAX_FIELDS=8 };
+enum { QUERY, SEARCH, GET, ENABLE, PENDING, COMMANDS };
 
 typedef struct {
-    DictionaryAttributes meta;
+    int32_t number;
+    uint8_t text[26];
+    int16_t number_ind,text_ind;
+    uint16_t number_len,text_len,number_rc,text_rc;
+} Pair;
+
+typedef struct {
+    PackageAttributes meta;
     uint8_t *data;
     int16_t indicator[ROWS];
     uint16_t length[ROWS],rcode[ROWS],stride;
 } Column;
 
 typedef struct {
-    DictionaryDefines defs;
     Column columns[MAX_FIELDS];
     uint32_t count;
 } Select;
+
+typedef struct {
+    PackageSession *session;
+    PackageCommand *commands[COMMANDS];
+    unsigned unit,active;
+    Select select;
+    int32_t input;
+    int16_t input_ind;
+    Pair search,line;
+} Client;
 
 static void clear(Select *s) {
     for (uint32_t i=0;i<s->count;i++) free(s->columns[i].data);
@@ -30,52 +51,53 @@ static void bytes(const uint8_t *data,uint32_t length) {
     for (uint32_t i=0;i<length;i++) printf("%02x",(unsigned)data[i]);
 }
 
-static PackageStatus open_select(Client *client,Select *s,unsigned kind,const char *sql) {
-    DictionaryDefines *defs=&s->defs;
-    PackageStatus status=dictionary_define_prepare(defs,&client->channel.wire,sql,strlen(sql),
-                                                  &projections[kind],client->wide);
+static PackageStatus open_select(Client *client) {
+    Select *s=&client->select;
+    PackageCommand *q=client->commands[QUERY];
+    PackageStatus status=package_command_execute(q,client->session,0,PACKAGE_DESCRIBE_ONLY);
     if (status!=PACKAGE_OK) return status;
-    status=dictionary_define_execute(defs,0,DICTIONARY_DESCRIBE_ONLY);
-    if (status!=PACKAGE_OK) return status;
-    uint32_t count=dictionary_param_count(defs);
+    uint32_t count=package_command_param_count(q);
     if (!count || count>MAX_FIELDS) return PACKAGE_PROTOCOL;
     s->count=count;
-    DictionaryDefineId id={0};
+    PackageDefineId id={0};
     for (uint32_t i=0;i<count;i++) {
         Column *col=&s->columns[i];
-        DictionaryParam *param=dictionary_param_get(defs,i+1);
-        const DictionaryAttributes *a=dictionary_param_attributes(defs,param);
+        PackageParam *param=package_command_param_get(q,i+1);
+        const PackageAttributes *a=package_command_param_attributes(q,param);
         if (!a) {
-            dictionary_param_free(&param);
+            package_param_free(&param);
             return PACKAGE_INPUT;
         }
         col->meta=*a;
-        dictionary_param_free(&param);
-        bool text=col->meta.data_type==SQLT_CHR;
-        col->stride=text ? col->meta.data_size+(client->wide ? 2u : 1u) : sizeof(int64_t);
+        package_param_free(&param);
+        bool text=col->meta.data_type==PACKAGE_SQLT_CHR;
+        col->stride=text ? col->meta.data_size+client->unit : sizeof(int64_t);
         col->data=malloc(ROWS*col->stride);
         if (!col->data) return PACKAGE_INPUT;
-        Buffer b={col->data,col->indicator,col->length,col->rcode,text ? SQLT_STR : SQLT_INT,0};
-        status=dictionary_define_by_pos(defs,i+1,&id,b,col->stride,ROWS,0);
+        PackageBuffer b={col->data,col->indicator,col->length,col->rcode,
+                         text ? PACKAGE_SQLT_STR : PACKAGE_SQLT_INT,col->stride};
+        status=package_command_define_by_pos(q,i+1,&id,b,ROWS,0);
         if (status!=PACKAGE_OK) return status;
     }
-    status=dictionary_define_execute(defs,0,0);
+    status=package_command_execute(q,client->session,0,0);
     if (status!=PACKAGE_OK) return status;
     printf("META %" PRIu32,count);
     for (uint32_t i=0;i<count;i++) {
-        DictionaryAttributes *a=&s->columns[i].meta;
+        PackageAttributes *a=&s->columns[i].meta;
         bytes(a->name,a->name_bytes);
     }
     putchar('\n');
     return PACKAGE_OK;
 }
 
-static PackageStatus fetch(Select *s,uint32_t limit) {
-    DictionaryDefines *defs=&s->defs;
-    DictionaryFetch result=dictionary_define_fetch(defs,limit,DICTIONARY_FETCH_NEXT,0,0);
+static PackageStatus fetch(Client *client,uint32_t limit) {
+    Select *s=&client->select;
+    PackageCommand *q=client->commands[QUERY];
+    PackageFetch result=package_command_fetch(q,limit,PACKAGE_FETCH_NEXT,0,0);
     if (result.status!=PACKAGE_OK) return result.status;
-    unsigned unit=defs->wide ? 2 : 1;
-    for (uint32_t row=0;row<defs->fetched;row++) {
+    unsigned unit=client->unit;
+    uint32_t fetched=package_command_rows_fetched(q);
+    for (uint32_t row=0;row<fetched;row++) {
         for (uint32_t i=0;i<s->count;i++) {
             Column *col=&s->columns[i];
             unsigned n=col->length[row];
@@ -83,15 +105,15 @@ static PackageStatus fetch(Select *s,uint32_t limit) {
             if (col->indicator[row]==-1) {
                 if (!col->meta.is_null || n) return PACKAGE_PROTOCOL;
             } else if (col->indicator[row]) return PACKAGE_PROTOCOL;
-            else if (col->meta.data_type==SQLT_CHR) {
+            else if (col->meta.data_type==PACKAGE_SQLT_CHR) {
                 if (n%unit || n+unit>col->stride) return PACKAGE_PROTOCOL;
                 for (unsigned j=0;j<unit;j++)
                     if (col->data[row*col->stride+n+j]) return PACKAGE_PROTOCOL;
             } else if (n!=sizeof(int64_t)) return PACKAGE_PROTOCOL;
         }
     }
-    printf("FETCH %d %" PRIu32 " %" PRIu32,result.rc,defs->fetched,defs->total);
-    for (uint32_t row=0;row<defs->fetched;row++) {
+    printf("FETCH %d %" PRIu32 " %" PRIu32,result.rc,fetched,package_command_row_count(q));
+    for (uint32_t row=0;row<fetched;row++) {
         for (uint32_t i=0;i<s->count;i++) {
             Column *col=&s->columns[i];
             printf(" %d",col->indicator[row]);
@@ -102,68 +124,190 @@ static PackageStatus fetch(Select *s,uint32_t limit) {
     return PACKAGE_OK;
 }
 
-static PackageStatus command(Client *client,Select *s,const char *line) {
-    static const char spec[]="select * from user_source where type='PACKAGE' order by line";
-    static const char args[]="select * from user_arguments order by position";
-    if (!strcmp(line,"ERRORS")) return open_select(client,s,ERRORS,queries[ERRORS].user);
-    if (!strcmp(line,"ARGUMENTS")) return open_select(client,s,ARGUMENTS,args);
-    if (!strcmp(line,"BODY")) return open_select(client,s,SOURCE,body_sql);
-    if (!strcmp(line,"SPEC")) return open_select(client,s,SOURCE,spec);
-    if (!strcmp(line,"FETCH 1")) return fetch(s,1);
-    if (!strcmp(line,"FETCH 2")) return fetch(s,2);
-    if (!strcmp(line,"SEARCH 4")) {
-        client->last=4;
-        return pair(client,SEARCH,NULL);
+static PackageStatus bind_pair(Client *c,unsigned role) {
+    PackageCommand *cmd=c->commands[role];
+    const PackageBlockDescription *d=package_command_describe(cmd);
+    bool search=role==SEARCH;
+    if (!d || d->count!=(search ? 3u : 2u)) return PACKAGE_PROTOCOL;
+    unsigned t=search ? 2 : 0;
+    if (d->slots[1].direction!=PACKAGE_OUT || d->slots[1].width ||
+        d->slots[t].direction!=PACKAGE_OUT || d->slots[t].width!=PACKAGE_MAX_TEXT)
+        return PACKAGE_PROTOCOL;
+    if (search) {
+        if (d->slots[0].direction!=PACKAGE_IN || d->slots[0].width) return PACKAGE_PROTOCOL;
+        PackageBuffer b={&c->input,&c->input_ind,NULL,NULL,PACKAGE_SQLT_INT,4};
+        PackageBindId id=0;
+        PackageStatus status=package_command_bind_by_name(cmd,d->slots[0].name,&id,b);
+        if (status!=PACKAGE_OK) return status;
     }
+    Pair *p=search ? &c->search : &c->line;
+    PackageBuffer number={&p->number,&p->number_ind,&p->number_len,&p->number_rc,PACKAGE_SQLT_INT,4};
+    PackageBuffer text={p->text,&p->text_ind,&p->text_len,&p->text_rc,PACKAGE_SQLT_STR,13*c->unit};
+    PackageBindId n=0,str=0;
+    PackageStatus status=package_command_bind_by_pos(cmd,2,&n,number);
+    if (status!=PACKAGE_OK) return status;
+    return package_command_bind_by_name(cmd,d->slots[t].name,&str,text);
+}
 
-    PackageLoopback *c=&client->channel;
+static PackageStatus pair(Client *c,unsigned role) {
+    c->active=role;
+    Pair *p=role==SEARCH ? &c->search : &c->line;
+    Pair before;
+    memcpy(&before,p,sizeof(before));
+    PackageStatus status=package_command_execute(c->commands[role],c->session,1,0);
+    if (status!=PACKAGE_OK) return memcmp(&before,p,sizeof(before)) ? PACKAGE_PROTOCOL : status;
+    if (p->number_rc || p->text_rc) return PACKAGE_PROTOCOL;
+    if (p->number_ind==-1) {
+        if (p->number_len || p->number!=before.number) return PACKAGE_PROTOCOL;
+    } else if (p->number_ind || p->number_len!=4) return PACKAGE_PROTOCOL;
+    if (p->text_ind==-1) {
+        if (p->text_len || memcmp(before.text,p->text,sizeof(p->text))) return PACKAGE_PROTOCOL;
+    } else {
+        if (p->text_ind || p->text_len%c->unit || p->text_len>12*c->unit) return PACKAGE_PROTOCOL;
+        for (unsigned i=0;i<c->unit;i++) if (p->text[p->text_len+i]) return PACKAGE_PROTOCOL;
+    }
+    if (role==GET && (p->number_ind || p->number!=(p->text_ind==-1))) return PACKAGE_PROTOCOL;
+    printf("%s OK %d %u %" PRId32 " %d",role==SEARCH ? "SEARCH" : "GET_LINE",
+           p->number_ind,(unsigned)p->number_len,p->number_ind ? 0 : p->number,p->text_ind);
+    bytes(p->text,p->text_len);
+    putchar('\n');
+    return PACKAGE_OK;
+}
+
+// The library chooses the statement kind. Keep separate handles so a
+// publication or call can run while the parent is reading a snapshot.
+static PackageStatus submit(Client *c,const void *sql,size_t length,unsigned block_role) {
+    c->active=PENDING;
+    PackageCommand **pending=&c->commands[PENDING];
+    if (!*pending) {
+        PackageStatus status=package_command_create(c->session,pending);
+        if (status!=PACKAGE_OK) return status;
+    }
+    PackageCommand *cmd=*pending;
+    PackageStatus status=package_command_prepare(cmd,sql,length);
+    if (status!=PACKAGE_OK) return status;
+    PackageKind kind=package_command_kind(cmd);
+    if (kind==PACKAGE_DDL) {
+        status=package_command_execute(cmd,c->session,1,0);
+        if (status!=PACKAGE_OK) return status;
+        PackageResult r=package_command_result(cmd);
+        printf("%s ",r.part==PACKAGE_BODY ? "BODY" : "SPECIFICATION");
+        if (r.invalid) printf("INVALID %s %" PRIu32 " %" PRIu32 "\n",r.code,r.line,r.column);
+        else puts("VALID");
+        return package_command_free(pending);
+    }
+    unsigned role=kind==PACKAGE_SELECT ? QUERY : block_role;
+    if (c->commands[role]) return PACKAGE_INPUT;
+    c->active=role;
+    c->commands[role]=cmd;
+    *pending=NULL;
+    if (role==QUERY) return open_select(c);
+    if (role==ENABLE) return PACKAGE_OK;
+    status=bind_pair(c,role);
+    if (status==PACKAGE_OK && role==SEARCH) puts("PREPARE OK");
+    return status;
+}
+
+// Compatibility commands contain only ASCII. New SQL arrives already
+// encoded in the session profile and can contain CRLF and zero bytes.
+static PackageStatus fixed(Client *c,const char *sql,unsigned role) {
+    uint8_t text[256]={0};
+    size_t n=strlen(sql);
+    if (n>sizeof(text)/c->unit) return PACKAGE_INPUT;
+    for (size_t i=0;i<n;i++) text[i*c->unit]=(uint8_t)sql[i];
+    return submit(c,text,n*c->unit,role);
+}
+
+static PackageStatus release(Client *c,unsigned role) {
+    c->active=role;
+    PackageStatus status=package_command_free(&c->commands[role]);
+    if (role==QUERY && status==PACKAGE_OK) clear(&c->select);
+    return status;
+}
+
+static PackageStatus command(Client *c,const char *line) {
+    if (!strncmp(line,"SQL ",4)) {
+        const char *size=line+4;
+        if (strspn(size,"0123456789")!=strlen(size)) return PACKAGE_INPUT;
+        unsigned long n=strtoul(size,NULL,10);
+        if (!n || n>65536*c->unit) return PACKAGE_INPUT;
+        uint8_t *sql=malloc(n);
+        if (!sql) return PACKAGE_INPUT;
+        PackageStatus status=fread(sql,1,n,stdin)==n ? submit(c,sql,n,SEARCH) : PACKAGE_INPUT;
+        free(sql);
+        return status;
+    }
+    if (!strcmp(line,"ERRORS")) return fixed(c,"select * from user_errors",QUERY);
+    if (!strcmp(line,"ARGUMENTS")) return fixed(c,"select * from user_arguments order by position",QUERY);
+    if (!strcmp(line,"BODY"))
+        return fixed(c,"select * from user_source where type='PACKAGE BODY' order by line",QUERY);
+    if (!strcmp(line,"SPEC"))
+        return fixed(c,"select * from user_source where type='PACKAGE' order by line",QUERY);
+    if (!strcmp(line,"PREPARE"))
+        return fixed(c,"begin altora.stock_search.first_available(:p1,:p2,:p3); end;",SEARCH);
+    if (!strcmp(line,"SEARCH 4") || !strcmp(line,"SEARCH 2") || !strcmp(line,"SEARCH NULL")) {
+        c->input_ind=line[7]=='N' ? -1 : 0;
+        c->input=c->input_ind ? 0 : line[7]-'0';
+        return pair(c,SEARCH);
+    }
     PackageStatus status=PACKAGE_OK;
-    if (!strcmp(line,"EXECUTE")) status=dictionary_define_execute(&s->defs,0,0);
-    else if (!strcmp(line,"PREPARE")) status=prepare_block(client,SEARCH);
-    else if (!strcmp(line,"RELEASE")) status=block_bind_release(&client->plans[SEARCH],&c->wire,c->session);
-    else if (!strcmp(line,"RELEASE_SELECT") || !strcmp(line,"CLOSE")) {
-        bool all=!strcmp(line,"CLOSE");
-        if (!all || s->defs.plan.id) {
-            status=dictionary_define_release(&s->defs);
-            if (status==PACKAGE_OK) clear(s);
-        }
-        if (status==PACKAGE_OK && all && client->plans[SEARCH].plan.id)
-            status=block_bind_release(&client->plans[SEARCH],&c->wire,c->session);
+    c->active=QUERY;
+    if (!strcmp(line,"FETCH 1")) return fetch(c,1);
+    if (!strcmp(line,"FETCH 2")) return fetch(c,2);
+    if (!strcmp(line,"EXECUTE")) status=package_command_execute(c->commands[QUERY],c->session,0,0);
+    else if (!strcmp(line,"ENABLE")) {
+        if (!c->commands[ENABLE]) status=fixed(c,"begin dbms_output.enable(null); end;",ENABLE);
+        if (status!=PACKAGE_OK) return status;
+        c->active=ENABLE;
+        status=package_command_execute(c->commands[ENABLE],c->session,1,0);
+    } else if (!strcmp(line,"GET_LINE")) {
+        if (!c->commands[GET]) status=fixed(c,"begin dbms_output.get_line(:s,:n); end;",GET);
+        return status==PACKAGE_OK ? pair(c,GET) : status;
+    } else if (!strcmp(line,"RELEASE")) status=release(c,SEARCH);
+    else if (!strcmp(line,"RELEASE_SELECT")) status=release(c,QUERY);
+    else if (!strcmp(line,"CLOSE")) {
+        for (unsigned i=0;i<COMMANDS && status==PACKAGE_OK;i++)
+            if (c->commands[i]) status=release(c,i);
     } else return PACKAGE_INPUT;
     if (status==PACKAGE_OK) printf("%s OK\n",line);
     return status;
 }
 
-static int commands(Client *client,Select *s) {
+static int commands(Client *c) {
     char line[32];
     while (fgets(line,sizeof(line),stdin)) {
         char *end=strchr(line,'\n');
         if (!end) return EXIT_FAILURE;
         *end=0;
-        PackageStatus status=command(client,s,line);
+        PackageStatus status=command(c,line);
         if (status==PACKAGE_REJECTED) {
-            // NO_STATEMENT can invalidate the SELECT before an explicit R.
-            if (!s->defs.plan.id) clear(s);
-            printf("REJECTED %s\n",client->channel.error);
+            PackageCommand *cmd=c->commands[c->active];
+            PackageResult r=package_command_result(cmd);
+            printf("REJECTED %s\n",r.code);
+            if (package_command_kind(cmd)==PACKAGE_NONE && release(c,c->active)!=PACKAGE_OK)
+                return EXIT_FAILURE;
         } else if (status!=PACKAGE_OK) return EXIT_FAILURE;
-        if (fflush(stdout) || ferror(stdout) || !client->channel.session) return EXIT_FAILURE;
+        if (fflush(stdout) || ferror(stdout)) return EXIT_FAILURE;
     }
     return ferror(stdin) ? EXIT_FAILURE : EXIT_SUCCESS;
 }
 
 int main(int argc,char **argv) {
-    struct stat output;
+    struct stat input,output;
     if (argc!=3 || !*argv[1] || strspn(argv[1],"0123456789")!=strlen(argv[1]) ||
         (strcmp(argv[2],"cp1251") && strcmp(argv[2],"utf16le")) ||
+        fstat(STDIN_FILENO,&input) || !S_ISFIFO(input.st_mode) ||
         fstat(STDOUT_FILENO,&output) || !S_ISFIFO(output.st_mode)) return EXIT_FAILURE;
     unsigned long port=strtoul(argv[1],NULL,10);
     if (!port || port>65535) return EXIT_FAILURE;
-    Client client={.wide=!strcmp(argv[2],"utf16le")};
-    Select s={0};
-    if (package_connect(&client.channel,(uint16_t)port,5000)!=PACKAGE_OK) return EXIT_FAILURE;
+    Client c={.unit=!strcmp(argv[2],"utf16le") ? 2u : 1u};
+    PackageProfile profile=c.unit==2 ? PACKAGE_UTF16LE : PACKAGE_CP1251;
+    if (package_session_open(&c.session,(uint16_t)port,5000,profile)!=PACKAGE_OK) return EXIT_FAILURE;
     puts("H OK");
-    int rc=fflush(stdout) ? EXIT_FAILURE : commands(&client,&s);
-    package_disconnect(&client.channel);
-    clear(&s);
+    int rc=fflush(stdout) ? EXIT_FAILURE : commands(&c);
+    package_session_close(&c.session);
+    for (unsigned i=0;i<COMMANDS;i++)
+        if (c.commands[i]) package_command_free(&c.commands[i]);
+    clear(&c.select);
     return rc;
 }

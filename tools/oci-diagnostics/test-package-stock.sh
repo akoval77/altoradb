@@ -26,4 +26,4 @@ mkdir "$work/classes"
     "$tools/PortablePackageTest.java"
 "$JAVA" -ea -cp "$work/classes:$jdbc/main/resources" org.altoradb.jdbc.PortablePackageTest \
     "$server" "$work/package-linux" "$work/package-call-linux" "$work/package-dictionary-linux" \
-    "$work/package-bind-linux" "$work/package-define-linux" "$work/db"
+    "$work/package-bind-linux" "$work/package-define-linux" "$work/db" "$work/api-db"

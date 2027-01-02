@@ -14,6 +14,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -359,6 +360,16 @@ public final class PortablePackageTest {
             io.command(request, expected);
         }
 
+        void sql(String sql, String expected) throws Exception {
+            byte[] bytes = sql.getBytes(encoding);
+            check(sql.equals(new String(bytes, encoding)));
+            var input = io.client().getOutputStream();
+            input.write(("SQL " + bytes.length + "\n").getBytes(US_ASCII));
+            input.write(bytes);
+            input.flush();
+            io.expect(expected);
+        }
+
         void prepare() throws Exception {
             command("SIGNATURE", "SIGNATURE OK 3");
             command("PREPARE", "PREPARE OK 32767");
@@ -419,6 +430,10 @@ public final class PortablePackageTest {
         private final String part;
 
         DefineCursor(Connection observer, BindClient client, String command) throws Exception {
+            this(observer, client, command, null);
+        }
+
+        DefineCursor(Connection observer, BindClient client, String command, String name) throws Exception {
             this.client = client;
             part = command.equals("SPEC") ? "PACKAGE" : "PACKAGE BODY";
             stage = "P4 DEFINE " + command + " " + client.encoding().name();
@@ -429,14 +444,24 @@ public final class PortablePackageTest {
                 case "BODY", "EXECUTE" -> "select * from user_source where type='PACKAGE BODY' order by line";
                 default -> throw new AssertionError();
             };
+            if (name != null) {
+                sql = switch (command) {
+                    case "ERRORS" -> sql;
+                    case "ARGUMENTS" -> "select * from user_arguments where package_name='" +
+                            name + "' order by position";
+                    case "BODY", "EXECUTE" -> "select * from user_source where name='" +
+                            name + "' order by line";
+                    default -> throw new AssertionError();
+                };
+            }
             try (var s = observer.createStatement(); var rows = s.executeQuery(sql)) {
                 var meta = rows.getMetaData();
                 numeric = new boolean[meta.getColumnCount()];
                 var description = new StringBuilder("META ").append(numeric.length);
                 for (int i = 0; i < numeric.length; i++) {
                     numeric[i] = meta.getColumnType(i + 1) == java.sql.Types.NUMERIC;
-                    byte[] name = meta.getColumnName(i + 1).getBytes(client.encoding());
-                    description.append(' ').append(name.length).append(' ').append(HexFormat.of().formatHex(name));
+                    byte[] columnName = meta.getColumnName(i + 1).getBytes(client.encoding());
+                    description.append(' ').append(columnName.length).append(' ').append(HexFormat.of().formatHex(columnName));
                 }
                 while (rows.next()) {
                     var values = new ArrayList<String>();
@@ -447,7 +472,9 @@ public final class PortablePackageTest {
                     }
                     reference.add(values);
                 }
-                client.io().command(command, command.equals("EXECUTE") ? "EXECUTE OK" : description.toString());
+                if (command.equals("EXECUTE")) client.io().command(command, "EXECUTE OK");
+                else if (name != null) client.sql(sql, description.toString());
+                else client.io().command(command, description.toString());
             }
         }
 
@@ -493,6 +520,24 @@ public final class PortablePackageTest {
             }
             if (release) client.io().command("RELEASE_SELECT", "RELEASE_SELECT OK");
             return received;
+        }
+
+        // NAME selects both parts, also when another package shares the schema.
+        void sources(ApiPackage pkg, String body, boolean release) throws Exception {
+            var specPieces = new ArrayList<Fragment>();
+            var bodyPieces = new ArrayList<Fragment>();
+            for (var cells : read(release)) {
+                check(cells.get(0).equals("ALTORA") && cells.get(1).equals(pkg.name()));
+                var pieces = switch (cells.get(2)) {
+                    case "PACKAGE" -> specPieces;
+                    case "PACKAGE BODY" -> bodyPieces;
+                    default -> throw new AssertionError();
+                };
+                pieces.add(new Fragment(Integer.parseInt(cells.get(3)), Integer.parseInt(cells.get(4)),
+                        cells.get(5)));
+            }
+            assemble(specPieces, pkg.sql(SPEC));
+            assemble(bodyPieces, pkg.sql(body));
         }
 
         String source(String expected, boolean release) throws Exception {
@@ -801,6 +846,139 @@ public final class PortablePackageTest {
         }
     }
 
+    private record ApiPackage(String name) {
+        String sql(String template) {
+            return template.replace("stock_search", name.toLowerCase(Locale.ROOT));
+        }
+
+        String block() {
+            return sql(CALL).replace("?, ?, ?", ":p_last, :p_id, :p_status");
+        }
+
+        void prepare(Connection observer, BindClient client) throws Exception {
+            var args = new DefineCursor(observer, client, "ARGUMENTS", name).read(true);
+            check(args.equals(List.of(
+                    row("ALTORA", name, "FIRST_AVAILABLE", "P_LAST", "1", "IN", "NUMBER", null),
+                    row("ALTORA", name, "FIRST_AVAILABLE", "P_ID", "2", "OUT", "NUMBER", null),
+                    row("ALTORA", name, "FIRST_AVAILABLE", "P_STATUS", "3", "OUT", "VARCHAR2", "16"))));
+            stage = "P4 API PREPARE";
+            client.sql(block(), "PREPARE OK");
+        }
+
+        void read(Connection observer, BindClient client, String body) throws Exception {
+            new DefineCursor(observer, client, "BODY", name).sources(this, body, true);
+        }
+    }
+
+    private static void apiOutput(BindClient client, String first) throws Exception {
+        client.line(first);
+        client.line("найден");
+        client.line(null);
+    }
+
+    private static void apiPublish(Connection observer, ApiPackage pkg, BindClient a, BindClient b)
+            throws Exception {
+        stage = "P4 API SPEC";
+        a.sql(pkg.sql(SPEC), "SPECIFICATION VALID");
+        stage = "P4 API BAD";
+        a.sql(pkg.sql(BAD), INVALID);
+        stage = "P4 API COMPILE";
+        a.sql(pkg.sql(COMPILE), INVALID);
+        for (var c : List.of(a, b)) {
+            var errors = new DefineCursor(observer, c, "ERRORS", pkg.name()).read(true);
+            check(errors.equals(List.of(row("ALTORA", pkg.name(), "PACKAGE BODY", "9", "14", "UNKNOWN_NAME"))));
+            pkg.read(observer, c, BAD);
+            stage = "P4 API INVALID";
+            c.sql(pkg.block(), "REJECTED INVALID_PACKAGE");
+        }
+        System.out.println("P4 API UNKNOWN_NAME 9 14 OK");
+        stage = "P4 API BODY";
+        a.sql(pkg.sql(BODY), "BODY VALID");
+        a.sql(pkg.sql(COMPILE), "BODY VALID");
+        try (var call = observer.prepareCall(pkg.sql(CALL))) {
+            register(call);
+            for (var c : List.of(a, b)) {
+                check(new DefineCursor(observer, c, "ERRORS", pkg.name()).read(true).isEmpty());
+                pkg.prepare(observer, c);
+                c.compare(call, 4L, 3L, "найден", 0);
+                c.compare(call, 2L, null, "нет", 0);
+                c.compare(call, null, null, "нет", 0);
+            }
+            var old = new DefineCursor(observer, a, "BODY", pkg.name());
+            check(old.fetch(2));
+            stage = "P4 API REPLACE";
+            b.sql(pkg.sql(CHANGED), "BODY VALID");
+            old.sources(pkg, BODY, false);
+            new DefineCursor(observer, a, "EXECUTE", pkg.name()).sources(pkg, CHANGED, true);
+            pkg.read(observer, b, CHANGED);
+            stale(call);
+        }
+        for (var c : List.of(a, b)) {
+            c.command("SEARCH 4", "REJECTED STALE_PACKAGE");
+            c.io().release();
+            pkg.prepare(observer, c);
+        }
+        try (var call = observer.prepareCall(pkg.sql(CALL))) {
+            register(call);
+            a.compare(call, 4L, 1L, "найден", 0);
+            b.line(null);
+            b.compare(call, 4L, 1L, "найден", 0);
+            apiOutput(b, "первый");
+            apiOutput(a, "первый");
+            a.compare(call, 4L, 1L, "найден", 0);
+            apiOutput(a, "повтор");
+            b.line(null);
+        }
+        a.io().release();
+        b.io().release();
+        System.out.println("P4 API CURSOR STALE_PACKAGE OUTPUT OK");
+    }
+
+    private static void apiSessions(int port, String definer, boolean reopen) throws Exception {
+        var packages = List.of(new ApiPackage("STOCK_SEARCH"), new ApiPackage("INVENTORY_LOOKUP"));
+        try (var observer = connect(port, 12)) {
+            observer.setAutoCommit(false);
+            bindings(definer, port, (a, b) -> {
+                for (var c : List.of(a, b)) {
+                    c.command("ENABLE", "ENABLE OK");
+                    c.line(null);
+                }
+                if (!reopen) {
+                    // Run the entire route in both profiles, keeping the same
+                    // connections and package state across the second install.
+                    apiPublish(observer, packages.get(0), a, b);
+                    apiPublish(observer, packages.get(1), b, a);
+                }
+                for (var pkg : packages) {
+                    try (var call = observer.prepareCall(pkg.sql(CALL))) {
+                        register(call);
+                        for (var c : List.of(a, b)) {
+                            pkg.read(observer, c, CHANGED);
+                            pkg.prepare(observer, c);
+                            c.compare(call, 4L, 1L, "найден", 0);
+                            apiOutput(c, reopen ? "первый" : "повтор");
+                            c.io().release();
+                        }
+                    }
+                }
+            });
+        }
+        System.out.println(reopen ? "P4 API REOPEN 2 OK" : "P4 API PACKAGES 2 OK");
+    }
+
+    private static void api(String server, String definer, String db) throws Exception {
+        stage = "P4 API CREATE";
+        ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--create-typed", db,
+                "--allow-package-ddl", "--package-dictionary"), port -> {
+            seed(port);
+            apiSessions(port, definer, false);
+        });
+        stage = "P4 API OPEN";
+        ServerTest.serve(new ProcessBuilder(server, "--port", "0", "--open-typed", db,
+                "--allow-package-ddl", "--package-dictionary"),
+                port -> apiSessions(port, definer, true));
+    }
+
     @FunctionalInterface
     private interface Scenario {
         void run(Client client) throws Exception;
@@ -913,9 +1091,10 @@ public final class PortablePackageTest {
 
     public static void main(String[] args) {
         try {
-            check(args.length == 7);
+            check(args.length == 8);
             run(args[0], args[1], args[2], args[3], args[4], args[5],
                     Path.of(args[6]).toAbsolutePath().toString());
+            api(args[0], args[5], Path.of(args[7]).toAbsolutePath().toString());
             System.out.println("PASS P4");
         } catch (Exception | AssertionError failure) {
             // Keep SQL, result cells, paths and session details out of reports.
