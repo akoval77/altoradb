@@ -162,18 +162,21 @@ impl<'a> Frame<'a> {
         Ok(())
     }
 
-    fn select(&mut self, query: &SelectInto) -> Result<(), Error> {
-        let params = query
-            .inputs
+    fn numbers(&self, inputs: &[usize]) -> Result<Vec<i64>, Error> {
+        inputs
             .iter()
             .map(|i| match self.values[*i] {
                 Value::Number(n) => Ok(n),
                 _ => Err(TYPE_MISMATCH),
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect()
+    }
+
+    fn select(&mut self, query: &SelectInto, held: usize) -> Result<(), Error> {
+        let params = self.numbers(&query.inputs)?;
         let row = self
             .session
-            .select_into(&query.plan, &params, self.execution)?;
+            .select_into(&query.plan, &params, held, self.execution)?;
         for (&(target, offset), value) in query.targets.iter().zip(&row) {
             self.offset = offset;
             self.check(target, value)?;
@@ -247,7 +250,7 @@ impl<'a> Frame<'a> {
                 Action::Call { .. } | Action::Return(_) | Action::CursorFor(_) => {
                     return Err(Error("INVALID_PLAN"))
                 }
-                Action::Select(query) => self.select(query)?,
+                Action::Select(query) => self.select(query, 0)?,
                 Action::Enable(None) => self.output.enable(),
                 Action::Enable(Some(size)) => {
                     self.output
@@ -406,7 +409,7 @@ impl call::Call {
             }
         }
         let routines = &body.routines[self.procedure];
-        let outcome = if routines.is_empty() {
+        let outcome = if routines.is_empty() && !code.has_cursor {
             frame.run(code)
         } else {
             local::run(&mut frame, code, routines, private.len() + self.args.len())

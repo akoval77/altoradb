@@ -56,16 +56,6 @@ impl Context<'_> {
 
 impl BlockParser<'_> {
     fn create_syntax(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
-        let unit = self.create_shape(default_schema)?;
-        // До подключения исполнения не публикуем даже Invalid с курсором.
-        // Тот же барьер действует при восстановлении.
-        if self.has_cursor_for {
-            return Err(SYNTAX);
-        }
-        Ok(unit)
-    }
-
-    fn create_shape(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
         self.p.comparisons = true;
         self.p.allow_binds = false;
         self.p.unbound_name = Some(operand_name);
@@ -156,7 +146,7 @@ impl BlockParser<'_> {
     }
 
     fn value_syntax(&mut self) -> Result<(), Error> {
-        if self.subprograms || self.has_cursor_for {
+        if self.subprograms || self.cursor_count != 0 {
             self.local_expression_syntax(0)
         } else {
             self.scalar_syntax()
@@ -208,7 +198,7 @@ impl BlockParser<'_> {
 
     fn field_syntax(&mut self) -> Result<(), Error> {
         // Не захватывать разделитель нижней и верхней границ числового FOR.
-        if self.has_cursor_for && self.p.at(Symbol(b'.')) && !self.p.rest.starts_with('.') {
+        if self.cursor_count != 0 && self.p.at(Symbol(b'.')) && !self.p.rest.starts_with('.') {
             self.p.advance()?;
             self.p.ddl_name()?;
         }
@@ -350,7 +340,7 @@ impl BlockParser<'_> {
         self.p.unbound_name = previous;
         let end = self.offset();
         self.p.expect(Symbol(b')'))?;
-        self.has_cursor_for = true;
+        self.cursor_count += 1;
         Ok(CursorSource {
             start,
             end,

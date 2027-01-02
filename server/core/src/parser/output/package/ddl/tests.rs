@@ -21,9 +21,9 @@ fn shape(sql: &str) -> Result<bool, Error> {
     let db = Instance::new(Database::new().unwrap()).unwrap();
     let s = db.open_session().unwrap();
     let mut parser = BlockParser::new(Context::Session(&s), sql).unwrap();
-    let (key, _) = parser.create_shape("ALTORA")?;
+    let (key, _) = parser.create_syntax("ALTORA")?;
     assert_eq!(key.part, PackagePart::Body);
-    Ok(parser.has_cursor_for)
+    Ok(parser.cursor_count != 0)
 }
 
 #[test]
@@ -143,9 +143,10 @@ fn cursor_for_does_not_change_numeric_ranges_or_anonymous_blocks() {
     let anonymous = "begin for r in (select id from app.t) loop :v := r.id; end loop; end;";
     assert!(s.prepare_output(anonymous).is_err());
     assert!(s.prepare_extended_output(anonymous).is_err());
-    assert_eq!(s.parse_package_ddl(TOTALS), Err(SYNTAX));
+    let (key, replace) = s.parse_package_ddl(TOTALS).unwrap();
+    assert_eq!(replace, Some(true));
     assert_eq!(
         Context::Session(&s).parse_package_create(TOTALS, "ALTORA"),
-        Err(SYNTAX)
+        Ok((key, true))
     );
 }

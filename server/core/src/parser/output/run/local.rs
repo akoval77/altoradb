@@ -1,7 +1,7 @@
-//! Исполнение процедуры пакета с локальными подпрограммами. Единственный Frame
+//! Исполнение процедуры с курсорами или локальными подпрограммами. Единственный Frame
 //! владеет бюджетами и очередью. При вызове меняются только слоты и продолжения.
 use super::*;
-use crate::result::INVALID_PLAN;
+use crate::{result::INVALID_PLAN, session::InnerCursor};
 use expression::{Instruction, LocalCall};
 use package::LocalRoutine;
 use std::{mem, ops::RangeInclusive};
@@ -108,6 +108,7 @@ enum Task<'c> {
     Lower(ForBody<'c>, &'c Expr),
     Upper(ForBody<'c>, i64),
     ForNext(ForBody<'c>, RangeInclusive<i64>),
+    CursorNext(&'c CursorFor, Box<InnerCursor<'c>>, usize),
 }
 
 impl<'c> Control<'c> {
@@ -192,11 +193,24 @@ impl<'c> Machine<'_, '_, 'c> {
         self.frame.values.truncate(PARAM_LIMIT + first);
     }
 
+    // На всё время исполнения тела цикла его продолжение владеет курсором.
+    // Снятие продолжения автоматически возвращает весь резерв выборки.
+    fn held(&self) -> usize {
+        std::iter::once(&self.control)
+            .chain(self.callers.iter().map(|caller| &caller.control))
+            .flat_map(|control| &control.pending)
+            .filter_map(|task| match task {
+                Task::CursorNext(_, cursor, _) => Some(cursor.bytes),
+                _ => None,
+            })
+            .sum()
+    }
+
     fn jump(&mut self, exit: bool) -> Result<(), Error> {
         while let Some(task) = self.control.pending.pop() {
             match task {
                 Task::Leave(first) => self.leave(first),
-                Task::WhileNext(_) | Task::ForNext(..) => {
+                Task::WhileNext(_) | Task::ForNext(..) | Task::CursorNext(..) => {
                     if !exit {
                         self.control.push(task);
                     }
@@ -338,7 +352,7 @@ impl<'c> Machine<'_, '_, 'c> {
                 self.control.push(Task::Assign(*target));
                 self.control.push(Task::Expr(expr));
             }
-            Action::Select(query) => self.frame.select(query)?,
+            Action::Select(query) => self.frame.select(query, self.held())?,
             Action::PutLine(item) => {
                 self.control.push(Task::PutLine);
                 self.control.push(Task::Expr(item));
@@ -385,7 +399,21 @@ impl<'c> Machine<'_, '_, 'c> {
                 self.control.push(Task::Lower(header, upper));
                 self.control.push(Task::Expr(lower));
             }
-            Action::CursorFor(_) => return Err(INVALID_PLAN),
+            Action::CursorFor(spec) => {
+                if spec.first != self.frame.values.len() {
+                    return Err(INVALID_PLAN);
+                }
+                let params = self.frame.numbers(&spec.query.inputs)?;
+                self.enter(&spec.types)?;
+                let cursor = self.frame.session.open_inner(
+                    &spec.query.plan,
+                    &params,
+                    self.held(),
+                    self.frame.execution,
+                )?;
+                self.control
+                    .push(Task::CursorNext(spec, Box::new(cursor), step.offset));
+            }
             // Эти команды возможны только в анонимных блоках.
             Action::Enable(_)
             | Action::Disable
@@ -515,6 +543,23 @@ impl<'c> Machine<'_, '_, 'c> {
                 let last = self.control.number()?;
                 self.enter(&[Number])?;
                 self.control.push(Task::ForNext(header, first..=last));
+            }
+            Task::CursorNext(spec, mut cursor, offset) => {
+                self.frame.offset = offset;
+                self.frame.execution.check(Checkpoint::Output)?;
+                if let Some(row) = cursor.next_row()? {
+                    self.frame.steps.take()?;
+                    if row.len() != spec.types.len() {
+                        return Err(INVALID_PLAN);
+                    }
+                    for (i, value) in row.into_iter().enumerate() {
+                        let slot = spec.first + i;
+                        self.frame.check(slot, &value)?;
+                        self.frame.values[slot] = value;
+                    }
+                    self.control.push(Task::CursorNext(spec, cursor, offset));
+                    self.control.steps(&spec.body);
+                }
             }
             Task::ForNext(header, mut range) => {
                 let next = if header.reverse {

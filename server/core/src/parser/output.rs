@@ -96,6 +96,7 @@ enum Program {
 
 // У проверенного кода процедуры нет владельца-сессии и значений переменных.
 struct BlockCode {
+    has_cursor: bool,
     local_types: Vec<ColumnType>,
     initializers: Vec<Step>,
     actions: Vec<Step>,
@@ -166,7 +167,6 @@ enum Action {
         reverse: bool,
         body: Vec<Step>,
     },
-    #[cfg_attr(not(test), expect(dead_code, reason = "исполнение CUR пока закрыто"))]
     CursorFor(Box<CursorFor>),
     Continue,
     ExitWhen(Condition),
@@ -210,8 +210,8 @@ struct BlockParser<'a> {
     procedure: Option<package::Scope>,
     // Только в текущей реализации с локальными FUNCTION / PROCEDURE.
     subprograms: bool,
-    // Первый проход DDL должен проверить остаток тела и после курсорного FOR.
-    has_cursor_for: bool,
+    // Разность до и после разбора блока учитывает вложенные циклы и WHEN.
+    cursor_count: usize,
     records: Vec<Record<'a>>,
     slots: Vec<Slot>,
     links: Vec<(usize, usize, usize)>,
@@ -265,7 +265,7 @@ impl<'a> BlockParser<'a> {
             context,
             procedure: None,
             subprograms: false,
-            has_cursor_for: false,
+            cursor_count: 0,
             records: Vec::new(),
             sql,
             p,
@@ -342,6 +342,7 @@ impl BlockParser<'_> {
         depth: usize,
         in_loop: bool,
     ) -> Result<BlockCode, Error> {
+        let cursors = self.cursor_count;
         // Снимки до неудачных INTO принадлежат телу этого блока.
         let outer = std::mem::take(&mut self.on_error);
         let actions = self.actions(depth, in_loop)?;
@@ -363,6 +364,7 @@ impl BlockParser<'_> {
         }
         self.assigned = success;
         Ok(BlockCode {
+            has_cursor: self.cursor_count != cursors,
             local_types: self.locals[first..].iter().map(|l| l.ty).collect(),
             initializers,
             actions,
@@ -565,7 +567,7 @@ impl BlockParser<'_> {
         }
         let mut tail = self.p.rest;
         let (next, mut tail) = super::scan(&mut tail, true)?;
-        if self.has_cursor_for && next == Symbol(b'.') {
+        if self.cursor_count != 0 && next == Symbol(b'.') {
             return Ok(false);
         }
         if !self.subprograms || next != Symbol(b'(') {

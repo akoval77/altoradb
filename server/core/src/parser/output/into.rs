@@ -22,7 +22,6 @@ pub(super) struct Record<'a> {
     pub fields: Vec<String>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "исполнение CUR пока закрыто"))]
 pub(super) struct CursorFor {
     pub query: BoundQuery,
     pub first: usize,
