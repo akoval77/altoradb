@@ -3,6 +3,9 @@
 //! ошибка связывания скрыла бы, например, второй оператор после END.
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 // Операнд может ссылаться на ещё не связанную переменную, но не на
 // ключевое слово. NULL — отдельная константа.
 fn operand_name(name: &str) -> Result<(), Error> {
@@ -53,6 +56,16 @@ impl Context<'_> {
 
 impl BlockParser<'_> {
     fn create_syntax(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
+        let unit = self.create_shape(default_schema)?;
+        // До подключения исполнения не публикуем даже Invalid с курсором.
+        // Тот же барьер действует при восстановлении.
+        if self.has_cursor_for {
+            return Err(SYNTAX);
+        }
+        Ok(unit)
+    }
+
+    fn create_shape(&mut self, default_schema: &str) -> Result<(AlterPackage, bool), Error> {
         self.p.comparisons = true;
         self.p.allow_binds = false;
         self.p.unbound_name = Some(operand_name);
@@ -143,7 +156,7 @@ impl BlockParser<'_> {
     }
 
     fn value_syntax(&mut self) -> Result<(), Error> {
-        if self.subprograms {
+        if self.subprograms || self.has_cursor_for {
             self.local_expression_syntax(0)
         } else {
             self.scalar_syntax()
@@ -171,8 +184,12 @@ impl BlockParser<'_> {
                 Word(name) => {
                     operand_name(name)?;
                     self.p.advance()?;
-                    if self.p.at(Symbol(b'(')) && !name.eq_ignore_ascii_case("NULL") {
-                        self.call_syntax(level)?;
+                    if !name.eq_ignore_ascii_case("NULL") {
+                        if self.subprograms && self.p.at(Symbol(b'(')) {
+                            self.call_syntax(level)?;
+                        } else {
+                            self.field_syntax()?;
+                        }
                     }
                 }
                 Symbol(b'(') => {
@@ -187,6 +204,15 @@ impl BlockParser<'_> {
             }
             self.p.advance()?;
         }
+    }
+
+    fn field_syntax(&mut self) -> Result<(), Error> {
+        // Не захватывать разделитель нижней и верхней границ числового FOR.
+        if self.has_cursor_for && self.p.at(Symbol(b'.')) && !self.p.rest.starts_with('.') {
+            self.p.advance()?;
+            self.p.ddl_name()?;
+        }
+        Ok(())
     }
 
     fn call_syntax(&mut self, depth: usize) -> Result<(), Error> {
@@ -271,7 +297,17 @@ impl BlockParser<'_> {
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("LOOP"))?;
             } else if self.starts_statement("FOR")? {
-                self.for_header(Self::value_syntax)?;
+                if self.for_header()?.cursor {
+                    self.p.expect(Symbol(b'('))?;
+                    self.p.expect(Word("SELECT"))?;
+                    self.projection_syntax()?;
+                    self.select_tail_syntax()?;
+                    self.p.expect(Symbol(b')'))?;
+                    self.has_cursor_for = true;
+                } else {
+                    self.for_range(Self::value_syntax)?;
+                }
+                self.for_loop_start()?;
                 self.actions_syntax(depth + 1, true)?;
                 self.p.expect(Word("END"))?;
                 self.p.expect(Word("LOOP"))?;
@@ -294,6 +330,7 @@ impl BlockParser<'_> {
                 if self.subprograms && self.p.at(Symbol(b'(')) {
                     self.call_syntax(0)?;
                 } else {
+                    self.field_syntax()?;
                     self.p.expect(Token::Assign)?;
                     self.value_syntax()?;
                 }
@@ -305,25 +342,36 @@ impl BlockParser<'_> {
         }
     }
 
-    fn select_syntax(&mut self) -> Result<(), Error> {
-        if !self.p.consume(Symbol(b'*'))? {
-            loop {
-                // В select_into первый INTO завершает список проекции,
-                // даже если в самой таблице есть одноимённый столбец.
-                if self.p.at(Word("INTO")) {
-                    return Err(SYNTAX);
-                }
-                self.p.ddl_name()?;
-                if !self.p.consume(Symbol(b','))? {
-                    break;
-                }
+    fn projection_syntax(&mut self) -> Result<(), Error> {
+        loop {
+            // В select_into первый INTO завершает список проекции,
+            // даже если в самой таблице есть одноимённый столбец.
+            if self.p.at(Word("INTO")) {
+                return Err(SYNTAX);
+            }
+            self.p.ddl_name()?;
+            if !self.p.consume(Symbol(b','))? {
+                return Ok(());
             }
         }
-        self.p.expect(Word("INTO"))?;
-        self.member_name()?;
-        while self.p.consume(Symbol(b','))? {
-            self.member_name()?;
+    }
+
+    fn select_syntax(&mut self) -> Result<(), Error> {
+        if !self.p.consume(Symbol(b'*'))? {
+            self.projection_syntax()?;
         }
+        self.p.expect(Word("INTO"))?;
+        loop {
+            self.member_name()?;
+            self.field_syntax()?;
+            if !self.p.consume(Symbol(b','))? {
+                break;
+            }
+        }
+        self.select_tail_syntax()
+    }
+
+    fn select_tail_syntax(&mut self) -> Result<(), Error> {
         self.p.expect(Word("FROM"))?;
         let schema = self.p.ddl_name()?;
         if !self.p.consume(Symbol(b'.'))? {

@@ -1690,3 +1690,77 @@ fn local_code_and_frames_do_not_extend_the_package_image() {
         }
     }
 }
+
+#[test]
+fn cursor_for_checks_the_entire_ddl_before_commit_even_after_a_signature_mismatch() {
+    let dir = Dir::create();
+    let db = dir.open();
+    let mut owner = db.open_session().unwrap();
+    let peer = db.open_session().unwrap();
+    owner.execute_ddl(TABLE).unwrap();
+    owner.execute_package_ddl(SPEC).unwrap();
+    let old = owner.execute_package_ddl(BODY).unwrap();
+    let table = owner.table("app.t").unwrap();
+    owner.enable_transactions();
+    owner
+        .execute_insert("insert into app.t values (7)", &[])
+        .unwrap();
+    owner.savepoint("keep").unwrap();
+    let wal = dir.read(WAL);
+    let cursor = BODY.replace(
+        "select n into v from app.t;",
+        "for r in (select n from app.t order by 1) loop v := r.n; end loop;",
+    );
+    let mismatch = cursor.replace("v out number", "v in number");
+    let spec = owner.compile_package_specification(SPEC).unwrap();
+    assert_eq!(
+        owner
+            .compile_package_body(&mismatch, &spec)
+            .unwrap_err()
+            .error
+            .code(),
+        "DIRECTION_MISMATCH"
+    );
+    for (sql, code) in [
+        (mismatch.replace("order by 1", "order by 1, n"), "SYNTAX"),
+        (
+            mismatch.replace("app.t order", "t order"),
+            "TABLE_SCHEMA_REQUIRED",
+        ),
+        (mismatch.replace("r.n;", "r.;"), "SYNTAX"),
+        (mismatch.replace("end loop;", "end;"), "SYNTAX"),
+        (
+            mismatch.replace("end loop;", "end loop; exit when 1=1;"),
+            "SYNTAX",
+        ),
+        (
+            mismatch.replace("end loop;", "end loop; continue;"),
+            "SYNTAX",
+        ),
+        (
+            mismatch.replace("end loop;", "end loop; v := :bad;"),
+            "BIND_IN_PACKAGE",
+        ),
+        (
+            mismatch.replace("end; end;", "end q; end wrong;"),
+            "END_NAME_MISMATCH",
+        ),
+        (format!("{mismatch} rollback;"), "SYNTAX"),
+        // До подключения исполнения даже корректная форма не заменяет прежнее тело.
+        (cursor, "SYNTAX"),
+    ] {
+        assert_eq!(
+            owner.execute_package_ddl(&sql).unwrap_err().code(),
+            code,
+            "{sql}"
+        );
+        assert_eq!(peer.package_info("p").unwrap(), old);
+        assert_eq!(dir.read(WAL), wal);
+        assert!(peer.row_snapshot(&table).unwrap().scan().next().is_none());
+        owner.rollback_to("keep").unwrap();
+        assert_eq!(
+            owner.row_snapshot(&table).unwrap().scan().next(),
+            Some(&[Number(7)][..])
+        );
+    }
+}

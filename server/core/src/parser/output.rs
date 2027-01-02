@@ -208,6 +208,8 @@ struct BlockParser<'a> {
     procedure: Option<package::Scope>,
     // Только в текущей реализации с локальными FUNCTION / PROCEDURE.
     subprograms: bool,
+    // Первый проход DDL должен проверить остаток тела и после курсорного FOR.
+    has_cursor_for: bool,
     slots: Vec<Slot>,
     links: Vec<(usize, usize, usize)>,
     locals: Vec<Local<'a>>,
@@ -260,6 +262,7 @@ impl<'a> BlockParser<'a> {
             context,
             procedure: None,
             subprograms: false,
+            has_cursor_for: false,
             sql,
             p,
             action_count: 0,
@@ -558,6 +561,9 @@ impl BlockParser<'_> {
         }
         let mut tail = self.p.rest;
         let (next, mut tail) = super::scan(&mut tail, true)?;
+        if self.has_cursor_for && next == Symbol(b'.') {
+            return Ok(false);
+        }
         if !self.subprograms || next != Symbol(b'(') {
             return Ok(next != Token::Assign);
         }
@@ -620,7 +626,13 @@ impl BlockParser<'_> {
     }
 
     fn for_action(&mut self, depth: usize) -> Result<Action, Error> {
-        let header = self.for_header(|s| s.input(Number))?;
+        let header = self.for_header()?;
+        if header.cursor {
+            // Связывание записи ещё не включено, в том числе в анонимных блоках.
+            return Err(SYNTAX);
+        }
+        let (lower, upper, reverse) = self.for_range(|s| s.input(Number))?;
+        self.for_loop_start()?;
         self.error_offset = Some(header.offset);
         if self.local(header.name).is_ok() {
             return Err(Error("DUPLICATE_NAME"));
@@ -635,7 +647,7 @@ impl BlockParser<'_> {
             ty: Number,
             write_error: Some(Error("WRITE_TO_INDEX")),
         });
-        let enters = match (&header.lower, &header.upper) {
+        let enters = match (&lower, &upper) {
             (Expr::Literal(Value::Number(lo)), Expr::Literal(Value::Number(hi))) => Some(lo <= hi),
             _ => None,
         };
@@ -645,9 +657,9 @@ impl BlockParser<'_> {
         self.p.expect(Word("LOOP"))?;
         Ok(Action::For {
             index,
-            lower: header.lower,
-            upper: header.upper,
-            reverse: header.reverse,
+            lower,
+            upper,
+            reverse,
             body,
         })
     }
@@ -769,20 +781,15 @@ impl BlockParser<'_> {
     }
 }
 
-struct ForHeader<'a, T> {
+struct ForHeader<'a> {
     name: &'a str,
     offset: usize,
-    reverse: bool,
-    lower: T,
-    upper: T,
+    cursor: bool,
 }
 
 impl<'a> BlockParser<'a> {
     // Одинаковая грамматика до фиксации DDL и при связывании выражений.
-    fn for_header<T>(
-        &mut self,
-        bound: fn(&mut Self) -> Result<T, Error>,
-    ) -> Result<ForHeader<'a, T>, Error> {
+    fn for_header(&mut self) -> Result<ForHeader<'a>, Error> {
         self.p.expect(Word("FOR"))?;
         let offset = self.offset();
         let Word(name) = self.p.current else {
@@ -790,6 +797,21 @@ impl<'a> BlockParser<'a> {
         };
         self.member_name()?;
         self.p.expect(Word("IN"))?;
+        // Скобка сама по себе может открывать нижнюю границу (lo)..hi.
+        let mut tail = self.p.rest;
+        let cursor = self.p.at(Symbol(b'('))
+            && matches!(super::scan(&mut tail, true)?.0, Word(w) if w.eq_ignore_ascii_case("SELECT"));
+        Ok(ForHeader {
+            name,
+            offset,
+            cursor,
+        })
+    }
+
+    fn for_range<T>(
+        &mut self,
+        bound: fn(&mut Self) -> Result<T, Error>,
+    ) -> Result<(T, T, bool), Error> {
         // Перед .., * и / слово REVERSE само является операндом.
         let mut tail = self.p.rest;
         let reverse = self.p.at(Word("REVERSE"))
@@ -805,17 +827,15 @@ impl<'a> BlockParser<'a> {
         self.p.advance()?;
         self.p.expect(Symbol(b'.'))?;
         let upper = bound(self)?;
+        Ok((lower, upper, reverse))
+    }
+
+    fn for_loop_start(&mut self) -> Result<(), Error> {
         self.p.expect(Word("LOOP"))?;
         if self.p.at(Word("END")) {
             return Err(SYNTAX);
         }
-        Ok(ForHeader {
-            name,
-            offset,
-            reverse,
-            lower,
-            upper,
-        })
+        Ok(())
     }
 }
 
