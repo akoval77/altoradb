@@ -342,3 +342,214 @@ fn v12_publishes_local_helpers_but_only_the_public_call_has_a_frame() {
     assert_eq!(c.call(b'R', &fresh.to_le_bytes()), [0]);
     c.close();
 }
+
+mod package_insert {
+    use super::*;
+    use client_v5::disk::Sandbox;
+
+    const DDL: &str = "--allow-package-ddl";
+    const DICT: &str = "--package-dictionary";
+    const WRITE: &str = "--allow-package-insert";
+    const TABLE: &[u8] =
+        b"create table altora.pick_request(request_id number primary key, need number not null)";
+    const SUBMIT: &str = "begin altora.pick_api.submit(:k, :n, :status); end;";
+    const LOOKUP: &str = "begin altora.pick_api.lookup(:k, :n); end;";
+    const DISABLED: &[u8] = b"\x01PACKAGE_INSERT_DISABLED";
+
+    fn install(c: &mut Multi) {
+        let submit = "procedure submit(k in number, n in number, status out varchar2(16))";
+        let lookup = "procedure lookup(k in number, n out number)";
+        let spec = format!("create package altora.pick_api as {submit}; {lookup}; end;");
+        let body = format!(
+            "create package body altora.pick_api as
+               {submit} as
+               begin
+                 insert into altora.pick_request values (k, n);
+                 status := 'очередь';
+               end submit;
+               {lookup} as
+               begin
+                 select need into n from altora.pick_request where request_id = k;
+               exception when no_data_found then n := null;
+               end lookup;
+             end pick_api;"
+        );
+        assert_eq!(c.call(b'D', TABLE), [0]);
+        assert_eq!(c.call(b'G', spec.as_bytes()), [0, 1, 0]);
+        assert_eq!(c.call(b'G', body.as_bytes()), [0, 2, 0]);
+    }
+
+    fn submit_plan(c: &mut Multi) -> u64 {
+        c.block(SUBMIT, &[("K", 1, 0), ("N", 1, 0), ("STATUS", 2, LINE)])
+    }
+
+    fn submit_args(key: i64) -> [Slot<'static>; 3] {
+        [In(Number(key)), In(Number(5)), Out(16)]
+    }
+
+    fn lookup(c: &mut Multi, key: i64, expected: Cell<'_>) {
+        let plan = c.block(LOOKUP, &[("K", 1, 0), ("N", 2, 0)]);
+        c.run_block(plan, &[In(Number(key)), Out(8)], &[expected]);
+        assert_eq!(c.call(b'R', &plan.to_le_bytes()), [0]);
+    }
+
+    fn requests(c: &mut Multi, expected: &[[Cell<'_>; 2]]) {
+        // У SELECT с v7 собственный формат описания столбцов.
+        let reply = c.call(
+            b'P',
+            b"select request_id, need from altora.pick_request order by request_id",
+        );
+        assert_eq!(reply[0], 0, "{reply:?}");
+        assert_eq!(reply[9], 1);
+        let plan = u64::from_le_bytes(reply[1..9].try_into().unwrap());
+        c.check_rows(plan, expected);
+        assert_eq!(c.call(b'R', &plan.to_le_bytes()), [0]);
+    }
+
+    #[test]
+    fn package_insert_flag_requires_typed_package_ddl_and_cannot_repeat() {
+        for flags in [
+            &[WRITE][..],
+            &[DDL, WRITE],
+            &["--typed-memory", WRITE],
+            &["--typed-memory", DICT, WRITE],
+            &["--typed-memory", DDL, WRITE, WRITE],
+            &["--typed-memory", DDL, DICT, WRITE, WRITE],
+        ] {
+            let mut cmd = Command::new(BIN);
+            cmd.args(["--port", "0"]).args(flags);
+            assert!(rejected(&mut cmd, 2).starts_with("usage:"), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn package_ddl_can_install_a_writer_without_granting_execution() {
+        let server = enabled();
+        let mut c = Multi::handshake(&server, 12, 4095);
+        install(&mut c);
+        let plan = submit_plan(&mut c);
+        assert_eq!(c.call(b'E', &packet(plan, &submit_args(101))), DISABLED);
+        requests(&mut c, &[]);
+        lookup(&mut c, 101, Null);
+        assert_eq!(c.call(b'R', &plan.to_le_bytes()), [0]);
+        c.close();
+    }
+
+    // Проверяем именно E на корректном плане P, в том числе на уже занятом ключе.
+    // Запрет записи не мешает обычному DML и читающей процедуре того же пакета.
+    fn denied(mut c: Multi) {
+        let saved = [Number(101), Number(5)];
+        requests(&mut c, &[saved]);
+        lookup(&mut c, 101, Number(5));
+        let insert = c.plan(
+            "insert into altora.pick_request values (:id, :need)",
+            2,
+            &[],
+            &["ID", "NEED"],
+        );
+        c.affected(insert, &[Number(90), Number(3)], 1);
+        assert_eq!(c.call(b'R', &insert.to_le_bytes()), [0]);
+        assert_eq!(c.call(b'T', b"savepoint keep"), [0]);
+        let plan = submit_plan(&mut c);
+        for key in [102, 101] {
+            assert_eq!(c.call(b'E', &packet(plan, &submit_args(key))), DISABLED);
+            requests(&mut c, &[[Number(90), Number(3)], saved]);
+        }
+        assert_eq!(c.call(b'R', &plan.to_le_bytes()), [0]);
+        lookup(&mut c, 90, Number(3));
+        lookup(&mut c, 102, Null);
+        assert_eq!(c.call(b'T', b"rollback to keep"), [0]);
+        assert_eq!(c.call(b'T', b"rollback"), [0]);
+        requests(&mut c, &[saved]);
+        c.close();
+    }
+
+    fn old_client(mut c: Multi) {
+        // Повторный H не повышает уже согласованную версию или права.
+        assert_eq!(c.call(b'H', &[12]), b"\x01ALREADY_OPEN");
+        assert_eq!(
+            c.call(b'G', b"alter package altora.pick_api compile body"),
+            UNKNOWN
+        );
+        denied(c);
+    }
+
+    #[test]
+    fn restored_package_insert_requires_server_permission_and_a_v12_session() {
+        let db = Sandbox::new();
+        let first = [Number(101), Number(5)];
+        let second = [Number(102), Number(5)];
+        {
+            let server = db.start_with("--create-typed", &[DDL, DICT, WRITE]);
+            let mut a = Multi::handshake(&server, 12, 4095);
+            let mut b = Multi::handshake(&server, 12, 4095);
+            install(&mut a);
+            let plan = submit_plan(&mut a);
+            let args = submit_args(101);
+            a.run_block(plan, &args, &[Text("очередь")]);
+            requests(&mut a, &[first]);
+            requests(&mut b, &[]);
+            assert_eq!(a.call(b'E', &packet(plan, &args)), b"\x01DUPLICATE_KEY");
+            requests(&mut a, &[first]);
+            requests(&mut b, &[]);
+            assert_eq!(a.call(b'T', b"commit"), [0]);
+            requests(&mut b, &[first]);
+            a.close();
+            b.close();
+        }
+
+        // При открытии используем сохранённое тело без повторного создания пакета.
+        for flags in [&[DDL][..], &[DDL, DICT]] {
+            let server = db.start_with("--open-typed", flags);
+            denied(Multi::handshake(&server, 12, 4095));
+        }
+        {
+            let server = db.start("--open-typed");
+            assert_eq!(server.connect().call(b"H\x0c"), b"\x01BAD_VERSION");
+            old_client(Multi::handshake(&server, 8, 127));
+        }
+        {
+            // Словарь не требуется для записи. Разрешение v12 не передаётся соседям.
+            let server = db.start_with("--open-typed", &[DDL, WRITE]);
+            let mut a = Multi::handshake(&server, 12, 4095);
+            assert_eq!(
+                a.call(b'P', b"select status from user_objects"),
+                b"\x01UNKNOWN_NAME"
+            );
+            let plan = submit_plan(&mut a);
+            // С типизированной базой старые клиенты v1–7 не проходят даже H.
+            let mut legacy = server.connect();
+            for version in 1..=7 {
+                assert_eq!(legacy.call(&[b'H', version]), b"\x01BAD_VERSION");
+                assert_eq!(legacy.prepare(SUBMIT), b"\x01HANDSHAKE_REQUIRED");
+            }
+            drop(legacy);
+            for version in 8..=10 {
+                old_client(Multi::handshake(&server, version, (1 << (version - 1)) - 1));
+            }
+            for mask in [0, 512, 1024, 1536u32] {
+                let mut hello = vec![b'H', 11];
+                hello.extend_from_slice(&mask.to_le_bytes());
+                old_client(Multi::negotiate(&server, &hello, 511 | mask));
+            }
+            requests(&mut a, &[first]);
+            let args = submit_args(102);
+            a.run_block(plan, &args, &[Text("очередь")]);
+            requests(&mut a, &[first, second]);
+            assert_eq!(a.call(b'T', b"rollback"), [0]);
+            requests(&mut a, &[first]);
+            a.run_block(plan, &args, &[Text("очередь")]);
+            assert_eq!(a.call(b'T', b"commit"), [0]);
+            assert_eq!(a.call(b'R', &plan.to_le_bytes()), [0]);
+            a.close();
+        }
+        let server = db.start_with("--open-typed", &[DDL, DICT]);
+        let mut c = Multi::handshake(&server, 12, 4095);
+        requests(&mut c, &[first, second]);
+        lookup(&mut c, 102, Number(5));
+        let plan = submit_plan(&mut c);
+        assert_eq!(c.call(b'E', &packet(plan, &submit_args(103))), DISABLED);
+        requests(&mut c, &[first, second]);
+        c.close();
+    }
+}
