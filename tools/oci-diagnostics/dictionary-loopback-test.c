@@ -1,5 +1,6 @@
 // Synthetic sessions. No SQL, values or session data are printed.
 #include "package-loopback.h"
+#include "block-bind.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -106,8 +107,17 @@ static void limits(PackageLoopback *c) {
 }
 
 static void failure(PackageLoopback *c,const char *mode) {
-    BlockPlan call={0};
-    block(c,&call);
+    static const char sql[]="begin p.f(:s,:n); end;";
+    BlockBindings call={0};
+    assert(block_bind_prepare(&call,&c->wire,c->session,sql,sizeof(sql)-1,false)==PACKAGE_OK);
+    char input[2]="x";
+    int32_t n=0;
+    int16_t indicator=0;
+    BlockBuffer text={.data=input,.type=BLOCK_SQLT_STR,.bytes=2};
+    BlockBuffer number={.data=&n,.indicator=&indicator,.type=BLOCK_SQLT_INT,.bytes=4};
+    BlockDescriptor s=0,out=0;
+    assert(block_bind_by_name(&call,":s",&s,text)==PACKAGE_OK);
+    assert(block_bind_by_pos(&call,2,&out,number)==PACKAGE_OK);
     DictionaryPlan x={0},y={0};
     open_cursor(c,&x);
     assert(dictionary_fetch(&x,1)==PACKAGE_OK && dictionary_batch(&x)->count==1);
@@ -131,7 +141,10 @@ static void failure(PackageLoopback *c,const char *mode) {
         status=dictionary_fetch(&x,2);
     }
     assert(status==expected && c->fd<0 && !c->session);
-    assert(!c->blocks.dictionary && !c->blocks.plans && !block_describe(&call));
+    assert(!c->blocks.dictionary && !c->blocks.plans && !block_describe(&call.plan));
+    assert(!block_bind_buffer(&call,1) && !block_bind_buffer(&call,2));
+    assert(block_bind_by_pos(&call,2,&out,number)==PACKAGE_INPUT);
+    assert(block_bind_execute(&call,&c->wire,c->session)==PACKAGE_INPUT);
     assert(!dictionary_describe(&x) && !dictionary_describe(&y));
     assert(!dictionary_batch(&x) && !dictionary_batch(&y) && !x.cursor && !y.cursor);
     assert(dictionary_fetch(&x,1)==PACKAGE_INPUT && dictionary_release(&x)==PACKAGE_INPUT);
