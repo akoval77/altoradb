@@ -1,0 +1,21 @@
+# Standalone Linux C11 client. Use an explicit output path outside the sources.
+CC = gcc
+CFLAGS = -O2
+COMMON = -std=c11 -pedantic -Wall -Wextra -Werror
+SOURCES = package-linux.c package-loopback.c package-wire.c package-statement.c sql-shape.c
+
+.PHONY: package-linux check
+package-linux:
+	@test -n "$(OUT)" || { echo 'Specify OUT=/path/to/package-linux'; exit 1; }
+	$(CC) $(COMMON) $(CFLAGS) $(SOURCES) -o "$(OUT)"
+
+check:
+	@set -eu; out=$$(mktemp -d); trap 'rm -f "$$out/test"; rmdir "$$out"' EXIT; \
+	run_test() { $(CC) $(COMMON) $(CFLAGS) "$$@" -o "$$out/test"; "$$out/test"; }; \
+	run_test package-wire.c package-wire-test.c; \
+	run_test sql-shape.c sql-shape-test.c; \
+	run_test package-wire.c sql-shape.c package-statement.c package-statement-test.c; \
+	$(MAKE) -f package-linux.mk package-linux OUT="$$out/test"; \
+	python3 -B test-package-loopback.py "$$out/test"; \
+	$(CC) $(COMMON) $(CFLAGS) $(SOURCES) package-short-io-test.c -Wl,--wrap=send,--wrap=recv -o "$$out/test"; \
+	python3 -B test-package-loopback.py "$$out/test" --short-io

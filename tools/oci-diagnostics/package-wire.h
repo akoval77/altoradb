@@ -44,6 +44,9 @@ typedef struct {
     char code[PACKAGE_CODE_MAX+1];
 } PackageResult;
 
+// Same grammar for server refusals and publication warnings.
+int package_code_valid(const uint8_t *code,uint32_t length);
+
 // Check the exact UTF-8 span before retaining a copy or sending it.
 int package_sql_valid(const char *sql,uint32_t size);
 
