@@ -367,3 +367,42 @@ fn local_function_arithmetic_and_short_circuiting_survive_a_failed_call() {
     assert_eq!(run(2).unwrap_err().code(), "DIVISION_BY_ZERO");
     assert_eq!(run(0).unwrap(), [Number(191)]);
 }
+
+#[test]
+fn signed_literals_share_the_same_depth_limit_in_compilation_and_ddl() {
+    let mut s = session();
+    let spec = "create package app.p as procedure q(v out number); end;";
+    let signature = s.compile_package_specification(spec).unwrap();
+    install(&mut s, spec);
+    for (literal, expected) in [
+        ("1", 1),
+        ("+1", 1),
+        ("-1", -1),
+        ("- /* sign */ 1", -1),
+        ("-9223372036854775808", i64::MIN),
+    ] {
+        let body = |n| {
+            format!(
+                "create or replace package body app.p as procedure q(v out number) as
+             function f(n in number) return number is begin return n; end;
+             begin v := f({}{literal}{}); end; end;",
+                "(".repeat(n),
+                ")".repeat(n)
+            )
+        };
+        s.compile_package_body(&body(31), &signature).unwrap();
+        install(&mut s, &body(31));
+        let plan = s.prepare_output("begin app.p.q(:v); end;").unwrap();
+        let too_deep = body(32);
+        let direct = s.compile_package_body(&too_deep, &signature).unwrap_err();
+        assert_eq!(direct.error.code(), "NESTING_LIMIT");
+        assert_eq!(
+            s.execute_package_ddl_status(&too_deep).unwrap_err(),
+            direct.error
+        );
+        assert_eq!(
+            s.execute_output(&plan, &[Out(8)]).unwrap(),
+            [Number(expected)]
+        );
+    }
+}

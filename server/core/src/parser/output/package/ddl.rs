@@ -157,7 +157,11 @@ impl BlockParser<'_> {
             let mut level = depth;
             while matches!(self.p.current, Symbol(b'+' | b'-')) {
                 self.p.advance()?;
-                level += 1;
+                // Как в local_operand, последний знак перед числом входит
+                // в литерал. Это важно и для минимального значения i64.
+                if !matches!(self.p.current, Token::Number(_)) {
+                    level += 1;
+                }
             }
             if level > 32 {
                 return Err(Error("NESTING_LIMIT"));
