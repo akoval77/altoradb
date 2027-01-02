@@ -219,7 +219,6 @@ struct BlockParser<'a> {
     procedure: Option<package::Scope>,
     // Только в текущей реализации с локальными FUNCTION / PROCEDURE.
     subprograms: bool,
-    has_column_type: bool,
     // Разность до и после разбора блока учитывает вложенные циклы и WHEN.
     cursor_count: usize,
     cursor_syntax: CursorSyntax,
@@ -276,7 +275,6 @@ impl<'a> BlockParser<'a> {
             context,
             procedure: None,
             subprograms: false,
-            has_column_type: false,
             cursor_count: 0,
             cursor_syntax: CursorSyntax::None,
             records: Vec::new(),

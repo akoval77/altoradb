@@ -184,11 +184,9 @@ const PICK: &str = "create or replace package body p as
     end;
 end;";
 
-fn column_shape(sql: &str) -> Result<bool, Error> {
+fn column_shape(sql: &str) -> Result<(AlterPackage, bool), Error> {
     let context = Context::Recovery(&|_| panic!("каталог до фиксации DDL"));
-    let mut parser = BlockParser::new(context, sql).unwrap();
-    parser.create_shape("ALTORA")?;
-    Ok(parser.has_column_type)
+    context.parse_package_create(sql, "ALTORA")
 }
 
 #[test]
@@ -209,10 +207,9 @@ fn column_type_keeps_qualified_names_and_byte_offsets() {
 }
 
 #[test]
-fn column_type_is_local_and_stays_unpublished() {
+fn column_type_is_local_and_both_ddl_paths_check_syntax_before_binding() {
     let db = Instance::new(Database::new().unwrap()).unwrap();
     let s = db.open_session().unwrap();
-    let context = Context::Recovery(&|_| panic!("поиск при проверке формы"));
     for body in [
         PICK,
         "create package body p as procedure q as
@@ -222,9 +219,9 @@ fn column_type_is_local_and_stays_unpublished() {
             if 0 = 1 then declare x a.b.c%TYPE; begin x := 1; end; end if;
             end; end;",
     ] {
-        assert_eq!(column_shape(body), Ok(true));
-        assert_eq!(context.parse_package_create(body, "ALTORA"), Err(SYNTAX));
-        assert_eq!(s.parse_package_ddl(body), Err(SYNTAX));
+        let (target, replace) = column_shape(body).unwrap();
+        assert_eq!(target.part, PackagePart::Body);
+        assert_eq!(s.parse_package_ddl(body), Ok((target, Some(replace))));
     }
     let spec = s
         .compile_package_specification("create package p as procedure q(v out number); end;")
@@ -236,7 +233,7 @@ fn column_type_is_local_and_stays_unpublished() {
     );
     let sql = "create package body p as procedure q(v out number) as
         type number; a varchar2(20) := 'a.b.c%TYPE :x'; begin type := 1; v := type; end; end;";
-    assert_eq!(column_shape(sql), Ok(false));
+    column_shape(sql).unwrap();
     s.compile_package_body(sql, &spec).unwrap();
 }
 

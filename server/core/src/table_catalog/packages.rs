@@ -415,16 +415,6 @@ impl Session {
         after_binding: impl FnOnce(),
     ) -> Result<(Arc<PackageInfo>, PackageDdlStatus), Error> {
         let (target, create) = self.parse_package_ddl(sql)?;
-        self.publish_parsed_package(sql, target, create, after_binding)
-    }
-
-    fn publish_parsed_package(
-        &self,
-        sql: &str,
-        target: AlterPackage,
-        create: Option<bool>,
-        after_binding: impl FnOnce(),
-    ) -> Result<(Arc<PackageInfo>, PackageDdlStatus), Error> {
         let mut writer = self.writer(Access::Write)?;
         writer.require_package_support()?;
         writer.commit(Boundary::BeforeDdl)?;

@@ -411,23 +411,14 @@ fn column_type_only_ddl_commits_before_a_binding_error() {
     a.compile_package_body(&source, &spec).unwrap();
     let error = a.compile_package_body(&bad, &spec).unwrap_err();
     assert_eq!(error.error.code(), "UNKNOWN_NAME");
-    assert_eq!(a.execute_package_ddl_status(&bad), Err(Error("SYNTAX")));
     assert_eq!(b.journal_position().unwrap(), before);
     assert_eq!(b.package_info("p").unwrap(), old);
     assert!(!sees_row(&b));
     a.rollback_to("s").unwrap();
     assert!(sees_row(&a));
 
-    // Пока CREATE с %TYPE закрыт, проверяем вторую фазу только внутри
-    // модуля на базе в памяти с известной целью CREATE OR REPLACE.
-    let target = AlterPackage {
-        schema: "ADA".into(),
-        name: "P".into(),
-        part: PackagePart::Body,
-    };
-    let (info, status) = a
-        .publish_parsed_package(&bad, target, Some(true), || {})
-        .unwrap();
+    let status = a.execute_package_ddl_status(&bad).unwrap();
+    let info = a.package_info("p").unwrap();
     assert_eq!(status.part, PackagePart::Body);
     assert_eq!(status.status, PackageStatus::Invalid);
     assert_eq!(status.diagnostic, Some(error));
