@@ -555,6 +555,8 @@ mod package_insert {
 }
 
 mod package_update {
+    mod package_delete;
+
     use super::*;
     use client_v5::disk::Sandbox;
 

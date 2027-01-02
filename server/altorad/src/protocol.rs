@@ -77,6 +77,7 @@ pub enum PackageMode {
         dictionary: bool,
         insert: bool,
         update: bool,
+        delete: bool,
     },
 }
 
@@ -334,6 +335,7 @@ impl<'a> Connection<'a> {
                         dictionary,
                         insert,
                         update,
+                        delete,
                     },
                 ) = (version, self.packages)
                 {
@@ -345,6 +347,9 @@ impl<'a> Connection<'a> {
                     }
                     if update {
                         self.session.enable_package_update();
+                    }
+                    if delete {
+                        self.session.enable_package_delete();
                     }
                 }
                 self.version = version;
