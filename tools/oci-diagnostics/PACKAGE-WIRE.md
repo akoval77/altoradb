@@ -1,6 +1,6 @@
 # Проверка H и G v12 на Linux
 
-Из корня репозитория запусти отдельный тест C11. Ответы синтетические, сокеты и сервер не нужны.
+Из корня репозитория запусти тесты C11. Ответы синтетические, сокеты и сервер не нужны.
 
 ```sh
 (
@@ -8,12 +8,17 @@
     out=$(mktemp -d)
     trap 'rm -f "$out/package-wire-test" && rmdir "$out"' EXIT
     cd tools/oci-diagnostics
-    gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic package-wire.c package-wire-test.c -o "$out/package-wire-test"
-    "$out/package-wire-test"
+    run_test() {
+        gcc -std=c11 -O2 -Wall -Wextra -Werror -pedantic "$@" -o "$out/package-wire-test"
+        "$out/package-wire-test"
+    }
+    run_test package-wire.c package-wire-test.c
+    run_test sql-shape.c sql-shape-test.c
+    run_test package-wire.c sql-shape.c package-statement.c package-statement-test.c
 )
 ```
 
-Ожидаются `PASS package H v12` и `PASS package G v12`.
+Ожидаются четыре строки `PASS` для H, G, классификации SQL и выбора сессии.
 
 Транспорт отправляет H без номера запроса, снимает статус ответа и передаёт кодеку 31 байт. При отказе согласования кодек вызывает `close` без повторного запроса. После успеха владелец очищает данные управления вызовом `package_forget`.
 
@@ -24,3 +29,11 @@
 - При `PACKAGE_PROTOCOL` или `PACKAGE_TRANSPORT` результат неизвестен. Кодек закрывает канал без повторной отправки.
 
 Каждый вызов очищает предыдущую диагностику в `PackageResult`.
+
+## Выбор команды и сессии
+
+`package_prepare` сохраняет копию SQL в `pending_sql`. Для выбора части пакета `sql_package_part_v12` читает только заголовок, полный разбор выполняет сервер. `package_describe` возвращает часть локально. Оба вызова обходятся без подключения.
+
+В `package_execute` передай выбранный `PackageWire` и актуальный номер сессии из H. Первый вызов с корректными аргументами закрепляет транспорт и сессию. Каждый явный вызов на этой паре отправляет один G. Другой канал или номер сессии получает `PACKAGE_INPUT` без отправки. После потери ответа команда больше не исполняется. Освободи её через `package_release` до уничтожения контекста транспорта.
+
+В будущем адаптере `runtime.c` следует выбирать G только для v12 перед ветвями D для таблиц и T для транзакций. Текущий путь OCI и коды трассировки сохраняются.

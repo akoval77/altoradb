@@ -348,3 +348,34 @@ SqlShape sql_shape(const char *text,size_t length) {
     }
     return shape;
 }
+
+// Route only the header. The server parses the complete, unmodified statement.
+uint8_t sql_package_part_v12(const char *text,size_t length) {
+    if (!text || !length || length>65536) return 0;
+    const char *p=text,*end=text+length;
+    Token command=next(&p,end),target=next(&p,end);
+    if (is(command,"CREATE")) {
+        if (is(target,"OR")) {
+            if (!is(next(&p,end),"REPLACE")) return 0;
+            target=next(&p,end);
+        }
+        if (!is(target,"PACKAGE")) return 0;
+        Token name=pl_next(&p,end);
+        if (!identifier(name)) return 0;
+        if (!is(name,"BODY")) return 1;
+        Token after=pl_next(&p,end);
+        if (is(after,".")) return 1; // BODY.p names a schema.
+        return identifier(after) ? 2 : 0;
+    }
+    if (!is(command,"ALTER") || !is(target,"PACKAGE")) return 0;
+    if (!identifier(pl_next(&p,end))) return 0;
+    Token action=next(&p,end);
+    if (is(action,".")) {
+        if (!identifier(pl_next(&p,end))) return 0;
+        action=next(&p,end);
+    }
+    if (!is(action,"COMPILE")) return 0;
+    Token part=next(&p,end);
+    if (is(part,"SPECIFICATION")) return 1;
+    return is(part,"BODY") ? 2 : 0;
+}
